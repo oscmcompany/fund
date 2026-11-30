@@ -14,7 +14,9 @@ use crate::common::laboratory::ledger::{
 };
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::market::borrow::Borrow;
-use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Shares, Symbol};
+use crate::common::market::{
+    DollarVolume, MAXIMUM_PRICE_TICKS, Price, SHARE_SCALE, Shares, Symbol,
+};
 use crate::common::risk::{Limit, Limits};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::{SessionPhase, TradingCalendar};
@@ -387,8 +389,17 @@ fn fee_units(fee: PerShare, shares: Shares) -> DollarVolume {
     DollarVolume::from_units(millionths * u128::from(shares.units()))
 }
 
+/// The widest notional: the highest price on every share unit a `u64` can count.
+const MAXIMUM_NOTIONAL_UNITS: u128 = MAXIMUM_PRICE_TICKS as u128 * u64::MAX as u128;
+/// `fee_units` multiplies a nonnegative `i64` of millionths by a `u64` of share units inside a `u128`.
+const _: () = assert!(i64::MAX as u128 <= u128::MAX / u64::MAX as u128);
+/// `net_units` stays inside an `i128`: a swing is at most one notional in magnitude, the fees at most two, so the
+/// net lies in `[-3, +1]` notionals; raising `MAXIMUM_PRICE_TICKS` past this bound fails the build here.
+const _: () = assert!(3 * MAXIMUM_NOTIONAL_UNITS <= i128::MAX as u128);
+
 /// The realized net of one round trip in cash units: the sale's notional less the purchase's, less both fees;
-/// exact, and bounded far inside an `i128` by the price and share bounds.
+/// exact, inside an `i128` by the bounds asserted above when each leg's fee is at most its notional, which
+/// `Fill::new` refuses otherwise.
 fn net_units(side: Side, shares: Shares, entry: Price, exit: Price, fees: u128) -> i128 {
     let notional = |price: Price| {
         i128::try_from(DollarVolume::of(price, shares).units()).expect("a notional fits an i128")
@@ -766,34 +777,6 @@ fn take(
                 notional,
             },
         }),
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// Any valid round trip's net is computed without overflow: any two prices, any share count and any fee pair
-    /// bounded by the notionals, as `Fill` bounds each leg's cost. The net's sign is not proven here; the
-    /// conservation proptest checks every taken net against the ledger's cash.
-    #[kani::proof]
-    fn a_round_trips_net_never_overflows() {
-        let entry = Price::from_ticks(kani::any());
-        let exit = Price::from_ticks(kani::any());
-        kani::assume(entry.is_ok() && exit.is_ok());
-        let (entry, exit) = (entry.expect("assumed valid"), exit.expect("assumed valid"));
-        let shares = Shares::from_units(kani::any());
-        let side = match kani::any() {
-            true => Side::Buy,
-            false => Side::Sell,
-        };
-        let entry_notional = DollarVolume::of(entry, shares).units();
-        let exit_notional = DollarVolume::of(exit, shares).units();
-        let fees: u128 = kani::any();
-        kani::assume(fees <= entry_notional + exit_notional);
-        let net = net_units(side, shares, entry, exit, fees);
-        // The net is at most the larger notional and at least minus the sum of both and the fees.
-        kani::cover!(net > 0);
     }
 }
 
