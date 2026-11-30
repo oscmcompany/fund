@@ -16,8 +16,8 @@ promoted into the archive.
   `common::laboratory::synthetic` planted at a stated strength, against the null that planted nothing
 - Read each recovery against two bars from the same reading: `recover` at `Attempt::FIRST` is the gate, and
   `Haircut` at the accrued attempt count over that `Recovery` is the check; `recover` journals only the gate's
-  attempt, so journal the check beside it, and send an arm that clears only the gate to the user flagged, never
-  advanced on its own
+  attempt, so journal the check beside it; an arm that clears only the gate advances, never blocked, carrying a
+  clear warning in its journal and its report
 - Run an oracle arm, built from the specification so it knows what was planted, through the same recovery first: if
   it is not admitted, the plant or the reading is broken, and no arm's failure means anything until it is; an exact
   oracle has no error and is refused as `Shortfall::NoError`, so read that case by its recovered mean, which must
