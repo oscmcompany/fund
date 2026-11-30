@@ -19,7 +19,9 @@ promoted into the archive.
   attempt, so journal the check beside it, and send an arm that clears only the gate to the user flagged, never
   advanced on its own
 - Run an oracle arm, built from the specification so it knows what was planted, through the same recovery first: if
-  it is not admitted, the plant or the reading is broken, and no arm's failure means anything until it is
+  it is not admitted, the plant or the reading is broken, and no arm's failure means anything until it is; an exact
+  oracle has no error and is refused as `Shortfall::NoError`, so read that case by its recovered mean, which must
+  equal the expected reading
 - Before believing a result, try to produce it from nothing — permute the labels, shuffle the target, feed the
   pipeline noise, or run it on an input that cannot contain the effect — and confirm the effect disappears;
   whatever it still reports is the machinery's own bias, and every real reading has to clear it
