@@ -662,6 +662,19 @@ CREATE TEMP TABLE quote_events_back AS
     FROM (SELECT * FROM quote_probed WHERE source = 'own' AND probe = 'now') now
     CROSS JOIN (VALUES (10), (50), (250)) AS windows(window_length)
     JOIN quote_events ON quote_events.ticker = now.ticker AND quote_events.event_number = now.event_number - windows.window_length;
+-- The largest single-update mid move in the 5 seconds to each read, ties taken at the larger signed move; a read with
+-- a book in force but no move in the window reads zero.
+CREATE TEMP TABLE mid_steps AS
+    WITH steps AS (
+        SELECT ticker, timestamp, NULL::VARCHAR AS kind, NULL::BIGINT AS key,
+            10000 * (mid / lag(mid) OVER (PARTITION BY ticker ORDER BY timestamp) - 1) AS step
+        FROM quote_states WHERE ticker IN (SELECT ticker FROM entries)),
+    reads AS (SELECT ticker, arrival AS timestamp, kind, key, NULL::DOUBLE AS step FROM entries),
+    windowed AS (
+        SELECT kind, key, ticker, arg_max(step, [abs(step), step]) OVER (
+            PARTITION BY ticker ORDER BY timestamp RANGE BETWEEN INTERVAL 5 SECOND PRECEDING AND CURRENT ROW) AS largest
+        FROM (SELECT * FROM steps UNION ALL SELECT * FROM reads))
+    SELECT ticker, kind, key, largest AS largest_mid_step_seconds_5 FROM windowed WHERE key IS NOT NULL;
 CREATE TEMP TABLE trade_probes AS
     SELECT ticker, kind, key, arrival, probe, arrival + to_seconds(seconds) AS probe_time
     FROM entries, (VALUES ('now', 0), ('back_5', -5), ('back_30', -30), ('back_120', -120)) AS offsets(probe, seconds);
@@ -741,6 +754,8 @@ CREATE TEMP TABLE quotes_wide AS
         max(cumulative_absolute_flow) FILTER (WHERE source = 'own' AND probe = 'back_30') AS absolute_flow_30,
         max(cumulative_flow) FILTER (WHERE source = 'own' AND probe = 'back_120') AS flow_120,
         max(cumulative_absolute_flow) FILTER (WHERE source = 'own' AND probe = 'back_120') AS absolute_flow_120,
+        max(mid) FILTER (WHERE source = 'own' AND probe = 'back_5') AS mid_5,
+        max(mid) FILTER (WHERE source = 'own' AND probe = 'back_30') AS mid_30,
         max(mid) FILTER (WHERE source = 'own' AND probe = 'back_60') AS mid_60,
         max(mid) FILTER (WHERE source = 'own' AND probe = 'back_300') AS mid_300,
         max(mid) FILTER (WHERE source = 'own' AND probe = 'back_900') AS mid_900,
@@ -806,7 +821,7 @@ COPY (
             market_now.cumulative_dollars - coalesce(market_30.cumulative_dollars, 0) AS market_dollars_30,
             ranks.dollar_volume_rank, previous_close.close AS previous_close,
             daily.beta, daily.daily_volatility_20, daily.previous_return, daily.beta_days, universe.industry,
-            resting.* EXCLUDE (ticker, kind, key),
+            resting.* EXCLUDE (ticker, kind, key), mid_steps.largest_mid_step_seconds_5,
             epoch_ns(quotes_wide.arrival - {open}) / 6e10 AS minutes_since_open
         FROM quotes_wide JOIN trades_wide USING (ticker, kind, key)
         LEFT JOIN (SELECT * FROM quote_events_back WHERE window_length = 10) quote_10 USING (ticker, kind, key)
@@ -816,7 +831,7 @@ COPY (
         LEFT JOIN (SELECT * FROM market_probed WHERE probe = 'back_30') market_30 USING (ticker, kind, key)
         LEFT JOIN ranks USING (ticker) LEFT JOIN previous_close USING (ticker)
         LEFT JOIN daily USING (ticker) LEFT JOIN universe USING (ticker)
-        LEFT JOIN resting USING (ticker, kind, key))
+        LEFT JOIN resting USING (ticker, kind, key) LEFT JOIN mid_steps USING (ticker, kind, key))
     SELECT '{provider}' AS provider, '{session}' AS session, ticker, kind, key, arrival,
         -- book
         quote_imbalance,
@@ -880,6 +895,9 @@ COPY (
         {session_minutes} - minutes_since_open AS minutes_to_close,
         dollar_volume_rank,
         ln(mid) AS log_mid,
+        10000 * (mid / mid_5 - 1) AS return_5,
+        10000 * (mid / mid_30 - 1) AS return_30,
+        CASE WHEN mid IS NOT NULL THEN coalesce(largest_mid_step_seconds_5, 0) END AS largest_mid_step_seconds_5,
         10000 * (mid / mid_60 - 1) AS return_60,
         10000 * (mid / mid_300 - 1) AS return_300,
         10000 * (mid / mid_900 - 1) AS return_900,
