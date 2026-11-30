@@ -13,13 +13,23 @@ promoted into the archive.
 - Prove an instrument can see before trusting it: before reading a measurement that reports nothing, confirm it
   reports something when something is there; write a model change as a `laboratory::recovery::ModelArm`, which reads
   real sessions only through the `Recovered` that `laboratory::recovery::recover` returns once the arm recovers what
-  `common::laboratory::synthetic` planted at a stated strength, against the null that planted nothing; count every
-  attempt, since each retry raises the bar
+  `common::laboratory::synthetic` planted at a stated strength, against the null that planted nothing
+- Read each recovery against two bars from the same reading: `recover` gates at `Attempt::FIRST` and checks the
+  accrued attempt count the caller passes, journaling `accrued_bar` and warning when only the gate clears; an arm
+  that clears only the gate advances, never blocked, and its report carries the warning; a study building `Recovery`
+  directly reads both bars itself through `Recovery::admits_at`
+- Run an oracle arm, built from the specification so it knows what was planted, through the same recovery first: if
+  it is not admitted, the plant or the reading is broken, and no arm's failure means anything until it is; an exact
+  oracle has no error and is refused as `Shortfall::NoError`, so read that case by its recovered mean, which must
+  equal the expected reading
 - Before believing a result, try to produce it from nothing — permute the labels, shuffle the target, feed the
   pipeline noise, or run it on an input that cannot contain the effect — and confirm the effect disappears;
   whatever it still reports is the machinery's own bias, and every real reading has to clear it
 - A control must differ from the treatment in exactly one respect, and it must be able to vary — a control
   that cannot fail is not a control
+- When a null is floored or clipped until it reads exactly zero, it can no longer measure an arm's bias, so run the
+  raw null beside it as a drift check: an arm whose raw null reading departs from the oracle's beyond its error is
+  flagged, even when it is admitted
 - State the trivial baseline before reading any metric, journaling it with its metric and bar through
   `Study::declare`, and quote skill against it rather than as a raw score; measure a replaceable component through
   `laboratory::compare` against its trivial arm (the null strategy or the component it replaces) over the same
