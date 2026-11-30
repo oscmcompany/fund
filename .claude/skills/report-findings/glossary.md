@@ -113,7 +113,36 @@ these. Add terms here as they appear, and record a value a study measures in `me
 - **Bounce (bid-ask bounce)** — apparent reversal caused by trades alternating between bid and ask, not by any real
   price change. **Good:** a reversal that vanishes when one bar is skipped was bounce.
 - **NBBO / SIP** — the national best bid and offer, as published by the official consolidated feed (the SIP).
+- **MBO / MBP-1 / MBP-10** — order-book feeds at three depths: every individual order (market-by-order), the best
+  level only (market-by-price, top of book), or the best ten levels. **Good:** use the shallowest feed that answers
+  the question; each deeper feed costs far more storage.
 - **Opening and closing auction** — single-price crosses at the open and close where much of the day's volume trades.
+
+## Options and volatility
+
+- **Implied volatility (IV)** — the volatility an option's market price implies; the market's forecast of movement
+  over the option's life. **Good:** on average 1–2 points above what is then realised; a gap recent realised vol does
+  not explain is information.
+- **Realised volatility** — the volatility a price series actually showed, annualised (1% a day ≈ 16% a year).
+  **Good:** the thing implied vol is judged against.
+- **Range (OHLC) estimator** — a volatility estimate built from open, high, low and close rather than closes alone
+  (Parkinson, Garman-Klass, Rogers-Satchell, Yang-Zhang). **Good:** far less noisy on short windows, but biased low
+  in thinly traded names because sparse trading shrinks the observed range.
+- **Skew (volatility skew)** — how implied vol differs across strikes; equity puts usually carry higher vol than
+  calls. **Good:** measure as an absolute vol-point difference between fixed strikes (or fixed deltas), scaled by
+  √time-to-expiry; never divide by the ATM vol level.
+- **Dealer gamma** — how option market makers' hedges respond to price moves: long gamma means they sell rises and
+  buy dips (damping), short gamma means they chase moves (amplifying).
+- **Pinning** — a stock held near a heavy option strike into expiry by hedging flow; needs the hedge to be large
+  against the name's volume, so it shows in illiquid names.
+- **Vol crush** — the drop in implied vol once a scheduled event has passed and the uncertainty is resolved.
+- **Implied jump** — the one-day move the option market prices for a scheduled event, backed out by subtracting
+  the normal days' variance from the total variance of the first expiry after the event.
+- **Borrow cost / short rebate** — the fee to borrow shares for a short; the rebate is the interest earned on the
+  short-sale proceeds less that fee, and the short also pays any dividend. **Good:** under ~40bp a year for easy
+  names; a hard borrow shows up as a gap between call and put prices (put-call parity).
+- **Put-call parity** — the no-arbitrage tie between a call, a put, the stock, its dividends and cash at one strike
+  and expiry; a persistent gap prices something real, usually borrow cost or an early-exercise premium.
 
 ## Portfolio and returns
 
