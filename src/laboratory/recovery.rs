@@ -830,7 +830,9 @@ mod tests {
             AccruedCheck::Failed(Shortfall::BelowBar {
                 standard_errors,
                 required,
+                attempt,
             }) => {
+                assert_eq!(attempt.get().get(), 10);
                 assert!(
                     (standard_errors - 3.741_657).abs() < 1e-5,
                     "{standard_errors}"
@@ -884,9 +886,15 @@ mod tests {
         );
         match refused {
             Err(RecoveryError::Unrecovered {
-                shortfall: Shortfall::BelowBar { required, .. },
+                shortfall:
+                    Shortfall::BelowBar {
+                        required, attempt, ..
+                    },
                 ..
-            }) => assert!((required - 2.364_624).abs() < 1e-5, "{required}"),
+            }) => {
+                assert_eq!(attempt.get().get(), 1);
+                assert!((required - 2.364_624).abs() < 1e-5, "{required}");
+            }
             other => panic!("{other:?}"),
         }
         let ran = journaled(&directory);

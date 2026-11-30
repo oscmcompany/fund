@@ -107,9 +107,14 @@ pub enum Shortfall {
     #[error("the arm recovered {recovered} against its expected direction")]
     WrongDirection { recovered: SignedBasisPoints },
     #[error(
-        "the recovery is {standard_errors} standard errors from zero, short of the {required} its attempt needs"
+        "the recovery is {standard_errors} standard errors from zero, short of the {required} attempt {} needs",
+        .attempt.get()
     )]
-    BelowBar { standard_errors: f64, required: f64 },
+    BelowBar {
+        standard_errors: f64,
+        required: f64,
+        attempt: Attempt,
+    },
     /// Detected but not measured: the expected reading lies outside a single test's interval around the recovered one.
     #[error("the expected {expected} lies outside the recovered interval from {lower} to {upper}")]
     Inaccurate {
@@ -219,6 +224,7 @@ impl Recovery {
             return Err(Shortfall::BelowBar {
                 standard_errors: standard_errors.abs(),
                 required: haircut.required_standard_errors(freedom),
+                attempt,
             });
         }
         // A single test's width, so a retry raises the bar above without widening what counts as accurate.
@@ -393,7 +399,9 @@ mod tests {
             Err(Shortfall::BelowBar {
                 standard_errors,
                 required,
+                attempt,
             }) => {
+                assert_eq!(attempt.get().get(), 10);
                 assert!((standard_errors - 10.0 / 8f64.sqrt()).abs() < 1e-9);
                 assert!((required - 5.597_568).abs() < 1e-5, "{required}");
             }
