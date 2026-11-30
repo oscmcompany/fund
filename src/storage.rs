@@ -306,28 +306,8 @@ impl Bucket {
             path: path.clone(),
             reason,
         };
-        let response = match self
-            .s3_client
-            .get_object()
-            .bucket(&self.bucket_name)
-            .key(&path)
-            .checksum_mode(ChecksumMode::Enabled)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(error)
-                if error
-                    .as_service_error()
-                    .is_some_and(|error| error.is_no_such_key()) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(failed(
-                    aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
-                ));
-            }
+        let Some(response) = self.object(&path).await? else {
+            return Ok(None);
         };
         let tag = EntityTag::new(
             response
@@ -340,6 +320,45 @@ impl Bucket {
             .await
             .map_err(|error| failed(error.to_string()))?;
         Ok(Some((body.into_bytes().to_vec(), tag)))
+    }
+
+    /// The object under `key` read as it streams, for one too large to hold; `None` when nothing is there.
+    pub async fn stream(
+        &self,
+        key: &impl ObjectKey,
+    ) -> Result<Option<impl tokio::io::AsyncBufRead + Unpin>, BucketError> {
+        Ok(self
+            .object(&key.path())
+            .await?
+            .map(|response| response.body.into_async_read()))
+    }
+
+    async fn object(
+        &self,
+        path: &str,
+    ) -> Result<Option<aws_sdk_s3::operation::get_object::GetObjectOutput>, BucketError> {
+        match self
+            .s3_client
+            .get_object()
+            .bucket(&self.bucket_name)
+            .key(path)
+            .checksum_mode(ChecksumMode::Enabled)
+            .send()
+            .await
+        {
+            Ok(response) => Ok(Some(response)),
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|error| error.is_no_such_key()) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(BucketError::Get {
+                path: path.to_string(),
+                reason: aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
+            }),
+        }
     }
 }
 

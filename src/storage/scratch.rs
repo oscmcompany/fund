@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use super::{Bucket, BucketError};
 use crate::common::journal::Commit;
 use crate::common::market::{Dollars, Symbol};
-use crate::common::storage::{ObjectKey, StorageClass};
+use crate::common::storage::{Dataset, ObjectKey, StorageClass};
 use crate::common::time::SessionDate;
-use crate::ingest::databento::{AvailableSession, Dataset, KNOWN_AT_COLUMN, Schema};
+use crate::ingest::databento::{AvailableSession, KNOWN_AT_COLUMN, Schema};
 
 /// The scratch place of one symbol's rows over one session; each fetch's rows and the one sidecar sit under it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::retry::{Outcome, send, send_gzipped, with_retries};
 use super::{FetchError, Secret, VariableRefusal, variable};
 use crate::common::market::{Dollars, Symbol};
+use crate::common::storage::Dataset;
 use crate::common::time::SessionDate;
 
 const BASE_URL: &str = "https://hist.databento.com/v0";
@@ -28,52 +29,6 @@ const ROW_FORMAT: [(&str, &str); 5] = [
 
 /// The served column holding Databento's receive instant, which is each row's `known_at`.
 pub const KNOWN_AT_COLUMN: &str = "ts_recv";
-
-/// A Databento dataset code such as `XNAS.ITCH`: upper-case letters and digits either side of one dot.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Dataset(String);
-
-impl TryFrom<String> for Dataset {
-    type Error = DatasetRefusal;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::new(&raw)
-    }
-}
-
-impl From<Dataset> for String {
-    fn from(dataset: Dataset) -> Self {
-        dataset.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DatasetRefusal {
-    #[error("`{raw}` is not a dataset code")]
-    Malformed { raw: String },
-}
-
-impl Dataset {
-    pub fn new(raw: &str) -> Result<Self, DatasetRefusal> {
-        let part = |text: &str| {
-            !text.is_empty()
-                && text
-                    .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-        };
-        match raw.split_once('.') {
-            Some((venue, feed)) if part(venue) && part(feed) => Ok(Self(raw.to_string())),
-            Some(_) | None => Err(DatasetRefusal::Malformed {
-                raw: raw.to_string(),
-            }),
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 /// Which book a request reads, named by the vendor's schema code.
 #[derive(
@@ -499,23 +454,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_a_dataset_code_is_two_upper_case_parts() {
-        assert!(Dataset::new("XNAS.ITCH").is_ok());
-        assert!(Dataset::new("EQUS.MINI").is_ok());
-        for raw in [
-            "XNAS",
-            "xnas.itch",
-            "XNAS.",
-            ".ITCH",
-            "XNAS.ITCH.X",
-            "XNAS/ITCH",
-            "",
-        ] {
-            assert!(Dataset::new(raw).is_err(), "{raw:?} read as a dataset");
-        }
-    }
-
     /// The schema codes the vendor names, written and read back.
     #[test]
     fn test_a_schema_round_trips_through_its_vendor_code() {
@@ -534,18 +472,6 @@ mod tests {
                 schema
             );
         }
-    }
-
-    /// A dataset code is written as its text and refused on the way back in when malformed.
-    #[test]
-    fn test_a_dataset_round_trips_through_json_and_refuses_a_malformed_code() {
-        let dataset = Dataset::new("XNAS.ITCH").unwrap();
-        assert_eq!(serde_json::to_string(&dataset).unwrap(), "\"XNAS.ITCH\"");
-        assert_eq!(
-            serde_json::from_str::<Dataset>("\"XNAS.ITCH\"").unwrap(),
-            dataset
-        );
-        assert!(serde_json::from_str::<Dataset>("\"xnas.itch\"").is_err());
     }
 
     /// The form a request sends, which `get_cost` accepted on 2026-11-13; the colons and commas are percent-encoded.

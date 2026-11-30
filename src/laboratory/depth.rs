@@ -1,0 +1,382 @@
+//! A venue's stored `mbo` session sampled into the scratch depth table: every order event rebuilds its instrument's
+//! book, and the universe's names, found through the session day's definitions, are kept on a grid of instants.
+
+pub mod decode;
+pub mod instruments;
+pub mod write;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::Datelike;
+use dbn::decode::AsyncDbnDecoder;
+use dbn::record::MboMsg;
+use tokio::io::AsyncBufRead;
+
+use self::decode::{RecordRefusal, order_event};
+use self::instruments::Instruments;
+use self::write::DepthWriter;
+use crate::common::laboratory::universe::Universe;
+use crate::common::market::Symbol;
+use crate::common::market::order_book::{
+    BookRefusal, DepthGrid, DepthLevels, InstrumentId, VenueBooks,
+};
+use crate::common::storage::{Dataset, DepthKey, ObjectKey, SeriesPrefix, StorageClass};
+use crate::common::time::SessionDate;
+use crate::storage::{Bucket, BucketError};
+
+/// The suffix Databento gives a definitions file, by which a listing finds the month's one.
+const DEFINITIONS_SUFFIX: &str = ".definition.dbn.zst";
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DepthRefusal {
+    #[error(transparent)]
+    Bucket(#[from] BucketError),
+    #[error("no `mbo` file is stored at {path}")]
+    OrderBookAbsent { path: String },
+    /// The month's prefix held other than one definitions file, listed here.
+    #[error("the definitions for the month are not one file: {found:?}")]
+    Definitions { found: Vec<String> },
+    #[error("the stored file did not decode: {reason}")]
+    Decoding { reason: String },
+    #[error("the depth table did not encode: {reason}")]
+    Writing { reason: String },
+}
+
+impl DepthRefusal {
+    fn decoding(error: impl std::fmt::Display) -> Self {
+        Self::Decoding {
+            reason: error.to_string(),
+        }
+    }
+
+    fn writing(error: impl std::fmt::Display) -> Self {
+        Self::Writing {
+            reason: error.to_string(),
+        }
+    }
+}
+
+/// How many of a kind of refusal a session met, and the first, which names its values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusals<R> {
+    count: u64,
+    first: Option<R>,
+}
+
+impl<R> Default for Refusals<R> {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            first: None,
+        }
+    }
+}
+
+impl<R> Refusals<R> {
+    fn note(&mut self, refusal: R) {
+        self.count += 1;
+        self.first.get_or_insert(refusal);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn first(&self) -> Option<&R> {
+        self.first.as_ref()
+    }
+}
+
+/// What sampling one venue's session read and wrote; a refused record or event is skipped and the book read on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sampled {
+    pub rows: u64,
+    pub records: u64,
+    pub record_refusals: Refusals<RecordRefusal>,
+    pub book_refusals: Refusals<BookRefusal>,
+}
+
+/// What sampling a venue's session for a universe wrote, and the members the venue defined no instrument for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepthWritten {
+    pub sampled: Sampled,
+    pub absent: BTreeSet<Symbol>,
+    pub unspelled: usize,
+    pub conflicted: usize,
+}
+
+/// A file as Databento delivered it into scratch.
+struct Delivered(String);
+
+impl Delivered {
+    fn order_book(dataset: &Dataset, session: SessionDate) -> Self {
+        let date = session.date();
+        Self(format!(
+            "scratch/databento/dataset={}/schema=mbo/year={}/month={:02}/day={:02}/{}-{}.mbo.dbn.zst",
+            dataset.as_str(),
+            date.year(),
+            date.month(),
+            date.day(),
+            dataset.as_str().to_lowercase().replace('.', "-"),
+            date.format("%Y%m%d"),
+        ))
+    }
+}
+
+impl ObjectKey for Delivered {
+    fn path(&self) -> String {
+        self.0.clone()
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Standard
+    }
+}
+
+/// Samples `dataset`'s stored session of `universe` and writes it under its `DepthKey`, streaming the session file.
+pub async fn write_depth(
+    bucket: &Bucket,
+    dataset: &Dataset,
+    universe: &Universe,
+    grid: DepthGrid,
+    levels: DepthLevels,
+) -> Result<DepthWritten, DepthRefusal> {
+    let session = universe.session();
+    let listed = bucket
+        .list(&SeriesPrefix::delivered_definitions(dataset, session))
+        .await?;
+    let found: Vec<String> = listed
+        .into_iter()
+        .filter(|path| path.ends_with(DEFINITIONS_SUFFIX))
+        .collect();
+    let definitions = match found.as_slice() {
+        [path] => Delivered(path.clone()),
+        [] | [_, _, ..] => return Err(DepthRefusal::Definitions { found }),
+    };
+    let stored = bucket
+        .get(&definitions)
+        .await?
+        .ok_or(DepthRefusal::Definitions { found })?;
+    let instruments = Instruments::decode(&stored, session).await?;
+    let members: BTreeSet<Symbol> = universe
+        .members()
+        .iter()
+        .map(|member| member.symbol().clone())
+        .collect();
+    let named = instruments.named(&members);
+    let order_book = Delivered::order_book(dataset, session);
+    let stream =
+        bucket
+            .stream(&order_book)
+            .await?
+            .ok_or_else(|| DepthRefusal::OrderBookAbsent {
+                path: order_book.path(),
+            })?;
+    let (bytes, sampled) = sample(stream, &named.instruments, grid, levels).await?;
+    bucket
+        .put(&DepthKey::new(dataset.clone(), session), bytes)
+        .await?;
+    Ok(DepthWritten {
+        sampled,
+        absent: named.absent,
+        unspelled: instruments.unspelled().len(),
+        conflicted: instruments.conflicted().len(),
+    })
+}
+
+/// Rebuilds the `named` instruments' books from `stored`, a zstd `mbo` file, and encodes their sampled states.
+pub async fn sample(
+    stored: impl AsyncBufRead + Unpin,
+    named: &BTreeMap<InstrumentId, Symbol>,
+    grid: DepthGrid,
+    levels: DepthLevels,
+) -> Result<(Vec<u8>, Sampled), DepthRefusal> {
+    let mut decoder = AsyncDbnDecoder::with_zstd(stored)
+        .await
+        .map_err(DepthRefusal::decoding)?;
+    let mut books = VenueBooks::new(grid, levels);
+    let mut writer = DepthWriter::new()?;
+    let (mut records, mut record_refusals, mut book_refusals) =
+        (0, Refusals::default(), Refusals::default());
+    while let Some(record) = decoder
+        .decode_record_ref()
+        .await
+        .map_err(DepthRefusal::decoding)?
+    {
+        let Some(message) = record.get::<MboMsg>() else {
+            continue;
+        };
+        records += 1;
+        let Some(symbol) = named.get(&InstrumentId::new(message.hd.instrument_id)) else {
+            continue;
+        };
+        let event = match order_event(message) {
+            Ok(Some(event)) => event,
+            Ok(None) => continue,
+            Err(refusal) => {
+                record_refusals.note(refusal);
+                continue;
+            }
+        };
+        match books.apply(&event) {
+            Ok(Some(state)) => writer.push(symbol.clone(), state)?,
+            Ok(None) => {}
+            Err(refusal) => book_refusals.note(refusal),
+        }
+    }
+    for state in books.finish() {
+        let symbol = named
+            .get(&state.instrument())
+            .expect("only named instruments reach the books")
+            .clone();
+        writer.push(symbol, state)?;
+    }
+    let (bytes, rows) = writer.finish()?;
+    Ok((
+        bytes,
+        Sampled {
+            rows,
+            records,
+            record_refusals,
+            book_refusals,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU8, NonZeroU32};
+
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int64Type, UInt64Type};
+    use dbn::encode::EncodeRecord;
+    use dbn::encode::dbn::Encoder;
+    use dbn::enums::{SType, Schema};
+    use dbn::{Metadata, flags};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::decode::tests::record;
+    use super::*;
+
+    fn stored(records: &[MboMsg]) -> Vec<u8> {
+        let metadata = Metadata::builder()
+            .dataset("TEST.ITCH")
+            .schema(Some(Schema::Mbo))
+            .start(0)
+            .stype_in(Some(SType::RawSymbol))
+            .stype_out(SType::InstrumentId)
+            .build();
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = Encoder::with_zstd(&mut bytes, &metadata).unwrap();
+            for message in records {
+                encoder.encode_record(message).unwrap();
+            }
+        }
+        bytes
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// Two named instruments and one that is not; the first adds, then trades and cancels in one event a second on.
+    #[tokio::test]
+    async fn test_a_stored_session_samples_its_named_books_at_the_ends_of_events() {
+        let last = flags::LAST;
+        let records = [
+            record(1, b'R', b'N', 0, dbn::UNDEF_PRICE, 0, SECOND, 0, last),
+            record(1, b'A', b'B', 10, 10_000_000_000, 300, 2 * SECOND, 1, last),
+            record(1, b'A', b'A', 11, 10_010_000_000, 200, 2 * SECOND, 2, last),
+            record(2, b'A', b'B', 20, 5_000_000_000, 100, 2 * SECOND, 3, last),
+            record(3, b'A', b'B', 30, 7_000_000_000, 100, 2 * SECOND, 4, last),
+            record(1, b'T', b'A', 0, 10_000_000_000, 100, 3 * SECOND, 5, 0),
+            record(1, b'F', b'B', 10, 10_000_000_000, 100, 3 * SECOND, 5, 0),
+            record(1, b'C', b'B', 10, 10_000_000_000, 100, 3 * SECOND, 5, last),
+            record(1, b'A', b'X', 12, 10_000_000_000, 100, 3 * SECOND, 6, last),
+        ];
+        let named = BTreeMap::from([
+            (InstrumentId::new(1), Symbol::new("ABC").unwrap()),
+            (InstrumentId::new(2), Symbol::new("DEF").unwrap()),
+        ]);
+        let grid = DepthGrid::from_milliseconds(NonZeroU32::new(100).unwrap());
+        let levels = DepthLevels::new(NonZeroU8::new(2).unwrap());
+        let (bytes, sampled) = sample(&stored(&records)[..], &named, grid, levels)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                sampled.records,
+                sampled.rows,
+                sampled.record_refusals.count()
+            ),
+            (9, 4, 1)
+        );
+        assert_eq!(
+            sampled.record_refusals.first(),
+            Some(&RecordRefusal::Side { side: 'X' })
+        );
+        assert_eq!(sampled.book_refusals.count(), 0);
+        let batch = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let tickers: Vec<&str> = batch
+            .column_by_name("ticker")
+            .unwrap()
+            .as_string::<i32>()
+            .iter()
+            .map(Option::unwrap)
+            .collect();
+        // ABC at 1s and 2s close as ABC's 3s event lands; the 3s state and DEF's only state are flushed at the end.
+        assert_eq!(tickers, ["ABC", "ABC", "ABC", "DEF"]);
+        let column = |name: &str| -> Vec<u64> {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec()
+        };
+        assert_eq!(column("executed_bid_share_units"), [0, 0, 100_000_000, 0]);
+        assert_eq!(column("cancelled_bid_share_units"), [0, 0, 0, 0]);
+        assert_eq!(column("added_bid_orders"), [0, 1, 1, 1]);
+        let bids = batch
+            .column_by_name("bid_price_ticks")
+            .unwrap()
+            .as_list::<i32>();
+        let bid_prices = |row: usize| -> Vec<i64> {
+            bids.value(row)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        };
+        assert_eq!(
+            (0..4).map(bid_prices).collect::<Vec<_>>(),
+            [vec![], vec![10_000_000], vec![10_000_000], vec![5_000_000]]
+        );
+        let shares = batch
+            .column_by_name("bid_share_units")
+            .unwrap()
+            .as_list::<i32>();
+        assert_eq!(
+            shares
+                .value(2)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec(),
+            [200_000_000]
+        );
+    }
+
+    #[test]
+    fn test_a_stored_session_is_found_by_the_name_databento_gave_it() {
+        let session =
+            SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
+        assert_eq!(
+            Delivered::order_book(&Dataset::new("XNAS.ITCH").unwrap(), session).path(),
+            "scratch/databento/dataset=XNAS.ITCH/schema=mbo/year=2026/month=10/day=14/xnas-itch-20261014.mbo.dbn.zst"
+        );
+    }
+}

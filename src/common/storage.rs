@@ -143,6 +143,84 @@ pub trait ObjectKey {
     fn storage_class(&self) -> StorageClass;
 }
 
+/// A Databento dataset code such as `XNAS.ITCH`: upper-case letters and digits either side of one dot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Dataset(String);
+
+impl TryFrom<String> for Dataset {
+    type Error = DatasetRefusal;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::new(&raw)
+    }
+}
+
+impl From<Dataset> for String {
+    fn from(dataset: Dataset) -> Self {
+        dataset.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DatasetRefusal {
+    #[error("`{raw}` is not a dataset code")]
+    Malformed { raw: String },
+}
+
+impl Dataset {
+    pub fn new(raw: &str) -> Result<Self, DatasetRefusal> {
+        let part = |text: &str| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        };
+        match raw.split_once('.') {
+            Some((venue, feed)) if part(venue) && part(feed) => Ok(Self(raw.to_string())),
+            Some(_) | None => Err(DatasetRefusal::Malformed {
+                raw: raw.to_string(),
+            }),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One venue's order books over one session, sampled for the session's universe, in the profile bucket's scratch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepthKey {
+    dataset: Dataset,
+    session: SessionDate,
+}
+
+impl DepthKey {
+    pub fn new(dataset: Dataset, session: SessionDate) -> Self {
+        Self { dataset, session }
+    }
+
+    /// The path under `scratch/`, which the event table reads relative to its own binding of scratch.
+    pub fn scratch_path(&self) -> String {
+        format!(
+            "kind=depth/provider=databento/dataset={}/session={}/data.parquet",
+            self.dataset.as_str(),
+            self.session
+        )
+    }
+}
+
+impl ObjectKey for DepthKey {
+    fn path(&self) -> String {
+        format!("scratch/{}", self.scratch_path())
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Standard
+    }
+}
+
 /// A host's configuration in the profile bucket, written by an operator rather than a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationKey {
@@ -607,6 +685,17 @@ impl SeriesPrefix {
         Self(reference_series("parsed", provider, table))
     }
 
+    /// The instrument definitions `dataset` delivered for the month holding `session`, as Databento named them.
+    pub fn delivered_definitions(dataset: &Dataset, session: SessionDate) -> Self {
+        let date = session.date();
+        Self(format!(
+            "scratch/databento/dataset={}/schema=definition/year={}/month={:02}/",
+            dataset.as_str(),
+            date.year(),
+            date.month()
+        ))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -894,6 +983,49 @@ pub(crate) mod tests {
     use strum::IntoEnumIterator;
 
     use super::*;
+
+    #[test]
+    fn test_a_dataset_code_is_two_upper_case_parts() {
+        assert!(Dataset::new("XNAS.ITCH").is_ok());
+        assert!(Dataset::new("EQUS.MINI").is_ok());
+        for raw in [
+            "XNAS",
+            "xnas.itch",
+            "XNAS.",
+            ".ITCH",
+            "XNAS.ITCH.X",
+            "XNAS/ITCH",
+            "",
+        ] {
+            assert!(Dataset::new(raw).is_err(), "{raw:?} read as a dataset");
+        }
+    }
+
+    /// A dataset code is written as its text and refused on the way back in when malformed.
+    #[test]
+    fn test_a_dataset_round_trips_through_json_and_refuses_a_malformed_code() {
+        let dataset = Dataset::new("XNAS.ITCH").unwrap();
+        assert_eq!(serde_json::to_string(&dataset).unwrap(), "\"XNAS.ITCH\"");
+        assert_eq!(
+            serde_json::from_str::<Dataset>("\"XNAS.ITCH\"").unwrap(),
+            dataset
+        );
+        assert!(serde_json::from_str::<Dataset>("\"xnas.itch\"").is_err());
+    }
+
+    #[test]
+    fn test_a_depth_key_and_the_delivered_definitions_spell_their_scratch_paths() {
+        let dataset = Dataset::new("XNAS.ITCH").unwrap();
+        let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
+        assert_eq!(
+            DepthKey::new(dataset.clone(), session).path(),
+            "scratch/kind=depth/provider=databento/dataset=XNAS.ITCH/session=2026-10-14/data.parquet"
+        );
+        assert_eq!(
+            SeriesPrefix::delivered_definitions(&dataset, session).as_str(),
+            "scratch/databento/dataset=XNAS.ITCH/schema=definition/year=2026/month=10/"
+        );
+    }
 
     /// The one producer that may write `key`: the archiver for data, the producer for a record.
     fn writer(key: &Key) -> Producer {

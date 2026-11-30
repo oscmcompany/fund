@@ -21,6 +21,8 @@ capital_flows.toml
 *.csv.gz
 *.jsonl
 *.jsonl.gz
+*.dbn
+*.dbn.zst
 *.safetensor*
 *.weights.json
 .devenv
