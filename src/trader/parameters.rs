@@ -25,6 +25,7 @@ const DEFAULT_STALE_AFTER: StaleAfter = StaleAfter(120);
 const DEFAULT_MINUTE_WAIT: MinuteWaitSeconds = MinuteWaitSeconds(10);
 const DEFAULT_ORDER_POLL: OrderPoll = OrderPoll(NonZeroU16::new(500).expect("500 is not zero"));
 const DEFAULT_ORDER_OPEN: OrderOpen = OrderOpen(NonZeroU16::new(30).expect("30 is not zero"));
+const DEFAULT_OPENING_SETTLE: OpeningSettle = OpeningSettle(10);
 
 /// The symbols a run trades: at least one, written comma-separated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,25 @@ impl FromStr for FlatBeforeClose {
 
 impl From<FlatBeforeClose> for TimeDelta {
     fn from(minutes: FlatBeforeClose) -> Self {
+        TimeDelta::minutes(i64::from(minutes.0))
+    }
+}
+
+/// Minutes after the open before the first decision, which falls on the first bar ending after them: at most a full
+/// session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpeningSettle(u16);
+
+impl FromStr for OpeningSettle {
+    type Err = CountRefusal;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        count(raw, 390).map(Self)
+    }
+}
+
+impl From<OpeningSettle> for TimeDelta {
+    fn from(minutes: OpeningSettle) -> Self {
         TimeDelta::minutes(i64::from(minutes.0))
     }
 }
@@ -192,6 +212,7 @@ macro_rules! display_count {
 
 display_count!(
     FlatBeforeClose,
+    OpeningSettle,
     StaleAfter,
     MinuteWaitSeconds,
     OrderPoll,
@@ -282,13 +303,25 @@ impl Parameters {
             DEFAULT_ORDER_OPEN,
             &mut resolved,
         )?;
+        let opening_settle: OpeningSettle = record(
+            read(Parameter::OpeningSettleMinutes)?,
+            DEFAULT_OPENING_SETTLE,
+            &mut resolved,
+        )?;
         let patience =
             Patience::new(poll.into(), open_for.into()).map_err(ParametersRefusal::Patience)?;
         let stale_after =
             Staleness::new(stale_after.into()).map_err(ParametersRefusal::Staleness)?;
         let minute_wait =
             MinuteWait::new(minute_wait.into()).map_err(ParametersRefusal::MinuteWait)?;
-        let settings = SessionSettings::new(decision, limits, patience, stale_after, minute_wait);
+        let settings = SessionSettings::new(
+            decision,
+            limits,
+            patience,
+            stale_after,
+            minute_wait,
+            opening_settle.into(),
+        );
         let parameters = Self {
             universe,
             settings,
@@ -381,6 +414,7 @@ mod tests {
                 ("minute_wait_seconds", "10", ParameterSource::Default),
                 ("order_poll_milliseconds", "500", ParameterSource::Default),
                 ("order_open_seconds", "30", ParameterSource::Default),
+                ("opening_settle_minutes", "10", ParameterSource::Default),
             ]
         );
     }
@@ -480,12 +514,14 @@ mod tests {
             wait in any::<u16>(),
             poll in 1..=60_000u16,
             open in 1..=3_600u16,
+            settle in 0..=390u16,
         ) {
             round_trips::<FlatBeforeClose>(flat)?;
             round_trips::<StaleAfter>(stale)?;
             round_trips::<MinuteWaitSeconds>(wait)?;
             round_trips::<OrderPoll>(poll)?;
             round_trips::<OrderOpen>(open)?;
+            round_trips::<OpeningSettle>(settle)?;
         }
     }
 
@@ -520,6 +556,18 @@ mod tests {
             Ok(Duration::from_secs(3_600))
         );
         assert_eq!(OrderOpen::from_str("0"), Err(CountRefusal::Zero));
+        assert_eq!(
+            OpeningSettle::from_str("0").map(TimeDelta::from),
+            Ok(TimeDelta::zero())
+        );
+        assert_eq!(
+            OpeningSettle::from_str("390").map(TimeDelta::from),
+            Ok(TimeDelta::minutes(390))
+        );
+        assert_eq!(
+            OpeningSettle::from_str("391"),
+            Err(CountRefusal::PastMost { most: 390 })
+        );
         assert!(matches!(
             StaleAfter::from_str("-1"),
             Err(CountRefusal::NotACount(_))

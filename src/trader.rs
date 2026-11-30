@@ -41,7 +41,7 @@ use crate::journal::Journal;
 const RECHECK_AFTER: TimeDelta = TimeDelta::minutes(2);
 
 /// How long after the session's first minute ends it waits before being built, since REST serves the opening auction's
-/// burst late; no decision runs before it ends, and the first falls on the latest boundary built then.
+/// burst late; no decision runs before it ends, nor before the first bar ending after the settings' opening settle.
 const OPENING_WAIT: TimeDelta = RECHECK_AFTER;
 
 const MINUTE: TimeDelta = TimeDelta::minutes(1);
@@ -113,7 +113,8 @@ impl MinuteWait {
 }
 
 /// How a session trades: how often it decides, its limits, how long an order may stay open, how old a price may be
-/// before risk treats it as unpriced, and how long after a minute ends its trades are read.
+/// before risk treats it as unpriced, how long after a minute ends its trades are read, and how long after the open
+/// it waits before first deciding.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionSettings {
     decision: DecisionInterval,
@@ -121,6 +122,7 @@ pub struct SessionSettings {
     patience: Patience,
     stale_after: Staleness,
     minute_wait: MinuteWait,
+    opening_settle: TimeDelta,
 }
 
 impl SessionSettings {
@@ -130,6 +132,7 @@ impl SessionSettings {
         patience: Patience,
         stale_after: Staleness,
         minute_wait: MinuteWait,
+        opening_settle: TimeDelta,
     ) -> Self {
         Self {
             decision,
@@ -137,6 +140,7 @@ impl SessionSettings {
             patience,
             stale_after,
             minute_wait,
+            opening_settle,
         }
     }
 
@@ -294,7 +298,7 @@ impl<S: Strategy> Session<S> {
             .session(session)
             .map_or(open, |trading| trading.hours().1);
         Self {
-            next_decision: decision_after(open, settings.decision),
+            next_decision: decision_after(open + settings.opening_settle, settings.decision),
             strategy,
             settings,
             calendar,
@@ -1084,6 +1088,7 @@ mod tests {
             patience,
             Staleness::new(stale_after).unwrap(),
             MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            TimeDelta::zero(),
         );
         let close = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
         session_of(
@@ -1926,6 +1931,7 @@ mod tests {
             Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
             Staleness::new(TimeDelta::minutes(5)).unwrap(),
             MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            TimeDelta::zero(),
         );
         let losses = NameLosses::open(&funded, |_| None).unwrap();
         let mut session = session_of(
@@ -2505,6 +2511,58 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// The first decision is on the first bar ending after the opening settle, not the first bar after the open.
+    #[test]
+    fn test_the_first_decision_waits_out_the_opening_settle() {
+        let first = |interval: DecisionInterval, settle: TimeDelta| {
+            let limits = Limits::new(
+                Cash::from_units(10_000 * DOLLAR),
+                Cash::from_units(5_000 * DOLLAR),
+                Cash::from_units(1_000 * DOLLAR),
+                Cash::from_units(1_000 * DOLLAR),
+                TimeDelta::minutes(15),
+            )
+            .unwrap();
+            let settings = SessionSettings::new(
+                interval,
+                limits,
+                Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+                Staleness::new(TimeDelta::minutes(5)).unwrap(),
+                MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+                settle,
+            );
+            let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+            let losses =
+                NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
+            let session = session_of(
+                OneShare,
+                settings,
+                vec![spy()],
+                funded,
+                Cash::from_units(10_000 * DOLLAR),
+                losses,
+                (at("13:30:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+            );
+            session.next_decision
+        };
+        assert_eq!(
+            first(DecisionInterval::FiveMinute, TimeDelta::zero()),
+            at("13:35:00")
+        );
+        assert_eq!(
+            first(DecisionInterval::FiveMinute, TimeDelta::minutes(10)),
+            at("13:45:00")
+        );
+        assert_eq!(
+            first(DecisionInterval::FiveMinute, TimeDelta::minutes(12)),
+            at("13:45:00")
+        );
+        assert_eq!(
+            first(DecisionInterval::OneMinute, TimeDelta::minutes(10)),
+            at("13:41:00")
+        );
+    }
+
     /// A one-minute session holds the opening minute as long as a five-minute one, and decides once on the latest
     /// boundary built when the hold ends rather than on each boundary it passed.
     #[tokio::test(start_paused = true)]
@@ -3052,6 +3110,7 @@ mod tests {
             Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
             Staleness::new(TimeDelta::minutes(5)).unwrap(),
             MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            TimeDelta::zero(),
         );
         let live = Watching::default();
         let mut session = session_of(
@@ -3167,6 +3226,7 @@ mod tests {
             Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
             stale_after,
             MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            TimeDelta::zero(),
         );
         let mut session = session_of(
             strategy.clone(),

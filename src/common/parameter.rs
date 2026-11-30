@@ -58,6 +58,8 @@ pub enum Parameter {
     OrderPollMilliseconds,
     /// Seconds an order may stay open before it is canceled.
     OrderOpenSeconds,
+    /// Minutes after the open before the trader first decides.
+    OpeningSettleMinutes,
 }
 
 impl Parameter {
@@ -201,6 +203,7 @@ mod tests {
                 "FUND_MINUTE_WAIT_SECONDS",
                 "FUND_ORDER_POLL_MILLISECONDS",
                 "FUND_ORDER_OPEN_SECONDS",
+                "FUND_OPENING_SETTLE_MINUTES",
             ]
         );
     }
