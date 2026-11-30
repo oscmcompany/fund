@@ -75,7 +75,7 @@ in {
   scripts.mutate-rust.exec = ''
     set -euo pipefail
     echo "Running mutation tests on the lines changed in ''${1:?a unified diff file}"
-    cargo mutants --in-diff "$1" --output target
+    cargo mutants --in-diff "$1" --output target --copy-vcs true
     echo "Every mutant in the diff was caught"
   '';
 
