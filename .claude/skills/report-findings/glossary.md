@@ -30,6 +30,9 @@ these. Add terms here as they appear, and record a value a study measures in `me
   expect one). **Good:** raise the bar with the count of candidates tried.
 - **Statistical power** — the chance a test detects an effect that is really there; an injected-signal check
   measures it. **Good:** confirm the test can see a planted effect before trusting it to report none.
+- **Synthetic recovery** — an arm is run on a generated market with an effect planted at a stated strength and on
+  the same market with nothing planted; it is admitted only if the difference lands on the stated strength, in the
+  right direction, at a bar raised by every attempt. **Good:** the stated strength inside the recovered interval.
 - **Effective sample size** — how many independent observations the data is really worth after correlation.
   **Good:** report it beside the row count; the row count flatters.
 - **Autocorrelation** — a series resembling its own recent past, so neighbouring observations are not independent.
