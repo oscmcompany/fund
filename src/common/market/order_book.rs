@@ -137,6 +137,14 @@ pub enum BookRefusal {
     DuplicateOrder { order: OrderId },
     #[error("order {order:?} was added or modified to zero shares")]
     EmptyOrder { order: OrderId },
+    #[error("an event received at {known_at} follows one received at {previous}")]
+    ReceivedOutOfOrder {
+        previous: DateTime<Utc>,
+        known_at: DateTime<Utc>,
+    },
+    /// A print or fill must come before the reductions it executes, so one after a cancel of its sequence is late.
+    #[error("a print or fill of sequence {sequence:?} follows a cancel of the same sequence")]
+    ExecutionAfterReduction { sequence: VenueSequence },
     #[error("order {order:?} rests {resting:?} but {cancelled:?} were cancelled")]
     CancelExceedsResting {
         order: OrderId,
@@ -183,7 +191,8 @@ impl<T: Copy> Sided<T> {
 }
 
 /// Shares and orders entering and leaving a book since its counting began, live events only; an execution is a
-/// reduction sharing its sequence with a print or fill, and every other reduction is a cancel.
+/// reduction other than a clear's sharing its sequence with an earlier print or fill, and every other reduction,
+/// every live clear's included, is a cancel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OrderFlow {
     added: Sided<Shares>,
@@ -308,10 +317,28 @@ pub struct OrderBook {
     flow: OrderFlow,
     /// The sequence of the last print or fill, whose reductions are executions.
     executed_sequence: Option<VenueSequence>,
+    /// The sequence of the last reduction counted as a cancel, which no print or fill may follow.
+    cancelled_sequence: Option<VenueSequence>,
+    /// When the last applied event was received, which no later event may precede.
+    known_at: Option<DateTime<Utc>>,
 }
 
 impl OrderBook {
+    /// Applies `event`, refusing one received before the last applied, or a print or fill arriving after a cancel
+    /// of its sequence; a live clear cancels what rested, a snapshot clear counts nothing.
     pub fn apply(&mut self, event: &OrderEvent) -> Result<(), BookRefusal> {
+        if let Some(previous) = self.known_at.filter(|previous| event.known_at < *previous) {
+            return Err(BookRefusal::ReceivedOutOfOrder {
+                previous,
+                known_at: event.known_at,
+            });
+        }
+        self.change(event)?;
+        self.known_at = Some(event.known_at);
+        Ok(())
+    }
+
+    fn change(&mut self, event: &OrderEvent) -> Result<(), BookRefusal> {
         let live = match event.origin {
             Origin::Live => true,
             Origin::Snapshot => false,
@@ -362,7 +389,7 @@ impl OrderBook {
                     );
                 }
                 if live {
-                    self.flow.reduce(resting.side, shares, executed);
+                    self.reduce(resting.side, shares, executed, event.sequence);
                 }
             }
             OrderEventKind::Modified {
@@ -387,7 +414,7 @@ impl OrderBook {
                     match (price == resting.price, shares.checked_minus(resting.shares)) {
                         // A new price is a cancel of the old order and an arrival of the new one.
                         (false, _) => {
-                            self.flow.reduce(resting.side, resting.shares, executed);
+                            self.reduce(resting.side, resting.shares, executed, event.sequence);
                             self.flow.add(resting.side, shares);
                         }
                         (true, Some(grown)) if !grown.is_zero() => {
@@ -399,23 +426,28 @@ impl OrderBook {
                                 .shares
                                 .checked_minus(shares)
                                 .expect("a smaller order leaves a positive difference");
-                            self.flow.reduce(resting.side, shrunk, executed);
+                            self.reduce(resting.side, shrunk, executed, event.sequence);
                         }
                     }
                 }
             }
             OrderEventKind::Filled { order, .. } => {
                 self.resting(order)?;
-                self.executed_sequence = Some(event.sequence);
+                self.execute(event.sequence)?;
             }
-            OrderEventKind::Traded { .. } => {
-                self.executed_sequence = Some(event.sequence);
-            }
+            OrderEventKind::Traded { .. } => self.execute(event.sequence)?,
             OrderEventKind::Cleared => {
+                let cancelled = live && !self.orders.is_empty();
+                if live {
+                    for resting in self.orders.values() {
+                        self.flow.reduce(resting.side, resting.shares, false);
+                    }
+                }
                 self.orders.clear();
                 self.bids.clear();
                 self.asks.clear();
                 self.executed_sequence = None;
+                self.cancelled_sequence = cancelled.then_some(event.sequence);
             }
         }
         Ok(())
@@ -423,6 +455,21 @@ impl OrderBook {
 
     pub fn flow(&self) -> OrderFlow {
         self.flow
+    }
+
+    fn reduce(&mut self, side: Side, shares: Shares, executed: bool, sequence: VenueSequence) {
+        self.flow.reduce(side, shares, executed);
+        if !executed {
+            self.cancelled_sequence = Some(sequence);
+        }
+    }
+
+    fn execute(&mut self, sequence: VenueSequence) -> Result<(), BookRefusal> {
+        if self.cancelled_sequence == Some(sequence) {
+            return Err(BookRefusal::ExecutionAfterReduction { sequence });
+        }
+        self.executed_sequence = Some(sequence);
+        Ok(())
     }
 
     /// The best `levels` of `side`, best first: highest bid, lowest ask.
@@ -548,7 +595,8 @@ struct Tracked {
 }
 
 /// Every instrument's book at one venue, each read at the ends of its events and kept as the last state of each grid
-/// interval; a state is stale by at most one interval and never from after the instant it is read at.
+/// interval, so the latest kept state at or before an instant is the book as it stood at that instant or at the start
+/// of its interval.
 #[derive(Debug, Clone)]
 pub struct VenueBooks {
     grid: DepthGrid,
@@ -659,6 +707,7 @@ mod tests {
         Reprice { pick: usize, ticks: i64, count: u64 },
         Execute { pick: usize, part: u64 },
         Print { count: u64 },
+        Clear,
     }
 
     fn any_side() -> impl Strategy<Value = Side> {
@@ -682,6 +731,7 @@ mod tests {
             }),
             (any::<usize>(), 1_u64..600).prop_map(|(pick, part)| Step::Execute { pick, part }),
             (1_u64..500).prop_map(|count| Step::Print { count }),
+            Just(Step::Clear),
         ]
     }
 
@@ -784,6 +834,10 @@ mod tests {
                         shares: shares(*count),
                     },
                 )),
+                Step::Clear => {
+                    events.push(live(sequence, OrderEventKind::Cleared));
+                    open.clear();
+                }
             }
         }
         events
@@ -859,7 +913,7 @@ mod tests {
             let mut open = BTreeMap::new();
             let opening = render(&before, Shape::FillThenCancel, &mut open, 1, 1);
             let mut continuous = opening.clone();
-            let mut restated = vec![live(1_000, OrderEventKind::Cleared)];
+            let mut restated = vec![event(1_000, Origin::Snapshot, OrderEventKind::Cleared)];
             restated.extend(open.iter().map(|(order, (side, ticks, count))| {
                 event(1_000, Origin::Snapshot, added(*order, *side, *ticks, *count))
             }));
@@ -1125,6 +1179,90 @@ mod tests {
         assert_eq!(finished[0].bids()[0].shares(), shares(50));
         assert_eq!(finished[0].flow().cancelled().side(Side::Buy), shares(50));
         assert_eq!(finished[0].known_at(), instant(150));
+    }
+
+    #[test]
+    fn test_a_receipt_earlier_than_the_last_one_is_refused_and_leaves_the_book() {
+        let mut book = OrderBook::default();
+        book.apply(&live(5, added(1, Side::Buy, 10_000, 100)))
+            .unwrap();
+        let before = book.clone();
+        assert_eq!(
+            book.apply(&live(4, cancelled(1, 100))),
+            Err(BookRefusal::ReceivedOutOfOrder {
+                previous: instant(5),
+                known_at: instant(4),
+            })
+        );
+        assert_eq!(book, before);
+        // A receipt at the same instant as the last is in order.
+        book.apply(&live(5, cancelled(1, 40))).unwrap();
+    }
+
+    /// A print or fill must precede the reductions it executes; one arriving after a reduction counted as a cancel
+    /// under its sequence is refused rather than leaving that cancel misread.
+    #[test]
+    fn test_a_print_after_a_cancel_of_its_sequence_is_refused() {
+        let mut book = OrderBook::default();
+        book.apply(&live(1, added(1, Side::Sell, 10_000, 300)))
+            .unwrap();
+        book.apply(&live(2, cancelled(1, 100))).unwrap();
+        let before = book.clone();
+        let print = OrderEventKind::Traded {
+            aggressor: Some(Side::Buy),
+            price: price(10_000),
+            shares: shares(100),
+        };
+        let fill = OrderEventKind::Filled {
+            order: OrderId::new(1),
+            shares: shares(100),
+        };
+        for kind in [print, fill] {
+            assert_eq!(
+                book.apply(&live(2, kind)),
+                Err(BookRefusal::ExecutionAfterReduction {
+                    sequence: VenueSequence::new(2)
+                })
+            );
+            assert_eq!(book, before);
+        }
+        // The next sequence's print is in order.
+        book.apply(&live(3, print)).unwrap();
+    }
+
+    #[test]
+    fn test_a_live_clear_cancels_what_rested_and_a_snapshot_clear_counts_nothing() {
+        let mut book = OrderBook::default();
+        for kind in [
+            added(1, Side::Buy, 10_000, 100),
+            added(2, Side::Buy, 20_000, 50),
+            added(3, Side::Sell, 30_000, 70),
+        ] {
+            book.apply(&live(1, kind)).unwrap();
+        }
+        let mut snapshot = book.clone();
+        snapshot
+            .apply(&event(2, Origin::Snapshot, OrderEventKind::Cleared))
+            .unwrap();
+        assert_eq!(snapshot.flow(), book.flow());
+        book.apply(&live(2, OrderEventKind::Cleared)).unwrap();
+        let flow = book.flow();
+        assert_eq!(flow.cancelled().side(Side::Buy), shares(150));
+        assert_eq!(flow.cancelled().side(Side::Sell), shares(70));
+        assert_eq!(flow.cancelled_orders().side(Side::Buy).count(), 2);
+        assert_eq!(flow.cancelled_orders().side(Side::Sell).count(), 1);
+        let print = OrderEventKind::Traded {
+            aggressor: None,
+            price: price(10_000),
+            shares: shares(100),
+        };
+        assert_eq!(
+            book.apply(&live(2, print)),
+            Err(BookRefusal::ExecutionAfterReduction {
+                sequence: VenueSequence::new(2)
+            })
+        );
+        snapshot.apply(&live(2, print)).unwrap();
     }
 
     #[test]
