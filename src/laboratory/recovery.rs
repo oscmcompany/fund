@@ -42,7 +42,24 @@ pub trait ModelArm {
     ) -> Result<Series, Self::Refusal>;
 }
 
-/// An arm that recovered what was planted, with the recovery that admitted it.
+/// Whether a recovery clears the bar of its own attempt, which `recover` journals and warns on but never gates on.
+#[derive(Debug, Clone, Copy, PartialEq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum AccruedCheck {
+    Cleared,
+    Failed(Shortfall),
+}
+
+impl AccruedCheck {
+    fn of(recovery: &Recovery) -> Self {
+        match recovery.admits() {
+            Ok(()) => Self::Cleared,
+            Err(shortfall) => Self::Failed(shortfall),
+        }
+    }
+}
+
+/// An arm whose recovery cleared the clean-slate bar of `Attempt::FIRST`, with that recovery.
 #[derive(Debug)]
 pub struct Recovered<A> {
     arm: A,
@@ -56,6 +73,11 @@ impl<A: ModelArm> Recovered<A> {
 
     pub fn recovery(&self) -> &Recovery {
         &self.recovery
+    }
+
+    /// Whether the recovery also clears the bar of the attempt it was built with.
+    pub fn accrued(&self) -> AccruedCheck {
+        AccruedCheck::of(&self.recovery)
     }
 
     /// The arm's reading of `dataset`, real sessions included.
@@ -138,8 +160,8 @@ fn covering<Refusal>(
 }
 
 /// Reads `arm` over the market `specification` generates for `universe` over `sessions` and over its null, journals
-/// the recovery as one experiment of `study`, and returns the arm admitted only if it recovered what was planted at
-/// the bar of its `attempt`, which the caller counts and the journal records.
+/// the recovery and its `AccruedCheck` at the caller's `attempt` as one experiment of `study`, and returns the arm
+/// admitted only if it recovered what was planted at the bar of `Attempt::FIRST`, warning where the accrued bar fails.
 pub fn recover<A: ModelArm>(
     study: &mut Study,
     arm: A,
@@ -200,6 +222,7 @@ pub fn recover<A: ModelArm>(
         Control(&null_readings),
     )
     .map_err(RecoveryError::Estimate)?;
+    let accrued = AccruedCheck::of(&recovery);
     let parameters = Parameters::new(
         arm.parameters()
             .settings()
@@ -209,6 +232,7 @@ pub fn recover<A: ModelArm>(
                 ("recovering".to_string(), mechanism.to_string()),
                 ("direction".to_string(), direction.to_string()),
                 ("attempt".to_string(), attempt.get().to_string()),
+                ("accrued_bar".to_string(), <&str>::from(accrued).to_string()),
             ]),
     )
     .map_err(RecoveryError::Experiment)?;
@@ -216,12 +240,22 @@ pub fn recover<A: ModelArm>(
     study
         .experiment(parameters, &[planted.lineage(), null.lineage()], outputs)
         .map_err(RecoveryError::Study)?;
-    match recovery.admits() {
-        Ok(()) => Ok(Recovered { arm, recovery }),
-        Err(shortfall) => Err(RecoveryError::Unrecovered {
-            recovery: Box::new(recovery),
-            shortfall,
-        }),
+    match (recovery.admits_at(Attempt::FIRST), accrued) {
+        (Err(shortfall), AccruedCheck::Cleared | AccruedCheck::Failed(_)) => {
+            Err(RecoveryError::Unrecovered {
+                recovery: Box::new(recovery),
+                shortfall,
+            })
+        }
+        (Ok(()), AccruedCheck::Cleared) => Ok(Recovered { arm, recovery }),
+        (Ok(()), AccruedCheck::Failed(shortfall)) => {
+            tracing::warn!(
+                attempt = attempt.get(),
+                %shortfall,
+                "Arm cleared only the clean-slate recovery bar"
+            );
+            Ok(Recovered { arm, recovery })
+        }
     }
 }
 
@@ -728,6 +762,150 @@ mod tests {
             }
             std::fs::remove_dir_all(&directory).unwrap();
         }
+    }
+
+    /// Reads `planted` on the first market it is handed and zero on every later one, session by session.
+    #[derive(Debug)]
+    struct Given {
+        planted: [f64; 8],
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl Given {
+        fn new(planted: [f64; 8]) -> Self {
+            Self {
+                planted,
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl ModelArm for Given {
+        type Refusal = Infallible;
+
+        fn mechanism(&self) -> MechanismKind {
+            SessionMove.mechanism()
+        }
+
+        fn direction(&self) -> Direction {
+            Direction::Rises
+        }
+
+        fn parameters(&self) -> Parameters {
+            Parameters::new([("reading", "given")]).unwrap()
+        }
+
+        fn read(
+            &self,
+            bars: &BTreeMap<SessionDate, Partition<TradeBar>>,
+            _: &Harness,
+        ) -> Result<Series, Infallible> {
+            let read = self.reads.replace(self.reads.get() + 1);
+            let readings = bars
+                .keys()
+                .zip(self.planted)
+                .map(|(session, planted)| (*session, Some(if read == 0 { planted } else { 0.0 })));
+            Ok(Series::new(readings).unwrap())
+        }
+    }
+
+    /// A mean of 10bp with a sample deviation near 7.6bp over eight sessions, 3.74 standard errors from zero.
+    const NOISY_TEN: [f64; 8] = [10.0, 0.0, 20.0, 4.0, 16.0, 2.0, 18.0, 10.0];
+
+    /// The clean-slate bar of 2.365 at seven degrees of freedom gates; the tenth attempt's only warns.
+    #[test]
+    fn test_an_arm_clearing_only_the_clean_slate_bar_is_admitted_with_its_check_failed() {
+        let directory = directory();
+        let mut study = study(&directory);
+        let recovered = recover(
+            &mut study,
+            Given::new(NOISY_TEN),
+            &specification(10.0),
+            &universe(),
+            &sessions(),
+            Attempt::new(NonZeroU32::new(10).unwrap()),
+        )
+        .unwrap();
+        match recovered.accrued() {
+            AccruedCheck::Failed(Shortfall::BelowBar {
+                standard_errors,
+                required,
+                attempt,
+            }) => {
+                assert_eq!(attempt.get().get(), 10);
+                assert!(
+                    (standard_errors - 3.741_657).abs() < 1e-5,
+                    "{standard_errors}"
+                );
+                assert!((required - 4.0293).abs() < 1e-3, "{required}");
+            }
+            AccruedCheck::Failed(shortfall) => panic!("{shortfall:?}"),
+            AccruedCheck::Cleared => panic!("the tenth attempt's bar was cleared"),
+        }
+        let ran = journaled(&directory);
+        let setting = |name: &str| ran.parameters().settings().get(name).cloned();
+        assert_eq!(setting("attempt").as_deref(), Some("10"));
+        assert_eq!(setting("accrued_bar").as_deref(), Some("failed"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_an_arm_clearing_its_accrued_bar_reports_it_cleared() {
+        let directory = directory();
+        let mut study = study(&directory);
+        let recovered = recover(
+            &mut study,
+            Given::new(NOISY_TEN),
+            &specification(10.0),
+            &universe(),
+            &sessions(),
+            Attempt::FIRST,
+        )
+        .unwrap();
+        assert_eq!(recovered.accrued(), AccruedCheck::Cleared);
+        let ran = journaled(&directory);
+        let setting = |name: &str| ran.parameters().settings().get(name).cloned();
+        assert_eq!(setting("attempt").as_deref(), Some("1"));
+        assert_eq!(setting("accrued_bar").as_deref(), Some("cleared"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// An arm short of the clean-slate bar is refused by that bar, not its attempt's.
+    #[test]
+    fn test_an_arm_short_of_the_clean_slate_bar_is_refused_by_it() {
+        let directory = directory();
+        let mut study = study(&directory);
+        let weak = [2.0, 0.0, 4.0, -1.0, 3.0, -2.0, 4.0, 2.0];
+        let refused = recover(
+            &mut study,
+            Given::new(weak),
+            &specification(1.5),
+            &universe(),
+            &sessions(),
+            Attempt::new(NonZeroU32::new(10).unwrap()),
+        );
+        match refused {
+            Err(RecoveryError::Unrecovered {
+                shortfall:
+                    Shortfall::BelowBar {
+                        required, attempt, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(attempt.get().get(), 1);
+                assert!((required - 2.364_624).abs() < 1e-5, "{required}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let ran = journaled(&directory);
+        assert_eq!(
+            ran.parameters()
+                .settings()
+                .get("accrued_bar")
+                .map(String::as_str),
+            Some("failed")
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// The journal names both markets' specifications and the arm's settings, and records no archive read.

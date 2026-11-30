@@ -83,7 +83,7 @@ impl std::fmt::Display for SignedBasisPoints {
     }
 }
 
-/// Which try of an arm against the synthetic market this is, earlier tries included, so each retry raises the bar.
+/// Which try of an arm against the synthetic market this is, earlier tries included, read as the family size of a bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Attempt(NonZeroU32);
 
@@ -107,9 +107,14 @@ pub enum Shortfall {
     #[error("the arm recovered {recovered} against its expected direction")]
     WrongDirection { recovered: SignedBasisPoints },
     #[error(
-        "the recovery is {standard_errors} standard errors from zero, short of the {required} its attempt needs"
+        "the recovery is {standard_errors} standard errors from zero, short of the {required} attempt {} needs",
+        .attempt.get()
     )]
-    BelowBar { standard_errors: f64, required: f64 },
+    BelowBar {
+        standard_errors: f64,
+        required: f64,
+        attempt: Attempt,
+    },
     /// Detected but not measured: the expected reading lies outside a single test's interval around the recovered one.
     #[error("the expected {expected} lies outside the recovered interval from {lower} to {upper}")]
     Inaccurate {
@@ -193,9 +198,14 @@ impl Recovery {
         (self.stated.value() > 0.0).then(|| self.recovered.mean() / self.expected().value())
     }
 
-    /// Admits the arm where the recovered strength moves in its direction, clears the bar of a family as large as its
-    /// attempt, and holds the expected reading within a single test's interval around it.
+    /// Admits the arm at the bar of its own attempt, as `admits_at` does.
     pub fn admits(&self) -> Result<(), Shortfall> {
+        self.admits_at(self.attempt)
+    }
+
+    /// Admits the arm where the recovered strength moves in its direction, clears the bar of a family as large as
+    /// `attempt`, and holds the expected reading within a single test's interval around it.
+    pub fn admits_at(&self, attempt: Attempt) -> Result<(), Shortfall> {
         let Some(standard_errors) = self.recovered.t() else {
             return Err(Shortfall::NoError);
         };
@@ -209,11 +219,12 @@ impl Recovery {
             });
         }
         let freedom = self.recovered.degrees_of_freedom();
-        let haircut = Haircut::new(self.attempt.get());
+        let haircut = Haircut::new(attempt.get());
         if !haircut.clears(standard_errors, freedom) {
             return Err(Shortfall::BelowBar {
                 standard_errors: standard_errors.abs(),
                 required: haircut.required_standard_errors(freedom),
+                attempt,
             });
         }
         // A single test's width, so a retry raises the bar above without widening what counts as accurate.
@@ -388,7 +399,9 @@ mod tests {
             Err(Shortfall::BelowBar {
                 standard_errors,
                 required,
+                attempt,
             }) => {
+                assert_eq!(attempt.get().get(), 10);
                 assert!((standard_errors - 10.0 / 8f64.sqrt()).abs() < 1e-9);
                 assert!((required - 5.597_568).abs() < 1e-5, "{required}");
             }
@@ -399,6 +412,22 @@ mod tests {
             attempted(20.0, Direction::Rises, 10, &larger, &NULL).admits(),
             Ok(())
         );
+    }
+
+    /// The bar is the attempt passed, whatever attempt the recovery was built with.
+    #[test]
+    fn test_admitting_at_an_attempt_reads_that_attempts_bar() {
+        let planted = shifted(&NULL, &[10.0, 2.0, 18.0, 6.0, 14.0]);
+        let tenth = attempted(10.0, Direction::Rises, 10, &planted, &NULL);
+        assert_eq!(tenth.admits_at(Attempt::FIRST), Ok(()));
+        assert!(matches!(tenth.admits(), Err(Shortfall::BelowBar { .. })));
+        let first = attempted(10.0, Direction::Rises, 1, &planted, &NULL);
+        match first.admits_at(Attempt::new(NonZeroU32::new(10).unwrap())) {
+            Err(Shortfall::BelowBar { required, .. }) => {
+                assert!((required - 5.597_568).abs() < 1e-5, "{required}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
