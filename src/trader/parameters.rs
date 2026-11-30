@@ -18,13 +18,17 @@ use crate::common::parameter::{Parameter, ParameterRefusal, record, record_requi
 use crate::common::risk::{Limits, LimitsRefusal};
 use crate::execution::{Patience, PatienceRefusal};
 use crate::parameter::{Directories, environment_variable};
-use crate::trader::{DecisionInterval, MinuteWait, MinuteWaitRefusal, SessionSettings};
+use crate::trader::{
+    DecisionInterval, MinuteWait, MinuteWaitRefusal, OpeningSettle, OpeningSettleRefusal,
+    SessionSettings,
+};
 
 const DEFAULT_DECISION_INTERVAL: DecisionInterval = DecisionInterval::FiveMinute;
 const DEFAULT_STALE_AFTER: StaleAfter = StaleAfter(120);
 const DEFAULT_MINUTE_WAIT: MinuteWaitSeconds = MinuteWaitSeconds(10);
 const DEFAULT_ORDER_POLL: OrderPoll = OrderPoll(NonZeroU16::new(500).expect("500 is not zero"));
 const DEFAULT_ORDER_OPEN: OrderOpen = OrderOpen(NonZeroU16::new(30).expect("30 is not zero"));
+const DEFAULT_OPENING_SETTLE: OpeningSettleMinutes = OpeningSettleMinutes(10);
 
 /// The symbols a run trades: at least one, written comma-separated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +108,24 @@ impl FromStr for FlatBeforeClose {
 
 impl From<FlatBeforeClose> for TimeDelta {
     fn from(minutes: FlatBeforeClose) -> Self {
+        TimeDelta::minutes(i64::from(minutes.0))
+    }
+}
+
+/// Minutes after the open before the first decision, any whole count, which the session's `OpeningSettle` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpeningSettleMinutes(u16);
+
+impl FromStr for OpeningSettleMinutes {
+    type Err = CountRefusal;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        count(raw, u16::MAX).map(Self)
+    }
+}
+
+impl From<OpeningSettleMinutes> for TimeDelta {
+    fn from(minutes: OpeningSettleMinutes) -> Self {
         TimeDelta::minutes(i64::from(minutes.0))
     }
 }
@@ -192,6 +214,7 @@ macro_rules! display_count {
 
 display_count!(
     FlatBeforeClose,
+    OpeningSettleMinutes,
     StaleAfter,
     MinuteWaitSeconds,
     OrderPoll,
@@ -211,6 +234,8 @@ pub enum ParametersRefusal {
     Staleness(StalenessRefusal),
     #[error("the minute wait is refused: {0}")]
     MinuteWait(MinuteWaitRefusal),
+    #[error("the opening settle is refused: {0}")]
+    OpeningSettle(OpeningSettleRefusal),
 }
 
 impl From<ParameterRefusal> for ParametersRefusal {
@@ -282,13 +307,27 @@ impl Parameters {
             DEFAULT_ORDER_OPEN,
             &mut resolved,
         )?;
+        let opening_settle: OpeningSettleMinutes = record(
+            read(Parameter::OpeningSettleMinutes)?,
+            DEFAULT_OPENING_SETTLE,
+            &mut resolved,
+        )?;
         let patience =
             Patience::new(poll.into(), open_for.into()).map_err(ParametersRefusal::Patience)?;
         let stale_after =
             Staleness::new(stale_after.into()).map_err(ParametersRefusal::Staleness)?;
         let minute_wait =
             MinuteWait::new(minute_wait.into()).map_err(ParametersRefusal::MinuteWait)?;
-        let settings = SessionSettings::new(decision, limits, patience, stale_after, minute_wait);
+        let opening_settle =
+            OpeningSettle::new(opening_settle.into()).map_err(ParametersRefusal::OpeningSettle)?;
+        let settings = SessionSettings::new(
+            decision,
+            limits,
+            patience,
+            stale_after,
+            minute_wait,
+            opening_settle,
+        );
         let parameters = Self {
             universe,
             settings,
@@ -381,6 +420,7 @@ mod tests {
                 ("minute_wait_seconds", "10", ParameterSource::Default),
                 ("order_poll_milliseconds", "500", ParameterSource::Default),
                 ("order_open_seconds", "30", ParameterSource::Default),
+                ("opening_settle_minutes", "10", ParameterSource::Default),
             ]
         );
     }
@@ -480,12 +520,14 @@ mod tests {
             wait in any::<u16>(),
             poll in 1..=60_000u16,
             open in 1..=3_600u16,
+            settle in any::<u16>(),
         ) {
             round_trips::<FlatBeforeClose>(flat)?;
             round_trips::<StaleAfter>(stale)?;
             round_trips::<MinuteWaitSeconds>(wait)?;
             round_trips::<OrderPoll>(poll)?;
             round_trips::<OrderOpen>(open)?;
+            round_trips::<OpeningSettleMinutes>(settle)?;
         }
     }
 
@@ -520,6 +562,18 @@ mod tests {
             Ok(Duration::from_secs(3_600))
         );
         assert_eq!(OrderOpen::from_str("0"), Err(CountRefusal::Zero));
+        assert_eq!(
+            OpeningSettleMinutes::from_str("0").map(TimeDelta::from),
+            Ok(TimeDelta::zero())
+        );
+        assert_eq!(
+            OpeningSettleMinutes::from_str("390").map(TimeDelta::from),
+            Ok(TimeDelta::minutes(390))
+        );
+        assert_eq!(
+            OpeningSettleMinutes::from_str("391").map(TimeDelta::from),
+            Ok(TimeDelta::minutes(391))
+        );
         assert!(matches!(
             StaleAfter::from_str("-1"),
             Err(CountRefusal::NotACount(_))
@@ -571,6 +625,31 @@ mod tests {
             Err(ParametersRefusal::Staleness(
                 StalenessRefusal::UnderAMinute {
                     stale_after: TimeDelta::seconds(59)
+                }
+            ))
+        );
+    }
+
+    /// A settle of zero to 390 whole minutes is the session's; 391 is refused by the session's type.
+    #[test]
+    fn test_an_opening_settle_resolves_into_the_session_settings() {
+        let settle = |raw: Option<&'static str>| {
+            let mut values = REQUIRED.to_vec();
+            if let Some(raw) = raw {
+                values.push((Parameter::OpeningSettleMinutes, raw));
+            }
+            Parameters::resolved(&supplied(&values))
+                .map(|(parameters, _)| parameters.settings().opening_settle.get())
+        };
+        assert_eq!(settle(None), Ok(TimeDelta::minutes(10)));
+        assert_eq!(settle(Some("0")), Ok(TimeDelta::zero()));
+        assert_eq!(settle(Some("25")), Ok(TimeDelta::minutes(25)));
+        assert_eq!(settle(Some("390")), Ok(TimeDelta::minutes(390)));
+        assert_eq!(
+            settle(Some("391")),
+            Err(ParametersRefusal::OpeningSettle(
+                OpeningSettleRefusal::OutOfRange {
+                    settle: TimeDelta::minutes(391)
                 }
             ))
         );
