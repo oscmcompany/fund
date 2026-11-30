@@ -11,6 +11,7 @@ use fund::common::book::Side;
 use fund::common::cost::FillBound;
 use fund::common::journal::RunId;
 use fund::common::laboratory::entry::{EventRow, ExitUnread, Resting, UnknownCause};
+use fund::common::laboratory::event_table::depth::DepthColumns;
 use fund::common::laboratory::event_table::{
     DRAW_ORDER_MACROS, Draws, EntryWindow, EventClock, EventTable, EventTableRefusal,
     ForwardHorizons, Horizon, ReadDelay, RestingWindow, draw_order, draw_seed,
@@ -420,12 +421,50 @@ COPY (SELECT ticker, {quote_columns} FROM names, range(11700) AS steps(step) {un
     TO '{quotes}/data.parquet';
 COPY (SELECT ticker, {grid_trade_columns} FROM names, range(7800) AS steps(step) {probe_trades})
     TO '{trades}/data.parquet';
-",
+{depth}",
+        depth = depth_fixture(directory),
         scratch = directory.join("scratch").display(),
         archive = directory.display(),
         quotes = quotes.display(),
         trades = trades.display(),
     )
+}
+
+/// Two venues' sampled books for each name, a state each whole second from the open, whose levels never change and
+/// whose counts grow at fixed rates: venue A adds 1 share a second to the bid and 2 to the ask and cancels half a
+/// share from each, venue B adds 1 to each and cancels 1 from the bid.
+fn depth_fixture(directory: &Path) -> String {
+    let venue = |dataset: &str, bids: &str, asks: &str, rates: [u64; 4]| {
+        let folder = directory.join(format!(
+            "scratch/kind=depth/provider=databento/dataset={dataset}/session=2025-06-16"
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [added_bid, added_ask, cancelled_bid, cancelled_ask] = rates;
+        format!(
+            "COPY (SELECT ticker, TIMESTAMPTZ '2025-06-16 13:30:00+00' + to_seconds(step) AS known_at, {bids}, {asks},
+    (step * {added_bid})::UBIGINT AS added_bid_share_units, (step * {added_ask})::UBIGINT AS added_ask_share_units,
+    (step * {cancelled_bid})::UBIGINT AS cancelled_bid_share_units,
+    (step * {cancelled_ask})::UBIGINT AS cancelled_ask_share_units
+    FROM (VALUES ('AAA'), ('BBB')) AS names(ticker), range(23400) AS steps(step)) TO '{}/data.parquet';
+",
+            folder.display()
+        )
+    };
+    [
+        venue(
+            "TEST.A",
+            "[99990000, 99980000]::BIGINT[] AS bid_price_ticks, [100000000, 200000000]::UBIGINT[] AS bid_share_units",
+            "[100010000, 100400000]::BIGINT[] AS ask_price_ticks, [300000000, 100000000]::UBIGINT[] AS ask_share_units",
+            [1_000_000, 2_000_000, 500_000, 500_000],
+        ),
+        venue(
+            "TEST.B",
+            "[99990000, 99700000]::BIGINT[] AS bid_price_ticks, [50000000, 400000000]::UBIGINT[] AS bid_share_units",
+            "[100020000]::BIGINT[] AS ask_price_ticks, [60000000]::UBIGINT[] AS ask_share_units",
+            [1_000_000, 1_000_000, 1_000_000, 0],
+        ),
+    ]
+    .concat()
 }
 
 /// Runs `table`'s statements over `provider`'s fixture, then `query`, and returns duckdb's output.
@@ -652,6 +691,72 @@ fn test_the_print_clock_draws_prints() {
     assert_eq!(fields[..3], ["print", "6", "2"], "{stdout}");
     assert_eq!(fields[5..], ["true", "true", "true"], "{stdout}");
     assert_eq!(lines[1..], ["2", "7", "57.8035,60"], "{stdout}");
+}
+
+/// The depth columns sum both venues' books at each row: the touch is 150 bid against A's 300 ask; within 10bp of
+/// the 100.00 mid sit 350 bid and 360 ask, within 50bp 750 and 460; three venue sides stand at the touch. A state is
+/// sampled each whole second, so a window of whole seconds counts its rates exactly: arrivals 2 bid and 3 ask a
+/// second, cancels 1.5 and 0.5, and an intensity against the rate since the open reads seconds over whole seconds.
+#[test]
+fn test_the_depth_columns_sum_each_venue_read_at_the_row() {
+    let venues = ["TEST.A", "TEST.B"]
+        .map(|venue| fund::common::storage::Dataset::new(venue).unwrap())
+        .into_iter()
+        .collect();
+    let table = EventTable::new(
+        TickProvider::Massive,
+        EventClock::QuoteUpdates,
+        ReadDelay::from_milliseconds(500),
+        Draws::new(NonZeroU16::new(3).unwrap()),
+        EntryWindow::new(100, 110).unwrap(),
+    )
+    .with_depth(DepthColumns::new(venues).unwrap());
+    let close = |column: &str, value: &str| format!("bool_and(abs({column} - ({value})) < 1e-9)");
+    let mut checks = vec![
+        "count(*)".to_string(),
+        close("depth_imbalance_touch", "-150 / 450"),
+        close("depth_imbalance_band_10", "-10 / 710"),
+        close("depth_imbalance_band_50", "290 / 1210"),
+        close(
+            "depth_touch_relative",
+            "225 * touch_depth / ((screen_bid_size + screen_ask_size) / 2)",
+        ),
+        close("depth_behind_band_10", "260 / 450"),
+        close("depth_behind_band_50", "760 / 450"),
+        close("depth_imbalance_behind_band_10", "140 / 260"),
+        "min(depth_venues_at_touch)".to_string(),
+        "max(depth_venues_at_touch)".to_string(),
+    ];
+    let elapsed = "(minutes_since_open * 60) / floor(minutes_since_open * 60)";
+    for window in [5, 30, 120] {
+        checks.extend([
+            close(&format!("order_arrival_seconds_{window}"), elapsed),
+            close(
+                &format!("order_arrival_imbalance_seconds_{window}"),
+                "-1 / 5",
+            ),
+            close(&format!("cancel_intensity_seconds_{window}"), elapsed),
+            close(&format!("cancel_imbalance_seconds_{window}"), "1 / 2"),
+            close(&format!("cancel_to_add_seconds_{window}"), "2 / 5"),
+        ]);
+    }
+    let (stdout, stderr) = run(
+        table,
+        TickProvider::Massive,
+        Probes::Without,
+        &format!(
+            "SELECT {} FROM 'table/rows_massive_2025-06-16.parquet';",
+            checks.join(", ")
+        ),
+    );
+    let expected = ["6"]
+        .into_iter()
+        .chain(["true"; 7])
+        .chain(["3", "3"])
+        .chain(["true"; 15])
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(stdout, format!("{expected}\n"), "{stderr}");
 }
 
 /// Alpaca's ticks and daily bars, in Alpaca's spelling and with no Massive file on disk, build the table: the
