@@ -473,6 +473,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_an_event_end_numbered_out_of_order_still_reads_the_book() {
+        let records = [
+            record(1, b'A', b'B', 10, 10_000_000_000, 300, SECOND, 10, 0),
+            record(
+                1,
+                b'A',
+                b'B',
+                11,
+                10_000_000_000,
+                100,
+                SECOND,
+                9,
+                flags::LAST,
+            ),
+        ];
+        let (grid, levels) = grid_and_levels();
+        let (_, sampled) = sample(&stored(&records)[..], &named_one(), grid, levels)
+            .await
+            .unwrap();
+        assert_eq!(
+            (sampled.rows, sampled.book_refusals.first()),
+            (
+                1,
+                Some(&BookRefusal::SequenceOutOfOrder {
+                    previous: VenueSequence::new(10),
+                    sequence: VenueSequence::new(9),
+                })
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn test_a_refused_record_ending_an_event_still_reads_the_book() {
         let records = [
             record(1, b'A', b'B', 10, 10_000_000_000, 300, SECOND, 1, 0),
