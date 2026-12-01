@@ -733,7 +733,7 @@ fn test_the_depth_columns_sum_each_venue_read_at_the_row() {
         TickProvider::Massive,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(12).unwrap()),
+        Draws::Sampled(NonZeroU16::new(12).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     )
     .with_depth(DepthColumns::new(venues).unwrap());
