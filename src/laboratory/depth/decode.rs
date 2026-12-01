@@ -28,8 +28,24 @@ pub enum RecordRefusal {
     Received(#[from] ReceivedBeforeVenue),
 }
 
-/// `record` as an order event, or `None` for a record that only carries flags.
-pub fn order_event(record: &MboMsg) -> Result<Option<OrderEvent>, RecordRefusal> {
+/// A record the vendor flagged as following an unrecoverable gap in its channel, after which no book on it is whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("record {sequence:?} of instrument {instrument:?} follows a gap in its channel")]
+pub struct ChannelGap {
+    pub instrument: InstrumentId,
+    pub sequence: VenueSequence,
+}
+
+/// The gap `record` is flagged as following, if any.
+pub fn channel_gap(record: &MboMsg) -> Option<ChannelGap> {
+    (record.flags.raw() & flags::MAYBE_BAD_BOOK != 0).then_some(ChannelGap {
+        instrument: InstrumentId::new(record.hd.instrument_id),
+        sequence: VenueSequence::new(record.sequence),
+    })
+}
+
+/// `record` as an order event; a record that only carries flags reads as one that changes nothing.
+pub fn order_event(record: &MboMsg) -> Result<OrderEvent, RecordRefusal> {
     let order = OrderId::new(record.order_id);
     let shares = Shares::from_units(u64::from(record.size) * crate::common::market::SHARE_SCALE);
     let action = record.action as u8 as char;
@@ -56,14 +72,14 @@ pub fn order_event(record: &MboMsg) -> Result<Option<OrderEvent>, RecordRefusal>
             shares,
         },
         'R' => OrderEventKind::Cleared,
-        'N' => return Ok(None),
+        'N' => OrderEventKind::Unchanged,
         action => return Err(RecordRefusal::Action { action }),
     };
     let origin = match record.flags.raw() & flags::SNAPSHOT {
         0 => Origin::Live,
         _ => Origin::Snapshot,
     };
-    Ok(Some(OrderEvent::new(
+    Ok(OrderEvent::new(
         InstrumentId::new(record.hd.instrument_id),
         instant(record.hd.ts_event)?,
         instant(record.ts_recv)?,
@@ -71,7 +87,7 @@ pub fn order_event(record: &MboMsg) -> Result<Option<OrderEvent>, RecordRefusal>
         origin,
         record.flags.raw() & flags::LAST != 0,
         kind,
-    )?))
+    )?)
 }
 
 /// The side a vendor's `B` or `A` names: a resting bid buys and a resting ask sells.
@@ -148,7 +164,6 @@ pub(super) mod tests {
                 flags::LAST,
             ))
             .unwrap()
-            .unwrap()
             .kind()
         };
         let (order, price, shares) = (
@@ -206,14 +221,39 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_a_clear_reads_with_its_undefined_price_and_a_flag_only_record_reads_as_nothing() {
+    fn test_a_clear_reads_with_its_undefined_price_and_a_flag_only_record_changes_nothing() {
         let clear = record(7, b'R', b'N', 0, UNDEF_PRICE, 0, 1_000, 0, 0);
+        assert_eq!(order_event(&clear).unwrap().kind(), OrderEventKind::Cleared);
+        let flagged = record(7, b'N', b'N', 0, UNDEF_PRICE, 0, 1_000, 0, flags::LAST);
         assert_eq!(
-            order_event(&clear).unwrap().unwrap().kind(),
-            OrderEventKind::Cleared
+            order_event(&flagged).unwrap().kind(),
+            OrderEventKind::Unchanged
         );
-        let none = record(7, b'N', b'N', 0, UNDEF_PRICE, 0, 1_000, 0, flags::LAST);
-        assert_eq!(order_event(&none), Ok(None));
+    }
+
+    #[test]
+    fn test_only_a_record_flagged_after_a_gap_names_the_gap() {
+        let gap = |raw_flags: u8| {
+            channel_gap(&record(
+                7,
+                b'A',
+                b'B',
+                1,
+                1_000_000_000,
+                1,
+                1_000,
+                4,
+                raw_flags,
+            ))
+        };
+        assert_eq!(gap(flags::LAST | flags::BAD_TS_RECV), None);
+        assert_eq!(
+            gap(flags::MAYBE_BAD_BOOK),
+            Some(ChannelGap {
+                instrument: InstrumentId::new(7),
+                sequence: VenueSequence::new(4),
+            })
+        );
     }
 
     #[test]
@@ -230,7 +270,6 @@ pub(super) mod tests {
                 0,
                 raw_flags,
             ))
-            .unwrap()
             .unwrap()
         };
         let snapshot = event(flags::SNAPSHOT);

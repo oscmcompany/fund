@@ -12,7 +12,7 @@ use dbn::decode::AsyncDbnDecoder;
 use dbn::record::MboMsg;
 use tokio::io::AsyncBufRead;
 
-use self::decode::{RecordRefusal, order_event};
+use self::decode::{ChannelGap, RecordRefusal, channel_gap, order_event};
 use self::instruments::Instruments;
 use self::write::DepthWriter;
 use crate::common::laboratory::universe::Universe;
@@ -36,6 +36,8 @@ pub enum DepthRefusal {
     /// The month's prefix held other than one definitions file, listed here.
     #[error("the definitions for the month are not one file: {found:?}")]
     Definitions { found: Vec<String> },
+    #[error(transparent)]
+    ChannelGap(#[from] ChannelGap),
     #[error("the stored file did not decode: {reason}")]
     Decoding { reason: String },
     #[error("the depth table did not encode: {reason}")]
@@ -185,6 +187,7 @@ pub async fn write_depth(
 }
 
 /// Rebuilds the `named` instruments' books from `stored`, a zstd `mbo` file, and encodes their sampled states.
+/// A record of any instrument, named or not, flagged as following a channel gap refuses the whole file.
 pub async fn sample(
     stored: impl AsyncBufRead + Unpin,
     named: &BTreeMap<InstrumentId, Symbol>,
@@ -207,12 +210,14 @@ pub async fn sample(
             continue;
         };
         records += 1;
+        if let Some(gap) = channel_gap(message) {
+            return Err(DepthRefusal::ChannelGap(gap));
+        }
         let Some(symbol) = named.get(&InstrumentId::new(message.hd.instrument_id)) else {
             continue;
         };
         let event = match order_event(message) {
-            Ok(Some(event)) => event,
-            Ok(None) => continue,
+            Ok(event) => event,
             Err(refusal) => {
                 record_refusals.note(refusal);
                 continue;
@@ -257,6 +262,7 @@ mod tests {
 
     use super::decode::tests::record;
     use super::*;
+    use crate::common::market::order_book::VenueSequence;
 
     fn stored(records: &[MboMsg]) -> Vec<u8> {
         let metadata = Metadata::builder()
@@ -367,6 +373,78 @@ mod tests {
                 .values()
                 .to_vec(),
             [200_000_000]
+        );
+    }
+
+    fn named_one() -> BTreeMap<InstrumentId, Symbol> {
+        BTreeMap::from([(InstrumentId::new(1), Symbol::new("ABC").unwrap())])
+    }
+
+    fn grid_and_levels() -> (DepthGrid, DepthLevels) {
+        (
+            DepthGrid::from_milliseconds(NonZeroU32::new(100).unwrap()),
+            DepthLevels::new(NonZeroU8::new(2).unwrap()),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_a_flag_only_record_ending_an_event_reads_the_book() {
+        let records = [
+            record(1, b'A', b'B', 10, 10_000_000_000, 300, SECOND, 1, 0),
+            record(
+                1,
+                b'N',
+                b'N',
+                0,
+                dbn::UNDEF_PRICE,
+                0,
+                SECOND,
+                2,
+                flags::LAST,
+            ),
+        ];
+        let (grid, levels) = grid_and_levels();
+        let (_, sampled) = sample(&stored(&records)[..], &named_one(), grid, levels)
+            .await
+            .unwrap();
+        assert_eq!((sampled.records, sampled.rows), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn test_a_gap_in_the_channel_refuses_the_session_with_the_record_that_flagged_it() {
+        let records = [
+            record(
+                1,
+                b'A',
+                b'B',
+                10,
+                10_000_000_000,
+                300,
+                SECOND,
+                1,
+                flags::LAST,
+            ),
+            record(
+                9,
+                b'A',
+                b'B',
+                11,
+                10_000_000_000,
+                100,
+                SECOND,
+                2,
+                flags::LAST | flags::MAYBE_BAD_BOOK,
+            ),
+        ];
+        let (grid, levels) = grid_and_levels();
+        assert_eq!(
+            sample(&stored(&records)[..], &named_one(), grid, levels)
+                .await
+                .unwrap_err(),
+            DepthRefusal::ChannelGap(ChannelGap {
+                instrument: InstrumentId::new(9),
+                sequence: VenueSequence::new(2),
+            })
         );
     }
 
