@@ -280,13 +280,16 @@ fn write_conditions(directory: &Path) {
 }
 
 /// Whether AAA also prints the probes of what may set the high, at 13:50 UTC, or `DIPS` at 13:40 UTC, either shifting
-/// its later print numbers, or BBB quotes nothing before 13:35 UTC.
+/// its later print numbers, or BBB quotes nothing before 13:35 UTC, or AAA quotes one spike, a mid of 101.00 at
+/// 13:50:01 UTC between the grid's 100.600 and 100.601, tied with a mid of 99.01 that sorts before it, and nothing from
+/// 13:50:10 to 13:50:24 UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Probes {
     Without,
     With,
     Dips,
     Unquoted,
+    Spike,
 }
 
 /// AAA's prints below the grid's, as milliseconds after the open, price in ten-thousandths of a dollar, and whether
@@ -383,21 +386,38 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let probe_trades = match probes {
-        Probes::Without => String::new(),
+        Probes::Without | Probes::Unquoted | Probes::Spike => String::new(),
         Probes::With => format!("UNION ALL {probe_trades}"),
         Probes::Dips => format!("UNION ALL SELECT * FROM (VALUES {dips})"),
-        Probes::Unquoted => String::new(),
     };
     let unquoted = match probes {
         Probes::Without | Probes::With | Probes::Dips => "",
         Probes::Unquoted => "WHERE NOT (ticker = 'BBB' AND step < 150)",
+        Probes::Spike => "WHERE NOT (ticker = 'AAA' AND step BETWEEN 605 AND 612)",
+    };
+    let spike = match (probes, provider) {
+        (
+            Probes::Without | Probes::With | Probes::Dips | Probes::Unquoted,
+            TickProvider::Massive | TickProvider::Alpaca,
+        ) => "",
+        (Probes::Spike, TickProvider::Massive) => {
+            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99, 101.01, 100.0, 200.0
+        UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 99.00, 99.02, 100.0, 200.0"
+        }
+        (Probes::Spike, TickProvider::Alpaca) => {
+            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99::DECIMAL(18, 6), 100::DECIMAL(20, 6),
+        101.01::DECIMAL(18, 6), 200::DECIMAL(20, 6), 'Q', 'P', ['R'], 'A'
+        UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 99.00::DECIMAL(18, 6), 100::DECIMAL(20, 6),
+        99.02::DECIMAL(18, 6), 200::DECIMAL(20, 6), 'Q', 'P', ['R'], 'A'"
+        }
     };
     format!(
         "SET TimeZone='UTC';
 SET VARIABLE scratch = '{scratch}';
 SET VARIABLE archive = '{archive}';
 CREATE TEMP TABLE names AS SELECT * FROM (VALUES ('AAA'), ('BBB'), ('SPY'), ('QQQ')) AS names(ticker);
-COPY (SELECT ticker, {quote_columns} FROM names, range(11700) AS steps(step) {unquoted}) TO '{quotes}/data.parquet';
+COPY (SELECT ticker, {quote_columns} FROM names, range(11700) AS steps(step) {unquoted} {spike})
+    TO '{quotes}/data.parquet';
 COPY (SELECT ticker, {grid_trade_columns} FROM names, range(7800) AS steps(step) {probe_trades})
     TO '{trades}/data.parquet';
 ",
@@ -492,6 +512,75 @@ WHERE column_name LIKE 'forward_buy%' OR column_name = 'screen_trailing_spread';
 SELECT round(min(previous_return), 4), max(beta_days) FROM 'table/rows_massive_2025-06-16.parquet';
 ",
     )
+}
+
+/// Every AAA update from 13:50 to 13:51 UTC read half a second after it: the 5 and 30 second returns span the grid's
+/// tenth-of-a-cent steps and the spike, and the largest single-update move in the 5 seconds to the read is the spike's
+/// rise while it is in the window, the fall back to the grid once only the fall is, and a grid step otherwise; the
+/// spike's tie is no step, as the instant's last book is what a read sees; with AAA's quotes from 13:50:10 to
+/// 13:50:24 UTC dropped, a print read in that gap sees no update and reads zero, and the first quote after it the
+/// whole gap's move.
+#[test]
+fn test_short_returns_and_the_largest_step_read_the_spike() {
+    let table = EventTable::new(
+        TickProvider::Massive,
+        EventClock::QuoteUpdates,
+        ReadDelay::from_milliseconds(500),
+        Draws::new(NonZeroU16::new(1000).unwrap()),
+        EntryWindow::new(20, 21).unwrap(),
+    );
+    let (stdout, stderr) = run(
+        table,
+        TickProvider::Massive,
+        Probes::Spike,
+        "
+SELECT strftime(arrival, '%H:%M:%S.%g'), round(return_5, 4), round(return_30, 4), round(largest_mid_step_seconds_5, 4)
+FROM 'table/rows_massive_2025-06-16.parquet'
+WHERE ticker = 'AAA' AND arrival < TIMESTAMP '2025-06-16 13:50:09' ORDER BY arrival;
+",
+    );
+    assert_eq!(
+        stdout,
+        "13:50:00.500,0.2982,1.4913,0.0994
+13:50:01.500,39.961,41.2586,39.7614
+13:50:01.500,39.961,41.2586,39.7614
+13:50:02.500,0.2982,1.4913,39.7614
+13:50:04.500,0.2982,1.4912,39.7614
+13:50:06.500,-39.3069,1.4912,-39.505
+13:50:08.500,0.2982,1.4912,0.0994
+",
+        "{stderr}"
+    );
+    let prints = EventTable::new(
+        TickProvider::Massive,
+        EventClock::Prints,
+        ReadDelay::from_milliseconds(500),
+        Draws::new(NonZeroU16::new(1000).unwrap()),
+        EntryWindow::new(20, 21).unwrap(),
+    );
+    let (stdout, stderr) = run(
+        prints,
+        TickProvider::Massive,
+        Probes::Spike,
+        "
+SELECT strftime(arrival, '%H:%M:%S.%g'), round(largest_mid_step_seconds_5, 4)
+FROM 'table/rows_massive_2025-06-16.parquet'
+WHERE ticker = 'AAA' AND arrival BETWEEN TIMESTAMP '2025-06-16 13:50:10' AND TIMESTAMP '2025-06-16 13:50:29'
+ORDER BY arrival;
+",
+    );
+    assert_eq!(
+        stdout,
+        "13:50:10.500,0.0994
+13:50:13.500,0.0
+13:50:16.500,0.0
+13:50:19.500,0.0
+13:50:22.500,0.0
+13:50:25.500,0.0
+13:50:28.500,0.8946
+",
+        "{stderr}"
+    );
 }
 
 /// Three quote updates per name, each read half a second after it, so the quote in force at the read is the drawn
