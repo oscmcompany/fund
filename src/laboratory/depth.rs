@@ -12,7 +12,7 @@ use dbn::decode::AsyncDbnDecoder;
 use dbn::record::MboMsg;
 use tokio::io::AsyncBufRead;
 
-use self::decode::{ChannelGap, RecordRefusal, channel_gap, order_event};
+use self::decode::{ChannelGap, RecordRefusal, channel_gap, event_end, order_event};
 use self::instruments::Instruments;
 use self::write::DepthWriter;
 use crate::common::laboratory::universe::Universe;
@@ -22,7 +22,7 @@ use crate::common::market::order_book::{
 };
 use crate::common::storage::{Dataset, DepthKey, ObjectKey, SeriesPrefix, StorageClass};
 use crate::common::time::SessionDate;
-use crate::storage::{Bucket, BucketError};
+use crate::storage::{Bucket, BucketError, interrupted};
 
 /// The suffix Databento gives a definitions file, by which a listing finds the month's one.
 const DEFINITIONS_SUFFIX: &str = ".definition.dbn.zst";
@@ -38,6 +38,8 @@ pub enum DepthRefusal {
     Definitions { found: Vec<String> },
     #[error(transparent)]
     ChannelGap(#[from] ChannelGap),
+    #[error("the stored file's stream failed in transfer: {reason}")]
+    Interrupted { reason: String },
     #[error("the stored file did not decode: {reason}")]
     Decoding { reason: String },
     #[error("the depth table did not encode: {reason}")]
@@ -48,6 +50,16 @@ impl DepthRefusal {
     fn decoding(error: impl std::fmt::Display) -> Self {
         Self::Decoding {
             reason: error.to_string(),
+        }
+    }
+
+    /// A failure reading a streamed file, told apart by whether the connection broke or the bytes did not decode.
+    fn reading(error: dbn::Error) -> Self {
+        match interrupted(&error) {
+            true => Self::Interrupted {
+                reason: error.to_string(),
+            },
+            false => Self::decoding(error),
         }
     }
 
@@ -89,7 +101,8 @@ impl<R> Refusals<R> {
     }
 }
 
-/// What sampling one venue's session read and wrote; a refused record or event is skipped and the book read on.
+/// What sampling one venue's session read and wrote; a refused record or event is skipped, its event's end still
+/// read, and the book read on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sampled {
     pub rows: u64,
@@ -196,7 +209,7 @@ pub async fn sample(
 ) -> Result<(Vec<u8>, Sampled), DepthRefusal> {
     let mut decoder = AsyncDbnDecoder::with_zstd(stored)
         .await
-        .map_err(DepthRefusal::decoding)?;
+        .map_err(DepthRefusal::reading)?;
     let mut books = VenueBooks::new(grid, levels);
     let mut writer = DepthWriter::new()?;
     let (mut records, mut record_refusals, mut book_refusals) =
@@ -204,7 +217,7 @@ pub async fn sample(
     while let Some(record) = decoder
         .decode_record_ref()
         .await
-        .map_err(DepthRefusal::decoding)?
+        .map_err(DepthRefusal::reading)?
     {
         let Some(message) = record.get::<MboMsg>() else {
             continue;
@@ -220,13 +233,22 @@ pub async fn sample(
             Ok(event) => event,
             Err(refusal) => {
                 record_refusals.note(refusal);
-                continue;
+                match event_end(message) {
+                    Some(end) => end,
+                    None => continue,
+                }
             }
         };
-        match books.apply(&event) {
-            Ok(Some(state)) => writer.push(symbol.clone(), state)?,
-            Ok(None) => {}
-            Err(refusal) => book_refusals.note(refusal),
+        let read = match books.apply(&event) {
+            Ok(read) => read,
+            Err(refusal) => {
+                book_refusals.note(refusal);
+                // An end refused for the same cause as its event is already counted.
+                event.end().and_then(|end| books.apply(&end).ok().flatten())
+            }
+        };
+        if let Some(state) = read {
+            writer.push(symbol.clone(), state)?;
         }
     }
     for state in books.finish() {
@@ -262,7 +284,9 @@ mod tests {
 
     use super::decode::tests::record;
     use super::*;
-    use crate::common::market::order_book::VenueSequence;
+    use aws_sdk_s3::primitives::ByteStreamError;
+
+    use crate::common::market::order_book::{OrderId, VenueSequence};
 
     fn stored(records: &[MboMsg]) -> Vec<u8> {
         let metadata = Metadata::builder()
@@ -446,6 +470,102 @@ mod tests {
                 sequence: VenueSequence::new(2),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_record_ending_an_event_still_reads_the_book() {
+        let records = [
+            record(1, b'A', b'B', 10, 10_000_000_000, 300, SECOND, 1, 0),
+            record(
+                1,
+                b'A',
+                b'X',
+                11,
+                10_000_000_000,
+                100,
+                SECOND,
+                2,
+                flags::LAST,
+            ),
+            record(1, b'A', b'B', 12, 10_000_000_000, 100, 2 * SECOND, 3, 0),
+            record(
+                1,
+                b'C',
+                b'B',
+                99,
+                10_000_000_000,
+                100,
+                2 * SECOND,
+                3,
+                flags::LAST,
+            ),
+        ];
+        let (grid, levels) = grid_and_levels();
+        let (_, sampled) = sample(&stored(&records)[..], &named_one(), grid, levels)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                sampled.rows,
+                sampled.record_refusals.first(),
+                sampled.book_refusals.first()
+            ),
+            (
+                2,
+                Some(&RecordRefusal::Side { side: 'X' }),
+                Some(&BookRefusal::UnknownOrder {
+                    order: OrderId::new(99)
+                })
+            )
+        );
+    }
+
+    /// Reads `bytes`, then fails as an S3 body does when its connection breaks.
+    struct Broken<'a>(&'a [u8]);
+
+    impl tokio::io::AsyncRead for Broken<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let count = buffer.remaining().min(self.0.len());
+            let result = match count {
+                0 => Err(std::io::Error::other(ByteStreamError::from(
+                    std::io::Error::other("connection reset"),
+                ))),
+                _ => {
+                    buffer.put_slice(&self.0[..count]);
+                    self.0 = &self.0[count..];
+                    Ok(())
+                }
+            };
+            std::task::Poll::Ready(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_broken_stream_is_interrupted_and_cut_bytes_do_not_decode() {
+        let records: Vec<MboMsg> = (0..200)
+            .map(|order| record(1, b'A', b'B', order, 10_000_000_000, 100, SECOND, 1, 0))
+            .collect();
+        let bytes = stored(&records);
+        let half = &bytes[..bytes.len() / 2];
+        let (grid, levels) = grid_and_levels();
+        let broken = sample(
+            tokio::io::BufReader::new(Broken(half)),
+            &named_one(),
+            grid,
+            levels,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(broken, DepthRefusal::Interrupted { .. }),
+            "{broken:?}"
+        );
+        let cut = sample(half, &named_one(), grid, levels).await.unwrap_err();
+        assert!(matches!(cut, DepthRefusal::Decoding { .. }), "{cut:?}");
     }
 
     #[test]
