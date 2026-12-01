@@ -212,13 +212,34 @@ impl ReadDelay {
     }
 }
 
-/// How many events are drawn per name and session, fewer where a name has fewer in the window.
+/// Which of a name's events in the window a session's rows are drawn from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Draws(NonZeroU16);
+pub enum Draws {
+    /// At most this many, in draw order, fewer where a name has fewer in the window.
+    Sampled(NonZeroU16),
+    /// Every one, with no cap on a name's rows.
+    Every,
+}
+
+/// Why a count of draws was not taken, with the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DrawsRefusal {
+    #[error("a draw of zero events draws no rows")]
+    Zero,
+    #[error(
+        "a draw of {count} events is more than the {} a sampled draw holds",
+        u16::MAX
+    )]
+    PastLargest { count: u64 },
+}
 
 impl Draws {
-    pub fn new(draws: NonZeroU16) -> Self {
-        Self(draws)
+    /// A sampled draw of `count` events, refusing a count of zero or one past what a sampled draw holds.
+    pub fn sampled(count: u64) -> Result<Self, DrawsRefusal> {
+        let narrowed = u16::try_from(count).map_err(|_| DrawsRefusal::PastLargest { count })?;
+        NonZeroU16::new(narrowed)
+            .map(Self::Sampled)
+            .ok_or(DrawsRefusal::Zero)
     }
 }
 
@@ -441,15 +462,21 @@ impl EventTable {
         );
         let block = format!("size >= {BLOCK_SHARES} OR price * size >= {BLOCK_DOLLARS}");
         let (events, kind) = self.clock.source();
-        let (delay, draws) = (self.delay.0, self.draws.0);
+        let delay = self.delay.0;
         let EntryWindow { start, end } = self.window;
+        let cap = match self.draws {
+            Draws::Sampled(count) => format!(
+                "\n    QUALIFY row_number() OVER (PARTITION BY ticker ORDER BY draw_order(draw_seed, event_number), \
+                 event_number) <= {count}"
+            ),
+            Draws::Every => String::new(),
+        };
         let entries = format!(
             "CREATE TEMP TABLE entries AS
     SELECT ticker, '{kind}' AS kind, event_number AS key, timestamp + INTERVAL {delay} MILLISECOND AS arrival
     FROM {events} JOIN universe USING (ticker)
     WHERE timestamp >= {open} + INTERVAL {start} MINUTE AND timestamp < {open} + INTERVAL {end} MINUTE
-      AND timestamp + INTERVAL {delay} MILLISECOND <= {last_read}
-    QUALIFY row_number() OVER (PARTITION BY ticker ORDER BY draw_order(draw_seed, event_number), event_number) <= {draws};
+      AND timestamp + INTERVAL {delay} MILLISECOND <= {last_read}{cap};
 "
         );
         let horizons = self.horizons.named();
@@ -578,9 +605,10 @@ CREATE TEMP TABLE quote_events AS
         last_value(mid_changed_at IGNORE NULLS) OVER running AS last_mid_change
     FROM flowed
     WINDOW running AS (PARTITION BY ticker ORDER BY timestamp, bid, ask, bid_size, ask_size ROWS UNBOUNDED PRECEDING);
--- The book after the last update of each instant, so a read never depends on which of an instant's ties it lands on.
+-- The book after the last update of each instant, so a read never depends on which of an instant's ties it lands on,
+-- with how many updates the instant holds.
 CREATE TEMP TABLE quote_states AS
-    SELECT * FROM quote_events
+    SELECT *, count(*) OVER (PARTITION BY ticker, timestamp) AS instant_updates FROM quote_events
     QUALIFY row_number() OVER (PARTITION BY ticker, timestamp ORDER BY event_number DESC) = 1;
 CREATE TEMP TABLE signed AS
     WITH prints AS (
@@ -741,6 +769,7 @@ CREATE TEMP TABLE quotes_wide AS
         max(last_mid_change) FILTER (WHERE source = 'own' AND probe = 'now') AS last_mid_change,
         max(timestamp) FILTER (WHERE source = 'own' AND probe = 'now') AS quote_time,
         max(event_number) FILTER (WHERE source = 'own' AND probe = 'now') AS quote_number,
+        max(instant_updates) FILTER (WHERE source = 'own' AND probe = 'now') AS quote_updates_at_read,
         max(event_number) FILTER (WHERE source = 'own' AND probe = 'back_30') AS quote_number_30,
         max(cumulative_squared_return) FILTER (WHERE source = 'own' AND probe = 'now') AS squared_now,
         max(cumulative_squared_return) FILTER (WHERE source = 'own' AND probe = 'back_60') AS squared_60,
@@ -898,6 +927,7 @@ COPY (
         10000 * (mid / mid_5 - 1) AS return_5,
         10000 * (mid / mid_30 - 1) AS return_30,
         CASE WHEN mid IS NOT NULL THEN coalesce(largest_mid_step_seconds_5, 0) END AS largest_mid_step_seconds_5,
+        quote_updates_at_read,
         10000 * (mid / mid_60 - 1) AS return_60,
         10000 * (mid / mid_300 - 1) AS return_300,
         10000 * (mid / mid_900 - 1) AS return_900,
@@ -1131,7 +1161,7 @@ mod tests {
             provider,
             EventClock::QuoteUpdates,
             ReadDelay::from_milliseconds(1000),
-            Draws::new(NonZeroU16::new(5).unwrap()),
+            Draws::Sampled(NonZeroU16::new(5).unwrap()),
             EntryWindow::new(15, end).unwrap(),
         )
     }
@@ -1305,6 +1335,76 @@ mod tests {
             assert!(study.contains(spelled), "{spelled}");
         }
         assert!(!study.contains("raw_15"));
+    }
+
+    /// A sampled draw caps each name's rows by its count in draw order, while drawing every event spells no cap and
+    /// no draw order at all, so no count can wrap.
+    #[test]
+    fn test_drawing_every_event_spells_no_cap() {
+        let day = date(2025, 6, 16);
+        let calendar = calendar(date(2025, 11, 28));
+        let bars = held(&calendar, Provider::Massive, date(2025, 1, 1), day);
+        let build = |draws| {
+            EventTable::new(
+                TickProvider::Massive,
+                EventClock::QuoteUpdates,
+                ReadDelay::from_milliseconds(1000),
+                draws,
+                EntryWindow::new(15, 360).unwrap(),
+            )
+            .statements(&calendar, &named(day), &bars, date(2025, 6, 13))
+            .unwrap()
+        };
+        let cap = "QUALIFY row_number() OVER (PARTITION BY ticker ORDER BY draw_order(draw_seed, event_number), \
+                   event_number) <= 65535;";
+        assert!(build(Draws::sampled(65_535).unwrap()).contains(cap));
+        let every = build(Draws::Every);
+        assert!(!every.contains("draw_order(draw_seed"));
+        assert!(every.contains(
+            "AND timestamp + INTERVAL 1000 MILLISECOND <= TIMESTAMP '2025-06-16 19:59:59';\n"
+        ));
+    }
+
+    /// A count is taken only from one to the largest a sampled draw holds, and a refusal carries the count.
+    #[test]
+    fn test_a_sampled_count_past_its_bounds_is_refused_with_the_count() {
+        assert_eq!(
+            Draws::sampled(1),
+            Ok(Draws::Sampled(NonZeroU16::new(1).unwrap()))
+        );
+        assert_eq!(
+            Draws::sampled(65_535),
+            Ok(Draws::Sampled(NonZeroU16::new(65_535).unwrap()))
+        );
+        assert_eq!(Draws::sampled(0), Err(DrawsRefusal::Zero));
+        assert_eq!(
+            Draws::sampled(65_536),
+            Err(DrawsRefusal::PastLargest { count: 65_536 })
+        );
+        assert_eq!(
+            Draws::sampled(4_294_967_296),
+            Err(DrawsRefusal::PastLargest {
+                count: 4_294_967_296
+            })
+        );
+    }
+
+    proptest::proptest! {
+        /// A count taken round-trips to itself, and a count refused is refused with itself, never wrapped.
+        #[test]
+        fn test_a_sampled_count_round_trips_or_is_refused_whole(
+            count in proptest::prop_oneof![0u64..=70_000, proptest::prelude::any::<u64>()]
+        ) {
+            match Draws::sampled(count) {
+                Ok(Draws::Sampled(held)) => proptest::prop_assert_eq!(u64::from(held.get()), count),
+                Ok(Draws::Every) => proptest::prop_assert!(false, "a count drew every event"),
+                Err(DrawsRefusal::Zero) => proptest::prop_assert_eq!(count, 0),
+                Err(DrawsRefusal::PastLargest { count: refused }) => {
+                    proptest::prop_assert_eq!(refused, count);
+                    proptest::prop_assert!(count > 65_535);
+                }
+            }
+        }
     }
 
     #[test]
