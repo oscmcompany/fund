@@ -178,14 +178,30 @@ struct OpenInstant {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LargestStep {
     /// Closed instants' steps, oldest first, each larger than every step after it.
-    closed: VecDeque<(DateTime<Utc>, f64)>,
+    closed: VecDeque<(DateTime<Utc>, Step)>,
     open: Option<OpenInstant>,
 }
 
-fn larger(left: f64, right: f64) -> Ordering {
-    left.abs()
-        .total_cmp(&right.abs())
-        .then(left.total_cmp(&right))
+/// One instant's last mid against the previous instant's, held as mids so equal moves compare equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Step {
+    from: Mid,
+    to: Mid,
+}
+
+impl Step {
+    /// The larger move as a fraction of its starting mid, then the larger signed move; compared by
+    /// cross-multiplying integer changes, since every mid is positive.
+    fn larger(self, other: Self) -> Ordering {
+        let scaled =
+            |step: Self, by: Self| i128::from(step.to.0 - step.from.0) * i128::from(by.from.0);
+        let (this, that) = (scaled(self, other), scaled(other, self));
+        this.abs().cmp(&that.abs()).then(this.cmp(&that))
+    }
+
+    fn basis_points(self) -> f64 {
+        self.from.step_to(self.to)
+    }
 }
 
 impl LargestStep {
@@ -193,16 +209,28 @@ impl LargestStep {
     pub fn push(&mut self, at: DateTime<Utc>, mid: Mid) {
         let open = match self.open {
             Some(open) if open.at == at => OpenInstant { mid, ..open },
-            Some(open) => {
-                if let Some(from) = open.from {
-                    self.close(open.at, at, from.step_to(open.mid));
-                }
+            Some(OpenInstant {
+                at: closing,
+                from: Some(from),
+                mid: to,
+            }) => {
+                self.close(closing, at, Step { from, to });
                 OpenInstant {
                     at,
-                    from: Some(open.mid),
+                    from: Some(to),
                     mid,
                 }
             }
+            // The session's first instant closes with no step, having no instant before it.
+            Some(OpenInstant {
+                from: None,
+                mid: to,
+                ..
+            }) => OpenInstant {
+                at,
+                from: Some(to),
+                mid,
+            },
             None => OpenInstant {
                 at,
                 from: None,
@@ -212,11 +240,11 @@ impl LargestStep {
         self.open = Some(open);
     }
 
-    fn close(&mut self, stepped_at: DateTime<Utc>, now: DateTime<Utc>, step: f64) {
+    fn close(&mut self, stepped_at: DateTime<Utc>, now: DateTime<Utc>, step: Step) {
         while self
             .closed
             .back()
-            .is_some_and(|(_, held)| larger(*held, step) != Ordering::Greater)
+            .is_some_and(|(_, held)| held.larger(step) != Ordering::Greater)
         {
             self.closed.pop_back();
         }
@@ -239,12 +267,12 @@ impl LargestStep {
         let open = self
             .open
             .filter(|open| open.at >= oldest)
-            .and_then(|open| open.from.map(|from| from.step_to(open.mid)));
+            .and_then(|open| open.from.map(|from| Step { from, to: open.mid }));
         [closed, open]
             .into_iter()
             .flatten()
-            .max_by(|left, right| larger(*left, *right))
-            .unwrap_or(0.0)
+            .max_by(|left, right| left.larger(*right))
+            .map_or(0.0, Step::basis_points)
     }
 }
 
@@ -296,9 +324,38 @@ mod tests {
         assert_eq!(steps.at(instant(9_001)), 0.0);
     }
 
-    /// Instants as millisecond offsets with each instant's mid ticks, several updates per instant allowed.
-    fn any_history() -> impl Strategy<Value = Vec<(i64, i64)>> {
-        prop::collection::vec((0..4_000i64, 9_900_000..10_100_000i64), 1..120).prop_map(
+    #[test]
+    fn test_equal_moves_tie_and_the_rise_is_taken() {
+        let mut steps = LargestStep::default();
+        // Up a cent from 10.00, then down 0.01001 from 10.01: both exactly a tenth of a percent.
+        steps.push(instant(0), mid(10_000_000));
+        steps.push(instant(1_000), mid(10_010_000));
+        steps.push(instant(2_000), mid(9_999_990));
+        steps.push(instant(3_000), mid(9_999_990));
+        assert!((steps.at(instant(3_000)) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_trails_answer_at_their_retention_edges() {
+        let mut time = TimeTrail::default();
+        for (at, snapshot) in [(0, 0), (1_000, 1), (1_801_000, 2)] {
+            time.push(instant(at), snapshot);
+        }
+        // A read reaching exactly 1800 s back lands on the snapshot stamped at that edge.
+        assert_eq!(time.at_or_before(instant(1_000)), Some(1));
+        assert_eq!(time.at_or_before(instant(1_800_999)), Some(1));
+        let mut updates = UpdateTrail::default();
+        for index in 0..300 {
+            updates.push(index);
+        }
+        assert_eq!(updates.back(UpdatesBack::TwoHundredFifty), Some(49));
+        assert_eq!(updates.back(UpdatesBack::Ten), Some(289));
+    }
+
+    /// Updates as millisecond offsets with each update's mid ticks, several updates per instant allowed: fewer than
+    /// `most` of them, each under `longest_gap` after the last.
+    fn any_history(longest_gap: i64, most: usize) -> impl Strategy<Value = Vec<(i64, i64)>> {
+        prop::collection::vec((0..longest_gap, 9_900_000..10_100_000i64), 1..most).prop_map(
             |mut updates| {
                 let mut at = 0;
                 for (offset, _) in &mut updates {
@@ -310,48 +367,82 @@ mod tests {
         )
     }
 
-    proptest! {
-        /// Law 7: every trail read equals a scan of the whole history.
-        #[test]
-        fn property_lookbacks_agree_with_a_scan_of_the_history(
-            history in any_history(),
-            probes in prop::collection::vec(0..10_000i64, 1..4),
-        ) {
-            let mut time = TimeTrail::default();
-            let mut updates = UpdateTrail::default();
-            let mut steps = LargestStep::default();
-            for (index, (at, ticks)) in history.iter().enumerate() {
-                time.push(instant(*at), (*at, *ticks));
-                updates.push(index);
-                steps.push(instant(*at), mid(*ticks));
-                let latest = *at;
-                for back in UpdatesBack::iter() {
-                    let expected = index.checked_sub(usize::from(back.updates().get()));
-                    prop_assert_eq!(updates.back(back), expected);
-                }
-                for probe in &probes {
-                    let read = latest + probe;
-                    for back in SecondsBack::iter() {
-                        let target = read - i64::from(back.seconds().get()) * 1_000;
-                        let scanned = history[..=index].iter().rev().find(|(at, _)| *at <= target).copied();
-                        prop_assert_eq!(time.at_or_before(instant(target)), scanned);
-                    }
-                    let mut instants: Vec<(i64, i64)> = Vec::new();
-                    for (at, ticks) in &history[..=index] {
-                        match instants.last_mut() {
-                            Some(last) if last.0 == *at => last.1 = *ticks,
-                            Some(_) | None => instants.push((*at, *ticks)),
-                        }
-                    }
-                    let scanned = instants
-                        .windows(2)
-                        .filter(|pair| pair[1].0 >= read - 5_000)
-                        .map(|pair| mid(pair[0].1).step_to(mid(pair[1].1)))
-                        .max_by(|left, right| larger(*left, *right))
-                        .unwrap_or(0.0);
-                    prop_assert_eq!(steps.at(instant(read)), scanned);
+    /// The largest of the closed and open steps by magnitude then sign, compared exactly as fractions of the mid.
+    fn scanned_step(instants: &[(i64, i64)], oldest: i64) -> f64 {
+        instants
+            .windows(2)
+            .filter(|pair| pair[1].0 >= oldest)
+            .map(|pair| (2 * pair[0].1, 2 * pair[1].1))
+            .max_by(|(left_from, left_to), (right_from, right_to)| {
+                let left = i128::from(left_to - left_from) * i128::from(*right_from);
+                let right = i128::from(right_to - right_from) * i128::from(*left_from);
+                left.abs().cmp(&right.abs()).then(left.cmp(&right))
+            })
+            .map_or(0.0, |(from, to)| 10_000.0 * (to as f64 / from as f64 - 1.0))
+    }
+
+    /// Law 7: every trail read equals a scan of the whole history, including reads at the oldest instant held.
+    fn check_against_a_scan(history: &[(i64, i64)], probes: &[i64]) -> Result<(), TestCaseError> {
+        let mut time = TimeTrail::default();
+        let mut updates = UpdateTrail::default();
+        let mut steps = LargestStep::default();
+        for (index, (at, ticks)) in history.iter().enumerate() {
+            time.push(instant(*at), (*at, *ticks));
+            updates.push(index);
+            steps.push(instant(*at), mid(*ticks));
+            for back in UpdatesBack::iter() {
+                let expected = index.checked_sub(usize::from(back.updates().get()));
+                prop_assert_eq!(updates.back(back), expected);
+            }
+            let mut instants: Vec<(i64, i64)> = Vec::new();
+            for (at, ticks) in &history[..=index] {
+                match instants.last_mut() {
+                    Some(last) if last.0 == *at => last.1 = *ticks,
+                    Some(_) | None => instants.push((*at, *ticks)),
                 }
             }
+            for probe in std::iter::once(&0).chain(probes) {
+                let read = at + probe;
+                for back in SecondsBack::iter() {
+                    let target = read - i64::from(back.seconds().get()) * 1_000;
+                    let scanned = history[..=index]
+                        .iter()
+                        .rev()
+                        .find(|(at, _)| *at <= target)
+                        .copied();
+                    prop_assert_eq!(time.at_or_before(instant(target)), scanned);
+                }
+                prop_assert_eq!(
+                    steps.at(instant(read)),
+                    scanned_step(&instants, read - 5_000)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn property_lookbacks_agree_with_a_scan_of_the_history(
+            history in any_history(4_000, 120),
+            probes in prop::collection::vec(0..10_000i64, 0..4),
+        ) {
+            check_against_a_scan(&history, &probes)?;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Histories of whole seconds past both retentions, so reads land exactly on the oldest instant kept.
+        #[test]
+        fn property_lookbacks_agree_with_a_scan_past_retention(
+            history in any_history(30, 400).prop_map(|history| {
+                history.into_iter().map(|(at, ticks)| (at * 1_000, ticks)).collect::<Vec<_>>()
+            }),
+            probes in prop::collection::vec((0..10i64).prop_map(|seconds| seconds * 1_000), 0..3),
+        ) {
+            check_against_a_scan(&history, &probes)?;
         }
     }
 }

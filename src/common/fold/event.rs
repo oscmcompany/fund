@@ -110,3 +110,83 @@ impl QuoteUpdate {
         self.sides
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeDelta, TimeZone};
+
+    use super::*;
+
+    fn instant(milliseconds: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap() + TimeDelta::milliseconds(milliseconds)
+    }
+
+    fn price(ticks: i64) -> Price {
+        Price::from_ticks(ticks).unwrap()
+    }
+
+    fn two_sided(bid: i64, ask: i64) -> QuoteSides {
+        QuoteSides::TwoSided {
+            bid: price(bid),
+            ask: price(ask),
+            bid_size: Shares::whole(1).unwrap(),
+            ask_size: Shares::whole(2).unwrap(),
+        }
+    }
+
+    fn update(
+        known_at: i64,
+        venue_time: i64,
+        sides: QuoteSides,
+    ) -> Result<QuoteUpdate, EventRefusal> {
+        QuoteUpdate::new(
+            Symbol::new("AAA").unwrap(),
+            instant(known_at),
+            instant(venue_time),
+            sides,
+        )
+    }
+
+    #[test]
+    fn test_an_update_is_refused_receipt_before_its_venue_stamp_or_crossed_sides() {
+        assert_eq!(
+            update(0, 1, QuoteSides::OneSided),
+            Err(EventRefusal::ReceivedBeforeVenue {
+                venue_time: instant(1),
+                known_at: instant(0)
+            })
+        );
+        assert_eq!(
+            update(0, 0, two_sided(10_000_001, 10_000_000)),
+            Err(EventRefusal::Crossed {
+                bid: price(10_000_001),
+                ask: price(10_000_000)
+            })
+        );
+    }
+
+    #[test]
+    fn test_an_update_is_accepted_at_both_boundaries_and_when_invalid_sides_are_declared() {
+        let crossed = QuoteSides::Crossed {
+            bid: price(10_000_001),
+            ask: price(10_000_000),
+        };
+        for (known_at, venue_time, sides) in [
+            (0, 0, two_sided(10_000_000, 10_000_000)),
+            (5, 0, two_sided(10_000_000, 10_010_000)),
+            (0, 0, QuoteSides::OneSided),
+            (0, 0, crossed),
+        ] {
+            let accepted = update(known_at, venue_time, sides).unwrap();
+            assert_eq!(
+                (
+                    accepted.symbol().as_str(),
+                    accepted.known_at(),
+                    accepted.venue_time(),
+                    accepted.sides()
+                ),
+                ("AAA", instant(known_at), instant(venue_time), sides)
+            );
+        }
+    }
+}
