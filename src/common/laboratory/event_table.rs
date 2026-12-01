@@ -9,6 +9,8 @@ use std::ops::RangeInclusive;
 use chrono::{DateTime, TimeDelta, Utc};
 use strum::IntoEnumIterator;
 
+use self::depth::DepthColumns;
+
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
 use crate::common::laboratory::universe::Universe;
@@ -20,6 +22,8 @@ use crate::common::storage::{
 };
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
+
+pub mod depth;
 
 /// The trading days of daily closes the table reads before a session, giving sixty daily returns.
 const DAILY_LOOKBACK: usize = 61;
@@ -349,6 +353,7 @@ pub struct EventTable {
     window: EntryWindow,
     horizons: ForwardHorizons,
     resting: RestingWindow,
+    depth: Option<DepthColumns>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -392,11 +397,20 @@ impl EventTable {
             window,
             horizons: ForwardHorizons::default(),
             resting: RestingWindow::default(),
+            depth: None,
         }
     }
 
     pub fn with_horizons(self, horizons: ForwardHorizons) -> Self {
         Self { horizons, ..self }
+    }
+
+    /// Adds the depth columns, read from each venue's sampled books of the session.
+    pub fn with_depth(self, depth: DepthColumns) -> Self {
+        Self {
+            depth: Some(depth),
+            ..self
+        }
     }
 
     pub fn with_resting_window(self, resting: RestingWindow) -> Self {
@@ -442,6 +456,18 @@ impl EventTable {
             .collect::<Vec<_>>()
             .join(", ");
         let (open, close) = (timestamp(opened), timestamp(closed));
+        let (depth_statements, depth_select, depth_join, depth_columns) = match &self.depth {
+            Some(depth) => (
+                depth.statements(session, &open),
+                "depth_wide.* EXCLUDE (ticker, kind, key),\n            ",
+                "\n        LEFT JOIN depth_wide USING (ticker, kind, key)",
+                format!(
+                    "-- depth\n        {},\n        ",
+                    DepthColumns::names().join(", ")
+                ),
+            ),
+            None => (String::new(), "", "", String::new()),
+        };
         // The last instant any read, drawn entry or forward probe, may land on.
         let last_read = timestamp(closed - TimeDelta::seconds(1));
         let Dialect {
@@ -840,7 +866,7 @@ CREATE TEMP TABLE trades_wide AS
     LEFT JOIN (SELECT * FROM trade_events_back WHERE window_length = 10) events_10 USING (ticker, kind, key)
     LEFT JOIN (SELECT * FROM trade_events_back WHERE window_length = 50) events_50 USING (ticker, kind, key)
     LEFT JOIN (SELECT * FROM trade_events_back WHERE window_length = 250) events_250 USING (ticker, kind, key);
-COPY (
+{depth_statements}COPY (
     WITH joined AS (
         SELECT quotes_wide.*, trades_wide.* EXCLUDE (ticker, kind, key),
             quote_10.cumulative_flow AS flow_events_10, quote_10.cumulative_absolute_flow AS absolute_flow_events_10,
@@ -851,7 +877,7 @@ COPY (
             ranks.dollar_volume_rank, previous_close.close AS previous_close,
             daily.beta, daily.daily_volatility_20, daily.previous_return, daily.beta_days, universe.industry,
             resting.* EXCLUDE (ticker, kind, key), mid_steps.largest_mid_step_seconds_5,
-            epoch_ns(quotes_wide.arrival - {open}) / 6e10 AS minutes_since_open
+            {depth_select}            epoch_ns(quotes_wide.arrival - {open}) / 6e10 AS minutes_since_open
         FROM quotes_wide JOIN trades_wide USING (ticker, kind, key)
         LEFT JOIN (SELECT * FROM quote_events_back WHERE window_length = 10) quote_10 USING (ticker, kind, key)
         LEFT JOIN (SELECT * FROM quote_events_back WHERE window_length = 50) quote_50 USING (ticker, kind, key)
@@ -860,7 +886,7 @@ COPY (
         LEFT JOIN (SELECT * FROM market_probed WHERE probe = 'back_30') market_30 USING (ticker, kind, key)
         LEFT JOIN ranks USING (ticker) LEFT JOIN previous_close USING (ticker)
         LEFT JOIN daily USING (ticker) LEFT JOIN universe USING (ticker)
-        LEFT JOIN resting USING (ticker, kind, key) LEFT JOIN mid_steps USING (ticker, kind, key))
+        LEFT JOIN resting USING (ticker, kind, key) LEFT JOIN mid_steps USING (ticker, kind, key){depth_join})
     SELECT '{provider}' AS provider, '{session}' AS session, ticker, kind, key, arrival,
         -- book
         quote_imbalance,
@@ -938,7 +964,7 @@ COPY (
         10000 * (first_mid / previous_close - 1) AS overnight_gap,
         -- daily
         beta, daily_volatility_20, previous_return, beta_days, industry,
-        -- targets
+        {depth_columns}-- targets
         {raw}10000 * (mid_forward_close / mid - 1) AS raw_{close_suffix},
         {net}raw_{close_suffix} - 10000 * (spy_forward_close / spy_mid - 1) AS net_close,
         {forward_spy}10000 * (spy_forward_close / spy_mid - 1) AS forward_spy_close,

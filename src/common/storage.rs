@@ -201,7 +201,7 @@ impl DepthKey {
         Self { dataset, session }
     }
 
-    /// The path under `scratch/`, which the event table reads relative to its own binding of scratch.
+    /// The path under `scratch/ticks/`, which the event table reads relative to its binding of scratch.
     pub fn scratch_path(&self) -> String {
         format!(
             "kind=depth/provider=databento/dataset={}/session={}/data.parquet",
@@ -213,7 +213,7 @@ impl DepthKey {
 
 impl ObjectKey for DepthKey {
     fn path(&self) -> String {
-        format!("scratch/{}", self.scratch_path())
+        format!("scratch/ticks/{}", self.scratch_path())
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -1019,7 +1019,7 @@ pub(crate) mod tests {
         let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
         assert_eq!(
             DepthKey::new(dataset.clone(), session).path(),
-            "scratch/kind=depth/provider=databento/dataset=XNAS.ITCH/session=2026-10-14/data.parquet"
+            "scratch/ticks/kind=depth/provider=databento/dataset=XNAS.ITCH/session=2026-10-14/data.parquet"
         );
         assert_eq!(
             SeriesPrefix::delivered_definitions(&dataset, session).as_str(),
