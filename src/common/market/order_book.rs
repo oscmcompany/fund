@@ -74,6 +74,8 @@ pub enum OrderEventKind {
     },
     /// Empties the instrument's book.
     Cleared,
+    /// Changes no order; it can still end an event, where the book is read.
+    Unchanged,
 }
 
 /// One order event, stamped by the venue and by its receipt, which is when it was known.
@@ -449,6 +451,7 @@ impl OrderBook {
                 self.executed_sequence = None;
                 self.cancelled_sequence = cancelled.then_some(event.sequence);
             }
+            OrderEventKind::Unchanged => {}
         }
         Ok(())
     }

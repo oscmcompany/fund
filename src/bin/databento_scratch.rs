@@ -10,9 +10,10 @@ use tracing_subscriber::EnvFilter;
 
 use fund::common::market::{Dollars, Symbol, SymbolRefusal};
 use fund::common::monoid::Tally;
+use fund::common::storage::Dataset;
 use fund::common::time::{SessionDate, SessionRange};
 use fund::ingest::alpaca::Alpaca;
-use fund::ingest::databento::{Budget, Databento, Dataset, Priced, PullRefusal, Pulled, Schema};
+use fund::ingest::databento::{Budget, Databento, Priced, PullRefusal, Pulled, Schema};
 use fund::journal::built_commit;
 use fund::records::RefusedToStart;
 use fund::storage::Bucket;

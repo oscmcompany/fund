@@ -52,7 +52,7 @@ fn check(paths: &[&str]) -> (i32, String) {
     )
 }
 
-const PUBLIC: [&str; 10] = [
+const PUBLIC: [&str; 11] = [
     "src/journal.rs",
     "src/common/journal.rs",
     "src/common/journal/record.rs",
@@ -63,6 +63,7 @@ const PUBLIC: [&str; 10] = [
     "views.sql",
     ".claude/skills/report-findings/glossary.md",
     "src/models/registry.rs",
+    "src/laboratory/dbn.rs",
 ];
 
 #[test]
@@ -78,6 +79,8 @@ fn test_each_private_file_fails_and_is_named() {
         "config/playbook-development.toml",
         "data/equity/bars/data.parquet",
         "data/raw/trades.csv.gz",
+        "data/depth/xnas-itch-20261014.mbo.dbn.zst",
+        "data/depth/definition.dbn",
         "records/2026-10-08.jsonl",
         "data/raw/quotes.jsonl.gz",
         "models/weights.safetensors",
