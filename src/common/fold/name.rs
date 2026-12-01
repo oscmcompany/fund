@@ -12,8 +12,21 @@ use crate::common::market::state::LastQuote;
 use crate::common::market::{PRICE_SCALE, Price, Shares};
 use crate::common::order::{DecisionQuote, QuoteAbsence};
 
-/// A spread of at most this many price ticks is one tick wide.
+/// The price ticks in a cent, the widest a rounded spread may be and still be one tick wide.
 const ONE_CENT_TICKS: i64 = PRICE_SCALE / 100;
+
+/// The price ticks in a hundredth of a cent, the unit a spread is rounded to before it is compared with a cent.
+const HUNDREDTH_OF_A_CENT_TICKS: i64 = PRICE_SCALE / 10_000;
+
+/// Whether `quote` is a cent wide or less once its spread is rounded to the nearest hundredth of a cent, half away
+/// from zero.
+fn one_tick_wide(quote: &StandingQuote) -> bool {
+    let spread = quote.ask().ticks() - quote.bid().ticks();
+    // A standing quote's spread is never negative, so adding half before truncating rounds half away from zero.
+    let rounded = (spread + HUNDREDTH_OF_A_CENT_TICKS / 2) / HUNDREDTH_OF_A_CENT_TICKS
+        * HUNDREDTH_OF_A_CENT_TICKS;
+    rounded <= ONE_CENT_TICKS
+}
 
 /// Running sums over a name's valid quote updates: signed order flow and its magnitude in share units, and squared log
 /// returns of the mid.
@@ -250,12 +263,10 @@ impl NameState {
             }
             Feature::SpreadBasisPoints => Ok(spread_basis_points(quote)),
             Feature::SpreadRelative => ratio(spread_basis_points(quote), mean_spread),
-            Feature::OneTickSpread => Ok(
-                match quote.ask().ticks() - quote.bid().ticks() <= ONE_CENT_TICKS {
-                    true => 1.0,
-                    false => 0.0,
-                },
-            ),
+            Feature::OneTickSpread => Ok(match one_tick_wide(quote) {
+                true => 1.0,
+                false => 0.0,
+            }),
             Feature::SecondsSinceMidChange => history
                 .last_mid_change
                 .map(|changed| seconds(at - changed))

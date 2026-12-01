@@ -532,6 +532,29 @@ mod tests {
         );
     }
 
+    /// The event table rounds the spread to four decimals, half away from zero as DuckDB does, before comparing it
+    /// with a cent.
+    #[test]
+    fn test_a_spread_one_tick_wide_is_rounded_to_hundredths_of_a_cent_first() {
+        let spread = |ticks: i64| QuoteSides::TwoSided {
+            bid: Price::from_ticks(10_000_000).unwrap(),
+            ask: Price::from_ticks(10_000_000 + ticks).unwrap(),
+            bid_size: Shares::whole(1).unwrap(),
+            ask_size: Shares::whole(1).unwrap(),
+        };
+        let events = [
+            quote("AAA", 0, spread(10_000)),
+            quote("AAA", 1_000, spread(10_049)),
+            quote("AAA", 2_000, spread(10_050)),
+            quote("AAA", 3_000, spread(20_000)),
+        ];
+        let one_tick: Vec<_> = closed(fold(500), &events)
+            .iter()
+            .map(|read| read.features().get(Feature::OneTickSpread))
+            .collect();
+        assert_eq!(one_tick, vec![Ok(1.0), Ok(1.0), Ok(0.0), Ok(0.0)]);
+    }
+
     #[test]
     fn test_a_locked_quote_is_in_force_and_an_invalid_one_outdates_it() {
         let events = [
