@@ -25,7 +25,10 @@ use fund::common::market::trade_bars::{
     TradeConditions, TradeSums, UpdateRules,
 };
 use fund::common::market::{DollarVolume, Price, Shares, StampedPrice, Symbol, TradeCount};
-use fund::common::storage::{Key, Provider, ReferenceKey, ReferenceTable, TickProvider, TradesKey};
+use fund::common::storage::{
+    Dataset, DepthKey, Key, ObjectKey, Provider, ReferenceKey, ReferenceTable, TickProvider,
+    TradesKey,
+};
 use fund::common::time::calendar::{TradingCalendar, TradingSession};
 use fund::common::time::{SessionDate, SessionRange};
 use fund::laboratory::event_rows::{Untouched, event_rows};
@@ -315,10 +318,10 @@ enum Dip {
 /// conditions snapshot and `provider`'s daily bars, all under `directory` as scratch and the archive lay them out.
 fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
     let quotes = directory.join(format!(
-        "scratch/kind=quotes/provider={provider}/session=2025-06-16"
+        "scratch/ticks/kind=quotes/provider={provider}/session=2025-06-16"
     ));
     let trades = directory.join(format!(
-        "scratch/kind=trades/provider={provider}/session=2025-06-16"
+        "scratch/ticks/kind=trades/provider={provider}/session=2025-06-16"
     ));
     for folder in [&quotes, &trades, &directory.join("table")] {
         std::fs::create_dir_all(folder).unwrap();
@@ -423,45 +426,67 @@ COPY (SELECT ticker, {grid_trade_columns} FROM names, range(7800) AS steps(step)
     TO '{trades}/data.parquet';
 {depth}",
         depth = depth_fixture(directory),
-        scratch = directory.join("scratch").display(),
+        scratch = directory.join("scratch/ticks").display(),
         archive = directory.display(),
         quotes = quotes.display(),
         trades = trades.display(),
     )
 }
 
-/// Two venues' sampled books for each name, a state each whole second from the open, whose levels never change and
-/// whose counts grow at fixed rates: venue A adds 1 share a second to the bid and 2 to the ask and cancels half a
-/// share from each, venue B adds 1 to each and cancels 1 from the bid.
+/// Two venues' sampled books for each name, a state each whole second `s` from the open, laid out where `DepthKey`
+/// writes them. AAA's touch bid at venue A holds `100 + 10 × (s mod 5)` shares, so a read of the wrong second shows;
+/// BBB's venues cross when `s // 2` is even and spread past 10bp of the mid when it is odd. Counts grow unevenly with
+/// `s`, so a window read at shifted instants changes: venue A adds `s²` to the bid and `2s` to the ask and cancels `s²`
+/// and `s`, venue B adds `s` to each and cancels `s` from the ask.
 fn depth_fixture(directory: &Path) -> String {
-    let venue = |dataset: &str, bids: &str, asks: &str, rates: [u64; 4]| {
-        let folder = directory.join(format!(
-            "scratch/kind=depth/provider=databento/dataset={dataset}/session=2025-06-16"
-        ));
-        std::fs::create_dir_all(&folder).unwrap();
-        let [added_bid, added_ask, cancelled_bid, cancelled_ask] = rates;
+    let venue = |dataset: &str, books: [&str; 3], counts: [&str; 4]| {
+        let path = directory.join(
+            DepthKey::new(
+                Dataset::new(dataset).unwrap(),
+                SessionDate::from_date(NaiveDate::from_ymd_opt(2025, 6, 16).unwrap()),
+            )
+            .path(),
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let [aaa, crossed, wide] = books;
+        let [added_bid, added_ask, cancelled_bid, cancelled_ask] = counts;
         format!(
-            "COPY (SELECT ticker, TIMESTAMPTZ '2025-06-16 13:30:00+00' + to_seconds(step) AS known_at, {bids}, {asks},
-    (step * {added_bid})::UBIGINT AS added_bid_share_units, (step * {added_ask})::UBIGINT AS added_ask_share_units,
-    (step * {cancelled_bid})::UBIGINT AS cancelled_bid_share_units,
-    (step * {cancelled_ask})::UBIGINT AS cancelled_ask_share_units
-    FROM (VALUES ('AAA'), ('BBB')) AS names(ticker), range(23400) AS steps(step)) TO '{}/data.parquet';
+            "COPY (SELECT ticker, TIMESTAMPTZ '2025-06-16 13:30:00+00' + to_seconds(step) AS known_at,
+    book.bid_price_ticks::BIGINT[] AS bid_price_ticks, book.bid_share_units::UBIGINT[] AS bid_share_units,
+    book.ask_price_ticks::BIGINT[] AS ask_price_ticks, book.ask_share_units::UBIGINT[] AS ask_share_units,
+    ({added_bid} * 1000000)::UBIGINT AS added_bid_share_units, ({added_ask} * 1000000)::UBIGINT AS added_ask_share_units,
+    ({cancelled_bid} * 1000000)::UBIGINT AS cancelled_bid_share_units,
+    ({cancelled_ask} * 1000000)::UBIGINT AS cancelled_ask_share_units
+    FROM (SELECT ticker, step, CASE WHEN ticker = 'AAA' THEN {aaa} WHEN (step // 2) % 2 = 0 THEN {crossed} ELSE {wide} END AS book
+        FROM (VALUES ('AAA'), ('BBB')) AS names(ticker), range(23400) AS steps(step))) TO '{}';
 ",
-            folder.display()
+            path.display()
         )
     };
     [
         venue(
             "TEST.A",
-            "[99990000, 99980000]::BIGINT[] AS bid_price_ticks, [100000000, 200000000]::UBIGINT[] AS bid_share_units",
-            "[100010000, 100400000]::BIGINT[] AS ask_price_ticks, [300000000, 100000000]::UBIGINT[] AS ask_share_units",
-            [1_000_000, 2_000_000, 500_000, 500_000],
+            [
+                "{bid_price_ticks: [99990000, 99980000], bid_share_units: [(100 + 10 * (step % 5)) * 1000000, 200000000],
+                    ask_price_ticks: [100010000, 100400000], ask_share_units: [300000000, 100000000]}",
+                "{bid_price_ticks: [99990000], bid_share_units: [100000000],
+                    ask_price_ticks: [100010000], ask_share_units: [300000000]}",
+                "{bid_price_ticks: [99800000, 99790000], bid_share_units: [100000000, 200000000],
+                    ask_price_ticks: [100200000], ask_share_units: [300000000]}",
+            ],
+            ["step * step", "2 * step", "step * step", "step"],
         ),
         venue(
             "TEST.B",
-            "[99990000, 99700000]::BIGINT[] AS bid_price_ticks, [50000000, 400000000]::UBIGINT[] AS bid_share_units",
-            "[100020000]::BIGINT[] AS ask_price_ticks, [60000000]::UBIGINT[] AS ask_share_units",
-            [1_000_000, 1_000_000, 1_000_000, 0],
+            [
+                "{bid_price_ticks: [99990000, 99700000], bid_share_units: [50000000, 400000000],
+                    ask_price_ticks: [100020000], ask_share_units: [60000000]}",
+                "{bid_price_ticks: [100020000], bid_share_units: [50000000],
+                    ask_price_ticks: [100030000], ask_share_units: [60000000]}",
+                "{bid_price_ticks: [99700000], bid_share_units: [400000000],
+                    ask_price_ticks: []::BIGINT[], ask_share_units: []::UBIGINT[]}",
+            ],
+            ["step", "step", "0", "step"],
         ),
     ]
     .concat()
@@ -693,51 +718,120 @@ fn test_the_print_clock_draws_prints() {
     assert_eq!(lines[1..], ["2", "7", "57.8035,60"], "{stdout}");
 }
 
-/// The depth columns sum both venues' books at each row: the touch is 150 bid against A's 300 ask; within 10bp of
-/// the 100.00 mid sit 350 bid and 360 ask, within 50bp 750 and 460; three venue sides stand at the touch. A state is
-/// sampled each whole second, so a window of whole seconds counts its rates exactly: arrivals 2 bid and 3 ask a
-/// second, cancels 1.5 and 0.5, and an intensity against the rate since the open reads seconds over whole seconds.
+/// The depth columns sum both venues' books read at each row's second `s`. AAA's touch holds `b + 50` bid, where `b`
+/// is venue A's `100 + 10 × (s mod 5)`, against 300 ask; within 10bp of the 100.00 mid sit 200 bid and 60 ask behind
+/// the touch, within 50bp 600 and 160, and two venues stand at the touch. BBB's crossed book measures nothing, and its
+/// wide book, 100 bid at 99.80 against 300 ask at 100.20, has no depth within 10bp and 600 bid behind within 50bp. Over
+/// a window of `w` whole seconds the counts add `2sw − w² + w` bid and `3w` ask and cancel `2sw − w²` and `2w`.
 #[test]
 fn test_the_depth_columns_sum_each_venue_read_at_the_row() {
     let venues = ["TEST.A", "TEST.B"]
-        .map(|venue| fund::common::storage::Dataset::new(venue).unwrap())
+        .map(|venue| Dataset::new(venue).unwrap())
         .into_iter()
         .collect();
     let table = EventTable::new(
         TickProvider::Massive,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(3).unwrap()),
+        Draws::new(NonZeroU16::new(12).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     )
     .with_depth(DepthColumns::new(venues).unwrap());
-    let close = |column: &str, value: &str| format!("bool_and(abs({column} - ({value})) < 1e-9)");
-    let mut checks = vec![
-        "count(*)".to_string(),
-        close("depth_imbalance_touch", "-150 / 450"),
-        close("depth_imbalance_band_10", "-10 / 710"),
-        close("depth_imbalance_band_50", "290 / 1210"),
-        close(
-            "depth_touch_relative",
-            "225 * touch_depth / ((screen_bid_size + screen_ask_size) / 2)",
+    let close =
+        |column: &str, value: &str| format!("coalesce(abs({column} - ({value})) < 1e-9, false)");
+    let every = |column: &str, value: &str| format!("bool_and({})", close(column, value));
+    let relative = |touch: &str| {
+        format!("({touch}) / 2 * touch_depth / ((screen_bid_size + screen_ask_size) / 2)")
+    };
+    // Each column's value for AAA and for BBB's wide book, `None` where it is unmeasured; a crossed book is unmeasured.
+    let book: [(&str, Option<String>, Option<String>); 8] = [
+        (
+            "depth_imbalance_touch",
+            Some("(b - 250) / (b + 350)".into()),
+            Some("-200 / 400".into()),
         ),
-        close("depth_behind_band_10", "260 / 450"),
-        close("depth_behind_band_50", "760 / 450"),
-        close("depth_imbalance_behind_band_10", "140 / 260"),
-        "min(depth_venues_at_touch)".to_string(),
-        "max(depth_venues_at_touch)".to_string(),
+        (
+            "depth_imbalance_band_10",
+            Some("(b - 110) / (b + 610)".into()),
+            None,
+        ),
+        (
+            "depth_imbalance_band_50",
+            Some("(b + 190) / (b + 1110)".into()),
+            Some("400 / 1000".into()),
+        ),
+        (
+            "depth_touch_relative",
+            Some(relative("b + 350")),
+            Some(relative("400")),
+        ),
+        (
+            "depth_behind_band_10",
+            Some("260 / (b + 350)".into()),
+            Some("0".into()),
+        ),
+        (
+            "depth_behind_band_50",
+            Some("760 / (b + 350)".into()),
+            Some("600 / 400".into()),
+        ),
+        (
+            "depth_imbalance_behind_band_10",
+            Some("140 / 260".into()),
+            None,
+        ),
+        ("depth_venues_at_touch", Some("2".into()), Some("1".into())),
     ];
-    let elapsed = "(minutes_since_open * 60) / floor(minutes_since_open * 60)";
+    let measured = |column: &str, value: &Option<String>| match value {
+        Some(value) => close(column, value),
+        None => format!("{column} IS NULL"),
+    };
+    let mut checks = vec![
+        "count(*) FILTER (WHERE ticker = 'AAA')".to_string(),
+        "count(*) FILTER (WHERE ticker = 'BBB' AND (s // 2) % 2 = 0)".to_string(),
+        "count(*) FILTER (WHERE ticker = 'BBB' AND (s // 2) % 2 = 1)".to_string(),
+    ];
+    checks.extend(book.iter().map(|(column, aaa, wide)| {
+        format!(
+            "bool_and(CASE WHEN ticker = 'AAA' THEN {} WHEN (s // 2) % 2 = 0 THEN {column} IS NULL ELSE {} END)",
+            measured(column, aaa),
+            measured(column, wide)
+        )
+    }));
     for window in [5, 30, 120] {
+        let (added_bid, added_ask) = (
+            format!("(2 * s * {window} - {window} * {window} + {window})"),
+            format!("(3 * {window})"),
+        );
+        let (cancelled_bid, cancelled_ask) = (
+            format!("(2 * s * {window} - {window} * {window})"),
+            format!("(2 * {window})"),
+        );
         checks.extend([
-            close(&format!("order_arrival_seconds_{window}"), elapsed),
-            close(
-                &format!("order_arrival_imbalance_seconds_{window}"),
-                "-1 / 5",
+            every(
+                &format!("order_arrival_seconds_{window}"),
+                &format!("(({added_bid} + {added_ask}) / {window}) / ((s * s + 4 * s) / t)"),
             ),
-            close(&format!("cancel_intensity_seconds_{window}"), elapsed),
-            close(&format!("cancel_imbalance_seconds_{window}"), "1 / 2"),
-            close(&format!("cancel_to_add_seconds_{window}"), "2 / 5"),
+            every(
+                &format!("order_arrival_imbalance_seconds_{window}"),
+                &format!("({added_bid} - {added_ask}) / ({added_bid} + {added_ask})"),
+            ),
+            every(
+                &format!("cancel_intensity_seconds_{window}"),
+                &format!(
+                    "(({cancelled_bid} + {cancelled_ask}) / {window}) / ((s * s + 2 * s) / t)"
+                ),
+            ),
+            every(
+                &format!("cancel_imbalance_seconds_{window}"),
+                &format!(
+                    "({cancelled_bid} - {cancelled_ask}) / ({cancelled_bid} + {cancelled_ask})"
+                ),
+            ),
+            every(
+                &format!("cancel_to_add_seconds_{window}"),
+                &format!("({cancelled_bid} + {cancelled_ask}) / ({added_bid} + {added_ask})"),
+            ),
         ]);
     }
     let (stdout, stderr) = run(
@@ -745,15 +839,14 @@ fn test_the_depth_columns_sum_each_venue_read_at_the_row() {
         TickProvider::Massive,
         Probes::Without,
         &format!(
-            "SELECT {} FROM 'table/rows_massive_2025-06-16.parquet';",
+            "SELECT {} FROM (SELECT *, minutes_since_open * 60 AS t, floor(minutes_since_open * 60)::BIGINT AS s,
+    100 + 10 * (floor(minutes_since_open * 60)::BIGINT % 5) AS b FROM 'table/rows_massive_2025-06-16.parquet');",
             checks.join(", ")
         ),
     );
-    let expected = ["6"]
+    let expected = ["12", "3", "9"]
         .into_iter()
-        .chain(["true"; 7])
-        .chain(["3", "3"])
-        .chain(["true"; 15])
+        .chain(["true"; 23])
         .collect::<Vec<_>>()
         .join(",");
     assert_eq!(stdout, format!("{expected}\n"), "{stderr}");

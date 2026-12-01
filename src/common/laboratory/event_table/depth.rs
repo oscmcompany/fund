@@ -83,33 +83,39 @@ impl DepthColumns {
         // Within `band` basis points of the mid, in integer ticks: 10000 × |2p − (bid + ask)| ≤ band × (bid + ask).
         let mut bands = String::new();
         for band in BANDS {
-            let _ = write!(
-                bands,
-                "sum(share_units) FILTER (WHERE side = 'bid'
-            AND 10000 * (best_bid + best_ask - 2 * price_ticks) <= {band} * (best_bid + best_ask))::DOUBLE AS band_bid_{band},
-        sum(share_units) FILTER (WHERE side = 'ask'
-            AND 10000 * (2 * price_ticks - best_bid - best_ask) <= {band} * (best_bid + best_ask))::DOUBLE AS band_ask_{band},
+            for (side, distance, touch) in [
+                ("bid", "best_bid + best_ask - 2 * price_ticks", "best_bid"),
+                ("ask", "2 * price_ticks - best_bid - best_ask", "best_ask"),
+            ] {
+                let within = format!("10000 * ({distance}) <= {band} * (best_bid + best_ask)");
+                let _ = write!(
+                    bands,
+                    "coalesce(sum(share_units) FILTER (WHERE side = '{side}' AND {within}), 0) AS band_{side}_{band},
+        coalesce(sum(share_units) FILTER (WHERE side = '{side}' AND price_ticks <> {touch} AND {within}), 0)
+            AS behind_{side}_{band},
         "
-            );
+                );
+            }
         }
         let mut features = String::new();
         for band in BANDS {
             let _ = write!(
                 features,
-                "(band_bid_{band} - band_ask_{band}) / nullif(band_bid_{band} + band_ask_{band}, 0) AS depth_imbalance_band_{band},
+                "(band_bid_{band} - band_ask_{band})::DOUBLE / nullif(band_bid_{band} + band_ask_{band}, 0)
+            AS depth_imbalance_band_{band},
         "
             );
         }
         let _ = write!(
             features,
-            "((touch_bid + touch_ask) / 2 / {SHARE_SCALE}) / nullif(volume_now / nullif(print_number, 0), 0)
+            "((touch_bid + touch_ask)::DOUBLE / 2 / {SHARE_SCALE}) / nullif(volume_now / nullif(print_number, 0), 0)
             AS depth_touch_relative,
         "
         );
         for band in BANDS {
             let _ = write!(
                 features,
-                "(band_bid_{band} + band_ask_{band} - touch_bid - touch_ask) / nullif(touch_bid + touch_ask, 0)
+                "(behind_bid_{band} + behind_ask_{band})::DOUBLE / nullif(touch_bid + touch_ask, 0)
             AS depth_behind_band_{band},
         "
             );
@@ -117,8 +123,8 @@ impl DepthColumns {
         let narrow = BANDS[0];
         let _ = write!(
             features,
-            "((band_bid_{narrow} - touch_bid) - (band_ask_{narrow} - touch_ask))
-            / nullif(band_bid_{narrow} - touch_bid + band_ask_{narrow} - touch_ask, 0) AS depth_imbalance_behind_band_{narrow},
+            "(behind_bid_{narrow} - behind_ask_{narrow})::DOUBLE / nullif(behind_bid_{narrow} + behind_ask_{narrow}, 0)
+            AS depth_imbalance_behind_band_{narrow},
         venues_at_touch AS depth_venues_at_touch,
         "
         );
@@ -136,7 +142,7 @@ impl DepthColumns {
             };
             let rate_since_open = |count: &str| {
                 format!(
-                    "((now.{count}_bid + now.{count}_ask - opened.{count}_bid - opened.{count}_ask) / nullif(seconds_since_open, 0))"
+                    "((now.{count}_bid + now.{count}_ask - opened.{count}_bid - opened.{count}_ask)::DOUBLE / nullif(seconds_since_open, 0))"
                 )
             };
             for (count, intensity, imbalance) in [
@@ -153,8 +159,8 @@ impl DepthColumns {
             ] {
                 let _ = write!(
                     features,
-                    "({total} / {window}) / nullif({rate}, 0) AS {intensity},
-        ({bid} - {ask}) / nullif({total}, 0) AS {imbalance},
+                    "({total}::DOUBLE / {window}) / nullif({rate}, 0) AS {intensity},
+        ({bid} - {ask})::DOUBLE / nullif({total}, 0) AS {imbalance},
         ",
                     total = both(count),
                     rate = rate_since_open(count),
@@ -164,7 +170,7 @@ impl DepthColumns {
             }
             let _ = write!(
                 features,
-                "{} / nullif({}, 0) AS cancel_to_add_seconds_{window},
+                "{}::DOUBLE / nullif({}, 0) AS cancel_to_add_seconds_{window},
         ",
                 both("cancelled"),
                 both("added")
@@ -190,13 +196,13 @@ CREATE TEMP TABLE depth_probed AS
     FROM probes ASOF LEFT JOIN depth_states
       ON probes.ticker = depth_states.ticker AND probes.venue = depth_states.venue
         AND probes.probe_time >= depth_states.known_at;
--- A venue with no state yet has counted nothing.
+-- A venue with no state yet has counted nothing; totals stay integers until a ratio is taken.
 CREATE TEMP TABLE depth_flow AS
     SELECT ticker, kind, key, probe,
-        sum(coalesce(added_bid_share_units, 0))::DOUBLE AS added_bid,
-        sum(coalesce(added_ask_share_units, 0))::DOUBLE AS added_ask,
-        sum(coalesce(cancelled_bid_share_units, 0))::DOUBLE AS cancelled_bid,
-        sum(coalesce(cancelled_ask_share_units, 0))::DOUBLE AS cancelled_ask
+        sum(coalesce(added_bid_share_units, 0)) AS added_bid,
+        sum(coalesce(added_ask_share_units, 0)) AS added_ask,
+        sum(coalesce(cancelled_bid_share_units, 0)) AS cancelled_bid,
+        sum(coalesce(cancelled_ask_share_units, 0)) AS cancelled_ask
     FROM depth_probed GROUP BY ticker, kind, key, probe;
 CREATE TEMP TABLE depth_levels AS
     SELECT ticker, kind, key, venue, 'bid' AS side, unnest(bid_price_ticks) AS price_ticks,
@@ -211,15 +217,17 @@ CREATE TEMP TABLE depth_book AS
             min(price_ticks) FILTER (WHERE side = 'ask') AS best_ask
         FROM depth_levels GROUP BY ticker, kind, key)
     SELECT ticker, kind, key,
-        sum(share_units) FILTER (WHERE side = 'bid' AND price_ticks = best_bid)::DOUBLE AS touch_bid,
-        sum(share_units) FILTER (WHERE side = 'ask' AND price_ticks = best_ask)::DOUBLE AS touch_ask,
-        {bands}count(DISTINCT venue) FILTER (WHERE side = 'bid' AND price_ticks = best_bid)
-            + count(DISTINCT venue) FILTER (WHERE side = 'ask' AND price_ticks = best_ask) AS venues_at_touch
+        sum(share_units) FILTER (WHERE side = 'bid' AND price_ticks = best_bid) AS touch_bid,
+        sum(share_units) FILTER (WHERE side = 'ask' AND price_ticks = best_ask) AS touch_ask,
+        {bands}count(DISTINCT venue) FILTER (WHERE (side = 'bid' AND price_ticks = best_bid)
+            OR (side = 'ask' AND price_ticks = best_ask)) AS venues_at_touch
     FROM depth_levels JOIN touch USING (ticker, kind, key)
+    -- Venues are sampled apart, so their sum can cross; a crossed or one-sided book has no mid to measure from.
+    WHERE best_bid <= best_ask
     GROUP BY ticker, kind, key;
 CREATE TEMP TABLE depth_wide AS
     SELECT entries.ticker, entries.kind, entries.key,
-        (touch_bid - touch_ask) / nullif(touch_bid + touch_ask, 0) AS depth_imbalance_touch,
+        (touch_bid - touch_ask)::DOUBLE / nullif(touch_bid + touch_ask, 0) AS depth_imbalance_touch,
         {features}
     FROM (SELECT *, epoch_ns(arrival - {open}) / 1e9 AS seconds_since_open FROM entries) entries
     LEFT JOIN depth_book USING (ticker, kind, key)
@@ -236,6 +244,7 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::*;
+    use crate::common::storage::ObjectKey;
 
     #[test]
     fn test_no_venue_is_refused_and_each_venue_is_read_from_its_own_path() {
@@ -254,5 +263,20 @@ mod tests {
             )));
         }
         assert_eq!(DepthColumns::names().len(), 23);
+    }
+
+    #[test]
+    fn test_the_bucket_preamble_binds_scratch_where_a_depth_key_writes() {
+        let key = DepthKey::new(
+            Dataset::new("XNAS.ITCH").unwrap(),
+            SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 14).unwrap()),
+        );
+        let path = key.path();
+        let prefix = path.strip_suffix(&key.scratch_path()).unwrap();
+        assert_eq!(prefix, "scratch/ticks/");
+        assert!(
+            crate::common::laboratory::event_table::BUCKET_PREAMBLE
+                .contains(&format!("'/{}';", prefix.trim_end_matches('/')))
+        );
     }
 }
