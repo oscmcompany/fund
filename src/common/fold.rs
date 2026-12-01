@@ -1,7 +1,802 @@
-//! The event fold's parts: its validated inputs, when a read is taken, decayed sums, and the histories a lookback
-//! reads.
+//! The event fold: one session's members' quote updates folded in `known_at` order, emitting each scheduled read
+//! with the state as it stood at the read's instant; replay and the live trader drive the same fold.
 
 pub mod decay;
 pub mod event;
 pub mod lookback;
+pub mod name;
+pub mod read;
 pub mod timing;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use chrono::{DateTime, Utc};
+
+use self::event::{EventNumber, QuoteUpdate};
+use self::name::NameState;
+use self::read::Read;
+use self::timing::{PointInTime, last_read};
+use crate::common::market::Symbol;
+use crate::common::time::calendar::TradingSession;
+
+/// One input to the fold; time itself arrives as `Clock`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FoldEvent {
+    Quote(QuoteUpdate),
+    Clock(DateTime<Utc>),
+}
+
+/// The names a fold accepts: the declared traded names, which alone are read, and the index names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Members {
+    traded: BTreeSet<Symbol>,
+    indexes: [Symbol; 2],
+}
+
+impl Members {
+    pub fn new(traded: BTreeSet<Symbol>) -> Self {
+        let index = |raw| Symbol::new(raw).expect("an index name is a symbol");
+        Self {
+            traded,
+            indexes: [index("SPY"), index("QQQ")],
+        }
+    }
+
+    fn holds(&self, symbol: &Symbol) -> bool {
+        self.traded.contains(symbol) || self.indexes.contains(symbol)
+    }
+}
+
+/// A read waiting for its instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DueRead {
+    symbol: Symbol,
+    quote: EventNumber,
+    at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the entry window ends at {end}, after the session's close at {close}")]
+pub struct OpenRefusal {
+    end: DateTime<Utc>,
+    close: DateTime<Utc>,
+}
+
+/// Why an event was not folded; a refused event leaves the fold as it was.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FoldRefusal {
+    #[error("known at {known_at}, before {folded_through} already folded")]
+    OutOfOrder {
+        folded_through: DateTime<Utc>,
+        known_at: DateTime<Utc>,
+    },
+    #[error("{symbol} is not a member")]
+    NotAMember { symbol: Symbol },
+    #[error("known at {known_at}, outside the session from {open} to {close}")]
+    OutsideSession {
+        known_at: DateTime<Utc>,
+        open: DateTime<Utc>,
+        close: DateTime<Utc>,
+    },
+}
+
+/// Why a read off the schedule was not taken.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadRefusal {
+    #[error("a read at {at} precedes {folded_through} already folded")]
+    BeforeFolded {
+        folded_through: DateTime<Utc>,
+        at: DateTime<Utc>,
+    },
+    #[error("{symbol} is not a traded member")]
+    NotTraded { symbol: Symbol },
+    #[error("{symbol} has held no valid quote")]
+    NoQuoteYet { symbol: Symbol },
+}
+
+/// The whole session's fold: every member's state and the reads not yet due.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventFold {
+    point_in_time: PointInTime,
+    hours: (DateTime<Utc>, DateTime<Utc>),
+    members: Members,
+    names: BTreeMap<Symbol, NameState>,
+    /// In instant order, since every read is its update's instant plus one constant delay.
+    due: VecDeque<DueRead>,
+    folded_through: Option<DateTime<Utc>>,
+    /// The latest instant a read was emitted at, which no read scheduled after may fall at or before.
+    released_through: Option<DateTime<Utc>>,
+}
+
+impl EventFold {
+    /// A fold of `session`, refusing an entry window that ends after the close.
+    pub fn open(
+        session: &TradingSession,
+        point_in_time: PointInTime,
+        members: Members,
+    ) -> Result<Self, OpenRefusal> {
+        let (open, close) = session.hours();
+        let (_, end) = point_in_time.entry_window().instants(open);
+        if end > close {
+            return Err(OpenRefusal { end, close });
+        }
+        Ok(Self {
+            point_in_time,
+            hours: (open, close),
+            members,
+            names: BTreeMap::new(),
+            due: VecDeque::new(),
+            folded_through: None,
+            released_through: None,
+        })
+    }
+
+    /// Emits each read due strictly before the event's `known_at` (or, for a `Clock`, at or before its instant), then
+    /// folds the event; an update whose read would fall at or before one already emitted, or after the last read, is
+    /// folded unread.
+    pub fn apply(
+        &mut self,
+        event: &FoldEvent,
+        mut emit: impl FnMut(Read),
+    ) -> Result<(), FoldRefusal> {
+        let update = match event {
+            FoldEvent::Clock(now) => {
+                self.release(|due| due <= *now, &mut emit);
+                return Ok(());
+            }
+            FoldEvent::Quote(update) => update,
+        };
+        let (known_at, symbol) = (update.known_at(), update.symbol());
+        let (open, close) = self.hours;
+        if let Some(folded_through) = self.folded_through.filter(|folded| known_at < *folded) {
+            return Err(FoldRefusal::OutOfOrder {
+                folded_through,
+                known_at,
+            });
+        }
+        if !self.members.holds(symbol) {
+            return Err(FoldRefusal::NotAMember {
+                symbol: symbol.clone(),
+            });
+        }
+        if known_at < open || known_at >= close {
+            return Err(FoldRefusal::OutsideSession {
+                known_at,
+                open,
+                close,
+            });
+        }
+        self.release(|due| due < known_at, &mut emit);
+        self.folded_through = Some(known_at);
+        let number = self.names.entry(symbol.clone()).or_default().apply(update);
+        let (start, end) = self.point_in_time.entry_window().instants(open);
+        let at = known_at + self.point_in_time.read_delay().duration();
+        let unreleased = self.released_through.is_none_or(|released| at > released);
+        match number {
+            Some(number)
+                if self.members.traded.contains(symbol)
+                    && start <= known_at
+                    && known_at < end
+                    && at <= last_read(close)
+                    && unreleased =>
+            {
+                self.schedule(symbol, number, at);
+            }
+            Some(_) | None => {}
+        }
+        Ok(())
+    }
+
+    /// One read per name and instant: a later update at the instant takes over the scheduled read.
+    fn schedule(&mut self, symbol: &Symbol, quote: EventNumber, at: DateTime<Utc>) {
+        let same_instant = self
+            .due
+            .iter_mut()
+            .rev()
+            .take_while(|due| due.at == at)
+            .find(|due| due.symbol == *symbol);
+        match same_instant {
+            Some(due) => due.quote = quote,
+            None => self.due.push_back(DueRead {
+                symbol: symbol.clone(),
+                quote,
+                at,
+            }),
+        }
+    }
+
+    fn release(&mut self, is_due: impl Fn(DateTime<Utc>) -> bool, emit: &mut impl FnMut(Read)) {
+        while let Some(due) = self.due.pop_front_if(|due| is_due(due.at)) {
+            self.released_through = Some(due.at);
+            let name = &self.names[&due.symbol];
+            let features = name
+                .features(due.at, self.hours)
+                .expect("a read is scheduled only from a valid quote");
+            emit(Read::new(
+                due.symbol,
+                due.quote,
+                due.at,
+                name.touch(),
+                features,
+            ));
+        }
+    }
+
+    /// The instant the next scheduled read falls due, so the live interpreter knows when to send a `Clock`.
+    pub fn next_due(&self) -> Option<DateTime<Utc>> {
+        self.due.front().map(|due| due.at)
+    }
+
+    /// The latest instant folded, which an event's `known_at` may not precede.
+    pub fn folded_through(&self) -> Option<DateTime<Utc>> {
+        self.folded_through
+    }
+
+    /// A traded name's state read at `at`, keyed by its latest valid update, for a read off the schedule.
+    pub fn read(&self, symbol: &Symbol, at: DateTime<Utc>) -> Result<Read, ReadRefusal> {
+        if let Some(folded_through) = self.folded_through.filter(|folded| at < *folded) {
+            return Err(ReadRefusal::BeforeFolded { folded_through, at });
+        }
+        if !self.members.traded.contains(symbol) {
+            return Err(ReadRefusal::NotTraded {
+                symbol: symbol.clone(),
+            });
+        }
+        let no_quote = || ReadRefusal::NoQuoteYet {
+            symbol: symbol.clone(),
+        };
+        let name = self.names.get(symbol).ok_or_else(no_quote)?;
+        let (quote, features) = name
+            .latest()
+            .zip(name.features(at, self.hours))
+            .ok_or_else(no_quote)?;
+        Ok(Read::new(symbol.clone(), quote, at, name.touch(), features))
+    }
+
+    /// Emits the reads still due and ends the fold.
+    pub fn close(mut self, mut emit: impl FnMut(Read)) {
+        self.release(|_| true, &mut emit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
+    use proptest::prelude::*;
+
+    use super::decay::HalfLife;
+    use super::event::{EventRefusal, QuoteSides};
+    use super::lookback::{QuoteWindow, SecondsBack, UpdatesBack};
+    use super::read::{Feature, Unmeasured};
+    use super::timing::{EntryWindow, KnownAtSource, ReadDelay};
+    use super::*;
+    use crate::common::market::quote_bars::StandingQuote;
+    use crate::common::market::state::LastQuote;
+    use crate::common::market::{Price, Shares};
+    use crate::common::order::DecisionQuote;
+    use crate::common::time::SessionDate;
+
+    /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
+    fn session() -> TradingSession {
+        let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let at = |hour| NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        TradingSession::new(date, at(9) + TimeDelta::minutes(30), at(16)).unwrap()
+    }
+
+    fn instant(milliseconds: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap() + TimeDelta::milliseconds(milliseconds)
+    }
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    /// A fold trading AAA and BBB, drawing from the first minute and reading `delay` milliseconds after.
+    fn fold(delay: u32) -> EventFold {
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(delay),
+            EntryWindow::new(0, 1).unwrap(),
+            KnownAtSource::SipStamp,
+        );
+        let members = Members::new([symbol("AAA"), symbol("BBB")].into_iter().collect());
+        EventFold::open(&session(), point_in_time, members).unwrap()
+    }
+
+    fn two_sided(bid_cents: i64, ask_cents: i64, bid_shares: u64, ask_shares: u64) -> QuoteSides {
+        QuoteSides::TwoSided {
+            bid: Price::from_ticks(bid_cents * 10_000).unwrap(),
+            ask: Price::from_ticks(ask_cents * 10_000).unwrap(),
+            bid_size: Shares::whole(bid_shares).unwrap(),
+            ask_size: Shares::whole(ask_shares).unwrap(),
+        }
+    }
+
+    fn quote(raw: &str, milliseconds: i64, sides: QuoteSides) -> FoldEvent {
+        let at = instant(milliseconds);
+        FoldEvent::Quote(QuoteUpdate::new(symbol(raw), at, at, sides).unwrap())
+    }
+
+    fn run(mut fold: EventFold, events: &[FoldEvent]) -> (EventFold, Vec<Read>) {
+        let mut reads = Vec::new();
+        for event in events {
+            fold.apply(event, |read| reads.push(read)).unwrap();
+        }
+        (fold, reads)
+    }
+
+    fn closed(fold: EventFold, events: &[FoldEvent]) -> Vec<Read> {
+        let (fold, mut reads) = run(fold, events);
+        fold.close(|read| reads.push(read));
+        reads
+    }
+
+    fn assert_near(read: &Read, feature: Feature, expected: f64) {
+        let value = read.features().get(feature).unwrap();
+        assert!(
+            (value - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+            "{feature:?}: {value} against {expected}"
+        );
+    }
+
+    #[test]
+    fn test_a_read_holds_the_quote_features_of_its_instant() {
+        let events = [
+            quote("AAA", 0, two_sided(1000, 1002, 100, 300)),
+            quote("AAA", 10_000, two_sided(1001, 1002, 200, 300)),
+            quote("AAA", 10_000, two_sided(1001, 1003, 200, 100)),
+            quote("AAA", 20_000, QuoteSides::OneSided),
+        ];
+        let reads = closed(fold(500), &events);
+        // The first update's read and the instant's one read, taken at its last update.
+        assert_eq!(reads.len(), 2);
+        let read = &reads[1];
+        assert_eq!(
+            (read.symbol().as_str(), read.quote().get(), read.at()),
+            ("AAA", 3, instant(10_500))
+        );
+        let in_force = StandingQuote::new(
+            instant(10_000),
+            Price::from_ticks(10_010_000).unwrap(),
+            Price::from_ticks(10_030_000).unwrap(),
+            Shares::whole(200).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read.touch(),
+            DecisionQuote::Quoted(LastQuote::of_standing(&in_force))
+        );
+        for (feature, expected) in [
+            (Feature::QuoteImbalance, 1.0 / 3.0),
+            (
+                Feature::MicropriceOffset,
+                10_000.0 * ((10.01 * 100.0 + 10.03 * 200.0) / 300.0 - 10.02) / 10.02,
+            ),
+            (Feature::SpreadBasisPoints, 19.960_079_840_319_36),
+            (
+                Feature::SpreadRelative,
+                19.960_079_840_319_36 / 16.641_707_428_879_965,
+            ),
+            (Feature::OneTickSpread, 0.0),
+            (Feature::SecondsSinceMidChange, 0.5),
+            (Feature::ScreenQuoteAge, 0.5),
+            (Feature::ScreenTrailingSpread, 16.641_707_428_879_965),
+            (Feature::QuoteRate, 0.1),
+            (Feature::QuoteUpdatesAtRead, 2.0),
+            (
+                Feature::Return(QuoteWindow::Seconds(SecondsBack::Five)),
+                9.990_009_990_009_99,
+            ),
+            (Feature::ReturnSinceOpen, 9.990_009_990_009_99),
+            (Feature::LogMid, 2.304_583_095_656_718_6),
+            // Flow of 200 then 300 shares, every unit of it buying.
+            (
+                Feature::OrderFlow(QuoteWindow::Seconds(SecondsBack::Five)),
+                1.0,
+            ),
+            (
+                Feature::OrderFlow(QuoteWindow::Seconds(SecondsBack::Thirty)),
+                1.0,
+            ),
+            (
+                Feature::Volatility(SecondsBack::Five),
+                7.060_477_902_811_601,
+            ),
+            (Feature::VolatilityPerMinute, 16.877_770_370_027_452),
+            (Feature::LargestMidStepSecondsFive, 9.990_009_990_009_99),
+            (Feature::MinutesSinceOpen, 0.175),
+            (Feature::MinutesToClose, 389.825),
+        ] {
+            assert_near(read, feature, expected);
+        }
+        for (feature, cause) in [
+            (
+                Feature::Return(QuoteWindow::Seconds(SecondsBack::Thirty)),
+                Unmeasured::BeforeFirstLookback,
+            ),
+            (
+                Feature::Return(QuoteWindow::Updates(UpdatesBack::Ten)),
+                Unmeasured::BeforeFirstLookback,
+            ),
+            (
+                Feature::OrderFlow(QuoteWindow::Updates(UpdatesBack::Ten)),
+                Unmeasured::BeforeFirstLookback,
+            ),
+        ] {
+            assert_eq!(read.features().get(feature), Err(cause), "{feature:?}");
+        }
+        let first = &reads[0];
+        assert_eq!(
+            first.features().get(Feature::SecondsSinceMidChange),
+            Err(Unmeasured::NoMidChangeYet)
+        );
+        assert_eq!(
+            first
+                .features()
+                .get(Feature::OrderFlow(QuoteWindow::Seconds(SecondsBack::Five))),
+            Err(Unmeasured::ZeroDenominator)
+        );
+    }
+
+    #[test]
+    fn test_decayed_features_weigh_each_update_by_its_age() {
+        let events = [
+            quote("AAA", 0, two_sided(1000, 1002, 100, 300)),
+            // Flow of +500 then -150 shares, each halving every five seconds after it.
+            quote("AAA", 5_000, two_sided(1001, 1003, 200, 100)),
+            quote("AAA", 7_500, two_sided(1001, 1003, 50, 100)),
+        ];
+        let reads = closed(fold(5_000), &events);
+        assert_eq!(
+            reads.iter().map(Read::at).collect::<Vec<_>>(),
+            vec![instant(5_000), instant(10_000), instant(12_500)]
+        );
+        let read = &reads[1];
+        let five = HalfLife(SecondsBack::Five);
+        for (feature, expected) in [
+            (Feature::DecayedMeanDistance(five), 1.712_597_393_010_995),
+            (
+                Feature::DecayedMeanDistance(HalfLife(SecondsBack::Thirty)),
+                3.014_506_557_699_192_5,
+            ),
+            (Feature::DecayedOrderFlow(five), 0.404_233_978_751_393_83),
+            (Feature::DecayedVolatility(five), 7.060_477_682_833_713),
+        ] {
+            assert_near(read, feature, expected);
+        }
+        assert_eq!(
+            reads[0].features().get(Feature::DecayedOrderFlow(five)),
+            Ok(1.0)
+        );
+    }
+
+    #[test]
+    fn test_a_clock_releases_reads_at_or_before_it_and_no_instant_is_read_twice() {
+        let mut fold = fold(0);
+        let mut reads = Vec::new();
+        let events = [
+            quote("AAA", 1_000, two_sided(1000, 1001, 1, 1)),
+            FoldEvent::Clock(instant(999)),
+            FoldEvent::Clock(instant(1_000)),
+            quote("AAA", 1_000, two_sided(1000, 1002, 1, 1)),
+            quote("AAA", 2_000, two_sided(1000, 1003, 1, 1)),
+        ];
+        let mut released = Vec::new();
+        for event in &events {
+            fold.apply(event, |read| reads.push(read)).unwrap();
+            released.push(reads.len());
+        }
+        fold.close(|read| reads.push(read));
+        assert_eq!(released, vec![0, 0, 1, 1, 1]);
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| (read.at(), read.quote().get()))
+                .collect::<Vec<_>>(),
+            vec![(instant(1_000), 1), (instant(2_000), 3)]
+        );
+    }
+
+    #[test]
+    fn test_a_read_holds_an_update_at_its_own_instant() {
+        let reads = closed(
+            fold(500),
+            &[
+                quote("AAA", 0, two_sided(1000, 1002, 1, 1)),
+                quote("AAA", 500, two_sided(1000, 1001, 1, 1)),
+            ],
+        );
+        assert_eq!((reads[0].at(), reads[0].quote().get()), (instant(500), 1));
+        assert_eq!(reads[0].features().get(Feature::QuoteRate), Ok(2.0 / 30.0));
+    }
+
+    #[test]
+    fn test_no_read_falls_after_the_last_read() {
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_500),
+            EntryWindow::new(389, 390).unwrap(),
+            KnownAtSource::SipStamp,
+        );
+        let members = Members::new([symbol("AAA")].into_iter().collect());
+        let fold = EventFold::open(&session(), point_in_time, members).unwrap();
+        let reads = closed(
+            fold,
+            &[
+                quote("AAA", 23_397_500, two_sided(1000, 1001, 1, 1)),
+                quote("AAA", 23_397_501, two_sided(1000, 1002, 1, 1)),
+            ],
+        );
+        assert_eq!(
+            reads.iter().map(Read::at).collect::<Vec<_>>(),
+            vec![instant(23_399_000)]
+        );
+    }
+
+    #[test]
+    fn test_a_locked_quote_is_in_force_and_an_invalid_one_outdates_it() {
+        let events = [
+            quote("AAA", 0, two_sided(1000, 1000, 100, 100)),
+            quote("AAA", 1_000, two_sided(1000, 1000, 100, 300)),
+            quote(
+                "AAA",
+                1_200,
+                QuoteSides::Crossed {
+                    bid: Price::from_ticks(10_020_000).unwrap(),
+                    ask: Price::from_ticks(10_010_000).unwrap(),
+                },
+            ),
+        ];
+        let reads = closed(fold(500), &events);
+        assert_eq!(reads.len(), 2);
+        let locked = &reads[0];
+        assert_eq!(locked.features().get(Feature::SpreadBasisPoints), Ok(0.0));
+        assert_eq!(locked.features().get(Feature::MicropriceOffset), Ok(0.0));
+        assert_eq!(locked.features().get(Feature::OneTickSpread), Ok(1.0));
+        assert_eq!(
+            locked.features().get(Feature::SpreadRelative),
+            Err(Unmeasured::ZeroDenominator)
+        );
+        assert_eq!(
+            reads[1].touch(),
+            DecisionQuote::Crossed {
+                quoted_at: instant(1_200),
+                bid: Price::from_ticks(10_020_000).unwrap(),
+                ask: Price::from_ticks(10_010_000).unwrap(),
+            }
+        );
+        assert_eq!(reads[1].features().get(Feature::QuoteImbalance), Ok(-0.5));
+    }
+
+    #[test]
+    fn test_only_traded_names_inside_the_window_are_read() {
+        let events = [
+            quote("SPY", 0, two_sided(60000, 60001, 100, 100)),
+            quote("BBB", 59_999, two_sided(1000, 1001, 100, 100)),
+            quote("BBB", 60_000, two_sided(1000, 1001, 100, 100)),
+        ];
+        let reads = closed(fold(500), &events);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(
+            (reads[0].symbol().as_str(), reads[0].at()),
+            ("BBB", instant(60_499))
+        );
+    }
+
+    #[test]
+    fn test_a_refused_event_leaves_the_fold_as_it_was() {
+        let (mut fold, _) = run(
+            fold(500),
+            &[quote("AAA", 10_000, two_sided(1000, 1001, 1, 1))],
+        );
+        let before = fold.clone();
+        let mut emitted = 0;
+        for (event, refusal) in [
+            (
+                quote("AAA", 9_999, two_sided(1000, 1001, 1, 1)),
+                FoldRefusal::OutOfOrder {
+                    folded_through: instant(10_000),
+                    known_at: instant(9_999),
+                },
+            ),
+            (
+                quote("CCC", 20_000, QuoteSides::OneSided),
+                FoldRefusal::NotAMember {
+                    symbol: symbol("CCC"),
+                },
+            ),
+            (
+                quote("AAA", 23_400_000, QuoteSides::OneSided),
+                FoldRefusal::OutsideSession {
+                    known_at: instant(23_400_000),
+                    open: instant(0),
+                    close: instant(23_400_000),
+                },
+            ),
+        ] {
+            assert_eq!(fold.apply(&event, |_| emitted += 1), Err(refusal));
+        }
+        assert_eq!((emitted, &fold), (0, &before));
+        assert_eq!(
+            fold.read(&symbol("AAA"), instant(9_000)),
+            Err(ReadRefusal::BeforeFolded {
+                folded_through: instant(10_000),
+                at: instant(9_000)
+            })
+        );
+        assert_eq!(
+            fold.read(&symbol("SPY"), instant(10_000)),
+            Err(ReadRefusal::NotTraded {
+                symbol: symbol("SPY")
+            })
+        );
+        assert_eq!(
+            fold.read(&symbol("BBB"), instant(10_000)),
+            Err(ReadRefusal::NoQuoteYet {
+                symbol: symbol("BBB")
+            })
+        );
+        assert_eq!(
+            fold.read(&symbol("AAA"), instant(12_000)).unwrap().quote(),
+            EventNumber::FIRST
+        );
+        assert_eq!(fold.next_due(), Some(instant(10_500)));
+        let late = PointInTime::new(
+            ReadDelay::from_milliseconds(0),
+            EntryWindow::new(389, 391).unwrap(),
+            KnownAtSource::SipStamp,
+        );
+        assert_eq!(
+            EventFold::open(&session(), late, Members::new(BTreeSet::new())),
+            Err(OpenRefusal {
+                end: instant(23_460_000),
+                close: instant(23_400_000)
+            })
+        );
+    }
+
+    #[test]
+    fn test_an_update_is_refused_its_venue_stamp_after_receipt_or_crossed_sides() {
+        assert_eq!(
+            QuoteUpdate::new(symbol("AAA"), instant(0), instant(1), QuoteSides::OneSided),
+            Err(EventRefusal::ReceivedBeforeVenue {
+                venue_time: instant(1),
+                known_at: instant(0)
+            })
+        );
+        assert_eq!(
+            QuoteUpdate::new(
+                symbol("AAA"),
+                instant(0),
+                instant(0),
+                two_sided(1001, 1000, 1, 1)
+            ),
+            Err(EventRefusal::Crossed {
+                bid: Price::from_ticks(10_010_000).unwrap(),
+                ask: Price::from_ticks(10_000_000).unwrap(),
+            })
+        );
+    }
+
+    /// A tape of quote updates for AAA, BBB and SPY over the first ninety seconds, mostly two-sided near ten dollars.
+    fn any_tape() -> impl Strategy<Value = Vec<FoldEvent>> {
+        let update = (
+            0..3usize,
+            0..1_500i64,
+            0..10u8,
+            990..1010i64,
+            0..3i64,
+            1..500u64,
+            1..500u64,
+        );
+        prop::collection::vec(update, 1..120).prop_map(|updates| {
+            let mut at = 0;
+            updates
+                .into_iter()
+                .map(|(name, gap, kind, bid, spread, bid_shares, ask_shares)| {
+                    at += gap;
+                    let sides = match kind {
+                        0 => QuoteSides::OneSided,
+                        1 => QuoteSides::Crossed {
+                            bid: Price::from_ticks((bid + 1) * 10_000).unwrap(),
+                            ask: Price::from_ticks(bid * 10_000).unwrap(),
+                        },
+                        _ => two_sided(bid, bid + spread, bid_shares, ask_shares),
+                    };
+                    quote(["AAA", "BBB", "SPY"][name], at, sides)
+                })
+                .collect()
+        })
+    }
+
+    fn known_at(event: &FoldEvent) -> DateTime<Utc> {
+        match event {
+            FoldEvent::Quote(update) => update.known_at(),
+            FoldEvent::Clock(now) => *now,
+        }
+    }
+
+    proptest! {
+        /// Law 1: a fold resumed from a clone emits what one pass does and lands in the same state.
+        #[test]
+        fn property_a_fold_resumes_from_a_clone(tape in any_tape(), delay in 0..2_000u32, split in 0..120usize) {
+            let split = split.min(tape.len());
+            let (whole, whole_reads) = run(fold(delay), &tape);
+            let (head, mut reads) = run(fold(delay), &tape[..split]);
+            let (resumed, tail_reads) = run(head.clone(), &tape[split..]);
+            reads.extend(tail_reads);
+            prop_assert_eq!(&reads, &whole_reads);
+            prop_assert_eq!(resumed, whole);
+        }
+
+        /// Law 2: events after a read's instant never change it.
+        #[test]
+        fn property_later_events_leave_earlier_reads_alone(
+            tape in any_tape(),
+            tail in any_tape(),
+            delay in 0..2_000u32,
+        ) {
+            let last = known_at(tape.last().unwrap());
+            let shift = last - instant(0) + TimeDelta::milliseconds(1);
+            let tail: Vec<FoldEvent> = tail
+                .into_iter()
+                .map(|event| match event {
+                    FoldEvent::Quote(update) => {
+                        let at = update.known_at() + shift;
+                        FoldEvent::Quote(QuoteUpdate::new(update.symbol().clone(), at, at, update.sides()).unwrap())
+                    }
+                    FoldEvent::Clock(now) => FoldEvent::Clock(now + shift),
+                })
+                .collect();
+            let first_later = known_at(&tail[0]);
+            let before = |reads: Vec<Read>| -> Vec<Read> {
+                reads.into_iter().filter(|read| read.at() < first_later).collect()
+            };
+            let extended: Vec<FoldEvent> = tape.iter().cloned().chain(tail).collect();
+            let alone = before(closed(fold(delay), &tape));
+            prop_assert_eq!(alone, before(closed(fold(delay), &extended)));
+        }
+
+        /// Law 4: a clock at the instant already folded emits only the reads due at it, and a second one is the identity.
+        #[test]
+        fn property_a_zero_length_step_is_the_identity(tape in any_tape(), delay in 0..2_000u32, split in 1..120usize) {
+            let split = split.min(tape.len());
+            let (mut folded, _) = run(fold(delay), &tape[..split]);
+            let now = folded.folded_through().unwrap();
+            let mut emitted = Vec::new();
+            folded.apply(&FoldEvent::Clock(now), |read| emitted.push(read.at())).unwrap();
+            prop_assert!(emitted.iter().all(|at| *at == now), "{:?} at {}", emitted, now);
+            let before = folded.clone();
+            let mut again = 0;
+            folded.apply(&FoldEvent::Clock(now), |_| again += 1).unwrap();
+            prop_assert_eq!((again, folded), (0, before));
+        }
+
+        /// Law 5: clocks strictly before the next event emit the same reads and leave `folded_through` alone.
+        #[test]
+        fn property_clocks_change_no_read(
+            tape in any_tape(),
+            delay in 0..2_000u32,
+            ticks in prop::collection::vec((0..120usize, 0.0..1.0f64), 0..20),
+        ) {
+            let mut ticked = tape.clone();
+            let mut ticks = ticks;
+            ticks.sort_by_key(|tick| std::cmp::Reverse(tick.0));
+            for (position, fraction) in ticks {
+                let position = position.min(ticked.len() - 1);
+                let next = known_at(&ticked[position]);
+                let previous = position.checked_sub(1).map_or(instant(-60_000), |index| known_at(&ticked[index]));
+                let span = (next - previous).num_nanoseconds().unwrap();
+                let at = previous + TimeDelta::nanoseconds((span as f64 * fraction) as i64);
+                if at < next {
+                    ticked.insert(position, FoldEvent::Clock(at));
+                }
+            }
+            let (plain, mut plain_reads) = run(fold(delay), &tape);
+            let (clocked, mut clocked_reads) = run(fold(delay), &ticked);
+            prop_assert_eq!(plain.folded_through(), clocked.folded_through());
+            plain.close(|read| plain_reads.push(read));
+            clocked.close(|read| clocked_reads.push(read));
+            prop_assert_eq!(plain_reads, clocked_reads);
+        }
+    }
+}

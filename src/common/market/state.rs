@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::quote_bars::StandingQuote;
 use super::record::{BarInterval, Quote, QuoteRefusal};
 use super::trade_bars::TradeBar;
 use super::{Price, Shares, StampedPrice, Symbol};
@@ -110,6 +111,17 @@ impl LastQuote {
     pub fn of(quote: &Quote) -> Self {
         Self {
             quoted_at: quote.timestamp(),
+            bid: quote.bid(),
+            ask: quote.ask(),
+            bid_size: quote.bid_size(),
+            ask_size: quote.ask_size(),
+        }
+    }
+
+    /// The quote a standing quote holds, stamped when it began; neither type admits a crossed quote.
+    pub fn of_standing(quote: &StandingQuote) -> Self {
+        Self {
+            quoted_at: quote.since(),
             bid: quote.bid(),
             ask: quote.ask(),
             bid_size: quote.bid_size(),
