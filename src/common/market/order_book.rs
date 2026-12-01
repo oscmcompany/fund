@@ -128,6 +128,14 @@ impl OrderEvent {
     pub fn kind(&self) -> OrderEventKind {
         self.kind
     }
+
+    /// The event's end alone, changing no order, when it ends one: what a refused event still marks.
+    pub fn end(self) -> Option<Self> {
+        self.ends_event.then_some(Self {
+            kind: OrderEventKind::Unchanged,
+            ..self
+        })
+    }
 }
 
 /// Why a book refused an event; a refused event leaves the book as it was.
@@ -143,6 +151,11 @@ pub enum BookRefusal {
     ReceivedOutOfOrder {
         previous: DateTime<Utc>,
         known_at: DateTime<Utc>,
+    },
+    #[error("a live event of sequence {sequence:?} follows one of sequence {previous:?}")]
+    SequenceOutOfOrder {
+        previous: VenueSequence,
+        sequence: VenueSequence,
     },
     /// A print or fill must come before the reductions it executes, so one after a cancel of its sequence is late.
     #[error("a print or fill of sequence {sequence:?} follows a cancel of the same sequence")]
@@ -323,11 +336,14 @@ pub struct OrderBook {
     cancelled_sequence: Option<VenueSequence>,
     /// When the last applied event was received, which no later event may precede.
     known_at: Option<DateTime<Utc>>,
+    /// The sequence of the last applied live order change or clear, which no later live order change may precede.
+    live_sequence: Option<VenueSequence>,
 }
 
 impl OrderBook {
-    /// Applies `event`, refusing one received before the last applied, or a print or fill arriving after a cancel
-    /// of its sequence; a live clear cancels what rested, a snapshot clear counts nothing.
+    /// Applies `event`, refusing one received before the last applied, a live order change numbered below the last
+    /// live, or a print or fill arriving after a cancel of its sequence; a live clear cancels what rested, a snapshot
+    /// clear counts nothing.
     pub fn apply(&mut self, event: &OrderEvent) -> Result<(), BookRefusal> {
         if let Some(previous) = self.known_at.filter(|previous| event.known_at < *previous) {
             return Err(BookRefusal::ReceivedOutOfOrder {
@@ -335,8 +351,34 @@ impl OrderBook {
                 known_at: event.known_at,
             });
         }
+        let live = match event.origin {
+            Origin::Live => true,
+            Origin::Snapshot => false,
+        };
+        // (checked, recorded): a clear restarts the venue's numbering, and a bare end moves no order.
+        let (checked, recorded) = match event.kind {
+            OrderEventKind::Cleared => (false, live),
+            OrderEventKind::Unchanged => (false, false),
+            OrderEventKind::Added { .. }
+            | OrderEventKind::Cancelled { .. }
+            | OrderEventKind::Modified { .. }
+            | OrderEventKind::Filled { .. }
+            | OrderEventKind::Traded { .. } => (live, live),
+        };
+        if let Some(previous) = self
+            .live_sequence
+            .filter(|previous| checked && event.sequence < *previous)
+        {
+            return Err(BookRefusal::SequenceOutOfOrder {
+                previous,
+                sequence: event.sequence,
+            });
+        }
         self.change(event)?;
         self.known_at = Some(event.known_at);
+        if recorded {
+            self.live_sequence = Some(event.sequence);
+        }
         Ok(())
     }
 
@@ -1200,6 +1242,88 @@ mod tests {
         assert_eq!(book, before);
         // A receipt at the same instant as the last is in order.
         book.apply(&live(5, cancelled(1, 40))).unwrap();
+    }
+
+    #[test]
+    fn test_a_live_sequence_below_the_last_live_one_is_refused_with_both_and_a_snapshot_is_not() {
+        let at = |sequence: u32, origin: Origin, kind: OrderEventKind| {
+            OrderEvent::new(
+                InstrumentId::new(7),
+                instant(5),
+                instant(5),
+                VenueSequence::new(sequence),
+                origin,
+                true,
+                kind,
+            )
+            .unwrap()
+        };
+        let mut book = OrderBook::default();
+        book.apply(&at(9, Origin::Live, added(1, Side::Buy, 10_000, 100)))
+            .unwrap();
+        let before = book.clone();
+        assert_eq!(
+            book.apply(&at(8, Origin::Live, cancelled(1, 100))),
+            Err(BookRefusal::SequenceOutOfOrder {
+                previous: VenueSequence::new(9),
+                sequence: VenueSequence::new(8),
+            })
+        );
+        assert_eq!(book, before);
+        // The records of one message share its sequence, and a snapshot restates the book rather than following it.
+        book.apply(&at(9, Origin::Live, cancelled(1, 40))).unwrap();
+        book.apply(&at(2, Origin::Snapshot, added(2, Side::Sell, 10_100, 100)))
+            .unwrap();
+        assert_eq!(
+            book.apply(&at(8, Origin::Live, cancelled(1, 10))),
+            Err(BookRefusal::SequenceOutOfOrder {
+                previous: VenueSequence::new(9),
+                sequence: VenueSequence::new(8),
+            })
+        );
+        // A venue restarts its numbering behind a live clear, from which the lower sequence is the new order.
+        book.apply(&at(0, Origin::Live, OrderEventKind::Cleared))
+            .unwrap();
+        book.apply(&at(1, Origin::Live, added(3, Side::Buy, 10_000, 100)))
+            .unwrap();
+        assert_eq!(
+            book.apply(&at(0, Origin::Live, cancelled(3, 100))),
+            Err(BookRefusal::SequenceOutOfOrder {
+                previous: VenueSequence::new(1),
+                sequence: VenueSequence::new(0),
+            })
+        );
+    }
+
+    #[test]
+    fn test_a_bare_end_is_neither_checked_against_nor_recorded_as_the_last_live_sequence() {
+        let at = |sequence: u32, kind: OrderEventKind| {
+            OrderEvent::new(
+                InstrumentId::new(7),
+                instant(5),
+                instant(5),
+                VenueSequence::new(sequence),
+                Origin::Live,
+                true,
+                kind,
+            )
+            .unwrap()
+        };
+        let mut book = OrderBook::default();
+        book.apply(&at(9, added(1, Side::Buy, 10_000, 100)))
+            .unwrap();
+        let before = book.clone();
+        book.apply(&at(8, OrderEventKind::Unchanged)).unwrap();
+        book.apply(&at(12, OrderEventKind::Unchanged)).unwrap();
+        assert_eq!(book, before);
+        book.apply(&at(10, cancelled(1, 40))).unwrap();
+        assert_eq!(
+            book.apply(&at(9, cancelled(1, 10))),
+            Err(BookRefusal::SequenceOutOfOrder {
+                previous: VenueSequence::new(10),
+                sequence: VenueSequence::new(9),
+            })
+        );
     }
 
     /// A print or fill must precede the reductions it executes; one arriving after a reduction counted as a cancel

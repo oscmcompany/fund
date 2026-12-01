@@ -12,7 +12,7 @@ pub mod reference;
 pub mod scratch;
 pub mod trade_bars;
 
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
 
 use crate::common::storage::{EntityTag, ObjectKey, SeriesPrefix, StorageClass};
@@ -360,6 +360,17 @@ impl Bucket {
             }),
         }
     }
+}
+
+/// Whether `error` came from transferring a `Bucket::stream` body rather than from the bytes it delivered; a failed
+/// checksum counts as transfer, since a reread can clear it.
+pub fn interrupted(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<ByteStreamError>())
+    })
 }
 
 /// Whether `read` is the `written` body, with an absent object told apart from a short one.

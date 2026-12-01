@@ -75,6 +75,17 @@ pub fn order_event(record: &MboMsg) -> Result<OrderEvent, RecordRefusal> {
         'N' => OrderEventKind::Unchanged,
         action => return Err(RecordRefusal::Action { action }),
     };
+    stamped(record, kind)
+}
+
+/// `record`'s end of its event, changing no order, when it ends one and its stamps read; what a refused record
+/// still marks.
+pub fn event_end(record: &MboMsg) -> Option<OrderEvent> {
+    stamped(record, OrderEventKind::Unchanged).ok()?.end()
+}
+
+/// `kind` stamped with `record`'s instrument, times, sequence and flags.
+fn stamped(record: &MboMsg, kind: OrderEventKind) -> Result<OrderEvent, RecordRefusal> {
     let origin = match record.flags.raw() & flags::SNAPSHOT {
         0 => Origin::Live,
         _ => Origin::Snapshot,
