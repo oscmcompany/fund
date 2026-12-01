@@ -331,9 +331,10 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
     // Each probe: seconds after 13:50:00, price, and how the provider spells its conditions and correction.
     let (quote_columns, grid_trade_columns, probe_trades) = match provider {
         TickProvider::Massive => (
-            "TIMESTAMP_NS '2025-06-16 13:30:00' + to_seconds(2 * step) AS sip_timestamp,
-        100 + 0.001 * step - 0.01 AS bid_price, 100 + 0.001 * step + 0.01 AS ask_price,
-        100.0 AS bid_size, 200.0 AS ask_size",
+            "(TIMESTAMP_NS '2025-06-16 13:30:00' + to_seconds(2 * step))::TIMESTAMP_NS AS sip_timestamp,
+        NULL::TIMESTAMP_NS AS participant_timestamp,
+        (100 + 0.001 * step - 0.01)::DECIMAL(18, 6) AS bid_price, (100 + 0.001 * step + 0.01)::DECIMAL(18, 6) AS ask_price,
+        100::DECIMAL(20, 6) AS bid_size, 200::DECIMAL(20, 6) AS ask_size",
             "TIMESTAMP_NS '2025-06-16 13:30:01' + to_seconds(3 * step) AS sip_timestamp,
         100 + 0.0015 * step AS price, 100.0 AS size, '' AS conditions, NULL::VARCHAR AS correction,
         CASE WHEN step % 2 = 0 THEN '4' ELSE '11' END AS exchange",
@@ -342,7 +343,7 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         (4.5, 170, '14,99', NULL), (5.5, 180, '', '10')) AS probes(seconds, price, conditions, correction)",
         ),
         TickProvider::Alpaca => (
-            "TIMESTAMP_NS '2025-06-16 13:30:00' + to_seconds(2 * step) AS timestamp,
+            "(TIMESTAMP_NS '2025-06-16 13:30:00' + to_seconds(2 * step))::TIMESTAMP_NS AS timestamp,
         (100 + 0.001 * step - 0.01)::DECIMAL(18, 6) AS bid_price, 100::DECIMAL(20, 6) AS bid_size,
         (100 + 0.001 * step + 0.01)::DECIMAL(18, 6) AS ask_price, 200::DECIMAL(20, 6) AS ask_size,
         'Q' AS bid_exchange, 'P' AS ask_exchange, ['R'] AS conditions, 'A' AS tape",
@@ -405,8 +406,8 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
             TickProvider::Massive | TickProvider::Alpaca,
         ) => "",
         (Probes::Spike, TickProvider::Massive) => {
-            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99, 101.01, 100.0, 200.0
-        UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 99.00, 99.02, 100.0, 200.0"
+            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL, 100.99, 101.01, 100.0, 200.0
+        UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL, 99.00, 99.02, 100.0, 200.0"
         }
         (Probes::Spike, TickProvider::Alpaca) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99::DECIMAL(18, 6), 100::DECIMAL(20, 6),

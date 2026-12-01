@@ -1,0 +1,654 @@
+//! One session's cleaned quotes in scratch read as the fold's events: the provider's spelling decoded here rather than
+//! in SQL, the members' rows inside the session kept, and each instant's updates in the order the event table numbers
+//! them.
+
+use std::collections::BTreeMap;
+
+use arrow_array::{Array, Decimal128Array, RecordBatch, StringArray, TimestampNanosecondArray};
+use arrow_schema::DataType;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::metadata::ParquetMetaData;
+
+use super::depth::Refusals;
+use crate::common::fold::event::{EventRefusal, QuoteSides, QuoteUpdate};
+use crate::common::fold::{FoldEvent, Members};
+use crate::common::market::{Price, Shares, Symbol};
+use crate::common::storage::{ObjectKey, StorageClass, TickProvider};
+use crate::common::time::SessionDate;
+use crate::common::time::calendar::TradingSession;
+use crate::storage::{Bucket, BucketError};
+
+/// The scale of the cleaned ticks' decimals: millionths, which a `Price`'s ticks and a `Shares`' units also count.
+const DECIMAL_SCALE: i8 = 6;
+
+/// The quote columns every provider spells alike, in the order an instant's updates are put in.
+const SIDES: [&str; 4] = ["bid_price", "ask_price", "bid_size", "ask_size"];
+
+/// One kind of a provider's cleaned ticks for a session, in the profile bucket's scratch.
+struct Cleaned {
+    kind: &'static str,
+    provider: TickProvider,
+    session: SessionDate,
+}
+
+impl ObjectKey for Cleaned {
+    fn path(&self) -> String {
+        format!(
+            "scratch/ticks/kind={}/provider={}/session={}/data.parquet",
+            self.kind, self.provider, self.session
+        )
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Standard
+    }
+}
+
+/// The columns a provider's cleaned quotes stamp each row in: the SIP's, and the participant's where it is kept.
+fn stamps(provider: TickProvider) -> (&'static str, Option<&'static str>) {
+    match provider {
+        TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
+        TickProvider::Alpaca => ("timestamp", None),
+    }
+}
+
+/// Why a session's tape was not read, with the column or row at fault.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TapeRefusal {
+    #[error(transparent)]
+    Bucket(#[from] BucketError),
+    #[error("no cleaned ticks are stored at {path}")]
+    Absent { path: String },
+    #[error("the file is not readable Parquet: {reason}")]
+    Parquet { reason: String },
+    #[error("the column `{name}` is absent or holds {found}, not {expected}")]
+    Column {
+        name: String,
+        expected: &'static str,
+        found: String,
+    },
+    #[error("a row of {symbol} has no `{name}`")]
+    Null { name: &'static str, symbol: Symbol },
+}
+
+fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
+    TapeRefusal::Parquet {
+        reason: error.to_string(),
+    }
+}
+
+/// A session's events in fold order, ending with a `Clock` at the close, and the rows refused as events.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionTape {
+    events: Vec<FoldEvent>,
+    refused: Refusals<EventRefusal>,
+}
+
+impl SessionTape {
+    pub fn events(&self) -> &[FoldEvent] {
+        &self.events
+    }
+
+    pub fn refused(&self) -> &Refusals<EventRefusal> {
+        &self.refused
+    }
+}
+
+/// `provider`'s cleaned quotes of `members` over `session`, read from scratch.
+pub async fn session_tape(
+    scratch: &Bucket,
+    provider: TickProvider,
+    session: &TradingSession,
+    members: &Members,
+) -> Result<SessionTape, TapeRefusal> {
+    let key = Cleaned {
+        kind: "quotes",
+        provider,
+        session: session.date(),
+    };
+    let file = scratch
+        .get(&key)
+        .await?
+        .ok_or_else(|| TapeRefusal::Absent { path: key.path() })?;
+    quote_tape(Bytes::from(file), provider, session, members)
+}
+
+/// A column of `batch` downcast to `T`, refused by name when absent or of another type.
+fn typed<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    name: &str,
+    expected: &'static str,
+) -> Result<&'a T, TapeRefusal> {
+    let refused = |found: String| TapeRefusal::Column {
+        name: name.into(),
+        expected,
+        found,
+    };
+    let array = batch
+        .column_by_name(name)
+        .ok_or_else(|| refused("nothing".into()))?;
+    array
+        .as_any()
+        .downcast_ref::<T>()
+        .ok_or_else(|| refused(array.data_type().to_string()))
+}
+
+/// A decimal column counted in millionths.
+fn millionths<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Decimal128Array, TapeRefusal> {
+    let expected = "a decimal of six places";
+    let array = typed::<Decimal128Array>(batch, name, expected)?;
+    match matches!(array.data_type(), DataType::Decimal128(_, DECIMAL_SCALE)) {
+        true => Ok(array),
+        false => Err(TapeRefusal::Column {
+            name: name.into(),
+            expected,
+            found: array.data_type().to_string(),
+        }),
+    }
+}
+
+/// The row groups whose ticker statistics may hold a member; a group without them is kept.
+fn holding(metadata: &ParquetMetaData, names: &BTreeMap<&str, &Symbol>) -> Vec<usize> {
+    let ticker = metadata
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|column| column.path().string() == "ticker");
+    (0..metadata.num_row_groups())
+        .filter(|group| {
+            let statistics =
+                ticker.and_then(|column| metadata.row_group(*group).column(column).statistics());
+            match statistics.and_then(|each| each.min_bytes_opt().zip(each.max_bytes_opt())) {
+                Some((least, most)) => names
+                    .keys()
+                    .any(|name| (least..=most).contains(&name.as_bytes())),
+                None => true,
+            }
+        })
+        .collect()
+}
+
+/// A member's quote as read, each side's raw millionths kept to order an instant's updates.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct QuoteRow {
+    known_at: DateTime<Utc>,
+    symbol: Symbol,
+    sides: [Option<i128>; 4],
+    venue_time: DateTime<Utc>,
+}
+
+/// The sides a row spells: two-sided when each price and size is positive, crossed when its bid is then above its ask,
+/// and one-sided otherwise.
+fn quote_sides([bid, ask, bid_size, ask_size]: [Option<i128>; 4]) -> QuoteSides {
+    let price = |raw: Option<i128>| {
+        raw.and_then(|raw| i64::try_from(raw).ok())
+            .and_then(|ticks| Price::from_ticks(ticks).ok())
+    };
+    let size = |raw: Option<i128>| {
+        raw.and_then(|raw| u64::try_from(raw).ok())
+            .filter(|units| *units > 0)
+            .map(Shares::from_units)
+    };
+    match price(bid)
+        .zip(price(ask))
+        .zip(size(bid_size).zip(size(ask_size)))
+    {
+        Some(((bid, ask), _)) if bid > ask => QuoteSides::Crossed { bid, ask },
+        Some(((bid, ask), (bid_size, ask_size))) => QuoteSides::TwoSided {
+            bid,
+            ask,
+            bid_size,
+            ask_size,
+        },
+        None => QuoteSides::OneSided,
+    }
+}
+
+/// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
+/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept (else the SIP's), an
+/// instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the close.
+pub fn quote_tape(
+    file: Bytes,
+    provider: TickProvider,
+    session: &TradingSession,
+    members: &Members,
+) -> Result<SessionTape, TapeRefusal> {
+    let names: BTreeMap<&str, &Symbol> = members
+        .names()
+        .map(|symbol| (symbol.as_str(), symbol))
+        .collect();
+    let (sip, participant) = stamps(provider);
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet)?;
+    let groups = holding(builder.metadata(), &names);
+    let columns = ["ticker", sip].into_iter().chain(participant).chain(SIDES);
+    let mask = ProjectionMask::columns(builder.parquet_schema(), columns);
+    let reader = builder
+        .with_row_groups(groups)
+        .with_projection(mask)
+        .build()
+        .map_err(parquet)?;
+    let (open, close) = session.hours();
+    let mut rows = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(parquet)?;
+        let tickers = typed::<StringArray>(&batch, "ticker", "a string")?;
+        let known = typed::<TimestampNanosecondArray>(&batch, sip, "a timestamp")?;
+        let venue = participant
+            .map(|name| typed::<TimestampNanosecondArray>(&batch, name, "a timestamp"))
+            .transpose()?;
+        let sides = [
+            millionths(&batch, SIDES[0])?,
+            millionths(&batch, SIDES[1])?,
+            millionths(&batch, SIDES[2])?,
+            millionths(&batch, SIDES[3])?,
+        ];
+        let at = |array: &TimestampNanosecondArray, row: usize| {
+            array
+                .is_valid(row)
+                .then(|| DateTime::from_timestamp_nanos(array.value(row)))
+        };
+        for row in 0..batch.num_rows() {
+            let member = tickers
+                .is_valid(row)
+                .then(|| tickers.value(row))
+                .and_then(|ticker| names.get(ticker));
+            let Some(symbol) = member else {
+                continue;
+            };
+            let known_at = at(known, row).ok_or_else(|| TapeRefusal::Null {
+                name: sip,
+                symbol: (*symbol).clone(),
+            })?;
+            if known_at < open || known_at >= close {
+                continue;
+            }
+            rows.push(QuoteRow {
+                known_at,
+                symbol: (*symbol).clone(),
+                sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
+                venue_time: venue.and_then(|venue| at(venue, row)).unwrap_or(known_at),
+            });
+        }
+    }
+    rows.sort_unstable();
+    let mut tape = SessionTape {
+        events: Vec::with_capacity(rows.len() + 1),
+        refused: Refusals::default(),
+    };
+    for row in rows {
+        match QuoteUpdate::new(
+            row.symbol,
+            row.known_at,
+            row.venue_time,
+            quote_sides(row.sides),
+        ) {
+            Ok(update) => tape.events.push(FoldEvent::Quote(update)),
+            Err(refusal) => tape.refused.note(refusal),
+        }
+    }
+    tape.events.push(FoldEvent::Clock(close));
+    Ok(tape)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use arrow_array::ArrayRef;
+    use arrow_schema::{Field, Schema, TimeUnit};
+    use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::{Compression, ZstdLevel};
+    use parquet::file::properties::WriterProperties;
+
+    use super::*;
+
+    /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
+    fn session() -> TradingSession {
+        let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+        TradingSession::new(date, at(9, 30), at(16, 0)).unwrap()
+    }
+
+    fn instant(milliseconds: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap() + TimeDelta::milliseconds(milliseconds)
+    }
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    fn members() -> Members {
+        Members::new(BTreeSet::from([symbol("AAA"), symbol("BBB")]))
+    }
+
+    /// A cleaned quote row: ticker, SIP and participant milliseconds after the open, and bid, ask and sizes in cents
+    /// and whole shares, scaled to millionths as the file stores them.
+    type Row = (&'static str, i64, Option<i64>, [Option<i64>; 4]);
+
+    /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
+    fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
+        let (sip, participant) = stamps(provider);
+        let nanoseconds = |milliseconds: i64| instant(milliseconds).timestamp_nanos_opt().unwrap();
+        let timestamps = |values: Vec<Option<i64>>| -> ArrayRef {
+            Arc::new(TimestampNanosecondArray::from(values))
+        };
+        let mut fields = vec![
+            Field::new("ticker", DataType::Utf8, true),
+            Field::new(sip, DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("conditions", DataType::Utf8, true),
+        ];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            timestamps(rows.iter().map(|row| Some(nanoseconds(row.1))).collect()),
+            Arc::new(StringArray::from(vec!["R"; rows.len()])),
+        ];
+        if let Some(participant) = participant {
+            fields.push(Field::new(
+                participant,
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ));
+            columns.push(timestamps(
+                rows.iter().map(|row| row.2.map(nanoseconds)).collect(),
+            ));
+        }
+        for (index, (name, (precision, per_unit))) in SIDES
+            .into_iter()
+            .zip([(18, 10_000), (18, 10_000), (20, 1_000_000), (20, 1_000_000)])
+            .enumerate()
+        {
+            let scaled = rows
+                .iter()
+                .map(|row| row.3[index].map(|value| i128::from(value * per_unit)));
+            fields.push(Field::new(
+                name,
+                DataType::Decimal128(precision, scale),
+                true,
+            ));
+            columns.push(Arc::new(
+                Decimal128Array::from(scaled.collect::<Vec<_>>())
+                    .with_precision_and_scale(precision, scale)
+                    .unwrap(),
+            ));
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        Bytes::from(writer.into_inner().unwrap())
+    }
+
+    fn quote(raw: &str, known_at: i64, venue_time: i64, sides: QuoteSides) -> FoldEvent {
+        FoldEvent::Quote(
+            QuoteUpdate::new(symbol(raw), instant(known_at), instant(venue_time), sides).unwrap(),
+        )
+    }
+
+    fn cents(cents: i64) -> Price {
+        Price::from_ticks(cents * 10_000).unwrap()
+    }
+
+    fn two_sided(bid: i64, ask: i64, bid_size: u64, ask_size: u64) -> QuoteSides {
+        QuoteSides::TwoSided {
+            bid: cents(bid),
+            ask: cents(ask),
+            bid_size: Shares::whole(bid_size).unwrap(),
+            ask_size: Shares::whole(ask_size).unwrap(),
+        }
+    }
+
+    #[test]
+    fn test_cleaned_ticks_are_read_where_the_cleaning_job_writes_them() {
+        let key = Cleaned {
+            kind: "quotes",
+            provider: TickProvider::Alpaca,
+            session: session().date(),
+        };
+        assert_eq!(
+            key.path(),
+            "scratch/ticks/kind=quotes/provider=alpaca/session=2026-03-02/data.parquet"
+        );
+    }
+
+    #[test]
+    fn test_massive_quotes_become_the_members_events_in_the_event_tables_order() {
+        let rows: [Row; 14] = [
+            // At the open, so inside the session.
+            (
+                "AAA",
+                0,
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+            // An instant's three updates, stored out of order: the event table numbers them by bid, then ask.
+            (
+                "AAA",
+                1_000,
+                Some(999),
+                [Some(1001), Some(1003), Some(100), Some(200)],
+            ),
+            (
+                "AAA",
+                1_000,
+                Some(999),
+                [Some(1000), Some(1003), Some(100), Some(200)],
+            ),
+            (
+                "AAA",
+                1_000,
+                None,
+                [Some(1000), Some(1002), Some(300), Some(200)],
+            ),
+            (
+                "AAA",
+                1_000,
+                None,
+                [Some(1000), Some(1002), Some(100), Some(200)],
+            ),
+            (
+                "BBB",
+                500,
+                Some(400),
+                [Some(2000), Some(2000), Some(100), Some(100)],
+            ),
+            (
+                "BBB",
+                2_000,
+                None,
+                [Some(0), Some(2001), Some(100), Some(100)],
+            ),
+            (
+                "BBB",
+                2_000,
+                None,
+                [Some(2000), Some(2001), Some(100), Some(0)],
+            ),
+            (
+                "BBB",
+                3_000,
+                None,
+                [Some(2005), Some(2004), Some(100), Some(100)],
+            ),
+            (
+                "SPY",
+                1_000,
+                None,
+                [Some(50_000), Some(50_001), Some(100), None],
+            ),
+            (
+                "ZZZ",
+                1_000,
+                None,
+                [Some(100), Some(101), Some(100), Some(100)],
+            ),
+            (
+                "AAA",
+                -1,
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+            (
+                "AAA",
+                23_400_000,
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+            // Stamped by the participant after the SIP, so refused.
+            (
+                "AAA",
+                4_000,
+                Some(4_001),
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+        ];
+        let tape = quote_tape(
+            file(TickProvider::Massive, &rows, 6),
+            TickProvider::Massive,
+            &session(),
+            &members(),
+        )
+        .unwrap();
+        assert_eq!(
+            tape.events(),
+            [
+                quote("AAA", 0, 0, two_sided(1000, 1001, 100, 100)),
+                quote("BBB", 500, 400, two_sided(2000, 2000, 100, 100)),
+                quote("AAA", 1_000, 1_000, two_sided(1000, 1002, 100, 200)),
+                quote("AAA", 1_000, 1_000, two_sided(1000, 1002, 300, 200)),
+                quote("AAA", 1_000, 999, two_sided(1000, 1003, 100, 200)),
+                quote("AAA", 1_000, 999, two_sided(1001, 1003, 100, 200)),
+                quote("SPY", 1_000, 1_000, QuoteSides::OneSided),
+                quote("BBB", 2_000, 2_000, QuoteSides::OneSided),
+                quote("BBB", 2_000, 2_000, QuoteSides::OneSided),
+                quote(
+                    "BBB",
+                    3_000,
+                    3_000,
+                    QuoteSides::Crossed {
+                        bid: cents(2005),
+                        ask: cents(2004)
+                    }
+                ),
+                FoldEvent::Clock(instant(23_400_000)),
+            ]
+        );
+        assert_eq!(tape.refused().count(), 1);
+        assert_eq!(
+            tape.refused().first(),
+            Some(&EventRefusal::ReceivedBeforeVenue {
+                venue_time: instant(4_001),
+                known_at: instant(4_000)
+            })
+        );
+    }
+
+    #[test]
+    fn test_alpaca_quotes_are_known_and_stamped_at_the_sip() {
+        let rows: [Row; 2] = [
+            (
+                "BBB",
+                2_000,
+                None,
+                [Some(2000), Some(2001), Some(100), Some(100)],
+            ),
+            (
+                "AAA",
+                2_000,
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+        ];
+        let tape = quote_tape(
+            file(TickProvider::Alpaca, &rows, 6),
+            TickProvider::Alpaca,
+            &session(),
+            &members(),
+        )
+        .unwrap();
+        assert_eq!(
+            tape.events(),
+            [
+                quote("AAA", 2_000, 2_000, two_sided(1000, 1001, 100, 100)),
+                quote("BBB", 2_000, 2_000, two_sided(2000, 2001, 100, 100)),
+                FoldEvent::Clock(instant(23_400_000)),
+            ]
+        );
+        assert_eq!(tape.refused().count(), 0);
+    }
+
+    #[test]
+    fn test_a_file_of_another_spelling_or_scale_is_refused_by_column() {
+        let rows: [Row; 1] = [(
+            "AAA",
+            2_000,
+            None,
+            [Some(1000), Some(1001), Some(100), Some(100)],
+        )];
+        assert_eq!(
+            quote_tape(
+                file(TickProvider::Massive, &rows, 4),
+                TickProvider::Massive,
+                &session(),
+                &members()
+            ),
+            Err(TapeRefusal::Column {
+                name: "bid_price".into(),
+                expected: "a decimal of six places",
+                found: "Decimal128(18, 4)".into()
+            })
+        );
+        assert_eq!(
+            quote_tape(
+                file(TickProvider::Alpaca, &rows, 6),
+                TickProvider::Massive,
+                &session(),
+                &members()
+            ),
+            Err(TapeRefusal::Column {
+                name: "sip_timestamp".into(),
+                expected: "a timestamp",
+                found: "nothing".into()
+            })
+        );
+    }
+
+    #[test]
+    fn test_only_row_groups_whose_tickers_may_hold_a_member_are_read() {
+        let row = |ticker| {
+            (
+                ticker,
+                2_000,
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows: [Row; 6] = [
+            row("AAA"),
+            row("AAB"),
+            row("ABC"),
+            row("ABD"),
+            row("BBB"),
+            row("QQQ"),
+        ];
+        let bytes = file(TickProvider::Massive, &rows, 6);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let members = members();
+        let names: BTreeMap<&str, &Symbol> = members
+            .names()
+            .map(|symbol| (symbol.as_str(), symbol))
+            .collect();
+        assert_eq!(holding(builder.metadata(), &names), vec![0, 2]);
+    }
+}

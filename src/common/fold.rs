@@ -55,6 +55,11 @@ impl Members {
         }
     }
 
+    /// Every name the fold accepts: the traded names, then the index names.
+    pub fn names(&self) -> impl Iterator<Item = &Symbol> {
+        self.traded.iter().chain(&self.indexes)
+    }
+
     fn holds(&self, symbol: &Symbol) -> bool {
         self.traded.contains_key(symbol)
             || self.market.contains(symbol)

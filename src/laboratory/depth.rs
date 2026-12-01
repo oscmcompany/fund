@@ -87,7 +87,7 @@ impl<R> Default for Refusals<R> {
 }
 
 impl<R> Refusals<R> {
-    fn note(&mut self, refusal: R) {
+    pub(crate) fn note(&mut self, refusal: R) {
         self.count += 1;
         self.first.get_or_insert(refusal);
     }
