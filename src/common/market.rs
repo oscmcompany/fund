@@ -5,6 +5,7 @@ pub mod aggregate;
 pub mod borrow;
 pub mod corporate_actions;
 pub mod industry;
+pub mod order_book;
 pub mod quote_bars;
 pub mod record;
 pub mod refusal;
@@ -315,6 +316,11 @@ impl Shares {
     /// The sum, `None` when it passes what a `u64` of millionths holds.
     pub fn checked_plus(self, other: Self) -> Option<Self> {
         self.0.checked_add(other.0).map(Self)
+    }
+
+    /// The difference, `None` when `other` is the larger.
+    pub fn checked_minus(self, other: Self) -> Option<Self> {
+        self.0.checked_sub(other.0).map(Self)
     }
 
     /// The count in shares, for presentation only: sums belong on `units`.
