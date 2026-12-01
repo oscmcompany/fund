@@ -495,7 +495,7 @@ fn built(clock: EventClock) -> (String, String) {
         TickProvider::Massive,
         clock,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(3).unwrap()),
+        Draws::Sampled(NonZeroU16::new(3).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     );
     run(
@@ -526,7 +526,7 @@ fn test_short_returns_and_the_largest_step_read_the_spike() {
         TickProvider::Massive,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(1000).unwrap()),
+        Draws::Sampled(NonZeroU16::new(1000).unwrap()),
         EntryWindow::new(20, 21).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -555,7 +555,7 @@ WHERE ticker = 'AAA' AND arrival < TIMESTAMP '2025-06-16 13:50:09' ORDER BY arri
         TickProvider::Massive,
         EventClock::Prints,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(1000).unwrap()),
+        Draws::Sampled(NonZeroU16::new(1000).unwrap()),
         EntryWindow::new(20, 21).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -580,6 +580,53 @@ ORDER BY arrival;
 13:50:28.500,0.8946
 ",
         "{stderr}"
+    );
+}
+
+/// Drawing every quote update from 13:50 to 13:51 UTC takes all of each name's: BBB's thirty on the grid, and AAA's
+/// thirty less the eight dropped from 13:50:10 to 13:50:24 UTC plus the spike's two tied updates; each read counts the
+/// updates stamped at the instant of the book in force at it, two at the spike's instant and one elsewhere.
+#[test]
+fn test_every_update_is_drawn_and_each_read_counts_its_instant() {
+    let table = EventTable::new(
+        TickProvider::Massive,
+        EventClock::QuoteUpdates,
+        ReadDelay::from_milliseconds(500),
+        Draws::Every,
+        EntryWindow::new(20, 21).unwrap(),
+    );
+    let (stdout, stderr) = run(
+        table,
+        TickProvider::Massive,
+        Probes::Spike,
+        "
+SELECT ticker, count(*), count(DISTINCT key), sum(quote_updates_at_read), typeof(any_value(quote_updates_at_read))
+FROM 'table/rows_massive_2025-06-16.parquet' GROUP BY ticker ORDER BY ticker;
+SELECT strftime(arrival, '%H:%M:%S.%g'), quote_updates_at_read
+FROM 'table/rows_massive_2025-06-16.parquet'
+WHERE ticker = 'AAA' AND arrival < TIMESTAMP '2025-06-16 13:50:09' ORDER BY arrival;
+",
+    );
+    let (tickers, reads) = stdout.split_at(stdout.find("13:").unwrap_or(stdout.len()));
+    assert_eq!(
+        tickers
+            .lines()
+            .map(|line| line.split(',').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["AAA", "BBB"],
+        "{stdout}{stderr}"
+    );
+    assert_eq!(tickers, "AAA,24,24,26,BIGINT\nBBB,30,30,30,BIGINT\n");
+    assert_eq!(
+        reads,
+        "13:50:00.500,1
+13:50:01.500,2
+13:50:01.500,2
+13:50:02.500,1
+13:50:04.500,1
+13:50:06.500,1
+13:50:08.500,1
+"
     );
 }
 
@@ -617,7 +664,7 @@ fn test_alpaca_ticks_and_daily_bars_build_the_table() {
         TickProvider::Alpaca,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(3).unwrap()),
+        Draws::Sampled(NonZeroU16::new(3).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -646,7 +693,7 @@ fn test_alpaca_letters_decide_what_sets_the_high() {
         TickProvider::Alpaca,
         EventClock::Prints,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(3).unwrap()),
+        Draws::Sampled(NonZeroU16::new(3).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -675,7 +722,7 @@ fn test_massive_codes_decide_what_sets_the_high() {
         TickProvider::Massive,
         EventClock::Prints,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(3).unwrap()),
+        Draws::Sampled(NonZeroU16::new(3).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -702,7 +749,7 @@ fn test_alpaca_refuses_a_session_without_its_daily_bars() {
         TickProvider::Alpaca,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(3).unwrap()),
+        Draws::Sampled(NonZeroU16::new(3).unwrap()),
         EntryWindow::new(100, 110).unwrap(),
     );
     let held: Vec<TradesKey> = daily_bars(TickProvider::Alpaca)
@@ -721,14 +768,14 @@ fn test_alpaca_refuses_a_session_without_its_daily_bars() {
 
 /// A print read before its name's first quote rests at no touch, so each side's fill label, seconds and entry price
 /// are unknown, though the window's end, from 13:34 UTC on, finds a quote; AAA, quoted throughout, fills every sell
-/// and no buy, and an unfilled buy enters at the window's ask.
+/// and no buy, an unfilled buy enters at the window's ask, and a read with no book in force counts no updates.
 #[test]
 fn test_an_order_with_no_quote_at_arrival_has_unknown_resting_labels() {
     let table = EventTable::new(
         TickProvider::Massive,
         EventClock::Prints,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(100).unwrap()),
+        Draws::Sampled(NonZeroU16::new(100).unwrap()),
         EntryWindow::new(0, 5).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -737,14 +784,14 @@ fn test_an_order_with_no_quote_at_arrival_has_unknown_resting_labels() {
         Probes::Unquoted,
         "
 SELECT ticker, count(*), max(arrival) < TIMESTAMP '2025-06-16 13:35:00',
-    count(COLUMNS('forward_(buy|sell)_.*')), count(forward_bid_at_window)
+    count(COLUMNS('forward_(buy|sell)_.*')), count(forward_bid_at_window), count(quote_updates_at_read)
 FROM 'table/rows_massive_2025-06-16.parquet' GROUP BY ticker ORDER BY ticker;
 ",
     );
     assert_eq!(
         stdout,
-        "AAA,100,true,100,0,100,100,0,100,100,100,100,100,100,100,100\n\
-         BBB,100,true,0,0,0,0,0,0,0,0,0,0,0,0,20\n",
+        "AAA,100,true,100,0,100,100,0,100,100,100,100,100,100,100,100,100\n\
+         BBB,100,true,0,0,0,0,0,0,0,0,0,0,0,0,20,0\n",
         "{stderr}"
     );
 }
@@ -758,7 +805,7 @@ fn test_a_delayed_read_past_the_close_is_not_drawn() {
         TickProvider::Massive,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(1500),
-        Draws::new(NonZeroU16::new(100).unwrap()),
+        Draws::Sampled(NonZeroU16::new(100).unwrap()),
         EntryWindow::new(389, 390).unwrap(),
     );
     let (stdout, stderr) = run(
@@ -866,7 +913,7 @@ proptest! {
             TickProvider::Massive,
             clock,
             ReadDelay::from_milliseconds(delay),
-            Draws::new(NonZeroU16::new(draws).unwrap()),
+            Draws::Sampled(NonZeroU16::new(draws).unwrap()),
             EntryWindow::new(start, end).unwrap(),
         );
         let open = "TIMESTAMP '2025-06-16 13:30:00'";
@@ -981,7 +1028,7 @@ proptest! {
             TickProvider::Massive,
             EventClock::QuoteUpdates,
             ReadDelay::from_milliseconds(delay),
-            Draws::new(NonZeroU16::new(100).unwrap()),
+            Draws::Sampled(NonZeroU16::new(100).unwrap()),
             EntryWindow::new(9, 11).unwrap(),
         )
         .with_resting_window(RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap()))
@@ -1070,7 +1117,7 @@ fn test_the_reader_reads_each_row_as_the_fixture_implies() {
         TickProvider::Massive,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(100).unwrap()),
+        Draws::Sampled(NonZeroU16::new(100).unwrap()),
         EntryWindow::new(9, 11).unwrap(),
     );
     let horizon = Horizon::After(NonZeroU32::new(60).unwrap());
@@ -1150,7 +1197,7 @@ fn test_the_reader_keeps_untouched_rows_and_unknown_labels_apart() {
         TickProvider::Massive,
         EventClock::Prints,
         ReadDelay::from_milliseconds(500),
-        Draws::new(NonZeroU16::new(100).unwrap()),
+        Draws::Sampled(NonZeroU16::new(100).unwrap()),
         EntryWindow::new(0, 5).unwrap(),
     );
     let rows = read_rows(unquoted, Probes::Unquoted, &[Horizon::Close]).remove(0);
@@ -1168,7 +1215,7 @@ fn test_the_reader_keeps_untouched_rows_and_unknown_labels_apart() {
         TickProvider::Massive,
         EventClock::QuoteUpdates,
         ReadDelay::from_milliseconds(1500),
-        Draws::new(NonZeroU16::new(100).unwrap()),
+        Draws::Sampled(NonZeroU16::new(100).unwrap()),
         EntryWindow::new(389, 390).unwrap(),
     );
     let read = read_rows(
