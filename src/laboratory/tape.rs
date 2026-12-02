@@ -319,10 +319,13 @@ pub fn quote_tape(
         .names()
         .map(|symbol| (symbol.as_str(), symbol))
         .collect();
-    let (sip, participant) = stamps(provider);
+    let (known_at_column, participant) = stamps(provider);
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet)?;
     let groups = holding(builder.metadata(), &names);
-    let columns = ["ticker", sip].into_iter().chain(participant).chain(SIDES);
+    let columns = ["ticker", known_at_column]
+        .into_iter()
+        .chain(participant)
+        .chain(SIDES);
     let mask = ProjectionMask::columns(builder.parquet_schema(), columns);
     let reader = builder
         .with_row_groups(groups)
@@ -335,7 +338,7 @@ pub fn quote_tape(
     for batch in reader {
         let batch = batch.map_err(parquet)?;
         let tickers = typed::<StringArray>(&batch, "ticker", "a string")?;
-        let known = typed::<TimestampNanosecondArray>(&batch, sip, "a timestamp")?;
+        let known = typed::<TimestampNanosecondArray>(&batch, known_at_column, "a timestamp")?;
         let venue = participant
             .map(|name| typed::<TimestampNanosecondArray>(&batch, name, "a timestamp"))
             .transpose()?;
@@ -462,7 +465,7 @@ mod tests {
 
     /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
     fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
-        let (sip, participant) = match provider {
+        let (known_at_column, participant) = match provider {
             TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
             TickProvider::Alpaca => ("timestamp", None),
         };
@@ -472,7 +475,11 @@ mod tests {
         };
         let mut fields = vec![
             Field::new("ticker", DataType::Utf8, true),
-            Field::new(sip, DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new(
+                known_at_column,
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
             Field::new("conditions", DataType::Utf8, true),
         ];
         let mut columns: Vec<ArrayRef> = vec![
