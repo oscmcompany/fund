@@ -11,13 +11,13 @@ use chrono::{DateTime, Utc};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics;
 
 use super::depth::Refusals;
 use crate::common::fold::event::{QuoteSides, QuoteUpdate};
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::storage::{ObjectKey, TickKey, TickKind, TickProvider};
-use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::storage::{Bucket, BucketError};
 
@@ -151,17 +151,30 @@ fn typed<'a, T: Array + 'static>(
 fn millionths<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Decimal128Array, TapeRefusal> {
     let expected = "a decimal of six places";
     let array = typed::<Decimal128Array>(batch, name, expected)?;
-    match matches!(array.data_type(), DataType::Decimal128(_, DECIMAL_SCALE)) {
-        true => Ok(array),
-        false => Err(TapeRefusal::Column {
+    if !matches!(array.data_type(), DataType::Decimal128(_, DECIMAL_SCALE)) {
+        return Err(TapeRefusal::Column {
             name: name.into(),
             expected,
             found: array.data_type().to_string(),
-        }),
+        });
+    }
+    Ok(array)
+}
+
+/// Whether ticker statistics may hold one of `names`: only an exact max and a min can bound a group out.
+fn may_hold(statistics: Option<&Statistics>, names: &BTreeMap<&str, &Symbol>) -> bool {
+    let bounds = statistics
+        .filter(|each| each.max_is_exact())
+        .and_then(|each| each.min_bytes_opt().zip(each.max_bytes_opt()));
+    match bounds {
+        Some((least, most)) => names
+            .keys()
+            .any(|name| (least..=most).contains(&name.as_bytes())),
+        None => true,
     }
 }
 
-/// The row groups whose ticker statistics may hold a member; a group without them is kept.
+/// The row groups whose ticker statistics may hold a member.
 fn holding(metadata: &ParquetMetaData, names: &BTreeMap<&str, &Symbol>) -> Vec<usize> {
     let ticker = metadata
         .file_metadata()
@@ -173,12 +186,7 @@ fn holding(metadata: &ParquetMetaData, names: &BTreeMap<&str, &Symbol>) -> Vec<u
         .filter(|group| {
             let statistics =
                 ticker.and_then(|column| metadata.row_group(*group).column(column).statistics());
-            match statistics.and_then(|each| each.min_bytes_opt().zip(each.max_bytes_opt())) {
-                Some((least, most)) => names
-                    .keys()
-                    .any(|name| (least..=most).contains(&name.as_bytes())),
-                None => true,
-            }
+            may_hold(statistics, names)
         })
         .collect()
 }
@@ -372,6 +380,13 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+    use parquet::data_type::ByteArray;
+    use parquet::file::statistics::ValueStatistics;
+
+    use crate::common::fold::EventFold;
+    use crate::common::fold::timing::{EntryWindow, KnownAtSource, PointInTime, ReadDelay};
+    use crate::common::order::DecisionQuote;
+    use crate::common::time::SessionDate;
 
     /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
     fn session() -> TradingSession {
@@ -749,5 +764,114 @@ mod tests {
             .map(|symbol| (symbol.as_str(), symbol))
             .collect();
         assert_eq!(holding(builder.metadata(), &names), vec![0, 2]);
+    }
+
+    /// The event table's SQL drops a locked or crossed quote, and the fold holds both, so where one sorts last at its
+    /// instant the fold's read differs from the SQL's `quote_states`, which keeps the update before it: a declared
+    /// parity difference, and why parity joins on (ticker, instant), never on the quote number.
+    #[test]
+    fn test_an_instants_last_update_may_be_one_the_sql_drops() {
+        let rows: [Row; 5] = [
+            (
+                "AAA",
+                Some(0),
+                None,
+                [Some(1000), Some(1002), Some(100), Some(200)],
+            ),
+            // The locked bid is above the kept one, so it sorts last and is the touch; the SQL reads 10.00 by 10.02.
+            (
+                "AAA",
+                Some(1_000),
+                None,
+                [Some(1001), Some(1001), Some(100), Some(100)],
+            ),
+            (
+                "AAA",
+                Some(1_000),
+                None,
+                [Some(1000), Some(1002), Some(100), Some(200)],
+            ),
+            // The crossed bid sorts last, so the read keeps the update before it and touches nothing valid; the SQL
+            // reads 10.00 by 10.03.
+            (
+                "AAA",
+                Some(2_000),
+                None,
+                [Some(1004), Some(1003), Some(100), Some(100)],
+            ),
+            (
+                "AAA",
+                Some(2_000),
+                None,
+                [Some(1000), Some(1003), Some(100), Some(200)],
+            ),
+        ];
+        let tape = quote_tape(
+            file(TickProvider::Massive, &rows, 6),
+            TickProvider::Massive,
+            &session(),
+            &members(),
+        )
+        .unwrap();
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(500),
+            EntryWindow::new(0, 1).unwrap(),
+            KnownAtSource::SipStamp,
+        );
+        let mut fold = EventFold::open(&session(), point_in_time, members()).unwrap();
+        let mut reads = Vec::new();
+        for event in tape.events() {
+            fold.apply(event, |read| reads.push(read)).unwrap();
+        }
+        fold.close(|read| reads.push(read));
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| (read.at(), read.quote().get()))
+                .collect::<Vec<_>>(),
+            [(instant(500), 1), (instant(1_500), 3), (instant(2_500), 4)]
+        );
+        let touches = reads
+            .iter()
+            .map(|read| match read.touch() {
+                DecisionQuote::Quoted(last) => Some((last.bid(), last.ask())),
+                DecisionQuote::Crossed { bid, ask, .. } => Some((bid, ask)),
+                DecisionQuote::OneSided { .. } | DecisionQuote::Unquoted { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            touches,
+            [
+                Some((cents(1000), cents(1002))),
+                Some((cents(1001), cents(1001))),
+                Some((cents(1004), cents(1003))),
+            ]
+        );
+        assert!(matches!(reads[2].touch(), DecisionQuote::Crossed { .. }));
+    }
+
+    #[test]
+    fn test_a_group_is_bounded_out_only_by_an_exact_max() {
+        let members = members();
+        let names: BTreeMap<&str, &Symbol> = members
+            .names()
+            .map(|symbol| (symbol.as_str(), symbol))
+            .collect();
+        // A writer that truncates a max without raising it can store `AB` for a group holding `ABZ`.
+        let bounded = |max_is_exact| {
+            Statistics::ByteArray(
+                ValueStatistics::new(
+                    Some(ByteArray::from("AAB")),
+                    Some(ByteArray::from("AB")),
+                    None,
+                    Some(0),
+                    false,
+                )
+                .with_max_is_exact(max_is_exact),
+            )
+        };
+        assert!(!may_hold(Some(&bounded(true)), &names));
+        assert!(may_hold(Some(&bounded(false)), &names));
+        assert!(may_hold(None, &names));
     }
 }

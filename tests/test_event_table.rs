@@ -406,8 +406,10 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
             TickProvider::Massive | TickProvider::Alpaca,
         ) => "",
         (Probes::Spike, TickProvider::Massive) => {
-            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL, 100.99, 101.01, 100.0, 200.0
-        UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL, 99.00, 99.02, 100.0, 200.0"
+            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL::TIMESTAMP_NS, 100.99::DECIMAL(18, 6),
+        101.01::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)
+        UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL::TIMESTAMP_NS, 99.00::DECIMAL(18, 6),
+        99.02::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)"
         }
         (Probes::Spike, TickProvider::Alpaca) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99::DECIMAL(18, 6), 100::DECIMAL(20, 6),
