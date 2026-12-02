@@ -1,5 +1,6 @@
 //! A name's state copied out at a read: the decision's touch and every feature, never a forward value.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
@@ -86,10 +87,22 @@ static ALL: LazyLock<Vec<Feature>> = LazyLock::new(|| {
     .collect()
 });
 
+static POSITIONS: LazyLock<HashMap<Feature, usize>> = LazyLock::new(|| {
+    ALL.iter()
+        .enumerate()
+        .map(|(index, feature)| (*feature, index))
+        .collect()
+});
+
 impl Feature {
     /// Every feature in a fixed order, which a read's values and a sample's columns follow.
     pub fn all() -> &'static [Feature] {
         &ALL
+    }
+
+    /// The feature's position in `Feature::all()`.
+    pub fn index(self) -> usize {
+        POSITIONS[&self]
     }
 
     /// The feature's column name, the event table's spelling where it has one.
@@ -146,11 +159,12 @@ impl Features {
     }
 
     pub fn get(&self, feature: Feature) -> FeatureValue {
-        let index = Feature::all()
-            .iter()
-            .position(|listed| *listed == feature)
-            .expect("every feature is listed");
-        self.0[index]
+        self.0[feature.index()]
+    }
+
+    /// Each feature with its value, in `Feature::all()` order.
+    pub fn iter(&self) -> impl Iterator<Item = (Feature, FeatureValue)> + '_ {
+        Feature::all().iter().copied().zip(self.0.iter().copied())
     }
 }
 
@@ -185,7 +199,8 @@ impl Read {
         &self.symbol
     }
 
-    /// The last quote update of the instant the read was scheduled from, or of the latest instant for a read off it.
+    /// The instant's last valid quote update for a scheduled read, or the latest valid update for a read off the
+    /// schedule.
     pub fn quote(&self) -> EventNumber {
         self.quote
     }
@@ -208,6 +223,27 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn test_features_are_read_and_iterated_by_position() {
+        let features = Features::measure(|feature| match feature == Feature::LogMid {
+            true => Err(Unmeasured::ZeroDenominator),
+            false => Ok(feature.column().len() as f64),
+        });
+        assert_eq!(features.get(Feature::QuoteImbalance), Ok(15.0));
+        assert_eq!(features.get(Feature::MinutesToClose), Ok(16.0));
+        assert_eq!(
+            features.get(Feature::LogMid),
+            Err(Unmeasured::ZeroDenominator)
+        );
+        let iterated: Vec<(Feature, FeatureValue)> = features.iter().collect();
+        assert_eq!(iterated.len(), 64);
+        assert_eq!(iterated[0], (Feature::QuoteImbalance, Ok(15.0)));
+        assert_eq!(iterated[63], (Feature::MinutesToClose, Ok(16.0)));
+        for (feature, value) in iterated {
+            assert_eq!(features.get(feature), value);
+        }
+    }
 
     #[test]
     fn test_every_feature_has_one_column_and_the_event_tables_spelling() {
@@ -253,6 +289,9 @@ mod tests {
             assert!(columns.iter().any(|column| column == shared), "{shared}");
         }
         assert!(columns.iter().any(|column| column == "return_events_250"));
+        for (index, feature) in Feature::all().iter().enumerate() {
+            assert_eq!(feature.index(), index, "{feature:?}");
+        }
         assert!(
             columns
                 .iter()
