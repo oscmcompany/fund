@@ -57,6 +57,48 @@ impl AccruedCheck {
             Err(shortfall) => Self::Failed(shortfall),
         }
     }
+
+    /// The check as journal settings: its verdict under `accrued_bar`, and a failure's kind and bounds beneath it.
+    /// A failure's attempt, recovered and expected strengths and standard errors are left out, as functions of the
+    /// `Recovery` it was read from, whose attempt, direction and `outputs` restate them.
+    fn settings(self) -> Vec<(String, String)> {
+        let verdict = ("accrued_bar".to_string(), <&str>::from(self).to_string());
+        match self {
+            Self::Cleared => vec![verdict],
+            Self::Failed(shortfall) => {
+                let numbers = match shortfall {
+                    Shortfall::NoError | Shortfall::WrongDirection { recovered: _ } => vec![],
+                    Shortfall::BelowBar {
+                        standard_errors: _,
+                        required,
+                        attempt: _,
+                    } => vec![("required_standard_errors", required)],
+                    Shortfall::Inaccurate {
+                        expected: _,
+                        lower,
+                        upper,
+                    } => vec![
+                        ("lower_strength_basis_points", lower.value()),
+                        ("upper_strength_basis_points", upper.value()),
+                    ],
+                };
+                [
+                    verdict,
+                    (
+                        "accrued_bar.shortfall".to_string(),
+                        <&str>::from(shortfall).to_string(),
+                    ),
+                ]
+                .into_iter()
+                .chain(
+                    numbers
+                        .into_iter()
+                        .map(|(name, value)| (format!("accrued_bar.{name}"), value.to_string())),
+                )
+                .collect()
+            }
+        }
+    }
 }
 
 /// An arm whose recovery cleared the clean-slate bar of `Attempt::FIRST`, with that recovery.
@@ -232,8 +274,8 @@ pub fn recover<A: ModelArm>(
                 ("recovering".to_string(), mechanism.to_string()),
                 ("direction".to_string(), direction.to_string()),
                 ("attempt".to_string(), attempt.get().to_string()),
-                ("accrued_bar".to_string(), <&str>::from(accrued).to_string()),
-            ]),
+            ])
+            .chain(accrued.settings()),
     )
     .map_err(RecoveryError::Experiment)?;
     let outputs = recovery.outputs().map_err(RecoveryError::Experiment)?;
@@ -846,7 +888,76 @@ mod tests {
         let setting = |name: &str| ran.parameters().settings().get(name).cloned();
         assert_eq!(setting("attempt").as_deref(), Some("10"));
         assert_eq!(setting("accrued_bar").as_deref(), Some("failed"));
+        assert_eq!(
+            setting("accrued_bar.shortfall").as_deref(),
+            Some("below_bar")
+        );
+        let number = |name: &str| setting(name).unwrap().parse::<f64>().unwrap();
+        assert_eq!(setting("accrued_bar.standard_errors"), None);
+        let recovered_output = ran.estimates()["recovered_strength_basis_points"];
+        assert!((recovered_output.t().unwrap() - 3.741_657).abs() < 1e-5);
+        assert!((number("accrued_bar.required_standard_errors") - 4.0293).abs() < 1e-3);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_a_failed_accrued_check_journals_its_shortfall_kind_and_numbers_and_a_cleared_one_neither()
+     {
+        let settings = |check: AccruedCheck| -> BTreeMap<String, String> {
+            check.settings().into_iter().collect()
+        };
+        let expected = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let reading = |value: f64| SignedBasisPoints::new(value).unwrap();
+        assert_eq!(
+            settings(AccruedCheck::Cleared),
+            expected(&[("accrued_bar", "cleared")])
+        );
+        assert_eq!(
+            settings(AccruedCheck::Failed(Shortfall::NoError)),
+            expected(&[
+                ("accrued_bar", "failed"),
+                ("accrued_bar.shortfall", "no_error")
+            ])
+        );
+        assert_eq!(
+            settings(AccruedCheck::Failed(Shortfall::WrongDirection {
+                recovered: reading(-2.5)
+            })),
+            expected(&[
+                ("accrued_bar", "failed"),
+                ("accrued_bar.shortfall", "wrong_direction"),
+            ])
+        );
+        assert_eq!(
+            settings(AccruedCheck::Failed(Shortfall::BelowBar {
+                standard_errors: 1.25,
+                required: 3.5,
+                attempt: Attempt::new(NonZeroU32::new(4).unwrap()),
+            })),
+            expected(&[
+                ("accrued_bar", "failed"),
+                ("accrued_bar.shortfall", "below_bar"),
+                ("accrued_bar.required_standard_errors", "3.5"),
+            ])
+        );
+        assert_eq!(
+            settings(AccruedCheck::Failed(Shortfall::Inaccurate {
+                expected: reading(40.0),
+                lower: reading(3.75),
+                upper: reading(16.25),
+            })),
+            expected(&[
+                ("accrued_bar", "failed"),
+                ("accrued_bar.shortfall", "inaccurate"),
+                ("accrued_bar.lower_strength_basis_points", "3.75"),
+                ("accrued_bar.upper_strength_basis_points", "16.25"),
+            ])
+        );
     }
 
     #[test]
@@ -867,6 +978,7 @@ mod tests {
         let setting = |name: &str| ran.parameters().settings().get(name).cloned();
         assert_eq!(setting("attempt").as_deref(), Some("1"));
         assert_eq!(setting("accrued_bar").as_deref(), Some("cleared"));
+        assert_eq!(setting("accrued_bar.shortfall"), None);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

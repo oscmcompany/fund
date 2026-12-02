@@ -100,7 +100,8 @@ impl Attempt {
 }
 
 /// Why a recovery does not admit its arm, with the numbers that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Shortfall {
     #[error("the recovered strength never varied, so it has no error to clear a bar by")]
     NoError,

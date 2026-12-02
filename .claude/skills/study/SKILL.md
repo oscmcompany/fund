@@ -15,9 +15,9 @@ promoted into the archive.
   real sessions only through the `Recovered` that `laboratory::recovery::recover` returns once the arm recovers what
   `common::laboratory::synthetic` planted at a stated strength, against the null that planted nothing
 - Read each recovery against two bars from the same reading: `recover` gates at `Attempt::FIRST` and checks the
-  accrued attempt count the caller passes, journaling `accrued_bar` and warning when only the gate clears; an arm
-  that clears only the gate advances, never blocked, and its report carries the warning; a study building `Recovery`
-  directly reads both bars itself through `Recovery::admits_at`
+  accrued attempt count the caller passes, journaling `accrued_bar` with a failure's `Shortfall` beneath it and
+  warning when only the gate clears; an arm that clears only the gate advances, never blocked, and its report carries
+  the warning; a study building `Recovery` directly reads both bars itself through `Recovery::admits_at`
 - Run an oracle arm, built from the specification so it knows what was planted, through the same recovery first: if
   it is not admitted, the plant or the reading is broken, and no arm's failure means anything until it is; an exact
   oracle has no error and is refused as `Shortfall::NoError`, so read that case by its recovered mean, which must
