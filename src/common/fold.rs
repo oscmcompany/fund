@@ -84,6 +84,11 @@ pub enum OpenRefusal {
         built_for: SessionDate,
         session: SessionDate,
     },
+    #[error("the market set was selected for {selected_for}, not the session {session}")]
+    MarketOfAnotherSession {
+        selected_for: SessionDate,
+        session: SessionDate,
+    },
 }
 
 /// Why an event was not folded; a refused event leaves the fold as it was.
@@ -173,8 +178,8 @@ pub struct EventFold {
 }
 
 impl EventFold {
-    /// A fold of `session`, refusing an entry window that ends after the close or a context built for another session,
-    /// whose daily closes may include this one's.
+    /// A fold of `session`, refusing an entry window that ends after the close, a context built for another session,
+    /// whose daily closes may include this one's, or a market set selected for another session.
     pub fn open(
         session: &TradingSession,
         point_in_time: PointInTime,
@@ -196,6 +201,13 @@ impl EventFold {
                 session: date,
             })
             .map_or(Ok(()), Err)?;
+        let selected_for = members.market.session();
+        if selected_for != date {
+            return Err(OpenRefusal::MarketOfAnotherSession {
+                selected_for,
+                session: date,
+            });
+        }
         Ok(Self {
             point_in_time,
             hours: (open, close),
@@ -420,7 +432,7 @@ mod tests {
     use super::decay::HalfLife;
     use super::event::{PrintVenue, QuoteSides};
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
-    use super::market::market_set;
+    use super::market::{market_set, market_set_for};
     use super::read::{Feature, Unmeasured};
     use super::timing::{EntryWindow, KnownAtSource, ReadDelay};
     use super::*;
@@ -1324,6 +1336,23 @@ mod tests {
                 })
             );
         }
+        // A market set ranked for the next session is refused, naming both sessions.
+        let tomorrow = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 3).unwrap());
+        assert_eq!(
+            EventFold::open(
+                &session(),
+                PointInTime::new(
+                    ReadDelay::from_milliseconds(0),
+                    EntryWindow::new(0, 1).unwrap(),
+                    KnownAtSource::SipStamp,
+                ),
+                Members::new([], market_set_for(tomorrow, &["ZZZ"])),
+            ),
+            Err(OpenRefusal::MarketOfAnotherSession {
+                selected_for: tomorrow,
+                session: today,
+            })
+        );
     }
 
     /// A tape of quote updates and prints for `names` over the first ninety seconds, near ten dollars.

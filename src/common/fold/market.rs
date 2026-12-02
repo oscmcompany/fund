@@ -10,10 +10,15 @@ use crate::common::book::Side;
 use crate::common::laboratory::universe::{Universe, UniverseSize};
 use crate::common::market::{DollarVolume, Symbol};
 use crate::common::monoid::Monoid;
+use crate::common::time::SessionDate;
 
-/// The names market flow sums the prints of: a universe's first `size` names by prior-month dollar volume.
+/// The names market flow sums the prints of: a universe's first `size` names by prior-month dollar volume, selected
+/// for the universe's session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarketSet(BTreeSet<Symbol>);
+pub struct MarketSet {
+    session: SessionDate,
+    names: BTreeSet<Symbol>,
+}
 
 /// Why a market set was not built from a universe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -36,17 +41,23 @@ impl MarketSet {
                 size,
             });
         }
-        Ok(Self(
-            members
+        Ok(Self {
+            session: universe.session(),
+            names: members
                 .iter()
                 .filter(|member| member.rank().get() <= size)
                 .map(|member| member.symbol().clone())
                 .collect(),
-        ))
+        })
+    }
+
+    /// The session the universe ranked its names for.
+    pub fn session(&self) -> SessionDate {
+        self.session
     }
 
     pub fn contains(&self, symbol: &Symbol) -> bool {
-        self.0.contains(symbol)
+        self.names.contains(symbol)
     }
 }
 
@@ -139,8 +150,19 @@ impl MarketFlow {
 /// A market set of `names`, ranked in order through a universe of the session 2026-03-02.
 #[cfg(test)]
 pub(crate) fn market_set(names: &[&str]) -> MarketSet {
+    market_set_for(session_of(2), names)
+}
+
+/// A market set of `names`, ranked in order through a universe of `session`, a March 2026 session.
+#[cfg(test)]
+pub(crate) fn market_set_for(session: SessionDate, names: &[&str]) -> MarketSet {
     let size = size_of(u16::try_from(names.len()).unwrap());
-    MarketSet::of(&universe_of(names, size), size).unwrap()
+    MarketSet::of(&universe_of(session, names, size), size).unwrap()
+}
+
+#[cfg(test)]
+fn session_of(day: u32) -> SessionDate {
+    SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, day).unwrap())
 }
 
 #[cfg(test)]
@@ -150,7 +172,7 @@ fn size_of(names: u16) -> UniverseSize {
 
 /// The session 2026-03-02's universe of at most `size` of `names`, ranked in the order given.
 #[cfg(test)]
-fn universe_of(names: &[&str], size: UniverseSize) -> Universe {
+fn universe_of(session: SessionDate, names: &[&str], size: UniverseSize) -> Universe {
     use chrono::NaiveDate;
 
     use crate::common::laboratory::universe::universe;
@@ -159,7 +181,6 @@ fn universe_of(names: &[&str], size: UniverseSize) -> Universe {
     use crate::common::market::security_details::{DetailsSnapshot, SecurityDetails, SecurityType};
     use crate::common::market::trade_bars::{TradeBar, TradeSums};
     use crate::common::market::{Price, Shares, TradeCount};
-    use crate::common::time::SessionDate;
 
     let day =
         |month, day| SessionDate::from_date(NaiveDate::from_ymd_opt(2026, month, day).unwrap());
@@ -201,7 +222,7 @@ fn universe_of(names: &[&str], size: UniverseSize) -> Universe {
         })
         .collect();
     universe(
-        day(3, 2),
+        session,
         &bars,
         &DetailsSnapshot::new(day(3, 1), details),
         |_, _| true,
@@ -340,12 +361,12 @@ mod tests {
         };
         assert_eq!(held(&market_set(&["CCC", "AAA", "BBB"])), names);
         // Ranked CCC, AAA, BBB, so the first two by rank are not the first two by name.
-        let three = universe_of(&["CCC", "AAA", "BBB"], size_of(3));
+        let three = universe_of(session_of(2), &["CCC", "AAA", "BBB"], size_of(3));
         assert_eq!(
             held(&MarketSet::of(&three, size_of(2)).unwrap()),
             ["AAA", "CCC"]
         );
-        let two = universe_of(&names, size_of(2));
+        let two = universe_of(session_of(2), &names, size_of(2));
         // A universe cut at exactly the declared size holds every name the set needs.
         assert_eq!(
             held(&MarketSet::of(&two, size_of(2)).unwrap()),
@@ -359,7 +380,7 @@ mod tests {
             })
         );
         // A universe holding every name screened was not cut, so a larger size keeps them all.
-        let whole = universe_of(&names, size_of(5));
+        let whole = universe_of(session_of(2), &names, size_of(5));
         assert_eq!(held(&MarketSet::of(&whole, size_of(4)).unwrap()), names);
     }
 }
