@@ -276,8 +276,9 @@ fn size(raw: Option<i128>) -> Option<Shares> {
 }
 
 /// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
-/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the SIP's), an
-/// instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the close.
+/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the
+/// SIP's), an instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the
+/// close.
 pub fn quote_tape(
     file: Bytes,
     provider: TickProvider,
@@ -700,6 +701,61 @@ mod tests {
             ]
         );
         assert_eq!(tape.refused().count(), 0);
+        assert_eq!(tape.repaired().count(), 0);
+    }
+
+    #[test]
+    fn test_each_unusable_participant_stamp_is_tallied_by_its_cause() {
+        let tally = |participant, sizes: [Option<i64>; 2]| {
+            let row: Row = (
+                "AAA",
+                Some(2_000),
+                participant,
+                [Some(1000), Some(1001), sizes[0], sizes[1]],
+            );
+            quote_tape(
+                file(TickProvider::Massive, &[row], 6),
+                TickProvider::Massive,
+                &session(),
+                &members(),
+            )
+            .unwrap()
+        };
+        let usable = [Some(100), Some(200)];
+        let kept = |tape: &SessionTape| tape.repaired().first().cloned();
+        assert_eq!(kept(&tally(Some(1_999), usable)), None);
+        assert_eq!(
+            kept(&tally(None, usable)),
+            Some(StampRepaired::Absent {
+                symbol: symbol("AAA"),
+                known_at: instant(2_000)
+            })
+        );
+        assert_eq!(
+            kept(&tally(Some(ZERO_STAMP), usable)),
+            Some(StampRepaired::Zero {
+                symbol: symbol("AAA"),
+                known_at: instant(2_000)
+            })
+        );
+        assert_eq!(
+            kept(&tally(Some(2_001), usable)),
+            Some(StampRepaired::AfterSip {
+                symbol: symbol("AAA"),
+                known_at: instant(2_000),
+                participant: instant(2_001)
+            })
+        );
+        let negative = tally(Some(1_999), [Some(100), Some(-200)]);
+        assert_eq!(negative.events(), [FoldEvent::Clock(instant(23_400_000))]);
+        assert_eq!(
+            negative.refused().first(),
+            Some(&RowRefusal::NoSize {
+                symbol: symbol("AAA"),
+                known_at: instant(2_000),
+                column: "ask_size"
+            })
+        );
     }
 
     #[test]
@@ -768,7 +824,7 @@ mod tests {
 
     /// The event table's SQL drops a locked or crossed quote, and the fold holds both, so where one sorts last at its
     /// instant the fold's read differs from the SQL's `quote_states`, which keeps the update before it: a declared
-    /// parity difference, and why parity joins on (ticker, instant), never on the quote number.
+    /// parity difference, so a parity check joins on (ticker, instant), never on the quote number.
     #[test]
     fn test_an_instants_last_update_may_be_one_the_sql_drops() {
         let rows: [Row; 5] = [
@@ -791,8 +847,7 @@ mod tests {
                 None,
                 [Some(1000), Some(1002), Some(100), Some(200)],
             ),
-            // The crossed bid sorts last, so the read keeps the update before it and touches nothing valid; the SQL
-            // reads 10.00 by 10.03.
+            // The crossed bid sorts last, so the read touches it crossed; the SQL drops it and reads 10.00 by 10.03.
             (
                 "AAA",
                 Some(2_000),
