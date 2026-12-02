@@ -107,9 +107,11 @@ This is a collection of guidelines and references.
   so measure them on a monotonic clock (`tokio::time::Instant`); and schedule host starts and stops in
   `America/New_York` outside the 01:00-02:59 a transition skips or repeats, with the run itself gating on the
   published calendar
-- Judge new code on whether a mutation to it fails a test rather than on the coverage line rate alone; CI does
-  not run mutations, so run `mutate-rust <diff>` locally over a slice's diff when it adds logic worth guarding,
-  and expect a function that only wraps a network call to survive
+- Judge new code on whether a mutation to it fails a test rather than on the coverage line rate alone; CI does not run
+  mutations, so run `mutate-rust <diff>` locally once per pull request that adds logic, over its whole diff just before
+  opening it, with nothing else building and a cap near 15 minutes, then again only for a later commit that adds new
+  logic, over that commit's diff; never run it at a commit, on every push or inside the `reviewer`; record its survivors
+  in the pull request body, and expect a function that only wraps a network call to survive
 - Run `prove-rust` locally when a change touches money arithmetic, the ledger or the book; its Kani harnesses
   under `cfg(kani)` are compiled by nothing else, so CI never sees a proof break
 - When fixing a bug, write tests that reproduce the bug before fixing it, then verify the tests pass after
