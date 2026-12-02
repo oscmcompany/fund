@@ -80,11 +80,24 @@ fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
     }
 }
 
+/// Why a member's row was not read as an event, with the row's values at fault.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RowRefusal {
+    #[error(transparent)]
+    Event(#[from] EventRefusal),
+    #[error("a row of {symbol} known at {known_at} has no size in `{column}`")]
+    NoSize {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        column: &'static str,
+    },
+}
+
 /// A session's events in fold order, ending with a `Clock` at the close, and the rows refused as events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionTape {
     events: Vec<FoldEvent>,
-    refused: Refusals<EventRefusal>,
+    refused: Refusals<RowRefusal>,
 }
 
 impl SessionTape {
@@ -92,7 +105,7 @@ impl SessionTape {
         &self.events
     }
 
-    pub fn refused(&self) -> &Refusals<EventRefusal> {
+    pub fn refused(&self) -> &Refusals<RowRefusal> {
         &self.refused
     }
 }
@@ -181,31 +194,42 @@ struct QuoteRow {
     venue_time: DateTime<Utc>,
 }
 
-/// The sides a row spells: two-sided when each price and size is positive, crossed when its bid is then above its ask,
-/// and one-sided otherwise.
-fn quote_sides([bid, ask, bid_size, ask_size]: [Option<i128>; 4]) -> QuoteSides {
-    let price = |raw: Option<i128>| {
-        raw.and_then(|raw| i64::try_from(raw).ok())
-            .and_then(|ticks| Price::from_ticks(ticks).ok())
-    };
-    let size = |raw: Option<i128>| {
-        raw.and_then(|raw| u64::try_from(raw).ok())
-            .filter(|units| *units > 0)
-            .map(Shares::from_units)
-    };
-    match price(bid)
-        .zip(price(ask))
-        .zip(size(bid_size).zip(size(ask_size)))
-    {
-        Some(((bid, ask), _)) if bid > ask => QuoteSides::Crossed { bid, ask },
-        Some(((bid, ask), (bid_size, ask_size))) => QuoteSides::TwoSided {
-            bid,
-            ask,
-            bid_size,
-            ask_size,
-        },
-        None => QuoteSides::OneSided,
+impl QuoteRow {
+    /// The row as an update, its sides classified as live classifies them.
+    fn update(self) -> Result<QuoteUpdate, RowRefusal> {
+        let [bid, ask, bid_size, ask_size] = self.sides;
+        let sized = |raw, column| {
+            size(raw).ok_or_else(|| RowRefusal::NoSize {
+                symbol: self.symbol.clone(),
+                known_at: self.known_at,
+                column,
+            })
+        };
+        let sides = QuoteSides::of(
+            price(bid),
+            price(ask),
+            sized(bid_size, SIDES[2])?,
+            sized(ask_size, SIDES[3])?,
+        );
+        Ok(QuoteUpdate::new(
+            self.symbol,
+            self.known_at,
+            self.venue_time,
+            sides,
+        )?)
     }
+}
+
+/// A side's price, absent where the row holds none or one no `Price` can be, zero and negative included.
+fn price(raw: Option<i128>) -> Option<Price> {
+    raw.and_then(|raw| i64::try_from(raw).ok())
+        .and_then(|ticks| Price::from_ticks(ticks).ok())
+}
+
+/// A side's size as quoted, zero included, absent where the row holds none or a negative one.
+fn size(raw: Option<i128>) -> Option<Shares> {
+    raw.and_then(|raw| u64::try_from(raw).ok())
+        .map(Shares::from_units)
 }
 
 /// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
@@ -280,12 +304,7 @@ pub fn quote_tape(
         refused: Refusals::default(),
     };
     for row in rows {
-        match QuoteUpdate::new(
-            row.symbol,
-            row.known_at,
-            row.venue_time,
-            quote_sides(row.sides),
-        ) {
+        match row.update() {
             Ok(update) => tape.events.push(FoldEvent::Quote(update)),
             Err(refusal) => tape.refused.note(refusal),
         }
@@ -408,12 +427,25 @@ mod tests {
     }
 
     fn two_sided(bid: i64, ask: i64, bid_size: u64, ask_size: u64) -> QuoteSides {
-        QuoteSides::TwoSided {
-            bid: cents(bid),
-            ask: cents(ask),
-            bid_size: Shares::whole(bid_size).unwrap(),
-            ask_size: Shares::whole(ask_size).unwrap(),
-        }
+        let sides = QuoteSides::of(
+            Some(cents(bid)),
+            Some(cents(ask)),
+            Shares::from_units(bid_size * 1_000_000),
+            Shares::from_units(ask_size * 1_000_000),
+        );
+        assert!(matches!(sides, QuoteSides::TwoSided(_)), "{sides:?}");
+        sides
+    }
+
+    fn crossed(bid: i64, ask: i64, bid_size: u64, ask_size: u64) -> QuoteSides {
+        let sides = QuoteSides::of(
+            Some(cents(bid)),
+            Some(cents(ask)),
+            Shares::from_units(bid_size * 1_000_000),
+            Shares::from_units(ask_size * 1_000_000),
+        );
+        assert!(matches!(sides, QuoteSides::Crossed(_)), "{sides:?}");
+        sides
     }
 
     #[test]
@@ -431,7 +463,7 @@ mod tests {
 
     #[test]
     fn test_massive_quotes_become_the_members_events_in_the_event_tables_order() {
-        let rows: [Row; 14] = [
+        let rows: [Row; 15] = [
             // At the open, so inside the session.
             (
                 "AAA",
@@ -482,17 +514,18 @@ mod tests {
                 None,
                 [Some(2000), Some(2001), Some(100), Some(0)],
             ),
+            // Crossed with a zero size, which stays crossed.
             (
                 "BBB",
                 3_000,
                 None,
-                [Some(2005), Some(2004), Some(100), Some(100)],
+                [Some(2005), Some(2004), Some(0), Some(100)],
             ),
             (
                 "SPY",
                 1_000,
                 None,
-                [Some(50_000), Some(50_001), Some(100), None],
+                [Some(50_000), None, Some(100), Some(100)],
             ),
             (
                 "ZZZ",
@@ -519,6 +552,13 @@ mod tests {
                 Some(4_001),
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
+            // No ask size, so refused.
+            (
+                "AAA",
+                5_000,
+                None,
+                [Some(1000), Some(1001), Some(100), None],
+            ),
         ];
         let tape = quote_tape(
             file(TickProvider::Massive, &rows, 6),
@@ -538,26 +578,18 @@ mod tests {
                 quote("AAA", 1_000, 999, two_sided(1001, 1003, 100, 200)),
                 quote("SPY", 1_000, 1_000, QuoteSides::OneSided),
                 quote("BBB", 2_000, 2_000, QuoteSides::OneSided),
-                quote("BBB", 2_000, 2_000, QuoteSides::OneSided),
-                quote(
-                    "BBB",
-                    3_000,
-                    3_000,
-                    QuoteSides::Crossed {
-                        bid: cents(2005),
-                        ask: cents(2004)
-                    }
-                ),
+                quote("BBB", 2_000, 2_000, two_sided(2000, 2001, 100, 0)),
+                quote("BBB", 3_000, 3_000, crossed(2005, 2004, 0, 100)),
                 FoldEvent::Clock(instant(23_400_000)),
             ]
         );
-        assert_eq!(tape.refused().count(), 1);
+        assert_eq!(tape.refused().count(), 2);
         assert_eq!(
             tape.refused().first(),
-            Some(&EventRefusal::ReceivedBeforeVenue {
+            Some(&RowRefusal::Event(EventRefusal::ReceivedBeforeVenue {
                 venue_time: instant(4_001),
                 known_at: instant(4_000)
-            })
+            }))
         );
     }
 
