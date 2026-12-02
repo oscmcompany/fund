@@ -13,7 +13,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaData;
 
 use super::depth::Refusals;
-use crate::common::fold::event::{EventRefusal, QuoteSides, QuoteUpdate};
+use crate::common::fold::event::{QuoteSides, QuoteUpdate};
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::storage::{ObjectKey, StorageClass, TickProvider};
@@ -70,8 +70,6 @@ pub enum TapeRefusal {
         expected: &'static str,
         found: String,
     },
-    #[error("a row of {symbol} has no `{name}`")]
-    Null { name: &'static str, symbol: Symbol },
 }
 
 fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
@@ -83,8 +81,8 @@ fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
 /// Why a member's row was not read as an event, with the row's values at fault.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RowRefusal {
-    #[error(transparent)]
-    Event(#[from] EventRefusal),
+    #[error("a row of {symbol} has no SIP stamp")]
+    NoSipStamp { symbol: Symbol },
     #[error("a row of {symbol} known at {known_at} has no size in `{column}`")]
     NoSize {
         symbol: Symbol,
@@ -93,11 +91,31 @@ pub enum RowRefusal {
     },
 }
 
+/// A participant stamp the tape could not take as the venue's, so the SIP's stamp stands in for it, with the stamp as
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StampRepaired {
+    Absent {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+    },
+    Zero {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+    },
+    AfterSip {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        participant: DateTime<Utc>,
+    },
+}
+
 /// A session's events in fold order, ending with a `Clock` at the close, and the rows refused as events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionTape {
     events: Vec<FoldEvent>,
     refused: Refusals<RowRefusal>,
+    repaired: Refusals<StampRepaired>,
 }
 
 impl SessionTape {
@@ -107,6 +125,10 @@ impl SessionTape {
 
     pub fn refused(&self) -> &Refusals<RowRefusal> {
         &self.refused
+    }
+
+    pub fn repaired(&self) -> &Refusals<StampRepaired> {
+        &self.repaired
     }
 }
 
@@ -185,18 +207,49 @@ fn holding(metadata: &ParquetMetaData, names: &BTreeMap<&str, &Symbol>) -> Vec<u
         .collect()
 }
 
+/// The participant's stamp as a row holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ParticipantStamp {
+    /// The provider keeps none, so the SIP's stamp is the venue's.
+    NotKept,
+    Read(Option<DateTime<Utc>>),
+}
+
 /// A member's quote as read, each side's raw millionths kept to order an instant's updates.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct QuoteRow {
     known_at: DateTime<Utc>,
     symbol: Symbol,
     sides: [Option<i128>; 4],
-    venue_time: DateTime<Utc>,
+    participant: ParticipantStamp,
 }
 
 impl QuoteRow {
-    /// The row as an update, its sides classified as live classifies them.
-    fn update(self) -> Result<QuoteUpdate, RowRefusal> {
+    /// The venue's stamp: the participant's where it is usable, else the SIP's, with the repair made.
+    fn venue_time(&self) -> (DateTime<Utc>, Option<StampRepaired>) {
+        let (symbol, known_at) = (self.symbol.clone(), self.known_at);
+        match self.participant {
+            ParticipantStamp::NotKept => (known_at, None),
+            ParticipantStamp::Read(None) => {
+                (known_at, Some(StampRepaired::Absent { symbol, known_at }))
+            }
+            ParticipantStamp::Read(Some(participant)) if participant == DateTime::UNIX_EPOCH => {
+                (known_at, Some(StampRepaired::Zero { symbol, known_at }))
+            }
+            ParticipantStamp::Read(Some(participant)) if participant > known_at => (
+                known_at,
+                Some(StampRepaired::AfterSip {
+                    symbol,
+                    known_at,
+                    participant,
+                }),
+            ),
+            ParticipantStamp::Read(Some(participant)) => (participant, None),
+        }
+    }
+
+    /// The row as an update, its sides classified as live classifies them, with any repair of its venue stamp.
+    fn update(self) -> Result<(QuoteUpdate, Option<StampRepaired>), RowRefusal> {
         let [bid, ask, bid_size, ask_size] = self.sides;
         let sized = |raw, column| {
             size(raw).ok_or_else(|| RowRefusal::NoSize {
@@ -211,12 +264,10 @@ impl QuoteRow {
             sized(bid_size, SIDES[2])?,
             sized(ask_size, SIDES[3])?,
         );
-        Ok(QuoteUpdate::new(
-            self.symbol,
-            self.known_at,
-            self.venue_time,
-            sides,
-        )?)
+        let (venue_time, repaired) = self.venue_time();
+        let update = QuoteUpdate::new(self.symbol, self.known_at, venue_time, sides)
+            .expect("a venue stamp after the SIP's is repaired to it");
+        Ok((update, repaired))
     }
 }
 
@@ -233,7 +284,7 @@ fn size(raw: Option<i128>) -> Option<Shares> {
 }
 
 /// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
-/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept (else the SIP's), an
+/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the SIP's), an
 /// instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the close.
 pub fn quote_tape(
     file: Bytes,
@@ -257,6 +308,7 @@ pub fn quote_tape(
         .map_err(parquet)?;
     let (open, close) = session.hours();
     let mut rows = Vec::new();
+    let mut refused = Refusals::default();
     for batch in reader {
         let batch = batch.map_err(parquet)?;
         let tickers = typed::<StringArray>(&batch, "ticker", "a string")?;
@@ -283,10 +335,12 @@ pub fn quote_tape(
             let Some(symbol) = member else {
                 continue;
             };
-            let known_at = at(known, row).ok_or_else(|| TapeRefusal::Null {
-                name: sip,
-                symbol: (*symbol).clone(),
-            })?;
+            let Some(known_at) = at(known, row) else {
+                refused.note(RowRefusal::NoSipStamp {
+                    symbol: (*symbol).clone(),
+                });
+                continue;
+            };
             if known_at < open || known_at >= close {
                 continue;
             }
@@ -294,18 +348,26 @@ pub fn quote_tape(
                 known_at,
                 symbol: (*symbol).clone(),
                 sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
-                venue_time: venue.and_then(|venue| at(venue, row)).unwrap_or(known_at),
+                participant: venue.map_or(ParticipantStamp::NotKept, |venue| {
+                    ParticipantStamp::Read(at(venue, row))
+                }),
             });
         }
     }
     rows.sort_unstable();
     let mut tape = SessionTape {
         events: Vec::with_capacity(rows.len() + 1),
-        refused: Refusals::default(),
+        refused,
+        repaired: Refusals::default(),
     };
     for row in rows {
         match row.update() {
-            Ok(update) => tape.events.push(FoldEvent::Quote(update)),
+            Ok((update, repaired)) => {
+                tape.events.push(FoldEvent::Quote(update));
+                if let Some(repaired) = repaired {
+                    tape.repaired.note(repaired);
+                }
+            }
             Err(refusal) => tape.refused.note(refusal),
         }
     }
@@ -348,7 +410,10 @@ mod tests {
 
     /// A cleaned quote row: ticker, SIP and participant milliseconds after the open, and bid, ask and sizes in cents
     /// and whole shares, scaled to millionths as the file stores them.
-    type Row = (&'static str, i64, Option<i64>, [Option<i64>; 4]);
+    type Row = (&'static str, Option<i64>, Option<i64>, [Option<i64>; 4]);
+
+    /// The milliseconds after the open a stored stamp of zero nanoseconds lies at, 2026-03-02 14:30 UTC before 1970.
+    const ZERO_STAMP: i64 = -1_772_461_800_000;
 
     /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
     fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
@@ -369,7 +434,7 @@ mod tests {
             Arc::new(StringArray::from(
                 rows.iter().map(|row| row.0).collect::<Vec<_>>(),
             )),
-            timestamps(rows.iter().map(|row| Some(nanoseconds(row.1))).collect()),
+            timestamps(rows.iter().map(|row| row.1.map(nanoseconds)).collect()),
             Arc::new(StringArray::from(vec!["R"; rows.len()])),
         ];
         if let Some(participant) = participant {
@@ -463,101 +528,115 @@ mod tests {
 
     #[test]
     fn test_massive_quotes_become_the_members_events_in_the_event_tables_order() {
-        let rows: [Row; 15] = [
+        let rows: [Row; 17] = [
             // At the open, so inside the session.
             (
                 "AAA",
-                0,
+                Some(0),
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
             // An instant's three updates, stored out of order: the event table numbers them by bid, then ask.
             (
                 "AAA",
-                1_000,
+                Some(1_000),
                 Some(999),
                 [Some(1001), Some(1003), Some(100), Some(200)],
             ),
             (
                 "AAA",
-                1_000,
+                Some(1_000),
                 Some(999),
                 [Some(1000), Some(1003), Some(100), Some(200)],
             ),
             (
                 "AAA",
-                1_000,
+                Some(1_000),
                 None,
                 [Some(1000), Some(1002), Some(300), Some(200)],
             ),
             (
                 "AAA",
-                1_000,
+                Some(1_000),
                 None,
                 [Some(1000), Some(1002), Some(100), Some(200)],
             ),
             (
                 "BBB",
-                500,
+                Some(500),
                 Some(400),
                 [Some(2000), Some(2000), Some(100), Some(100)],
             ),
             (
                 "BBB",
-                2_000,
+                Some(2_000),
                 None,
                 [Some(0), Some(2001), Some(100), Some(100)],
             ),
             (
                 "BBB",
-                2_000,
+                Some(2_000),
                 None,
                 [Some(2000), Some(2001), Some(100), Some(0)],
             ),
             // Crossed with a zero size, which stays crossed.
             (
                 "BBB",
-                3_000,
+                Some(3_000),
                 None,
                 [Some(2005), Some(2004), Some(0), Some(100)],
             ),
             (
                 "SPY",
-                1_000,
+                Some(1_000),
                 None,
                 [Some(50_000), None, Some(100), Some(100)],
             ),
             (
                 "ZZZ",
-                1_000,
+                Some(1_000),
                 None,
                 [Some(100), Some(101), Some(100), Some(100)],
             ),
             (
                 "AAA",
-                -1,
+                Some(-1),
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
             (
                 "AAA",
-                23_400_000,
+                Some(23_400_000),
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
-            // Stamped by the participant after the SIP, so refused.
+            // Stamped by the participant after the SIP, so the SIP's stamp stands for the venue's.
             (
                 "AAA",
-                4_000,
+                Some(4_000),
                 Some(4_001),
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
             // No ask size, so refused.
             (
                 "AAA",
-                5_000,
+                Some(5_000),
                 None,
                 [Some(1000), Some(1001), Some(100), None],
+            ),
+            // A participant stamp of zero, which the SIP's stamp also replaces.
+            (
+                "AAA",
+                Some(6_000),
+                Some(ZERO_STAMP),
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+            // No SIP stamp, so refused.
+            (
+                "BBB",
+                None,
+                Some(6_000),
+                [Some(2000), Some(2001), Some(100), Some(100)],
             ),
         ];
         let tape = quote_tape(
@@ -580,16 +659,26 @@ mod tests {
                 quote("BBB", 2_000, 2_000, QuoteSides::OneSided),
                 quote("BBB", 2_000, 2_000, two_sided(2000, 2001, 100, 0)),
                 quote("BBB", 3_000, 3_000, crossed(2005, 2004, 0, 100)),
+                quote("AAA", 4_000, 4_000, two_sided(1000, 1001, 100, 100)),
+                quote("AAA", 6_000, 6_000, two_sided(1000, 1001, 100, 100)),
                 FoldEvent::Clock(instant(23_400_000)),
             ]
         );
         assert_eq!(tape.refused().count(), 2);
         assert_eq!(
             tape.refused().first(),
-            Some(&RowRefusal::Event(EventRefusal::ReceivedBeforeVenue {
-                venue_time: instant(4_001),
-                known_at: instant(4_000)
-            }))
+            Some(&RowRefusal::NoSipStamp {
+                symbol: symbol("BBB")
+            })
+        );
+        // The seven kept Massive rows with no participant stamp, the stamp after the SIP's and the zero one.
+        assert_eq!(tape.repaired().count(), 9);
+        assert_eq!(
+            tape.repaired().first(),
+            Some(&StampRepaired::Absent {
+                symbol: symbol("AAA"),
+                known_at: instant(0)
+            })
         );
     }
 
@@ -598,13 +687,13 @@ mod tests {
         let rows: [Row; 2] = [
             (
                 "BBB",
-                2_000,
+                Some(2_000),
                 None,
                 [Some(2000), Some(2001), Some(100), Some(100)],
             ),
             (
                 "AAA",
-                2_000,
+                Some(2_000),
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
@@ -631,7 +720,7 @@ mod tests {
     fn test_a_file_of_another_spelling_or_scale_is_refused_by_column() {
         let rows: [Row; 1] = [(
             "AAA",
-            2_000,
+            Some(2_000),
             None,
             [Some(1000), Some(1001), Some(100), Some(100)],
         )];
@@ -668,7 +757,7 @@ mod tests {
         let row = |ticker| {
             (
                 ticker,
-                2_000,
+                Some(2_000),
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             )
