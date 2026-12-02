@@ -1,6 +1,6 @@
 //! A name's state copied out at a read: the decision's touch and every feature, never a forward value.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
@@ -87,7 +87,7 @@ static ALL: LazyLock<Vec<Feature>> = LazyLock::new(|| {
     .collect()
 });
 
-static POSITIONS: LazyLock<HashMap<Feature, usize>> = LazyLock::new(|| {
+static POSITIONS: LazyLock<BTreeMap<Feature, usize>> = LazyLock::new(|| {
     ALL.iter()
         .enumerate()
         .map(|(index, feature)| (*feature, index))
