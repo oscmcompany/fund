@@ -10,7 +10,7 @@ use super::event::{PrintUpdate, PrintVenue};
 use super::lookback::{PrintWindow, TimeTrail, UpdateTrail};
 use super::read::Unmeasured;
 use crate::common::book::Side;
-use crate::common::market::trade_bars::{Eligibility, HighLow};
+use crate::common::market::trade_bars::HighLow;
 use crate::common::market::{DollarVolume, PRICE_SCALE, SHARE_SCALE};
 use crate::common::monoid::{Monoid, Semigroup};
 
@@ -243,11 +243,7 @@ impl PrintHistory {
     pub fn apply(&mut self, print: &PrintUpdate, against_mid: Option<Ordering>) {
         let at = print.known_at();
         self.latest = self.latest.combine(PrintCumulative::of(print, against_mid));
-        let eligible = match print.eligibility() {
-            Eligibility::Resolved(rules) => rules.high_low,
-            Eligibility::Unresolved(_) => false,
-        };
-        if eligible {
+        if print.sets_high_low() {
             let price =
                 HighLow::new(print.price(), print.price()).expect("one price is its own range");
             self.range = Some(self.range.map_or(price, |range| range.combine(price)));
@@ -302,7 +298,7 @@ mod tests {
 
     use super::*;
     use crate::common::fold::lookback::{SecondsBack, UpdatesBack};
-    use crate::common::market::trade_bars::UpdateRules;
+    use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::market::{Price, Shares, Symbol};
     use crate::common::monoid::laws;
 

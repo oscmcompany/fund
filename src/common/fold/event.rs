@@ -251,6 +251,14 @@ impl PrintUpdate {
     pub fn eligibility(&self) -> Eligibility {
         self.eligibility
     }
+
+    /// Whether the print may set the session's high and low, which an unplaced condition never does.
+    pub fn sets_high_low(&self) -> bool {
+        match self.eligibility {
+            Eligibility::Resolved(rules) => rules.high_low,
+            Eligibility::Unresolved(_) => false,
+        }
+    }
 }
 
 #[cfg(test)]

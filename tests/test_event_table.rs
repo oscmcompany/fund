@@ -9,6 +9,9 @@ use std::process::Command;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use fund::common::book::Side;
 use fund::common::cost::FillBound;
+use fund::common::fold::context::SessionContext;
+use fund::common::fold::event::{PrintUpdate, PrintVenue};
+use fund::common::fold::market::MarketSet;
 use fund::common::fold::read::Read;
 use fund::common::fold::timing::{KnownAtSource, PointInTime};
 use fund::common::fold::{EventFold, FoldEvent, Members};
@@ -25,8 +28,8 @@ use fund::common::market::aggregate::TradeTotals;
 use fund::common::market::record::{BarInterval, Partition};
 use fund::common::market::security_details::{SecurityDetails, SecurityType};
 use fund::common::market::trade_bars::{
-    Condition, ConditionCode, ConditionLetter, ConditionStatus, HighLow, OpenClose, TradeBar,
-    TradeConditions, TradeSums, UpdateRules,
+    Condition, ConditionCode, ConditionLetter, ConditionStatus, Eligibility, HighLow, OpenClose,
+    TradeBar, TradeConditions, TradeSums, UpdateRules,
 };
 use fund::common::market::{DollarVolume, Price, Shares, StampedPrice, Symbol, TradeCount};
 use fund::common::storage::{
@@ -1462,37 +1465,59 @@ fn labeled(
 ) -> BTreeMap<(String, i64), Vec<Option<f64>>> {
     let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
     let session = TradingSession::new(date(6, 16), at(9, 30), at(16, 0)).unwrap();
-    let members = Members::new(["AAA", "BBB"].map(|raw| Symbol::new(raw).unwrap()).into());
+    let universe = named();
+    let contexts = universe.members().iter().map(|member| {
+        SessionContext::new(
+            session.date(),
+            member.symbol(),
+            member.rank(),
+            member.industry(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    });
+    let market = MarketSet::of(&universe, UniverseSize::new(NonZeroU16::new(10).unwrap())).unwrap();
+    let members = Members::new(contexts, market);
     let tape = quote_tape(file, TickProvider::Massive, &session, &members).unwrap();
     assert_eq!(tape.refused().count(), 0);
-    let mut fold = EventFold::open(&session, point_in_time, members.clone()).unwrap();
+    let mut fold = EventFold::open(&session, point_in_time, members).unwrap();
     let horizons = ForwardHorizons::from_seconds([NonZeroU32::new(horizon).unwrap()].into());
     let window = RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap());
-    let mut labeler = Labeler::new(&horizons, window, &session, &members);
+    let mut labeler = Labeler::new(&horizons, window, &session);
     let (open, _) = session.hours();
     let (mut reads, mut forwards) = (Vec::new(), Vec::new());
     let mut prints = prints.iter().peekable();
     for event in tape.events() {
         let known_at = match event {
             FoldEvent::Quote(update) => update.known_at(),
+            FoldEvent::Print(print) => print.known_at(),
             FoldEvent::Clock(now) => *now,
         };
-        // Prints are not yet fold events, so a clock just before each releases the reads it may fill.
+        // Each print stamped at or before the next quote is folded first, as the table's prints are regular sales.
         while let Some((raw, milliseconds, price)) = prints.next_if(|(_, milliseconds, _)| {
             open + TimeDelta::milliseconds(*milliseconds) <= known_at
         }) {
             let printed = open + TimeDelta::milliseconds(*milliseconds);
-            let clock = FoldEvent::Clock(printed - TimeDelta::nanoseconds(1));
-            fold.apply(&clock, |read| {
+            let print = FoldEvent::Print(
+                PrintUpdate::new(
+                    Symbol::new(raw).unwrap(),
+                    printed,
+                    printed,
+                    fixture_price(*price),
+                    Shares::whole(100).unwrap(),
+                    false,
+                    PrintVenue::Exchange,
+                    Eligibility::Resolved(UpdateRules::EVERYTHING),
+                )
+                .unwrap(),
+            );
+            fold.apply(&print, |read| {
                 labeler.track(&read).unwrap();
                 reads.push(read);
             })
             .unwrap();
-            labeler.observe(&clock, |forward| forwards.push(forward));
-            let symbol = Symbol::new(raw).unwrap();
-            labeler.observe_eligible_print(&symbol, printed, fixture_price(*price), |forward| {
-                forwards.push(forward)
-            });
+            labeler.observe(&print, |forward| forwards.push(forward));
         }
         fold.apply(event, |read| {
             labeler.track(&read).unwrap();

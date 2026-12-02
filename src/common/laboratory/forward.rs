@@ -10,10 +10,10 @@ use strum::IntoEnumIterator;
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
+use crate::common::fold::FoldEvent;
 use crate::common::fold::event::{EventNumber, QuoteSides};
-use crate::common::fold::read::{Feature, FeatureValue, Read};
+use crate::common::fold::read::{Feature, FeatureValue, IndexName, Read};
 use crate::common::fold::timing::last_read;
-use crate::common::fold::{FoldEvent, Members};
 use crate::common::laboratory::entry::{
     EventRow, ExitQuote, ExitUnread, RestingLabels, TouchAfterArrival, UnknownCause, bound_index,
     side_index, trailing_spread,
@@ -291,18 +291,17 @@ pub struct Labeler {
 }
 
 impl Labeler {
-    /// A labeler of `session`, measuring each index return against the members' benchmark.
+    /// A labeler of `session`, measuring each index return against SPY.
     pub fn new(
         horizons: &ForwardHorizons,
         resting: RestingWindow,
         session: &TradingSession,
-        members: &Members,
     ) -> Self {
         let (_, close) = session.hours();
         Self {
             resting,
             last_read: last_read(close),
-            index: members.benchmark().clone(),
+            index: IndexName::Spy.symbol(),
             probes: horizons
                 .0
                 .iter()
@@ -364,7 +363,7 @@ impl Labeler {
     }
 
     /// Resolves every probe falling before the event's `known_at` (or, for a `Clock`, at or before its instant),
-    /// emitting each label as it resolves, then takes the event's quote.
+    /// emitting each label as it resolves, then takes a quote, or fills what an eligible print reaches.
     pub fn observe(&mut self, event: &FoldEvent, mut emit: impl FnMut(Labeled)) {
         match event {
             FoldEvent::Quote(update) => {
@@ -379,6 +378,14 @@ impl Labeler {
                     QuoteSides::OneSided | QuoteSides::Crossed(_) => {}
                 }
             }
+            FoldEvent::Print(print) => {
+                let known_at = print.known_at();
+                self.resolve(|instant| instant < known_at, &mut emit);
+                self.advance(known_at);
+                if print.sets_high_low() {
+                    self.fill(print.symbol(), known_at, print.price());
+                }
+            }
             FoldEvent::Clock(now) => {
                 self.resolve(|instant| instant <= *now, &mut emit);
                 self.advance(*now);
@@ -390,17 +397,8 @@ impl Labeler {
         self.through = self.through.max(Some(instant));
     }
 
-    /// Resolves the probes before `known_at`, then fills each order resting on `symbol` since before it that a print
-    /// at `price`, eligible to set the session's high and low, reaches under each bound.
-    pub fn observe_eligible_print(
-        &mut self,
-        symbol: &Symbol,
-        known_at: DateTime<Utc>,
-        price: Price,
-        mut emit: impl FnMut(Labeled),
-    ) {
-        self.resolve(|instant| instant < known_at, &mut emit);
-        self.advance(known_at);
+    /// Fills each order resting on `symbol` since before `known_at` that a print at `price` reaches under each bound.
+    fn fill(&mut self, symbol: &Symbol, known_at: DateTime<Utc>, price: Price) {
         let Some(open) = self.resting_open.get(symbol) else {
             return;
         };
@@ -594,18 +592,17 @@ pub fn event_row(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use chrono::{NaiveDate, NaiveTime, TimeZone};
     use proptest::prelude::*;
 
     use super::*;
-    use crate::common::fold::event::QuoteUpdate;
+    use crate::common::fold::event::{PrintUpdate, PrintVenue, QuoteUpdate};
     use crate::common::fold::read::Features;
     use crate::common::laboratory::entry::Resting;
     use crate::common::market::Shares;
     use crate::common::market::quote_bars::Spread;
     use crate::common::market::state::LastQuote;
+    use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::time::SessionDate;
 
     /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC, so its last read is 20:59:59 UTC.
@@ -684,13 +681,34 @@ mod tests {
     fn labeler(horizons: &[u32], resting: u32) -> Labeler {
         let horizons =
             ForwardHorizons::from_seconds(horizons.iter().copied().map(seconds).collect());
-        let members = Members::new(BTreeSet::from([symbol("AAA"), symbol("BBB")]));
         Labeler::new(
             &horizons,
             RestingWindow::from_seconds(seconds(resting)),
             &session(),
-            &members,
         )
+    }
+
+    /// A hundred-share print of `raw` on an exchange at `milliseconds` and `price` cents, under `rules`.
+    fn print_under(raw: &str, milliseconds: i64, price: i64, rules: UpdateRules) -> FoldEvent {
+        let at = instant(milliseconds);
+        FoldEvent::Print(
+            PrintUpdate::new(
+                symbol(raw),
+                at,
+                at,
+                cents(price),
+                Shares::whole(100).unwrap(),
+                false,
+                PrintVenue::Exchange,
+                Eligibility::Resolved(rules),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A regular print, eligible to set the session's high and low.
+    fn print(raw: &str, milliseconds: i64, price: i64) -> FoldEvent {
+        print_under(raw, milliseconds, price, UpdateRules::EVERYTHING)
     }
 
     /// Every label's key: symbol, quote number, read instant and the horizon, or `None` for the resting labels.
@@ -903,6 +921,11 @@ mod tests {
         labeler.observe(&quote("BBB", 0, two_sided(2000, 2002)), |_| {});
         labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
         labeler.track(&read("BBB", 3, 500, 0, 2000, 2002)).unwrap();
+        // Through both of AAA's limits, but eligible to set no high or low, so it fills nothing.
+        labeler.observe(
+            &print_under("AAA", 1_500, 990, UpdateRules::VOLUME_ONLY),
+            |labeled| labels.push(labeled),
+        );
         for (raw, milliseconds, price) in [
             // At arrival, so before the window opens.
             ("AAA", 500, 990),
@@ -914,20 +937,15 @@ mod tests {
             // At the window's end, which it reaches.
             ("AAA", 10_500, 1003),
         ] {
-            labeler.observe_eligible_print(
-                &symbol(raw),
-                instant(milliseconds),
-                cents(price),
-                |labeled| labels.push(labeled),
-            );
+            labeler.observe(&print(raw, milliseconds, price), |labeled| {
+                labels.push(labeled)
+            });
         }
         // A print after the window's end fills nothing.
         labeler.observe(&quote("AAA", 10_500, two_sided(1005, 1008)), |labeled| {
             labels.push(labeled)
         });
-        labeler.observe_eligible_print(&symbol("AAA"), instant(10_501), cents(1100), |labeled| {
-            labels.push(labeled)
-        });
+        labeler.observe(&print("AAA", 10_501, 1100), |labeled| labels.push(labeled));
         labeler.close(|labeled| labels.push(labeled));
         let resting = |raw: &str| {
             let rows = keys(&labels)
@@ -1012,12 +1030,9 @@ mod tests {
                 at: instant(23_339_000)
             })
         );
-        labeler.observe_eligible_print(
-            &symbol("AAA"),
-            instant(23_341_000),
-            cents(900),
-            |labeled| labels.push(labeled),
-        );
+        labeler.observe(&print("AAA", 23_341_000, 900), |labeled| {
+            labels.push(labeled)
+        });
         labeler.close(|labeled| labels.push(labeled));
         assert_eq!(
             resting_of(&labels, "AAA", 23_340_000).label(),
@@ -1093,7 +1108,7 @@ mod tests {
         labeler
             .track(&read("AAA", 3, 2_000, 2_000, 1001, 1003))
             .unwrap();
-        labeler.observe_eligible_print(&symbol("AAA"), instant(3_000), cents(1002), |_| {});
+        labeler.observe(&print("AAA", 3_000, 1002), |_| {});
         assert_eq!(
             labeler.track(&read("AAA", 4, 2_500, 2_000, 1001, 1003)),
             Err(TrackRefusal::OutOfOrder {
@@ -1276,7 +1291,7 @@ mod tests {
                 }
                 match step {
                     Step::Quote(event) => labeler.observe(event, |labeled| labels.push(labeled)),
-                    Step::Print(at, price) => labeler.observe_eligible_print(&symbol("AAA"), instant(*at), cents(*price), |labeled| labels.push(labeled)),
+                    Step::Print(at, price) => labeler.observe(&print("AAA", *at, *price), |labeled| labels.push(labeled)),
                     Step::Clock(at) => labeler.observe(&FoldEvent::Clock(instant(*at)), |labeled| labels.push(labeled)),
                 }
             }
