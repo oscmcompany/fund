@@ -365,7 +365,9 @@ mod tests {
     use super::*;
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
-    use crate::common::market::trade_bars::{Eligibility, UpdateRules};
+    use crate::common::market::trade_bars::{
+        ConditionLetter, Eligibility, Tape, Unplaced, UpdateRules,
+    };
     use crate::common::market::{Price, Shares};
     use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
@@ -435,12 +437,32 @@ mod tests {
         venue: PrintVenue,
         eligible: bool,
     ) -> FoldEvent {
-        let at = instant(milliseconds);
         let rules = UpdateRules {
             volume: true,
             high_low: eligible,
             open_close: true,
         };
+        print_of(
+            raw,
+            milliseconds,
+            price_ticks,
+            shares,
+            sweep,
+            venue,
+            Eligibility::Resolved(rules),
+        )
+    }
+
+    fn print_of(
+        raw: &str,
+        milliseconds: i64,
+        price_ticks: i64,
+        shares: u64,
+        sweep: bool,
+        venue: PrintVenue,
+        eligibility: Eligibility,
+    ) -> FoldEvent {
+        let at = instant(milliseconds);
         FoldEvent::Print(
             PrintUpdate::new(
                 symbol(raw),
@@ -450,7 +472,7 @@ mod tests {
                 Shares::whole(shares).unwrap(),
                 sweep,
                 venue,
-                Eligibility::Resolved(rules),
+                eligibility,
             )
             .unwrap(),
         )
@@ -650,6 +672,47 @@ mod tests {
                 .get(Feature::TradeSign(PrintWindow::Prints(UpdatesBack::Ten))),
             Err(Unmeasured::BeforeFirstLookback)
         );
+    }
+
+    #[test]
+    fn test_only_prints_eligible_for_the_high_and_low_set_the_range() {
+        use PrintVenue::Exchange;
+        let unresolved = |milliseconds, price_ticks| {
+            let unplaced = Unplaced::UnknownLetter {
+                tape: Tape::ConsolidatedTape,
+                letter: ConditionLetter::of('Z'),
+            };
+            print_of(
+                "AAA",
+                milliseconds,
+                price_ticks,
+                100,
+                false,
+                Exchange,
+                Eligibility::Unresolved(unplaced),
+            )
+        };
+        let events = [
+            quote("AAA", 0, two_sided(1000, 1002, 100, 100)),
+            print("AAA", 0, 11_000_000, 100, false, Exchange, false),
+            unresolved(0, 9_000_000),
+            print("AAA", 1_000, 10_000_000, 100, false, Exchange, true),
+            print("AAA", 1_000, 10_040_000, 100, false, Exchange, true),
+            print("AAA", 1_500, 12_000_000, 100, false, Exchange, false),
+            unresolved(1_500, 8_000_000),
+            quote("AAA", 2_000, two_sided(1001, 1003, 100, 100)),
+        ];
+        let reads = closed(fold(500), &events);
+        assert_eq!(
+            reads.iter().map(Read::at).collect::<Vec<_>>(),
+            vec![instant(500), instant(2_500)]
+        );
+        assert_eq!(
+            reads[0].features().get(Feature::RangePosition),
+            Err(Unmeasured::NoEligiblePrintYet)
+        );
+        // The 10.02 mid halfway across 10.00 to 10.04, whatever the outliers on either side.
+        assert_near(&reads[1], Feature::RangePosition, 0.5);
     }
 
     #[test]
