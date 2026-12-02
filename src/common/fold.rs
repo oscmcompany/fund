@@ -428,7 +428,7 @@ mod tests {
     use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
     use proptest::prelude::*;
 
-    use super::context::SessionContext;
+    use super::context::{SessionContext, weekdays_before};
     use super::decay::HalfLife;
     use super::event::{PrintVenue, QuoteSides};
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
@@ -465,7 +465,9 @@ mod tests {
     fn members(traded: &[&str], market: &[&str]) -> Members {
         let contexts = (1..).zip(traded).map(|(rank, raw)| {
             SessionContext::new(
-                SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap()),
+                &weekdays_before(SessionDate::from_date(
+                    NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+                )),
                 &symbol(raw),
                 NonZeroU16::new(rank).unwrap(),
                 Industry::Other,
@@ -919,7 +921,7 @@ mod tests {
                 .collect()
         };
         let context = SessionContext::new(
-            date,
+            &weekdays_before(date),
             &symbol("AAA"),
             NonZeroU16::new(7).unwrap(),
             Industry::Energy,
@@ -1311,7 +1313,7 @@ mod tests {
         let today = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
         for built_for in [today.plus_calendar_days(1), today.plus_calendar_days(-3)] {
             let context = SessionContext::new(
-                built_for,
+                &weekdays_before(built_for),
                 &symbol("AAA"),
                 NonZeroU16::MIN,
                 Industry::Other,

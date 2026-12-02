@@ -15,7 +15,7 @@ pub use crate::common::fold::timing::{EmptyWindow, EntryWindow, ReadDelay};
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
-use crate::common::fold::context::{DAILY_RETURN_LIMIT, industry_number};
+use crate::common::fold::context::{DAILY_RETURN_LIMIT, DailyLookback, industry_number};
 use crate::common::fold::print::{
     BLOCK_DOLLARS, BLOCK_SHARES, RETAIL_BUY_HUNDREDTHS, RETAIL_SELL_HUNDREDTHS, ROUND_LOT_SHARES,
 };
@@ -30,9 +30,6 @@ use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
 pub mod depth;
-
-/// The trading days of daily closes the table reads before a session, giving sixty daily returns.
-const DAILY_LOOKBACK: usize = 61;
 
 /// Binds the scratch ticks and the archive the table reads to the buckets named by `AWS_S3_PROFILE_BUCKET_NAME` and
 /// `AWS_S3_ARCHIVE_BUCKET_NAME`.
@@ -1003,12 +1000,8 @@ fn daily_lookback(
         })
         .map(TradesKey::session)
         .collect();
-    let days: Vec<SessionDate> =
-        std::iter::successors(calendar.previous_trading_day(session), |day| {
-            calendar.previous_trading_day(*day)
-        })
-        .take(DAILY_LOOKBACK)
-        .collect();
+    let lookback = DailyLookback::before(calendar, session);
+    let days = lookback.days();
     let run = days.iter().take_while(|day| held.contains(day)).count();
     let (read, rest) = days.split_at(run);
     match (read.is_empty(), rest.first()) {

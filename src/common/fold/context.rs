@@ -10,12 +10,54 @@ use super::read::{FeatureValue, IndexName, Unmeasured};
 use crate::common::market::industry::Industry;
 use crate::common::market::{Price, Symbol};
 use crate::common::time::SessionDate;
+use crate::common::time::calendar::TradingCalendar;
 
 /// A daily return this large or larger in either direction is left out of the daily features.
 pub const DAILY_RETURN_LIMIT: f64 = 0.4;
 
 /// How many of the latest closes the daily volatility reads the returns of.
 const VOLATILITY_CLOSES: usize = 20;
+
+/// The trading days of daily closes read before a session, giving sixty daily returns.
+pub const DAILY_LOOKBACK: usize = 61;
+
+/// The trading days before a session whose daily closes are read, newest first: `DAILY_LOOKBACK` of them, or fewer
+/// where the calendar starts later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyLookback {
+    session: SessionDate,
+    days: Vec<SessionDate>,
+}
+
+impl DailyLookback {
+    pub fn before(calendar: &TradingCalendar, session: SessionDate) -> Self {
+        let days = std::iter::successors(calendar.previous_trading_day(session), |day| {
+            calendar.previous_trading_day(*day)
+        })
+        .take(DAILY_LOOKBACK)
+        .collect();
+        Self { session, days }
+    }
+
+    pub fn session(&self) -> SessionDate {
+        self.session
+    }
+
+    pub fn days(&self) -> &[SessionDate] {
+        &self.days
+    }
+
+    /// The closes on or after the lookback's oldest day, none where it holds no day.
+    fn within(&self, closes: &BTreeMap<SessionDate, Price>) -> BTreeMap<SessionDate, Price> {
+        match self.days.last() {
+            Some(oldest) => closes
+                .range(oldest..)
+                .map(|(day, close)| (*day, *close))
+                .collect(),
+            None => BTreeMap::new(),
+        }
+    }
+}
 
 /// Ken French's number for `industry`, 1 to 12 in the order he lists them.
 pub fn industry_number(industry: Industry) -> usize {
@@ -95,16 +137,17 @@ impl Moments {
 }
 
 impl SessionContext {
-    /// `symbol`'s context from its daily closes and the index's, refusing any close not before `session`; SPY's daily
-    /// features are unmeasured, as the index they are read against.
+    /// `symbol`'s context from its daily closes and the index's within `lookback`, refusing any close not before the
+    /// lookback's session; SPY's daily features are unmeasured, as the index they are read against.
     pub fn new(
-        session: SessionDate,
+        lookback: &DailyLookback,
         symbol: &Symbol,
         rank: NonZeroU16,
         industry: Industry,
         closes: &BTreeMap<SessionDate, Price>,
         index_closes: &BTreeMap<SessionDate, Price>,
     ) -> Result<Self, ContextRefusal> {
+        let session = lookback.session();
         for closed in [closes, index_closes]
             .into_iter()
             .filter_map(|closes| closes.keys().next_back())
@@ -116,7 +159,8 @@ impl SessionContext {
                 });
             }
         }
-        let returns = kept_returns(closes);
+        let (closes, index_closes) = (lookback.within(closes), lookback.within(index_closes));
+        let returns = kept_returns(&closes);
         let unmeasured = |cause| Self {
             session,
             symbol: symbol.clone(),
@@ -156,7 +200,7 @@ impl SessionContext {
             .find(|daily| daily.recency == 1)
             .map(|daily| 10_000.0 * daily.value)
             .ok_or(Unmeasured::PastDailyReturnLimit);
-        let index_returns = kept_returns(index_closes);
+        let index_returns = kept_returns(&index_closes);
         let mut matched = Moments::default();
         // A day counts only where the index's return spans the same two closes.
         let spanning = returns.iter().filter_map(|daily| {
@@ -227,6 +271,28 @@ impl SessionContext {
     }
 }
 
+/// The lookback before `session` over a calendar trading every weekday from 2025-09-01 through 2026-12-31.
+#[cfg(test)]
+pub(crate) fn weekdays_before(session: SessionDate) -> DailyLookback {
+    use chrono::{NaiveDate, NaiveTime};
+
+    use crate::common::time::SessionRange;
+    use crate::common::time::calendar::TradingSession;
+
+    let date = |year, month, day| {
+        SessionDate::from_date(NaiveDate::from_ymd_opt(year, month, day).unwrap())
+    };
+    let (first, last) = (date(2025, 9, 1), date(2026, 12, 31));
+    let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+    let sessions = std::iter::successors(Some(first), |day| Some(day.plus_calendar_days(1)))
+        .take_while(|day| *day <= last)
+        .filter(|day| !day.is_weekend())
+        .map(|day| TradingSession::new(day, at(9, 30), at(16, 0)).unwrap())
+        .collect();
+    let calendar = TradingCalendar::new(sessions, SessionRange::new(first, last).unwrap()).unwrap();
+    DailyLookback::before(&calendar, session)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
@@ -250,7 +316,7 @@ mod tests {
         index: &BTreeMap<SessionDate, Price>,
     ) -> SessionContext {
         SessionContext::new(
-            day(3, 2),
+            &weekdays_before(day(3, 2)),
             &Symbol::new(symbol).unwrap(),
             NonZeroU16::new(3).unwrap(),
             Industry::Finance,
@@ -294,6 +360,42 @@ mod tests {
             (context.rank().get(), industry_number(context.industry())),
             (3, 11)
         );
+    }
+
+    #[test]
+    fn test_only_the_closes_of_the_lookbacks_trading_days_are_read() {
+        let lookback = weekdays_before(day(3, 2));
+        assert_eq!(
+            (
+                lookback.days().len(),
+                lookback.days().first(),
+                lookback.days().last()
+            ),
+            (
+                61,
+                Some(&day(2, 27)),
+                Some(&SessionDate::from_date(
+                    NaiveDate::from_ymd_opt(2025, 12, 5).unwrap()
+                ))
+            )
+        );
+        // Sixty-two weekday closes, the oldest one day before the lookback, alternating so every return is kept.
+        let weekdays =
+            std::iter::successors(Some(day(2, 27)), |day| Some(day.plus_calendar_days(-1)))
+                .filter(|day| !day.is_weekend())
+                .take(62);
+        let (mut own, mut index) = (Vec::new(), Vec::new());
+        for (position, weekday) in (0..).zip(weekdays) {
+            let (own_cents, index_cents) = match position % 2 {
+                0 => (1_020, 50_500),
+                _ => (1_000, 50_000),
+            };
+            own.push((weekday, own_cents));
+            index.push((weekday, index_cents));
+        }
+        let context = context("AAA", &closes(&own), &closes(&index));
+        assert_eq!(context.beta_days(), Ok(60.0));
+        assert_eq!(context.previous_close(), Price::from_ticks(10_200_000).ok());
     }
 
     #[test]
@@ -341,7 +443,7 @@ mod tests {
         for (own, index) in [(&late, &BTreeMap::new()), (&BTreeMap::new(), &late)] {
             assert_eq!(
                 SessionContext::new(
-                    day(3, 2),
+                    &weekdays_before(day(3, 2)),
                     &Symbol::new("AAA").unwrap(),
                     NonZeroU16::MIN,
                     Industry::Other,
@@ -412,7 +514,7 @@ mod tests {
         let after = closes(&[(day(2, 27), 1_000), (day(3, 3), 1_010)]);
         assert_eq!(
             SessionContext::new(
-                day(3, 2),
+                &weekdays_before(day(3, 2)),
                 &Symbol::new("AAA").unwrap(),
                 NonZeroU16::MIN,
                 Industry::Other,
