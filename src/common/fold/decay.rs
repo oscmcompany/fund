@@ -58,35 +58,40 @@ impl Decayed {
     }
 }
 
-/// A decayed weighted mean: the decayed sum of weighted values over the decayed sum of weights.
+/// A decayed weighted mean: the decayed sum of weighted values over the decayed sum of weights, both worth their
+/// value at `as_of`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecayedMean {
-    weighted: Decayed,
-    weight: Decayed,
+    as_of: DateTime<Utc>,
+    weighted: f64,
+    weight: f64,
 }
 
 impl DecayedMean {
     pub fn zero(as_of: DateTime<Utc>) -> Self {
         Self {
-            weighted: Decayed::zero(as_of),
-            weight: Decayed::zero(as_of),
+            as_of,
+            weighted: 0.0,
+            weight: 0.0,
         }
     }
 
-    /// Adds `value` with `weight` at `at`.
+    /// Adds `value` with `weight` at `at`, which must not precede `as_of`.
     pub fn add(self, at: DateTime<Utc>, value: f64, weight: f64, half_life: HalfLife) -> Self {
+        let remaining = half_life.remaining(self.as_of, at);
         Self {
-            weighted: self.weighted.add(at, value * weight, half_life),
-            weight: self.weight.add(at, weight, half_life),
+            as_of: at,
+            weighted: self.weighted * remaining + value * weight,
+            weight: self.weight * remaining + weight,
         }
     }
 
-    /// The mean, or `None` where no weight remains; both sums share an `as_of` and decay alike, so the mean holds until
-    /// the next add and is read undecayed, where an idle gap cannot underflow the weight to nothing.
+    /// The mean, or `None` where no weight remains; both sums decay alike, so the mean holds until the next add and
+    /// is read undecayed, where an idle gap cannot underflow the weight to nothing.
     pub fn mean(self) -> Option<f64> {
-        match self.weight.value == 0.0 {
+        match self.weight == 0.0 {
             true => None,
-            false => Some(self.weighted.value / self.weight.value),
+            false => Some(self.weighted / self.weight),
         }
     }
 }
@@ -186,24 +191,27 @@ mod tests {
         prop::sample::select(HalfLife::all().collect::<Vec<_>>())
     }
 
-    fn any_segment() -> impl Strategy<Value = (i64, Vec<f64>)> {
-        (0..3_600_000i64, prop::collection::vec(0.0..1e6f64, 0..4))
+    /// A segment built directly, `Empty` or ending `gap` milliseconds after `start` with signed values under every
+    /// half-life, so the generator never passes through the combine under test.
+    fn any_segment() -> impl Strategy<Value = (i64, Option<[f64; HalfLife::COUNT]>)> {
+        (
+            0..3_600_000i64,
+            prop::option::weighted(0.85, prop::array::uniform7(-1e6..1e6f64)),
+        )
     }
 
-    /// Segments of amounts at strictly later instants, so every combine reads left to right in time.
-    fn segment(start: i64, amounts: &[f64]) -> DecayedSegment {
-        amounts
-            .iter()
-            .enumerate()
-            .fold(DecayedSegment::empty(), |segment, (index, amount)| {
-                segment.combine(DecayedSegment::point(
-                    instant(start + index as i64 * 700),
-                    *amount,
-                ))
-            })
+    fn segment(end: i64, values: Option<[f64; HalfLife::COUNT]>) -> DecayedSegment {
+        match values {
+            Some(values) => DecayedSegment::Spanning {
+                end: instant(end),
+                values,
+            },
+            None => DecayedSegment::Empty,
+        }
     }
 
-    fn segments_close(left: DecayedSegment, right: DecayedSegment) -> bool {
+    /// Whether two segments agree within rounding at `scale`, the largest magnitude that went into either.
+    fn segments_close(left: DecayedSegment, right: DecayedSegment, scale: f64) -> bool {
         match (left, right) {
             (DecayedSegment::Empty, DecayedSegment::Empty) => true,
             (
@@ -220,7 +228,7 @@ mod tests {
                     && left
                         .iter()
                         .zip(right)
-                        .all(|(left, right)| close(*left, right))
+                        .all(|(left, right)| (left - right).abs() <= 1e-12 * scale)
             }
             (DecayedSegment::Empty, DecayedSegment::Spanning { .. })
             | (DecayedSegment::Spanning { .. }, DecayedSegment::Empty) => false,
@@ -253,30 +261,79 @@ mod tests {
             prop_assert_eq!(decayed.at(instant(at), half_life), amount);
         }
 
-        /// Law 3: segments combine associatively, with `Empty` as identity, and their whole agrees with `Decayed`.
+        /// Law 3: segments combine associatively under every half-life, with `Empty` as identity.
         #[test]
         fn property_decayed_segments_are_a_monoid(
-            (first, first_amounts) in any_segment(),
-            (second, second_amounts) in any_segment(),
-            (third, third_amounts) in any_segment(),
+            (first, first_values) in any_segment(),
+            (second, second_values) in any_segment(),
+            (third, third_values) in any_segment(),
         ) {
-            let left = segment(first, &first_amounts);
-            let middle = segment(first + 10_000_000 + second, &second_amounts);
-            let right = segment(first + 20_000_000 + third, &third_amounts);
-            prop_assert!(segments_close(left.combine(middle).combine(right), left.combine(middle.combine(right))));
+            let left = segment(first, first_values);
+            let middle = segment(first + second, second_values);
+            let right = segment(first + second + third, third_values);
+            let scale = [first_values, second_values, third_values]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .fold(1.0, |scale: f64, value| scale.max(value.abs()));
+            prop_assert!(segments_close(
+                left.combine(middle).combine(right),
+                left.combine(middle.combine(right)),
+                scale,
+            ));
             prop_assert_eq!(DecayedSegment::empty().combine(left), left);
             prop_assert_eq!(left.combine(DecayedSegment::empty()), left);
-            let whole = first_amounts.iter().enumerate().fold(
-                Decayed::zero(instant(first)),
-                |decayed, (index, amount)| {
-                    decayed.add(instant(first + index as i64 * 700), *amount, HalfLife(SecondsBack::Thirty))
-                },
-            );
-            match left {
-                DecayedSegment::Spanning { end, values } => {
-                    prop_assert!(close(values[1], whole.at(end, HalfLife(SecondsBack::Thirty))));
-                }
-                DecayedSegment::Empty => prop_assert!(first_amounts.is_empty()),
+        }
+
+        /// A segment folded from signed amounts agrees with `Decayed` under every half-life.
+        #[test]
+        fn property_a_segment_of_points_agrees_with_a_decayed_sum(
+            start in 0..3_600_000i64,
+            amounts in prop::collection::vec((0..5_000i64, -1e6..1e6f64), 1..6),
+        ) {
+            let mut at = start;
+            let points: Vec<(i64, f64)> = amounts
+                .into_iter()
+                .map(|(gap, amount)| {
+                    at += gap;
+                    (at, amount)
+                })
+                .collect();
+            let folded = points.iter().fold(DecayedSegment::empty(), |segment, (at, amount)| {
+                segment.combine(DecayedSegment::point(instant(*at), *amount))
+            });
+            let scale = points.iter().fold(1.0, |scale: f64, (_, amount)| scale.max(amount.abs()));
+            let DecayedSegment::Spanning { end, values } = folded else {
+                return Err(TestCaseError::fail("a segment of points spans them"));
+            };
+            prop_assert_eq!(end, instant(at));
+            for (value, half_life) in values.into_iter().zip(HalfLife::all()) {
+                let whole = points.iter().fold(Decayed::zero(instant(start)), |decayed, (at, amount)| {
+                    decayed.add(instant(*at), *amount, half_life)
+                });
+                prop_assert!((value - whole.at(end, half_life)).abs() <= 1e-9 * scale, "{:?}", half_life);
+            }
+        }
+
+        /// A decayed mean is the decayed weighted sum over the decayed weight, each kept apart.
+        #[test]
+        fn property_a_decayed_mean_divides_two_decayed_sums(
+            half_life in any_half_life(),
+            additions in prop::collection::vec((0..5_000i64, -1e3..1e3f64, 0.0..1e3f64), 1..6),
+        ) {
+            let mut at = 0;
+            let (mut mean, mut weighted, mut weight) =
+                (DecayedMean::zero(instant(0)), Decayed::zero(instant(0)), Decayed::zero(instant(0)));
+            for (gap, value, added) in additions {
+                at += gap;
+                mean = mean.add(instant(at), value, added, half_life);
+                weighted = weighted.add(instant(at), value * added, half_life);
+                weight = weight.add(instant(at), added, half_life);
+            }
+            let (weighted, weight) = (weighted.at(instant(at), half_life), weight.at(instant(at), half_life));
+            match mean.mean() {
+                Some(mean) => prop_assert!(close(mean, weighted / weight)),
+                None => prop_assert_eq!(weight, 0.0),
             }
         }
     }

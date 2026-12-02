@@ -112,6 +112,10 @@ impl<S> Default for TimeTrail<S> {
 impl<S: Copy> TimeTrail<S> {
     /// Records `snapshot` at `at`, which must not precede the latest instant pushed.
     pub fn push(&mut self, at: DateTime<Utc>, snapshot: S) {
+        debug_assert!(
+            self.0.back().is_none_or(|(latest, _)| *latest <= at),
+            "a time trail is pushed in instant order"
+        );
         match self.0.back_mut() {
             Some((latest, held)) if *latest == at => *held = snapshot,
             Some(_) | None => self.0.push_back((at, snapshot)),
@@ -207,6 +211,10 @@ impl Step {
 impl LargestStep {
     /// Records the mid in force after an update at `at`, which must not precede the latest instant pushed.
     pub fn push(&mut self, at: DateTime<Utc>, mid: Mid) {
+        debug_assert!(
+            self.open.is_none_or(|open| open.at <= at),
+            "the largest step is pushed in instant order"
+        );
         let open = match self.open {
             Some(open) if open.at == at => OpenInstant { mid, ..open },
             Some(OpenInstant {
@@ -255,9 +263,13 @@ impl LargestStep {
         }
     }
 
-    /// The largest step in `[instant - 5 s, instant]`, or zero where none falls in it; `instant` must not precede the
-    /// latest instant pushed.
-    pub fn at(&self, instant: DateTime<Utc>) -> f64 {
+    /// The largest step in `[instant - 5 s, instant]`, or `None` where none falls in it; `instant` must not precede
+    /// the latest instant pushed.
+    pub fn at(&self, instant: DateTime<Utc>) -> Option<f64> {
+        debug_assert!(
+            self.open.is_none_or(|open| open.at <= instant),
+            "the largest step is never read before the latest instant pushed"
+        );
         let oldest = instant - SecondsBack::Five.duration();
         let closed = self
             .closed
@@ -272,7 +284,7 @@ impl LargestStep {
             .into_iter()
             .flatten()
             .max_by(|left, right| left.larger(*right))
-            .map_or(0.0, Step::basis_points)
+            .map(Step::basis_points)
     }
 }
 
@@ -309,19 +321,19 @@ mod tests {
     fn test_the_largest_step_reads_each_instants_last_mid() {
         let mut steps = LargestStep::default();
         steps.push(instant(0), mid(10_000_000));
-        assert_eq!(steps.at(instant(0)), 0.0);
+        assert_eq!(steps.at(instant(0)), None);
         // Two updates in one instant: only the instant's last mid steps.
         steps.push(instant(1_000), mid(10_100_000));
         steps.push(instant(1_000), mid(9_990_000));
-        assert!((steps.at(instant(1_000)) + 10.0).abs() < 1e-9);
+        assert!((steps.at(instant(1_000)).unwrap() + 10.0).abs() < 1e-9);
         steps.push(instant(2_000), mid(10_000_000));
-        assert!((steps.at(instant(2_000)) - 10.010_010_010_010_01).abs() < 1e-9);
+        assert!((steps.at(instant(2_000)).unwrap() - 10.010_010_010_010_01).abs() < 1e-9);
         // A fall smaller than the rises around it is not the largest.
         steps.push(instant(3_000), mid(9_990_000));
         steps.push(instant(4_000), mid(10_000_000));
-        assert!((steps.at(instant(4_000)) - 10.010_010_010_010_01).abs() < 1e-9);
+        assert!((steps.at(instant(4_000)).unwrap() - 10.010_010_010_010_01).abs() < 1e-9);
         assert_eq!(steps.at(instant(9_000)), steps.at(instant(4_000)));
-        assert_eq!(steps.at(instant(9_001)), 0.0);
+        assert_eq!(steps.at(instant(9_001)), None);
     }
 
     #[test]
@@ -332,7 +344,7 @@ mod tests {
         steps.push(instant(1_000), mid(10_010_000));
         steps.push(instant(2_000), mid(9_999_990));
         steps.push(instant(3_000), mid(9_999_990));
-        assert!((steps.at(instant(3_000)) - 10.0).abs() < 1e-9);
+        assert!((steps.at(instant(3_000)).unwrap() - 10.0).abs() < 1e-9);
     }
 
     #[test]
@@ -352,6 +364,33 @@ mod tests {
         assert_eq!(updates.back(UpdatesBack::Ten), Some(289));
     }
 
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a time trail is pushed in instant order")]
+    fn test_a_time_trail_pushed_out_of_order_panics_in_debug() {
+        let mut time = TimeTrail::default();
+        time.push(instant(1_000), 0);
+        time.push(instant(999), 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the largest step is pushed in instant order")]
+    fn test_a_largest_step_pushed_out_of_order_panics_in_debug() {
+        let mut steps = LargestStep::default();
+        steps.push(instant(1_000), mid(10_000_000));
+        steps.push(instant(999), mid(10_000_000));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the largest step is never read before the latest instant pushed")]
+    fn test_a_largest_step_read_before_its_latest_push_panics_in_debug() {
+        let mut steps = LargestStep::default();
+        steps.push(instant(1_000), mid(10_000_000));
+        steps.at(instant(999));
+    }
+
     /// Updates as millisecond offsets with each update's mid ticks, several updates per instant allowed: fewer than
     /// `most` of them, each under `longest_gap` after the last.
     fn any_history(longest_gap: i64, most: usize) -> impl Strategy<Value = Vec<(i64, i64)>> {
@@ -368,7 +407,7 @@ mod tests {
     }
 
     /// The largest of the closed and open steps by magnitude then sign, compared exactly as fractions of the mid.
-    fn scanned_step(instants: &[(i64, i64)], oldest: i64) -> f64 {
+    fn scanned_step(instants: &[(i64, i64)], oldest: i64) -> Option<f64> {
         instants
             .windows(2)
             .filter(|pair| pair[1].0 >= oldest)
@@ -378,7 +417,7 @@ mod tests {
                 let right = i128::from(right_to - right_from) * i128::from(*left_from);
                 left.abs().cmp(&right.abs()).then(left.cmp(&right))
             })
-            .map_or(0.0, |(from, to)| 10_000.0 * (to as f64 / from as f64 - 1.0))
+            .map(|(from, to)| 10_000.0 * (to as f64 / from as f64 - 1.0))
     }
 
     /// Law 7: every trail read equals a scan of the whole history, including reads at the oldest instant held.
