@@ -206,8 +206,8 @@ impl<T: Copy> Sided<T> {
 }
 
 /// Shares and orders entering and leaving a book since its counting began, live events only; an execution is a
-/// reduction other than a clear's sharing its sequence with an earlier print or fill, and every other reduction,
-/// every live clear's included, is a cancel.
+/// reduction other than a clear's or a reprice's sharing its sequence with an earlier print or fill, and every other
+/// reduction, every live clear's and reprice's included, is a cancel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OrderFlow {
     added: Sided<Shares>,
@@ -245,20 +245,28 @@ impl OrderFlow {
         *orders = orders.plus(OrderCount(1));
     }
 
-    fn reduce(&mut self, side: Side, shares: Shares, executed: bool) {
-        match executed {
-            true => {
-                let total = self.executed.side_mut(side);
-                *total = total.plus(shares);
-            }
-            false => {
-                let total = self.cancelled.side_mut(side);
-                *total = total.plus(shares);
-                let orders = self.cancelled_orders.side_mut(side);
-                *orders = orders.plus(OrderCount(1));
-            }
-        }
+    fn execute(&mut self, side: Side, shares: Shares) {
+        let total = self.executed.side_mut(side);
+        *total = total.plus(shares);
     }
+
+    fn cancel(&mut self, side: Side, shares: Shares) {
+        let total = self.cancelled.side_mut(side);
+        *total = total.plus(shares);
+        let orders = self.cancelled_orders.side_mut(side);
+        *orders = orders.plus(OrderCount(1));
+    }
+}
+
+/// Why live shares leave a book, which decides how they count and whether a print may still follow in their sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reduction {
+    /// A cancel or same-price shrink sharing its sequence with an earlier print or fill.
+    Executed,
+    /// Any other cancel, shrink or clear, which no print of its sequence may follow.
+    Cancelled,
+    /// The old order of a price change, cancelled whatever its sequence; no print executes it, so one may follow.
+    Repriced,
 }
 
 impl Monoid for OrderFlow {
@@ -332,7 +340,8 @@ pub struct OrderBook {
     flow: OrderFlow,
     /// The sequence of the last print or fill, whose reductions are executions.
     executed_sequence: Option<VenueSequence>,
-    /// The sequence of the last reduction counted as a cancel, which no print or fill may follow.
+    /// The sequence of the last cancel, same-price shrink or clear counted as cancelled, which no print or fill may
+    /// follow; a reprice marks none, since no print executes it.
     cancelled_sequence: Option<VenueSequence>,
     /// When the last applied event was received, which no later event may precede.
     known_at: Option<DateTime<Utc>>,
@@ -387,7 +396,10 @@ impl OrderBook {
             Origin::Live => true,
             Origin::Snapshot => false,
         };
-        let executed = self.executed_sequence == Some(event.sequence);
+        let reduction = match self.executed_sequence == Some(event.sequence) {
+            true => Reduction::Executed,
+            false => Reduction::Cancelled,
+        };
         match event.kind {
             OrderEventKind::Added {
                 order,
@@ -433,7 +445,7 @@ impl OrderBook {
                     );
                 }
                 if live {
-                    self.reduce(resting.side, shares, executed, event.sequence);
+                    self.reduce(resting.side, shares, reduction, event.sequence);
                 }
             }
             OrderEventKind::Modified {
@@ -458,7 +470,12 @@ impl OrderBook {
                     match (price == resting.price, shares.checked_minus(resting.shares)) {
                         // A new price is a cancel of the old order and an arrival of the new one.
                         (false, _) => {
-                            self.reduce(resting.side, resting.shares, executed, event.sequence);
+                            self.reduce(
+                                resting.side,
+                                resting.shares,
+                                Reduction::Repriced,
+                                event.sequence,
+                            );
                             self.flow.add(resting.side, shares);
                         }
                         (true, Some(grown)) if !grown.is_zero() => {
@@ -470,7 +487,7 @@ impl OrderBook {
                                 .shares
                                 .checked_minus(shares)
                                 .expect("a smaller order leaves a positive difference");
-                            self.reduce(resting.side, shrunk, executed, event.sequence);
+                            self.reduce(resting.side, shrunk, reduction, event.sequence);
                         }
                     }
                 }
@@ -481,17 +498,20 @@ impl OrderBook {
             }
             OrderEventKind::Traded { .. } => self.execute(event.sequence)?,
             OrderEventKind::Cleared => {
-                let cancelled = live && !self.orders.is_empty();
-                if live {
-                    for resting in self.orders.values() {
-                        self.flow.reduce(resting.side, resting.shares, false);
-                    }
-                }
-                self.orders.clear();
                 self.bids.clear();
                 self.asks.clear();
                 self.executed_sequence = None;
-                self.cancelled_sequence = cancelled.then_some(event.sequence);
+                self.cancelled_sequence = None;
+                for resting in std::mem::take(&mut self.orders).into_values() {
+                    if live {
+                        self.reduce(
+                            resting.side,
+                            resting.shares,
+                            Reduction::Cancelled,
+                            event.sequence,
+                        );
+                    }
+                }
             }
             OrderEventKind::Unchanged => {}
         }
@@ -502,10 +522,20 @@ impl OrderBook {
         self.flow
     }
 
-    fn reduce(&mut self, side: Side, shares: Shares, executed: bool, sequence: VenueSequence) {
-        self.flow.reduce(side, shares, executed);
-        if !executed {
-            self.cancelled_sequence = Some(sequence);
+    fn reduce(
+        &mut self,
+        side: Side,
+        shares: Shares,
+        reduction: Reduction,
+        sequence: VenueSequence,
+    ) {
+        match reduction {
+            Reduction::Executed => self.flow.execute(side, shares),
+            Reduction::Cancelled => {
+                self.flow.cancel(side, shares);
+                self.cancelled_sequence = Some(sequence);
+            }
+            Reduction::Repriced => self.flow.cancel(side, shares),
         }
     }
 
@@ -747,11 +777,29 @@ mod tests {
     /// One step of an abstract session, rendered into either shape a venue publishes executions in.
     #[derive(Debug, Clone)]
     enum Step {
-        Add { side: Side, ticks: i64, count: u64 },
-        Cancel { pick: usize, part: u64 },
-        Reprice { pick: usize, ticks: i64, count: u64 },
-        Execute { pick: usize, part: u64 },
-        Print { count: u64 },
+        Add {
+            side: Side,
+            ticks: i64,
+            count: u64,
+        },
+        Cancel {
+            pick: usize,
+            part: u64,
+        },
+        Reprice {
+            pick: usize,
+            ticks: i64,
+            count: u64,
+        },
+        /// An execution, optionally with another order moved to a new price and size inside its sequence.
+        Execute {
+            pick: usize,
+            part: u64,
+            reprice: Option<(usize, i64, u64)>,
+        },
+        Print {
+            count: u64,
+        },
         Clear,
     }
 
@@ -774,7 +822,16 @@ mod tests {
                     count,
                 }
             }),
-            (any::<usize>(), 1_u64..600).prop_map(|(pick, part)| Step::Execute { pick, part }),
+            (
+                any::<usize>(),
+                1_u64..600,
+                prop::option::of((any::<usize>(), 1_i64..20, 1_u64..500)),
+            )
+                .prop_map(|(pick, part, reprice)| Step::Execute {
+                    pick,
+                    part,
+                    reprice: reprice.map(|(pick, ticks, count)| (pick, ticks * 10_000, count)),
+                }),
             (1_u64..500).prop_map(|count| Step::Print { count }),
             Just(Step::Clear),
         ]
@@ -839,10 +896,19 @@ mod tests {
                         open.insert(order, (side, *ticks, *count));
                     }
                 }
-                Step::Execute { pick: chosen, part } => {
+                Step::Execute {
+                    pick: chosen,
+                    part,
+                    reprice,
+                } => {
                     if let Some(order) = pick(*chosen, open) {
                         let (side, ticks, resting) = open[&order];
                         let taken = (*part).min(resting);
+                        let others: Vec<u64> = open
+                            .keys()
+                            .copied()
+                            .filter(|other| *other != order)
+                            .collect();
                         events.push(live(
                             sequence,
                             OrderEventKind::Traded {
@@ -863,6 +929,25 @@ mod tests {
                                 },
                             )),
                             Shape::CancelOnly => {}
+                        }
+                        if let (Some((moved, new_ticks, count)), false) =
+                            (reprice, others.is_empty())
+                        {
+                            let other = others[moved % others.len()];
+                            let (other_side, old_ticks, _) = open[&other];
+                            let new_ticks = match *new_ticks == old_ticks {
+                                true => new_ticks + 10_000,
+                                false => *new_ticks,
+                            };
+                            events.push(live(
+                                sequence,
+                                OrderEventKind::Modified {
+                                    order: OrderId::new(other),
+                                    price: price(new_ticks),
+                                    shares: shares(*count),
+                                },
+                            ));
+                            open.insert(other, (other_side, new_ticks, *count));
                         }
                         events.push(live(sequence, cancelled(order, taken)));
                         match resting - taken {
@@ -936,6 +1021,43 @@ mod tests {
                         + flow.cancelled().side(side).units()
                         + flow.executed().side(side).units()
                 );
+            }
+        }
+
+        /// The shares executed on each side are the shares printed against it, a reprice inside a print's sequence
+        /// adding none.
+        #[test]
+        fn property_executed_shares_are_the_shares_printed_against_resting_orders(
+            steps in prop::collection::vec(any_step(), 0..80),
+            fill_then_cancel in any::<bool>(),
+        ) {
+            let shape = match fill_then_cancel {
+                true => Shape::FillThenCancel,
+                false => Shape::CancelOnly,
+            };
+            let events = render(&steps, shape, &mut BTreeMap::new(), 1, 1);
+            let mut printed = Sided { bid: 0, ask: 0 };
+            for event in &events {
+                match event.kind {
+                    OrderEventKind::Traded { aggressor: Some(aggressor), shares, .. } => {
+                        let resting = match aggressor {
+                            Side::Buy => Side::Sell,
+                            Side::Sell => Side::Buy,
+                        };
+                        *printed.side_mut(resting) += shares.units();
+                    }
+                    OrderEventKind::Traded { aggressor: None, .. }
+                    | OrderEventKind::Added { .. }
+                    | OrderEventKind::Cancelled { .. }
+                    | OrderEventKind::Modified { .. }
+                    | OrderEventKind::Filled { .. }
+                    | OrderEventKind::Cleared
+                    | OrderEventKind::Unchanged => {}
+                }
+            }
+            let flow = replay(&events).flow();
+            for side in [Side::Buy, Side::Sell] {
+                prop_assert_eq!(flow.executed().side(side).units(), printed.side(side));
             }
         }
 
@@ -1071,6 +1193,44 @@ mod tests {
                 shares: shares(100)
             }]
         );
+    }
+
+    #[test]
+    fn test_a_reprice_sharing_a_print_sequence_is_a_cancel_and_arrival_and_a_shrink_an_execution() {
+        let mut book = OrderBook::default();
+        let print = || OrderEventKind::Traded {
+            aggressor: Some(Side::Buy),
+            price: price(10_000),
+            shares: shares(100),
+        };
+        let modified = |ticks: i64, count: u64| OrderEventKind::Modified {
+            order: OrderId::new(1),
+            price: price(ticks),
+            shares: shares(count),
+        };
+        for event in [
+            live(1, added(1, Side::Sell, 10_000, 300)),
+            live(2, added(2, Side::Sell, 10_000, 100)),
+            live(3, print()),
+            live(3, modified(20_000, 300)),
+            // The sweep goes on after the reprice, so the reprice marks no cancel a print may not follow.
+            live(3, print()),
+            live(3, cancelled(2, 100)),
+            live(4, print()),
+            live(4, modified(20_000, 250)),
+        ] {
+            book.apply(&event).unwrap();
+        }
+        let flow = book.flow();
+        assert_eq!(flow.added().side(Side::Sell), shares(700));
+        assert_eq!(flow.added_orders().side(Side::Sell).count(), 3);
+        assert_eq!(flow.cancelled().side(Side::Sell), shares(300));
+        assert_eq!(flow.cancelled_orders().side(Side::Sell).count(), 1);
+        assert_eq!(flow.executed().side(Side::Sell), shares(150));
+        assert_eq!(book.resting_shares(Side::Sell), shares(250));
+        // A reprice before any print of its sequence marks no cancel either, so that sequence's print still follows.
+        book.apply(&live(5, modified(30_000, 250))).unwrap();
+        book.apply(&live(5, print())).unwrap();
     }
 
     #[test]
