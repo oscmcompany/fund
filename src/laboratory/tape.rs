@@ -90,12 +90,42 @@ pub enum StampRepaired {
     },
 }
 
+/// The repaired stamps, counted per cause with the first of each.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StampRepairs {
+    absent: Refusals<StampRepaired>,
+    zero: Refusals<StampRepaired>,
+    after_sip: Refusals<StampRepaired>,
+}
+
+impl StampRepairs {
+    fn note(&mut self, repaired: StampRepaired) {
+        match repaired {
+            StampRepaired::Absent { .. } => self.absent.note(repaired),
+            StampRepaired::Zero { .. } => self.zero.note(repaired),
+            StampRepaired::AfterSip { .. } => self.after_sip.note(repaired),
+        }
+    }
+
+    pub fn absent(&self) -> &Refusals<StampRepaired> {
+        &self.absent
+    }
+
+    pub fn zero(&self) -> &Refusals<StampRepaired> {
+        &self.zero
+    }
+
+    pub fn after_sip(&self) -> &Refusals<StampRepaired> {
+        &self.after_sip
+    }
+}
+
 /// A session's events in fold order, ending with a `Clock` at the close, and the rows refused as events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionTape {
     events: Vec<FoldEvent>,
     refused: Refusals<RowRefusal>,
-    repaired: Refusals<StampRepaired>,
+    repaired: StampRepairs,
 }
 
 impl SessionTape {
@@ -107,7 +137,7 @@ impl SessionTape {
         &self.refused
     }
 
-    pub fn repaired(&self) -> &Refusals<StampRepaired> {
+    pub fn repaired(&self) -> &StampRepairs {
         &self.repaired
     }
 }
@@ -351,7 +381,7 @@ pub fn quote_tape(
     let mut tape = SessionTape {
         events: Vec::with_capacity(rows.len() + 1),
         refused,
-        repaired: Refusals::default(),
+        repaired: StampRepairs::default(),
     };
     for row in rows {
         match row.update() {
@@ -674,9 +704,13 @@ mod tests {
             })
         );
         // The seven kept Massive rows with no participant stamp, the stamp after the SIP's and the zero one.
-        assert_eq!(tape.repaired().count(), 9);
+        let repaired = tape.repaired();
         assert_eq!(
-            tape.repaired().first(),
+            [repaired.absent(), repaired.zero(), repaired.after_sip()].map(Refusals::count),
+            [7, 1, 1]
+        );
+        assert_eq!(
+            repaired.absent().first(),
             Some(&StampRepaired::Absent {
                 symbol: symbol("AAA"),
                 known_at: instant(0)
@@ -716,7 +750,11 @@ mod tests {
             ]
         );
         assert_eq!(tape.refused().count(), 0);
-        assert_eq!(tape.repaired().count(), 0);
+        let repaired = tape.repaired();
+        assert_eq!(
+            [repaired.absent(), repaired.zero(), repaired.after_sip()].map(Refusals::count),
+            [0, 0, 0]
+        );
     }
 
     #[test]
@@ -737,29 +775,46 @@ mod tests {
             .unwrap()
         };
         let usable = [Some(100), Some(200)];
-        let kept = |tape: &SessionTape| tape.repaired().first().cloned();
-        assert_eq!(kept(&tally(Some(1_999), usable)), None);
+        // The first repair under each cause: absent, zero, after the SIP's.
+        let kept = |tape: &SessionTape| {
+            let repaired = tape.repaired();
+            [repaired.absent(), repaired.zero(), repaired.after_sip()]
+                .map(|tally| tally.first().cloned())
+        };
+        assert_eq!(kept(&tally(Some(1_999), usable)), [None, None, None]);
         assert_eq!(
             kept(&tally(None, usable)),
-            Some(StampRepaired::Absent {
-                symbol: symbol("AAA"),
-                known_at: instant(2_000)
-            })
+            [
+                Some(StampRepaired::Absent {
+                    symbol: symbol("AAA"),
+                    known_at: instant(2_000)
+                }),
+                None,
+                None
+            ]
         );
         assert_eq!(
             kept(&tally(Some(ZERO_STAMP), usable)),
-            Some(StampRepaired::Zero {
-                symbol: symbol("AAA"),
-                known_at: instant(2_000)
-            })
+            [
+                None,
+                Some(StampRepaired::Zero {
+                    symbol: symbol("AAA"),
+                    known_at: instant(2_000)
+                }),
+                None
+            ]
         );
         assert_eq!(
             kept(&tally(Some(2_001), usable)),
-            Some(StampRepaired::AfterSip {
-                symbol: symbol("AAA"),
-                known_at: instant(2_000),
-                participant: instant(2_001)
-            })
+            [
+                None,
+                None,
+                Some(StampRepaired::AfterSip {
+                    symbol: symbol("AAA"),
+                    known_at: instant(2_000),
+                    participant: instant(2_001)
+                })
+            ]
         );
         let negative = tally(Some(1_999), [Some(100), Some(-200)]);
         assert_eq!(negative.events(), [FoldEvent::Clock(instant(23_400_000))]);
