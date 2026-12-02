@@ -30,6 +30,8 @@ pub enum Unmeasured {
     NoIndexQuote,
     /// The name's daily closes before the session hold no close, or no return, the value reads.
     NoDailyHistory,
+    /// Every daily return the value reads was left out for reaching the daily return limit.
+    PastDailyReturnLimit,
     /// The name is SPY, the index its daily features are read against.
     TheIndexItself,
 }

@@ -29,6 +29,7 @@ pub fn industry_number(industry: Industry) -> usize {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionContext {
     session: SessionDate,
+    symbol: Symbol,
     rank: NonZeroU16,
     industry: Industry,
     previous_close: Option<Price>,
@@ -118,6 +119,7 @@ impl SessionContext {
         let returns = kept_returns(closes);
         let unmeasured = |cause| Self {
             session,
+            symbol: symbol.clone(),
             rank,
             industry,
             previous_close: closes.values().next_back().copied(),
@@ -129,8 +131,12 @@ impl SessionContext {
         if *symbol == IndexName::Spy.symbol() {
             return Ok(unmeasured(Unmeasured::TheIndexItself));
         }
+        // With two closes or more a return existed, so an empty list means the limit refused every one.
         if returns.is_empty() {
-            return Ok(unmeasured(Unmeasured::NoDailyHistory));
+            return Ok(unmeasured(match closes.len() {
+                0 | 1 => Unmeasured::NoDailyHistory,
+                _ => Unmeasured::PastDailyReturnLimit,
+            }));
         }
         let mut recent = Moments::default();
         for daily in returns
@@ -139,8 +145,9 @@ impl SessionContext {
         {
             recent.push(daily.value, daily.value);
         }
+        // A kept return means the latest close had one before it, so a recent stretch with none kept was refused.
         let daily_volatility = match recent.count {
-            0 => Err(Unmeasured::NoDailyHistory),
+            0 => Err(Unmeasured::PastDailyReturnLimit),
             1 => Err(Unmeasured::ZeroDenominator),
             count => Ok(10_000.0 * (recent.squares_x / f64::from(count - 1)).sqrt()),
         };
@@ -148,7 +155,7 @@ impl SessionContext {
             .iter()
             .find(|daily| daily.recency == 1)
             .map(|daily| 10_000.0 * daily.value)
-            .ok_or(Unmeasured::NoDailyHistory);
+            .ok_or(Unmeasured::PastDailyReturnLimit);
         let index_returns = kept_returns(index_closes);
         let mut matched = Moments::default();
         // A day counts only where the index's return spans the same two closes.
@@ -178,6 +185,11 @@ impl SessionContext {
     /// The session the context was built for, whose own close it never reads.
     pub fn session(&self) -> SessionDate {
         self.session
+    }
+
+    /// The name the context was built for, which keys it among a fold's members.
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
     }
 
     /// The name's rank by dollar volume among the session's members, first the largest.
@@ -313,7 +325,10 @@ mod tests {
             (day(2, 27), 2_000),
         ]);
         let jumped = context("AAA", &jumped, &flat);
-        assert_eq!(jumped.previous_return(), Err(Unmeasured::NoDailyHistory));
+        assert_eq!(
+            jumped.previous_return(),
+            Err(Unmeasured::PastDailyReturnLimit)
+        );
         assert_eq!(jumped.daily_volatility(), Err(Unmeasured::ZeroDenominator));
         let spy = context("SPY", &flat, &flat);
         assert_eq!(spy.beta_days(), Err(Unmeasured::TheIndexItself));
@@ -339,5 +354,75 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn test_a_return_at_the_limit_is_left_out_and_one_tick_under_is_kept() {
+        let ticks = |closes: &[(SessionDate, i64)]| -> BTreeMap<SessionDate, Price> {
+            closes
+                .iter()
+                .map(|(session, ticks)| (*session, Price::from_ticks(*ticks).unwrap()))
+                .collect()
+        };
+        let at_limit = context(
+            "AAA",
+            &ticks(&[(day(2, 26), 1_000_000), (day(2, 27), 600_000)]),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            (
+                at_limit.previous_return(),
+                at_limit.daily_volatility(),
+                at_limit.beta_days()
+            ),
+            (
+                Err(Unmeasured::PastDailyReturnLimit),
+                Err(Unmeasured::PastDailyReturnLimit),
+                Err(Unmeasured::PastDailyReturnLimit)
+            )
+        );
+        let under = context(
+            "AAA",
+            &ticks(&[(day(2, 26), 1_000_000), (day(2, 27), 600_001)]),
+            &BTreeMap::new(),
+        );
+        assert_near(under.previous_return(), -3_999.99);
+        // The latest twenty closes' returns all refused, while an older one was kept.
+        let mut held = vec![(day(1, 1), 1_000_000), (day(1, 2), 1_010_000)];
+        held.extend((3..=23).map(|date| {
+            let ticks = match date % 2 {
+                0 => 1_010_000,
+                _ => 2_020_000,
+            };
+            (day(1, date), ticks)
+        }));
+        let refused = context("AAA", &ticks(&held), &BTreeMap::new());
+        assert_eq!(
+            (refused.daily_volatility(), refused.previous_return()),
+            (
+                Err(Unmeasured::PastDailyReturnLimit),
+                Err(Unmeasured::PastDailyReturnLimit)
+            )
+        );
+        assert_eq!(refused.symbol(), &Symbol::new("AAA").unwrap());
+    }
+
+    #[test]
+    fn test_a_close_after_the_session_is_refused() {
+        let after = closes(&[(day(2, 27), 1_000), (day(3, 3), 1_010)]);
+        assert_eq!(
+            SessionContext::new(
+                day(3, 2),
+                &Symbol::new("AAA").unwrap(),
+                NonZeroU16::MIN,
+                Industry::Other,
+                &after,
+                &BTreeMap::new(),
+            ),
+            Err(ContextRefusal {
+                closed: day(3, 3),
+                session: day(3, 2),
+            })
+        );
     }
 }
