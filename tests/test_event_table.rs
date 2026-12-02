@@ -9,7 +9,7 @@ use std::process::Command;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use fund::common::book::Side;
 use fund::common::cost::FillBound;
-use fund::common::fold::context::SessionContext;
+use fund::common::fold::context::{DailyLookback, SessionContext};
 use fund::common::fold::event::{PrintUpdate, PrintVenue};
 use fund::common::fold::market::MarketSet;
 use fund::common::fold::read::Read;
@@ -1466,9 +1466,10 @@ fn labeled(
     let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
     let session = TradingSession::new(date(6, 16), at(9, 30), at(16, 0)).unwrap();
     let universe = named();
+    let lookback = DailyLookback::before(&calendar(), session.date());
     let contexts = universe.members().iter().map(|member| {
         SessionContext::new(
-            session.date(),
+            &lookback,
             member.symbol(),
             member.rank(),
             member.industry(),
