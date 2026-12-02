@@ -193,29 +193,37 @@ enum ParticipantStamp {
 
 /// A member's quote as read, each side's raw millionths kept to order an instant's updates.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct QuoteRow {
+struct QuoteRow<'a> {
     known_at: DateTime<Utc>,
-    symbol: Symbol,
+    symbol: &'a Symbol,
     sides: [Option<i128>; 4],
     participant: ParticipantStamp,
 }
 
-impl QuoteRow {
+impl QuoteRow<'_> {
     /// The venue's stamp: the participant's where it is usable, else the SIP's, with the repair made.
     fn venue_time(&self) -> (DateTime<Utc>, Option<StampRepaired>) {
-        let (symbol, known_at) = (self.symbol.clone(), self.known_at);
+        let (symbol, known_at) = (self.symbol, self.known_at);
         match self.participant {
             ParticipantStamp::NotKept => (known_at, None),
-            ParticipantStamp::Read(None) => {
-                (known_at, Some(StampRepaired::Absent { symbol, known_at }))
-            }
-            ParticipantStamp::Read(Some(participant)) if participant == DateTime::UNIX_EPOCH => {
-                (known_at, Some(StampRepaired::Zero { symbol, known_at }))
-            }
+            ParticipantStamp::Read(None) => (
+                known_at,
+                Some(StampRepaired::Absent {
+                    symbol: symbol.clone(),
+                    known_at,
+                }),
+            ),
+            ParticipantStamp::Read(Some(participant)) if participant == DateTime::UNIX_EPOCH => (
+                known_at,
+                Some(StampRepaired::Zero {
+                    symbol: symbol.clone(),
+                    known_at,
+                }),
+            ),
             ParticipantStamp::Read(Some(participant)) if participant > known_at => (
                 known_at,
                 Some(StampRepaired::AfterSip {
-                    symbol,
+                    symbol: symbol.clone(),
                     known_at,
                     participant,
                 }),
@@ -241,7 +249,7 @@ impl QuoteRow {
             sized(ask_size, SIDES[3])?,
         );
         let (venue_time, repaired) = self.venue_time();
-        let update = QuoteUpdate::new(self.symbol, self.known_at, venue_time, sides)
+        let update = QuoteUpdate::new(self.symbol.clone(), self.known_at, venue_time, sides)
             .expect("a venue stamp after the SIP's is repaired to it");
         Ok((update, repaired))
     }
@@ -322,7 +330,7 @@ pub fn quote_tape(
             }
             rows.push(QuoteRow {
                 known_at,
-                symbol: (*symbol).clone(),
+                symbol: *symbol,
                 sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
                 participant: venue.map_or(ParticipantStamp::NotKept, |venue| {
                     ParticipantStamp::Read(at(venue, row))
