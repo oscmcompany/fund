@@ -221,6 +221,60 @@ impl ObjectKey for DepthKey {
     }
 }
 
+/// Which of a provider's cleaned ticks a scratch file holds.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum TickKind {
+    Quotes,
+    Trades,
+}
+
+/// One kind of a provider's cleaned ticks over one session, in the profile bucket's scratch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickKey {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+}
+
+impl TickKey {
+    pub fn new(kind: TickKind, provider: TickProvider, session: SessionDate) -> Self {
+        Self {
+            kind,
+            provider,
+            session,
+        }
+    }
+
+    /// The path under `scratch/ticks/`, which the event table reads relative to its binding of scratch.
+    pub fn scratch_path(&self) -> String {
+        format!(
+            "kind={}/provider={}/session={}/data.parquet",
+            self.kind, self.provider, self.session
+        )
+    }
+}
+
+impl ObjectKey for TickKey {
+    fn path(&self) -> String {
+        format!("scratch/ticks/{}", self.scratch_path())
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Standard
+    }
+}
+
 /// A host's configuration in the profile bucket, written by an operator rather than a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationKey {
@@ -1024,6 +1078,19 @@ pub(crate) mod tests {
         assert_eq!(
             SeriesPrefix::delivered_definitions(&dataset, session).as_str(),
             "scratch/databento/dataset=XNAS.ITCH/schema=definition/year=2026/month=10/"
+        );
+    }
+
+    #[test]
+    fn test_a_tick_key_spells_the_cleaning_jobs_scratch_path() {
+        let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        assert_eq!(
+            TickKey::new(TickKind::Quotes, TickProvider::Alpaca, session).path(),
+            "scratch/ticks/kind=quotes/provider=alpaca/session=2026-03-02/data.parquet"
+        );
+        assert_eq!(
+            TickKey::new(TickKind::Trades, TickProvider::Massive, session).scratch_path(),
+            "kind=trades/provider=massive/session=2026-03-02/data.parquet"
         );
     }
 

@@ -24,7 +24,7 @@ use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
 use crate::common::market::record::BarInterval;
 use crate::common::storage::{
-    Key, Provider, ReferenceKey, ReferenceTable, TickProvider, TradesKey,
+    Key, Provider, ReferenceKey, ReferenceTable, TickKey, TickKind, TickProvider, TradesKey,
 };
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
@@ -428,6 +428,8 @@ impl EventTable {
             eligible,
         } = dialect(self.provider);
         let provider = self.provider.provider();
+        let ticks = |kind| TickKey::new(kind, self.provider, session).scratch_path();
+        let (quote_ticks, trade_ticks) = (ticks(TickKind::Quotes), ticks(TickKind::Trades));
         let eligibility = eligibility_macros(conditions_as_of);
         let members = members(universe, self.clock);
         let between =
@@ -555,7 +557,7 @@ CREATE TEMP TABLE quote_events AS
     WITH quotes AS (
         SELECT ticker, {time} AS timestamp, bid_price::DOUBLE AS bid, ask_price::DOUBLE AS ask,
             bid_size::DOUBLE AS bid_size, ask_size::DOUBLE AS ask_size, (bid_price::DOUBLE + ask_price::DOUBLE) / 2 AS mid
-        FROM read_parquet(getvariable('scratch') || '/kind=quotes/provider={provider}/session={session}/data.parquet')
+        FROM read_parquet(getvariable('scratch') || '/{quote_ticks}')
         WHERE (ticker IN (SELECT ticker FROM universe) OR ticker IN ('SPY', 'QQQ'))
           AND bid_price > 0 AND ask_price > bid_price AND bid_size > 0 AND ask_size > 0
           AND {time} >= {open} AND {time} < {close}),
@@ -590,7 +592,7 @@ CREATE TEMP TABLE signed AS
     WITH prints AS (
         SELECT ticker, {time} AS timestamp, price::DOUBLE AS price, size::DOUBLE AS size, {sweep} AS sweep,
             {off_exchange} AS off_exchange, {eligible} AS eligible, (price * 10000)::BIGINT % 100 AS hundredths_of_a_cent
-        FROM read_parquet(getvariable('scratch') || '/kind=trades/provider={provider}/session={session}/data.parquet')
+        FROM read_parquet(getvariable('scratch') || '/{trade_ticks}')
         WHERE ticker IN (SELECT ticker FROM universe) AND {not_withdrawn} AND size > 0
           AND {time} >= {open} AND {time} < {close})
     SELECT prints.*, sign(prints.price - quote_states.mid) AS print_sign,

@@ -16,7 +16,7 @@ use super::depth::Refusals;
 use crate::common::fold::event::{QuoteSides, QuoteUpdate};
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::{Price, Shares, Symbol};
-use crate::common::storage::{ObjectKey, StorageClass, TickProvider};
+use crate::common::storage::{ObjectKey, TickKey, TickKind, TickProvider};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::storage::{Bucket, BucketError};
@@ -26,26 +26,6 @@ const DECIMAL_SCALE: i8 = 6;
 
 /// The quote columns every provider spells alike, in the order an instant's updates are put in.
 const SIDES: [&str; 4] = ["bid_price", "ask_price", "bid_size", "ask_size"];
-
-/// One kind of a provider's cleaned ticks for a session, in the profile bucket's scratch.
-struct Cleaned {
-    kind: &'static str,
-    provider: TickProvider,
-    session: SessionDate,
-}
-
-impl ObjectKey for Cleaned {
-    fn path(&self) -> String {
-        format!(
-            "scratch/ticks/kind={}/provider={}/session={}/data.parquet",
-            self.kind, self.provider, self.session
-        )
-    }
-
-    fn storage_class(&self) -> StorageClass {
-        StorageClass::Standard
-    }
-}
 
 /// The columns a provider's cleaned quotes stamp each row in: the SIP's, and the participant's where it is kept.
 fn stamps(provider: TickProvider) -> (&'static str, Option<&'static str>) {
@@ -139,11 +119,7 @@ pub async fn session_tape(
     session: &TradingSession,
     members: &Members,
 ) -> Result<SessionTape, TapeRefusal> {
-    let key = Cleaned {
-        kind: "quotes",
-        provider,
-        session: session.date(),
-    };
+    let key = TickKey::new(TickKind::Quotes, provider, session.date());
     let file = scratch
         .get(&key)
         .await?
@@ -511,19 +487,6 @@ mod tests {
         );
         assert!(matches!(sides, QuoteSides::Crossed(_)), "{sides:?}");
         sides
-    }
-
-    #[test]
-    fn test_cleaned_ticks_are_read_where_the_cleaning_job_writes_them() {
-        let key = Cleaned {
-            kind: "quotes",
-            provider: TickProvider::Alpaca,
-            session: session().date(),
-        };
-        assert_eq!(
-            key.path(),
-            "scratch/ticks/kind=quotes/provider=alpaca/session=2026-03-02/data.parquet"
-        );
     }
 
     #[test]
