@@ -324,13 +324,13 @@ pub fn quote_tape(
             let member = tickers
                 .is_valid(row)
                 .then(|| tickers.value(row))
-                .and_then(|ticker| names.get(ticker));
+                .and_then(|ticker| names.get(ticker).copied());
             let Some(symbol) = member else {
                 continue;
             };
             let Some(known_at) = at(known, row) else {
                 refused.note(RowRefusal::NoSipStamp {
-                    symbol: (*symbol).clone(),
+                    symbol: symbol.clone(),
                 });
                 continue;
             };
@@ -339,7 +339,7 @@ pub fn quote_tape(
             }
             rows.push(QuoteRow {
                 known_at,
-                symbol: *symbol,
+                symbol,
                 sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
                 participant: venue.map_or(ParticipantStamp::NotKept, |venue| {
                     ParticipantStamp::Read(at(venue, row))
