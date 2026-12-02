@@ -777,16 +777,29 @@ mod tests {
     /// One step of an abstract session, rendered into either shape a venue publishes executions in.
     #[derive(Debug, Clone)]
     enum Step {
-        Add { side: Side, ticks: i64, count: u64 },
-        Cancel { pick: usize, part: u64 },
-        Reprice { pick: usize, ticks: i64, count: u64 },
-        /// An execution, with another order moved to a new price and size inside its sequence.
+        Add {
+            side: Side,
+            ticks: i64,
+            count: u64,
+        },
+        Cancel {
+            pick: usize,
+            part: u64,
+        },
+        Reprice {
+            pick: usize,
+            ticks: i64,
+            count: u64,
+        },
+        /// An execution, optionally with another order moved to a new price and size inside its sequence.
         Execute {
             pick: usize,
             part: u64,
             reprice: Option<(usize, i64, u64)>,
         },
-        Print { count: u64 },
+        Print {
+            count: u64,
+        },
         Clear,
     }
 
@@ -891,8 +904,11 @@ mod tests {
                     if let Some(order) = pick(*chosen, open) {
                         let (side, ticks, resting) = open[&order];
                         let taken = (*part).min(resting);
-                        let others: Vec<u64> =
-                            open.keys().copied().filter(|other| *other != order).collect();
+                        let others: Vec<u64> = open
+                            .keys()
+                            .copied()
+                            .filter(|other| *other != order)
+                            .collect();
                         events.push(live(
                             sequence,
                             OrderEventKind::Traded {
@@ -914,7 +930,9 @@ mod tests {
                             )),
                             Shape::CancelOnly => {}
                         }
-                        if let (Some((moved, new_ticks, count)), false) = (reprice, others.is_empty()) {
+                        if let (Some((moved, new_ticks, count)), false) =
+                            (reprice, others.is_empty())
+                        {
                             let other = others[moved % others.len()];
                             let (other_side, old_ticks, _) = open[&other];
                             let new_ticks = match *new_ticks == old_ticks {
@@ -1039,7 +1057,7 @@ mod tests {
             }
             let flow = replay(&events).flow();
             for side in [Side::Buy, Side::Sell] {
-                prop_assert_eq!(flow.executed().side(side).units(), *printed.side_mut(side));
+                prop_assert_eq!(flow.executed().side(side).units(), printed.side(side));
             }
         }
 
