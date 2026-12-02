@@ -61,7 +61,7 @@ impl MarketSet {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Symbol> {
-        self.0.iter()
+        self.names.iter()
     }
 }
 

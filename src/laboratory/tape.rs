@@ -415,7 +415,7 @@ mod tests {
     use parquet::file::statistics::ValueStatistics;
 
     use crate::common::fold::EventFold;
-    use crate::common::fold::context::SessionContext;
+    use crate::common::fold::context::{SessionContext, weekdays_before};
     use crate::common::fold::market::market_set;
     use crate::common::fold::timing::{EntryWindow, KnownAtSource, PointInTime, ReadDelay};
     use crate::common::market::industry::Industry;
@@ -441,7 +441,7 @@ mod tests {
     fn members() -> Members {
         let contexts = (1..).zip(["AAA", "BBB"]).map(|(rank, raw)| {
             SessionContext::new(
-                session().date(),
+                &weekdays_before(session().date()),
                 &symbol(raw),
                 NonZeroU16::new(rank).unwrap(),
                 Industry::Other,
