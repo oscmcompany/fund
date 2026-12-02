@@ -19,7 +19,7 @@ pub const DAILY_RETURN_LIMIT: f64 = 0.4;
 const VOLATILITY_CLOSES: usize = 20;
 
 /// The trading days of daily closes read before a session, giving sixty daily returns.
-pub const DAILY_LOOKBACK: usize = 61;
+const DAILY_LOOKBACK: usize = 61;
 
 /// The trading days before a session whose daily closes are read, newest first: `DAILY_LOOKBACK` of them, or fewer
 /// where the calendar starts later.

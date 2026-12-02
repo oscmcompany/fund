@@ -170,7 +170,7 @@ fn size_of(names: u16) -> UniverseSize {
     UniverseSize::new(std::num::NonZeroU16::new(names).unwrap())
 }
 
-/// The session 2026-03-02's universe of at most `size` of `names`, ranked in the order given.
+/// `session`'s universe of at most `size` of `names`, ranked in the order given by February 2026 bars.
 #[cfg(test)]
 fn universe_of(session: SessionDate, names: &[&str], size: UniverseSize) -> Universe {
     use chrono::NaiveDate;
