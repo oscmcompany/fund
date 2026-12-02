@@ -20,7 +20,7 @@ pub enum Unmeasured {
     ZeroDenominator,
     /// The name's mid has not changed since its first quote.
     NoMidChangeYet,
-    /// No print of the name has been folded.
+    /// No print of the name, or for market flow no second of the market's prints, has been folded.
     NoPrintYet,
     /// No print of the name has been a sweep at a price off the mid.
     NoSweepYet,
