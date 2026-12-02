@@ -121,18 +121,19 @@ fn ratio(numerator: f64, denominator: f64) -> FeatureValue {
 }
 
 impl NameState {
-    /// Folds `update`, returning its number where it put a valid quote in force.
-    pub fn apply(&mut self, update: &QuoteUpdate) -> Option<EventNumber> {
+    /// Folds `update`, returning its number where it put a valid quote in force, or the class that put none.
+    pub fn apply(&mut self, update: &QuoteUpdate) -> Result<EventNumber, InvalidQuote> {
         let at = update.known_at();
-        let quote = match update.sides() {
-            QuoteSides::TwoSided(sides) => sides.standing(at),
-            QuoteSides::OneSided => {
-                self.outdated = Some((at, InvalidQuote::OneSided));
-                return None;
-            }
-            QuoteSides::Crossed(crossed) => {
-                self.outdated = Some((at, InvalidQuote::Crossed(crossed)));
-                return None;
+        let invalid = match update.sides() {
+            QuoteSides::TwoSided(sides) => Ok(sides.standing(at)),
+            QuoteSides::OneSided => Err(InvalidQuote::OneSided),
+            QuoteSides::Crossed(crossed) => Err(InvalidQuote::Crossed(crossed)),
+        };
+        let quote = match invalid {
+            Ok(quote) => quote,
+            Err(cause) => {
+                self.outdated = Some((at, cause));
+                return Err(cause);
             }
         };
         let mid = Mid::of(quote.bid(), quote.ask());
@@ -192,7 +193,7 @@ impl NameState {
         history.time_trail.push(at, history.latest);
         history.update_trail.push(history.latest);
         history.steps.push(at, mid);
-        Some(history.latest.number)
+        Ok(history.latest.number)
     }
 
     /// The number of the latest valid update, or `None` before the first.

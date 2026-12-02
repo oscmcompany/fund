@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use chrono::{DateTime, Utc};
 
 use self::event::{EventNumber, QuoteUpdate};
-use self::name::NameState;
+use self::name::{InvalidQuote, NameState};
 use self::read::Read;
 use self::timing::{PointInTime, last_read};
 use crate::common::market::Symbol;
@@ -92,11 +92,11 @@ pub enum Applied {
     Unread(Unread),
 }
 
-/// Why a folded update scheduled no read, with the instants that decided it.
+/// Why a folded update scheduled no read, with the class or instants that decided it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unread {
     /// One-sided or crossed, so no valid quote keys a read.
-    InvalidQuote,
+    InvalidQuote(InvalidQuote),
     /// An index name, folded for its state and never read.
     IndexName,
     /// Known outside the entry window `[start, end)`.
@@ -207,9 +207,9 @@ impl EventFold {
         let number = self.names.entry(symbol.clone()).or_default().apply(update);
         let at = known_at + self.point_in_time.read_delay().duration();
         Ok(match (number, self.unread(symbol, known_at, at)) {
-            (None, _) => Applied::Unread(Unread::InvalidQuote),
-            (Some(_), Some(unread)) => Applied::Unread(unread),
-            (Some(number), None) => {
+            (Err(cause), _) => Applied::Unread(Unread::InvalidQuote(cause)),
+            (Ok(_), Some(unread)) => Applied::Unread(unread),
+            (Ok(number), None) => {
                 self.schedule(symbol, number, at);
                 Applied::Scheduled { at }
             }
@@ -285,6 +285,11 @@ impl EventFold {
     /// The instant the next scheduled read falls due, so the live interpreter knows when to send a `Clock`.
     pub fn next_due(&self) -> Option<DateTime<Utc>> {
         self.due.front().map(|due| due.at)
+    }
+
+    /// The latest instant a read was emitted at; an event known at or before it arrived after that read was taken.
+    pub fn released_through(&self) -> Option<DateTime<Utc>> {
+        self.released_through
     }
 
     /// The latest instant folded, which an event's `known_at` may not precede.
@@ -506,6 +511,10 @@ mod tests {
             Err(Unmeasured::NoMidChangeYet)
         );
         assert_eq!(
+            first.features().get(Feature::LargestMidStepSecondsFive),
+            Ok(0.0)
+        );
+        assert_eq!(
             first
                 .features()
                 .get(Feature::OrderFlow(QuoteWindow::Seconds(SecondsBack::Five))),
@@ -609,6 +618,12 @@ mod tests {
 
     #[test]
     fn test_apply_names_whether_an_update_was_scheduled_and_why_not() {
+        let crossed_sides = match crossed(1001, 1000) {
+            QuoteSides::Crossed(sides) => sides,
+            QuoteSides::TwoSided(_) | QuoteSides::OneSided => {
+                panic!("a bid above the ask is crossed")
+            }
+        };
         let mut fold = fold(500);
         let mut outcomes = Vec::new();
         for event in [
@@ -623,6 +638,7 @@ mod tests {
         ] {
             outcomes.push(fold.apply(&event, |_| {}).unwrap());
         }
+        assert_eq!(fold.released_through(), Some(instant(900)));
         assert_eq!(
             outcomes,
             vec![
@@ -634,8 +650,8 @@ mod tests {
                     released_through: instant(900),
                 }),
                 Applied::Unread(Unread::IndexName),
-                Applied::Unread(Unread::InvalidQuote),
-                Applied::Unread(Unread::InvalidQuote),
+                Applied::Unread(Unread::InvalidQuote(InvalidQuote::OneSided)),
+                Applied::Unread(Unread::InvalidQuote(InvalidQuote::Crossed(crossed_sides))),
                 Applied::Unread(Unread::OutsideEntryWindow {
                     known_at: instant(60_000),
                     start: instant(0),
