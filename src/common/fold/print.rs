@@ -30,12 +30,12 @@ pub const RETAIL_SELL_HUNDREDTHS: RangeInclusive<u8> = 1..=39;
 /// Signed and total shares over one class of prints, in share units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SignedVolume {
-    signed: i64,
-    volume: i64,
+    signed: i128,
+    volume: i128,
 }
 
 impl SignedVolume {
-    fn of(units: i64, sign: Option<Side>) -> Self {
+    fn of(units: i128, sign: Option<Side>) -> Self {
         let signed = match sign {
             Some(Side::Buy) => units,
             Some(Side::Sell) => -units,
@@ -47,11 +47,11 @@ impl SignedVolume {
         }
     }
 
-    pub fn signed(self) -> i64 {
+    pub fn signed(self) -> i128 {
         self.signed
     }
 
-    pub fn volume(self) -> i64 {
+    pub fn volume(self) -> i128 {
         self.volume
     }
 }
@@ -65,7 +65,7 @@ pub struct PrintCumulative {
     retail: SignedVolume,
     block: SignedVolume,
     odd_lot: SignedVolume,
-    off_exchange: i64,
+    off_exchange: i128,
     prints: i64,
     midpoints: i64,
     dollars: DollarVolume,
@@ -95,7 +95,7 @@ pub fn print_side(against_mid: Option<Ordering>) -> Option<Side> {
 impl PrintCumulative {
     /// What one print adds, given where its price lay against the mid in force before its instant, if one was.
     pub fn of(print: &PrintUpdate, against_mid: Option<Ordering>) -> Self {
-        let units = i64::try_from(print.shares().units()).expect("a print's shares fit i64");
+        let units = i128::from(print.shares().units());
         let sign = print_side(against_mid);
         let only = |holds: bool, volume: SignedVolume| match holds {
             true => volume,
@@ -166,7 +166,7 @@ impl PrintCumulative {
         self.odd_lot
     }
 
-    pub fn off_exchange(self) -> i64 {
+    pub fn off_exchange(self) -> i128 {
         self.off_exchange
     }
 
@@ -387,6 +387,29 @@ mod tests {
                 unsigned.off_exchange()
             ),
             (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_a_print_past_i64_share_units_sums_without_panicking() {
+        let sums = PrintCumulative::of(
+            &print(1_000_000, 9_223_372_036_855, PrintVenue::OffExchange, true),
+            Some(Ordering::Less),
+        );
+        let twice = sums.combine(sums);
+        assert_eq!(
+            (
+                twice.all().signed(),
+                twice.sweep().volume(),
+                twice.off_exchange(),
+                twice.since(sums).all().volume(),
+            ),
+            (
+                -18_446_744_073_710_000_000,
+                18_446_744_073_710_000_000,
+                18_446_744_073_710_000_000,
+                9_223_372_036_855_000_000,
+            )
         );
     }
 
