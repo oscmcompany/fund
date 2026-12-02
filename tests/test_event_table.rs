@@ -1684,6 +1684,12 @@ FROM 'table/rows_massive_2025-06-16.parquet' ORDER BY ticker, key;
             KnownAtSource::SipStamp,
         );
         let labeled = labeled(file, point_in_time, horizon, window_seconds, &prints);
+        let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+        let session = TradingSession::new(date(6, 16), at(9, 30), at(16, 0)).unwrap();
+        let (_, end) = point_in_time.instants(&session).unwrap();
+        let end_nanoseconds = end.timestamp_nanos_opt().unwrap();
+        // The SQL bounds `known_at < end`, whereas the fold bounds the read instant `at < end`.
+        table_rows.retain(|(_, arrival), _| *arrival < end_nanoseconds);
         // Two names over one minute, less AAA's gap, or over two.
         prop_assert!(table_rows.len() >= 50, "{}{}", stdout, stderr);
         prop_assert_eq!(table_rows.keys().collect::<Vec<_>>(), labeled.keys().collect::<Vec<_>>());

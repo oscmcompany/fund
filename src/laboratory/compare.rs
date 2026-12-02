@@ -1741,6 +1741,7 @@ pub(crate) mod tests {
         assert_eq!(settings["read_delay_milliseconds"], "1000");
         assert_eq!(settings["opening_settle_minutes"], "15");
         assert_eq!(settings["flat_before_close_minutes"], "10");
+        assert_eq!(settings["longest_horizon_seconds"], "close");
         assert!(settings.contains_key("fees"));
         let metrics: BTreeMap<&str, f64> = ran
             .metrics()

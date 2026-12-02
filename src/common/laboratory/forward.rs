@@ -13,12 +13,13 @@ use crate::common::cost::FillBound;
 use crate::common::fold::FoldEvent;
 use crate::common::fold::event::{EventNumber, QuoteSides};
 use crate::common::fold::read::{Feature, FeatureValue, IndexName, Read};
+pub use crate::common::fold::timing::Horizon;
 use crate::common::fold::timing::last_read;
 use crate::common::laboratory::entry::{
     EventRow, ExitQuote, ExitUnread, RestingLabels, TouchAfterArrival, UnknownCause, bound_index,
     side_index, trailing_spread,
 };
-use crate::common::market::quote_bars::StandingQuote;
+use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
 use crate::common::order::DecisionQuote;
 use crate::common::time::calendar::TradingSession;
@@ -40,26 +41,6 @@ impl ForwardHorizons {
             .copied()
             .map(Horizon::After)
             .chain([Horizon::Close])
-    }
-}
-
-/// A horizon the forward columns are read at: a delay after arrival, or the session's last read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Horizon {
-    After(NonZeroU32),
-    Close,
-}
-
-impl Horizon {
-    /// The suffix of the horizon's forward columns: its whole minutes, else `seconds_` and its seconds, or `close`.
-    pub fn suffix(self) -> String {
-        match self {
-            Self::After(seconds) => match seconds.get() % 60 {
-                0 => (seconds.get() / 60).to_string(),
-                _ => format!("seconds_{seconds}"),
-            },
-            Self::Close => "close".to_string(),
-        }
     }
 }
 
@@ -89,7 +70,7 @@ impl RestingWindow {
         self.0.get()
     }
 
-    fn duration(self) -> TimeDelta {
+    pub fn duration(self) -> TimeDelta {
         TimeDelta::seconds(i64::from(self.seconds()))
     }
 }
@@ -160,16 +141,22 @@ impl HorizonLabel {
     }
 }
 
-/// A read's label at one horizon, or why none was read there.
+/// A read's label at one horizon, with the probe instant it was read at, or why none was read there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtHorizon {
     horizon: Horizon,
+    exit_at: DateTime<Utc>,
     label: Result<HorizonLabel, ExitUnread>,
 }
 
 impl AtHorizon {
     pub fn horizon(&self) -> Horizon {
         self.horizon
+    }
+
+    /// The instant the horizon's probe falls at: arrival plus the delay, or the session's `last_read` for `Close`.
+    pub fn exit_at(&self) -> DateTime<Utc> {
+        self.exit_at
     }
 
     pub fn label(&self) -> Result<HorizonLabel, ExitUnread> {
@@ -467,10 +454,12 @@ impl Labeler {
                 emit(match (*probe, past) {
                     (Probe::After(seconds), true) => Labeled::Horizon(read.forward(AtHorizon {
                         horizon: Horizon::After(seconds),
+                        exit_at: instant,
                         label: Err(ExitUnread::PastLastRead),
                     })),
                     (Probe::After(seconds), false) => Labeled::Horizon(read.forward(AtHorizon {
                         horizon: Horizon::After(seconds),
+                        exit_at: instant,
                         label: Ok(HorizonLabel::new(
                             &read.touch,
                             quote,
@@ -485,10 +474,13 @@ impl Labeler {
                             .get_mut(&read.symbol)
                             .and_then(VecDeque::pop_front)
                             .expect("a window inside the session is open until it ends");
-                        let labels = RestingLabels::new(quote.bid(), quote.ask(), |side, bound| {
-                            label.fills[side_index(side)][bound_index(bound)]
-                        })
-                        .expect("fills follow arrival and a print through a limit is also at it");
+                        let labels =
+                            RestingLabels::new(instant, quote.bid(), quote.ask(), |side, bound| {
+                                label.fills[side_index(side)][bound_index(bound)]
+                            })
+                            .expect(
+                                "fills follow arrival and a print through a limit is also at it",
+                            );
                         Labeled::Resting(read.forward(Ok(labels)))
                     }
                 });
@@ -508,6 +500,7 @@ impl Labeler {
                 );
                 emit(Labeled::Horizon(read.forward(AtHorizon {
                     horizon: Horizon::Close,
+                    exit_at: *last_read,
                     label: Ok(label),
                 })));
             }
@@ -539,28 +532,15 @@ pub enum EventRowRefusal {
     TouchAfterArrival(TouchAfterArrival),
 }
 
-/// The event row `read` makes with its label at one horizon and its resting labels, the session's mean spread taken
-/// in millionths at the touch's mid.
-pub fn event_row(
-    read: &Read,
+fn check_seam(
+    symbol: &Symbol,
+    quote: EventNumber,
+    at: DateTime<Utc>,
+    touch: &StandingQuote,
     exit: &Forward<AtHorizon>,
     resting: &Forward<Result<RestingLabels, UnknownCause>>,
-) -> Result<EventRow, EventRowRefusal> {
-    let last = match read.touch() {
-        DecisionQuote::Quoted(last) => last,
-        touch @ (DecisionQuote::OneSided { .. }
-        | DecisionQuote::Crossed { .. }
-        | DecisionQuote::Unquoted { .. }) => return Err(EventRowRefusal::Untouched { touch }),
-    };
-    let touch = StandingQuote::new(
-        last.quoted_at(),
-        last.bid(),
-        last.ask(),
-        last.bid_size(),
-        last.ask_size(),
-    )
-    .expect("a last quote is uncrossed");
-    for (symbol, quote, at, measured) in [
+) -> Result<(), EventRowRefusal> {
+    for (forward_symbol, forward_quote, forward_at, measured) in [
         (exit.symbol(), exit.quote(), exit.at(), exit.touch()),
         (
             resting.symbol(),
@@ -569,22 +549,67 @@ pub fn event_row(
             resting.touch(),
         ),
     ] {
-        if (symbol, quote, at) != (read.symbol(), read.quote(), read.at()) {
+        if (forward_symbol, forward_quote, forward_at) != (symbol, quote, at) {
             return Err(EventRowRefusal::OtherRead {
-                symbol: symbol.clone(),
-                forward: quote,
-                at,
-                read: read.quote(),
-                read_at: read.at(),
+                symbol: forward_symbol.clone(),
+                forward: forward_quote,
+                at: forward_at,
+                read: quote,
+                read_at: at,
             });
         }
-        if *measured != touch {
+        if measured != touch {
             return Err(EventRowRefusal::TouchDiffers {
-                read: touch,
+                read: touch.clone(),
                 forward: measured.clone(),
             });
         }
     }
+    Ok(())
+}
+
+/// The event row built from a read's key, touch and trailing spread with its horizon and resting labels.
+pub fn event_row_from_parts(
+    symbol: &Symbol,
+    quote: EventNumber,
+    at: DateTime<Utc>,
+    touch: &StandingQuote,
+    trailing_spread: Spread,
+    exit: &Forward<AtHorizon>,
+    resting: &Forward<Result<RestingLabels, UnknownCause>>,
+) -> Result<EventRow, EventRowRefusal> {
+    check_seam(symbol, quote, at, touch, exit, resting)?;
+    EventRow::new(
+        symbol.clone(),
+        at,
+        touch.clone(),
+        trailing_spread,
+        exit.label().label().map(|label| label.exit()),
+        resting.label(),
+    )
+    .map_err(EventRowRefusal::TouchAfterArrival)
+}
+
+/// The event row `read` makes with its label at one horizon and its resting labels, the session's mean spread taken
+/// in millionths at the touch's mid.
+pub fn event_row(
+    read: &Read,
+    exit: &Forward<AtHorizon>,
+    resting: &Forward<Result<RestingLabels, UnknownCause>>,
+) -> Result<EventRow, EventRowRefusal> {
+    let Some(touch) = read.touch().standing() else {
+        return Err(EventRowRefusal::Untouched {
+            touch: read.touch(),
+        });
+    };
+    check_seam(
+        read.symbol(),
+        read.quote(),
+        read.at(),
+        &touch,
+        exit,
+        resting,
+    )?;
     let value = read.features().get(Feature::ScreenTrailingSpread);
     let trailing_spread = value
         .ok()
@@ -907,16 +932,12 @@ mod tests {
             )]
         );
         labeler.close(|labeled| labels.push(labeled));
-        assert_eq!(
-            at_horizon(&labels, "AAA", 500, Horizon::After(seconds(23_399)))
-                .label()
-                .label(),
-            Err(ExitUnread::PastLastRead)
-        );
-        let close = at_horizon(&labels, "AAA", 500, Horizon::Close)
-            .label()
-            .label()
-            .unwrap();
+        let past = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(23_399)));
+        assert_eq!(past.label().exit_at(), instant(23_399_500));
+        assert_eq!(past.label().label(), Err(ExitUnread::PastLastRead));
+        let close_forward = at_horizon(&labels, "AAA", 500, Horizon::Close);
+        assert_eq!(close_forward.label().exit_at(), instant(23_399_000));
+        let close = close_forward.label().label().unwrap();
         assert_eq!(close.raw(), 0.0);
         assert_eq!(
             (close.index(), close.net()),
@@ -1357,6 +1378,7 @@ mod tests {
                         .map(|(milliseconds, _)| TimeDelta::milliseconds(milliseconds - at))
                 };
                 let expected = RestingLabels::new(
+                    instant(end),
                     Price::from_ticks(window.0).unwrap(),
                     Price::from_ticks(window.1).unwrap(),
                     first,

@@ -1,10 +1,31 @@
 //! The instants a decision may read: how long after an event its read is taken, and which events open one.
 
+use std::num::NonZeroU32;
+
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::common::laboratory::forward::Horizon;
 use crate::common::parameter::Parameter;
 use crate::common::time::calendar::TradingSession;
+
+/// A horizon a forward label or position runs to: a delay after arrival, or the session's last read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Horizon {
+    After(NonZeroU32),
+    Close,
+}
+
+impl Horizon {
+    /// The suffix of the horizon's forward columns: its whole minutes, else `seconds_` and its seconds, or `close`.
+    pub fn suffix(self) -> String {
+        match self {
+            Self::After(seconds) => match seconds.get() % 60 {
+                0 => (seconds.get() / 60).to_string(),
+                _ => format!("seconds_{seconds}"),
+            },
+            Self::Close => "close".to_string(),
+        }
+    }
+}
 
 /// The time from an event to the read of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +81,8 @@ impl EntryWindow {
         self.flatten_before_close
     }
 
-    /// The last instant an entry may be made on `session`, so a position held for `longest` closes by the flatten.
+    /// The last instant an entry may be made on `session`: the flatten less the horizon, with `Close` held to the
+    /// last read.
     pub fn entry_end(self, session: &TradingSession, longest: Horizon) -> DateTime<Utc> {
         let (_, close) = session.hours();
         let flatten = close - TimeDelta::minutes(i64::from(self.flatten_before_close));
@@ -142,7 +164,7 @@ impl PointInTime {
 
     /// Each value under its `Parameter` variant's name, so the study's declaration and the trader's journal spell
     /// them alike.
-    pub fn settings(self) -> [(Parameter, String); 3] {
+    pub fn settings(self) -> [(Parameter, String); 4] {
         [
             (
                 Parameter::ReadDelayMilliseconds,
@@ -155,6 +177,13 @@ impl PointInTime {
             (
                 Parameter::FlatBeforeCloseMinutes,
                 self.entry_window.flatten_before_close().to_string(),
+            ),
+            (
+                Parameter::LongestHorizonSeconds,
+                match self.longest_horizon {
+                    Horizon::After(seconds) => seconds.get().to_string(),
+                    Horizon::Close => "close".to_string(),
+                },
             ),
         ]
     }
@@ -236,7 +265,18 @@ mod tests {
                 (Parameter::ReadDelayMilliseconds, "1000".to_string()),
                 (Parameter::OpeningSettleMinutes, "15".to_string()),
                 (Parameter::FlatBeforeCloseMinutes, "10".to_string()),
+                (Parameter::LongestHorizonSeconds, "120".to_string()),
             ]
+        );
+        let to_close = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(15, 0),
+            Horizon::Close,
+            KnownAtSource::SipStamp,
+        );
+        assert_eq!(
+            to_close.settings()[3],
+            (Parameter::LongestHorizonSeconds, "close".to_string())
         );
         assert_eq!(
             point_in_time.read_delay().duration(),

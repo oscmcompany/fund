@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::common::book::{Fill, Side};
 use crate::common::journal::RunId;
+use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::LastQuote;
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
 use crate::common::strategy::Order;
@@ -410,6 +411,16 @@ pub enum DecisionQuote {
     Unquoted {
         cause: QuoteAbsence,
     },
+}
+
+impl DecisionQuote {
+    /// The standing quote in force, or `None` when one-sided, crossed or unquoted.
+    pub fn standing(self) -> Option<StandingQuote> {
+        match self {
+            Self::Quoted(last) => Some(last.standing()),
+            Self::OneSided { .. } | Self::Crossed { .. } | Self::Unquoted { .. } => None,
+        }
+    }
 }
 
 /// Why a decision held no quote for a symbol.

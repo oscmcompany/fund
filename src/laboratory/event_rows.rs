@@ -15,7 +15,7 @@ use crate::common::laboratory::entry::{
     self, EventRow, ExitCrossed, ExitQuote, ExitUnread, Resting, RestingLabels,
     RestingLabelsRefusal, TouchAfterArrival, UnknownCause,
 };
-use crate::common::laboratory::event_table::Horizon;
+use crate::common::laboratory::event_table::{Horizon, RestingWindow};
 use crate::common::market::quote_bars::{QuoteSumsRefusal, Spread, StandingQuote};
 use crate::common::market::{Price, PriceRefusal, Shares, SharesRefusal, Symbol, SymbolRefusal};
 use crate::common::time::SessionDate;
@@ -265,10 +265,13 @@ fn exit_quote(
     spread_basis_points: f64,
 ) -> Result<ExitQuote, RowProblem> {
     let doubled = doubled_arrival as f64 * (1.0 + raw / 10_000.0);
-    let (doubled_mid, spread) = (
-        doubled.round() as i64,
-        (spread_basis_points / 20_000.0 * doubled).round() as i64,
-    );
+    let doubled_mid = doubled.round() as i64;
+    let spread = entry::basis_points_millionths(spread_basis_points, doubled).ok_or(
+        RowProblem::NotFinite {
+            name: "forward_spread".into(),
+            value: spread_basis_points,
+        },
+    )?;
     if (doubled_mid - spread) % 2 != 0 {
         return Err(RowProblem::ExitOffGrid {
             doubled_mid,
@@ -320,9 +323,11 @@ fn exit(
     }
 }
 
-/// The resting labels: unknown when all four are null, as when the window passes the last read.
+/// The resting labels under the SQL event table's default sixty-second resting window: unknown when all four are null,
+/// as when the window passes the last read.
 fn resting(
     columns: &Columns,
+    arrival: DateTime<Utc>,
     row: usize,
 ) -> Result<Result<RestingLabels, UnknownCause>, RowProblem> {
     let mut fills = Vec::new();
@@ -340,6 +345,7 @@ fn resting(
     match known {
         0 => Ok(Err(UnknownCause::WindowPastLastRead)),
         4 => RestingLabels::new(
+            arrival + RestingWindow::default().duration(),
             columns.price("forward_bid_at_window", row)?,
             columns.price("forward_ask_at_window", row)?,
             |side, bound| {
@@ -391,7 +397,7 @@ fn decode(columns: &Columns, row: usize) -> Result<Result<EventRow, Untouched>, 
             doubled_arrival,
         )?,
         exit(columns, doubled_arrival, row)?,
-        resting(columns, row)?,
+        resting(columns, arrival, row)?,
     )
     .map_err(RowProblem::TouchAfterArrival)?;
     for (side, bound) in sides_and_bounds() {
@@ -413,8 +419,8 @@ fn decode(columns: &Columns, row: usize) -> Result<Result<EventRow, Untouched>, 
     Ok(Ok(event))
 }
 
-/// Every row of the event table file `bytes` read at `horizon`, in the file's order; a row with no quote at arrival
-/// is `Untouched`.
+/// Every row of the event table file `bytes` read at `horizon` under the default sixty-second resting window, in the
+/// file's order; a row with no quote at arrival is `Untouched`.
 pub fn event_rows(
     bytes: bytes::Bytes,
     horizon: Horizon,

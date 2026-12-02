@@ -27,9 +27,10 @@ pub enum Resting {
     Unknown(UnknownCause),
 }
 
-/// When each side's resting order first filled under each bound, and the quote at the window's end.
+/// When each side's resting order first filled under each bound, and the quote at the window's end `until`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestingLabels {
+    until: DateTime<Utc>,
     window_bid: Price,
     window_ask: Price,
     fills: [[Option<TimeDelta>; 2]; 2],
@@ -72,18 +73,33 @@ pub(crate) fn bound_index(bound: FillBound) -> usize {
     }
 }
 
+/// `basis_points` of a mid given doubled in ticks, rounded to the nearest millionth; `None` when not finite or past
+/// `i64`.
+pub fn basis_points_millionths(basis_points: f64, doubled_mid: f64) -> Option<i64> {
+    let millionths = (basis_points * doubled_mid / 20_000.0).round();
+    // `i64::MAX as f64` rounds up to 2^63, so the upper bound is strict.
+    match millionths.is_finite() && millionths >= i64::MIN as f64 && millionths < i64::MAX as f64 {
+        true => Some(millionths as i64),
+        false => None,
+    }
+}
+
 /// The session's mean relative spread in basis points as millionths of a mid given doubled, rounded to the nearest;
-/// `None` where it is negative (a tiny negative included, which would round to -0.0) or past a `Spread`'s range.
+/// `None` where it is negative (a tiny negative included, which would round to -0.0) or past `i64`.
 pub fn trailing_spread(basis_points: f64, doubled_mid: i64) -> Option<Spread> {
-    let ticks = (basis_points * doubled_mid as f64 / 20_000.0).round();
-    // `u64::MAX as f64` rounds up to 2^64, so the bound is strict.
-    (basis_points >= 0.0 && (0.0..u64::MAX as f64).contains(&ticks))
-        .then(|| Spread::from_ticks(ticks as u64))
+    if basis_points < 0.0 {
+        return None;
+    }
+    basis_points_millionths(basis_points, doubled_mid as f64)
+        .and_then(|ticks| u64::try_from(ticks).ok())
+        .map(Spread::from_ticks)
 }
 
 impl RestingLabels {
-    /// Labels whose `fill` is each side's and bound's time from arrival to its first fill, `None` when unfilled.
+    /// Labels whose window ends at `until` and whose `fill` is each side's and bound's time from arrival to its first
+    /// fill, `None` when unfilled.
     pub fn new(
+        until: DateTime<Utc>,
         window_bid: Price,
         window_ask: Price,
         fill: impl Fn(Side, FillBound) -> Option<TimeDelta>,
@@ -130,10 +146,16 @@ impl RestingLabels {
             }
         }
         Ok(Self {
+            until,
             window_bid,
             window_ask,
             fills,
         })
+    }
+
+    /// The instant the resting window ends.
+    pub fn until(self) -> DateTime<Utc> {
+        self.until
     }
 
     pub fn window_bid(self) -> Price {
@@ -306,14 +328,19 @@ pub enum How {
     RestThenCrossed,
 }
 
-/// The price a trade entered at and how.
+/// The instant and price a trade entered at, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entered {
+    at: DateTime<Utc>,
     price: Price,
     how: How,
 }
 
 impl Entered {
+    pub fn at(self) -> DateTime<Utc> {
+        self.at
+    }
+
     pub fn price(self) -> Price {
         self.price
     }
@@ -337,22 +364,28 @@ pub enum EntryRefusal {
 /// so each such entry reads the same rows.
 pub fn enter(row: &EventRow, side: Side, entry: Entry) -> Result<Entered, EntryRefusal> {
     let crossed = Entered {
+        at: row.arrival,
         price: match side {
             Side::Buy => row.touch.ask(),
             Side::Sell => row.touch.bid(),
         },
         how: How::Crossed,
     };
-    let rested = |bound: FillBound| match row.resting(side, bound) {
-        Resting::Filled { price, .. } => Ok(Entered {
-            price,
-            how: How::RestFilled,
-        }),
-        Resting::Unfilled { cross_at_window } => Ok(Entered {
-            price: cross_at_window,
-            how: How::RestThenCrossed,
-        }),
-        Resting::Unknown(cause) => Err(EntryRefusal::RestingUnknown { side, bound, cause }),
+    let rested = |bound: FillBound| match row.resting {
+        Err(cause) => Err(EntryRefusal::RestingUnknown { side, bound, cause }),
+        Ok(labels) => match labels.resting(&row.touch, side, bound) {
+            Resting::Filled { after, price } => Ok(Entered {
+                at: row.arrival + after,
+                price,
+                how: How::RestFilled,
+            }),
+            Resting::Unfilled { cross_at_window } => Ok(Entered {
+                at: labels.until(),
+                price: cross_at_window,
+                how: How::RestThenCrossed,
+            }),
+            Resting::Unknown(cause) => Err(EntryRefusal::RestingUnknown { side, bound, cause }),
+        },
     };
     match entry {
         Entry::Cross => Ok(crossed),
@@ -432,8 +465,13 @@ mod tests {
         .unwrap()
     }
 
+    fn window_end() -> DateTime<Utc> {
+        arrival() + TimeDelta::seconds(60)
+    }
+
     fn labels() -> RestingLabels {
         RestingLabels::new(
+            window_end(),
             price(100_010_000),
             price(100_030_000),
             |side, bound| match (side, bound) {
@@ -452,6 +490,7 @@ mod tests {
         assert_eq!(
             entered(Side::Buy, Entry::Cross),
             Entered {
+                at: arrival(),
                 price: price(100_020_000),
                 how: How::Crossed
             }
@@ -459,6 +498,7 @@ mod tests {
         assert_eq!(
             entered(Side::Sell, Entry::Cross),
             Entered {
+                at: arrival(),
                 price: price(100_000_000),
                 how: How::Crossed
             }
@@ -466,6 +506,7 @@ mod tests {
         assert_eq!(
             entered(Side::Buy, Entry::Rest(FillBound::Optimistic)),
             Entered {
+                at: arrival() + TimeDelta::seconds(10),
                 price: price(100_000_000),
                 how: How::RestFilled
             }
@@ -473,6 +514,7 @@ mod tests {
         assert_eq!(
             entered(Side::Buy, Entry::Rest(FillBound::Conservative)),
             Entered {
+                at: window_end(),
                 price: price(100_030_000),
                 how: How::RestThenCrossed
             }
@@ -480,6 +522,7 @@ mod tests {
         assert_eq!(
             entered(Side::Sell, Entry::Rest(FillBound::Optimistic)),
             Entered {
+                at: window_end(),
                 price: price(100_010_000),
                 how: How::RestThenCrossed
             }
@@ -543,8 +586,21 @@ mod tests {
     }
 
     #[test]
+    fn test_basis_points_millionths_rounds_and_refuses_non_finite_or_overflow() {
+        assert_eq!(basis_points_millionths(160.0, 20_020_000.0), Some(160_160));
+        assert_eq!(
+            basis_points_millionths(-160.0, 20_020_000.0),
+            Some(-160_160)
+        );
+        assert_eq!(basis_points_millionths(f64::NAN, 20_000_000.0), None);
+        assert_eq!(basis_points_millionths(f64::INFINITY, 20_000_000.0), None);
+        assert_eq!(basis_points_millionths(1e20, 20_000_000.0), None);
+    }
+
+    #[test]
     fn test_labels_refuse_what_the_table_cannot_write() {
-        let window = |bid, ask| RestingLabels::new(price(bid), price(ask), |_, _| None);
+        let window =
+            |bid, ask| RestingLabels::new(window_end(), price(bid), price(ask), |_, _| None);
         assert_eq!(
             window(2, 1),
             Err(RestingLabelsRefusal::WindowCrossed {
@@ -553,7 +609,9 @@ mod tests {
             })
         );
         let filled = |optimistic: Option<i64>, conservative: Option<i64>| {
-            RestingLabels::new(price(1), price(2), move |side, bound| match (side, bound) {
+            RestingLabels::new(window_end(), price(1), price(2), move |side, bound| match (
+                side, bound,
+            ) {
                 (Side::Sell, FillBound::Optimistic) => optimistic.map(TimeDelta::seconds),
                 (Side::Sell, FillBound::Conservative) => conservative.map(TimeDelta::seconds),
                 (Side::Buy, FillBound::Optimistic | FillBound::Conservative) => None,
@@ -633,6 +691,7 @@ mod tests {
         )
             .prop_map(|(bid, spread, window_bid, window_spread, filled)| {
                 let labels = RestingLabels::new(
+                    window_end(),
                     price(window_bid),
                     price(window_bid + window_spread),
                     |side, bound| match (filled[side_index(side)], bound) {

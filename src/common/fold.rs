@@ -135,9 +135,10 @@ pub enum Unread {
     InvalidQuote(InvalidQuote),
     /// An index or market name, folded for its state and never read.
     NotTraded,
-    /// Known outside the entry window `[start, end)`.
+    /// Known before the entry window's `start`, or read at or after its `end`.
     OutsideEntryWindow {
         known_at: DateTime<Utc>,
+        at: DateTime<Utc>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     },
@@ -318,9 +319,10 @@ impl EventFold {
         if !self.members.traded.contains_key(symbol) {
             return Some(Unread::NotTraded);
         }
-        if known_at < start || known_at >= end {
+        if known_at < start || at >= end {
             return Some(Unread::OutsideEntryWindow {
                 known_at,
+                at,
                 start,
                 end,
             });
@@ -442,9 +444,8 @@ mod tests {
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use super::market::{market_set, market_set_for};
     use super::read::{Feature, Unmeasured};
-    use super::timing::{EntryWindow, KnownAtSource, ReadDelay};
+    use super::timing::{EntryWindow, Horizon, KnownAtSource, ReadDelay};
     use super::*;
-    use crate::common::laboratory::forward::Horizon;
     use crate::common::market::industry::Industry;
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
@@ -1078,8 +1079,8 @@ mod tests {
             quote("AAA", 400, two_sided(1000, 1003, 1, 1)),
             quote("SPY", 700, two_sided(60000, 60001, 1, 1)),
             quote("AAA", 800, QuoteSides::OneSided),
+            quote("BBB", 59_500, two_sided(1000, 1001, 1, 1)),
             quote("BBB", 59_999, crossed(1001, 1000)),
-            quote("BBB", 60_000, two_sided(1000, 1001, 1, 1)),
         ] {
             outcomes.push(fold.apply(&event, |_| {}).unwrap());
         }
@@ -1096,12 +1097,13 @@ mod tests {
                 }),
                 Applied::Unread(Unread::NotTraded),
                 Applied::Unread(Unread::InvalidQuote(InvalidQuote::OneSided)),
-                Applied::Unread(Unread::InvalidQuote(InvalidQuote::Crossed(crossed_sides))),
                 Applied::Unread(Unread::OutsideEntryWindow {
-                    known_at: instant(60_000),
+                    known_at: instant(59_500),
+                    at: instant(60_000),
                     start: instant(0),
                     end: instant(60_000),
                 }),
+                Applied::Unread(Unread::InvalidQuote(InvalidQuote::Crossed(crossed_sides))),
             ]
         );
         let point_in_time = PointInTime::new(
@@ -1181,14 +1183,14 @@ mod tests {
     fn test_only_traded_names_inside_the_window_are_read() {
         let events = [
             quote("SPY", 0, two_sided(60000, 60001, 100, 100)),
-            quote("BBB", 59_999, two_sided(1000, 1001, 100, 100)),
-            quote("BBB", 60_000, two_sided(1000, 1001, 100, 100)),
+            quote("BBB", 59_499, two_sided(1000, 1001, 100, 100)),
+            quote("BBB", 59_500, two_sided(1000, 1001, 100, 100)),
         ];
         let reads = closed(fold(500), &events);
         assert_eq!(reads.len(), 1);
         assert_eq!(
             (reads[0].symbol().as_str(), reads[0].at()),
-            ("BBB", instant(60_499))
+            ("BBB", instant(59_999))
         );
     }
 

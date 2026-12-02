@@ -14,7 +14,7 @@ use self::depth::DepthColumns;
 pub use crate::common::fold::timing::ReadDelay;
 pub use crate::common::laboratory::forward::{ForwardHorizons, Horizon, RestingWindow};
 
-/// The minutes after the open that the SQL table draws events from, `[start, end)`.
+/// The legacy minutes after the open that the SQL table draws events from, `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryWindow {
     start: u16,

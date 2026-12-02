@@ -129,6 +129,18 @@ impl LastQuote {
         }
     }
 
+    /// This quote as a standing quote from when it was stamped; neither type admits a crossed quote.
+    pub fn standing(self) -> StandingQuote {
+        StandingQuote::new(
+            self.quoted_at,
+            self.bid,
+            self.ask,
+            self.bid_size,
+            self.ask_size,
+        )
+        .expect("a last quote is uncrossed")
+    }
+
     pub fn bid_size(self) -> Shares {
         self.bid_size
     }
@@ -952,6 +964,28 @@ mod tests {
                 .fold(MarketState::empty(), |state, event| state.combine(MarketState::of(event)));
             let (head, tail) = events.split_at(split);
             prop_assert_eq!(fold(head.to_vec()).combine(fold(tail.to_vec())), stepwise);
+        }
+
+        /// Converting a standing quote to a `LastQuote` and back is the identity.
+        #[test]
+        fn property_last_quote_round_trips_standing_quote(
+            minute in 0_i64..390,
+            bid in 1_i64..100_000_000,
+            spread in 0_i64..100_000,
+            bid_size in 0_u64..1_000_000,
+            ask_size in 0_u64..1_000_000,
+        ) {
+            let standing = StandingQuote::new(
+                minute_at(minute),
+                Price::from_ticks(bid).unwrap(),
+                Price::from_ticks(bid + spread).unwrap(),
+                Shares::from_units(bid_size),
+                Shares::from_units(ask_size),
+            )
+            .unwrap();
+            let last = LastQuote::of_standing(&standing);
+            prop_assert_eq!(last.standing(), standing);
+            prop_assert_eq!(LastQuote::of_standing(&last.standing()), last);
         }
     }
 }
