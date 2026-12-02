@@ -1,15 +1,20 @@
-//! One name's quote state: the quote in force, its cumulatives and trails, and decayed values, advanced only by its own
-//! updates; decay is applied lazily at a read.
+//! One name's state: the quote in force, its cumulatives and trails, decayed values and its prints, advanced only by
+//! its own events; decay is applied lazily at a read.
 
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::decay::{Decayed, DecayedMean, HalfLife};
-use super::event::{CrossedSides, EventNumber, QuoteSides, QuoteUpdate};
-use super::lookback::{LargestStep, Mid, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail};
+use super::event::{CrossedSides, EventNumber, PrintUpdate, QuoteSides, QuoteUpdate};
+use super::lookback::{
+    LargestStep, Mid, PrintWindow, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail, UpdatesBack,
+};
+use super::print::{PrintHistory, SignedVolume};
 use super::read::{Feature, FeatureValue, Features, Unmeasured};
+use crate::common::book::Side;
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::LastQuote;
-use crate::common::market::{PRICE_SCALE, Shares};
+use crate::common::market::{PRICE_SCALE, Price, Shares};
+use crate::common::monoid::Monoid;
 use crate::common::order::{DecisionQuote, QuoteAbsence};
 
 /// The price ticks in a cent, the widest a rounded spread may be and still be one tick wide.
@@ -45,12 +50,56 @@ impl QuoteCumulative {
     };
 }
 
-/// What a trail keeps of one update: the mid in force, the cumulatives through it, and its number.
+impl Monoid for QuoteCumulative {
+    fn empty() -> Self {
+        Self::ZERO
+    }
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            flow: self.flow + other.flow,
+            absolute_flow: self.absolute_flow + other.absolute_flow,
+            squared_return: self.squared_return + other.squared_return,
+        }
+    }
+}
+
+/// A valid quote's prices and sizes, from which a lookback reads its mid and microprice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Book {
+    bid: Price,
+    ask: Price,
+    bid_size: Shares,
+    ask_size: Shares,
+}
+
+impl Book {
+    fn mid(self) -> Mid {
+        Mid::of(self.bid, self.ask)
+    }
+
+    /// The touch's prices weighted by the opposite side's size, in dollars.
+    fn microprice(self) -> FeatureValue {
+        let sizes = |size: Shares| size.units() as f64;
+        ratio(
+            self.bid.dollars() * sizes(self.ask_size) + self.ask.dollars() * sizes(self.bid_size),
+            sizes(self.bid_size) + sizes(self.ask_size),
+        )
+    }
+}
+
+/// What a trail keeps of one update: the quote in force, the cumulatives through it, and its number.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuoteSnapshot {
-    mid: Mid,
+    book: Book,
     cumulative: QuoteCumulative,
     number: EventNumber,
+}
+
+impl QuoteSnapshot {
+    fn mid(self) -> Mid {
+        self.book.mid()
+    }
 }
 
 /// Why the latest quote left no valid one in force.
@@ -75,6 +124,8 @@ struct QuoteHistory {
     quote: StandingQuote,
     latest: QuoteSnapshot,
     instant_updates: u64,
+    /// The last valid mid of the latest instant before the quote in force's, which signs a print stamped with it.
+    before_instant: Option<Mid>,
     first_mid: Mid,
     last_mid_change: Option<DateTime<Utc>>,
     spread_sum: f64,
@@ -89,6 +140,7 @@ struct QuoteHistory {
 pub struct NameState {
     history: Option<QuoteHistory>,
     outdated: Option<(DateTime<Utc>, InvalidQuote)>,
+    prints: Option<PrintHistory>,
 }
 
 fn spread_basis_points(quote: &StandingQuote) -> f64 {
@@ -136,27 +188,36 @@ impl NameState {
                 return Err(cause);
             }
         };
-        let mid = Mid::of(quote.bid(), quote.ask());
+        let book = Book {
+            bid: quote.bid(),
+            ask: quote.ask(),
+            bid_size: quote.bid_size(),
+            ask_size: quote.ask_size(),
+        };
+        let mid = book.mid();
         self.outdated = None;
         let history = match self.history.take() {
             Some(mut history) => {
                 let before = history.latest;
-                let squared_return = (mid.dollars() / before.mid.dollars()).ln().powi(2);
+                let squared_return = (mid.dollars() / before.mid().dollars()).ln().powi(2);
                 let flow = flow(&history.quote, &quote);
                 history.latest = QuoteSnapshot {
-                    mid,
-                    cumulative: QuoteCumulative {
-                        flow: before.cumulative.flow + flow,
-                        absolute_flow: before.cumulative.absolute_flow + flow.abs(),
-                        squared_return: before.cumulative.squared_return + squared_return,
-                    },
+                    book,
+                    cumulative: before.cumulative.combine(QuoteCumulative {
+                        flow,
+                        absolute_flow: flow.abs(),
+                        squared_return,
+                    }),
                     number: before.number.next(),
                 };
-                history.instant_updates = match history.quote.since() == at {
-                    true => history.instant_updates + 1,
-                    false => 1,
-                };
-                if mid != before.mid {
+                match history.quote.since() == at {
+                    true => history.instant_updates += 1,
+                    false => {
+                        history.instant_updates = 1;
+                        history.before_instant = Some(before.mid());
+                    }
+                }
+                if mid != before.mid() {
                     history.last_mid_change = Some(at);
                 }
                 history.spread_sum += spread_basis_points(&quote);
@@ -175,11 +236,12 @@ impl NameState {
                     spread_sum: spread_basis_points(&quote),
                     quote,
                     latest: QuoteSnapshot {
-                        mid,
+                        book,
                         cumulative: QuoteCumulative::ZERO,
                         number: EventNumber::FIRST,
                     },
                     instant_updates: 1,
+                    before_instant: None,
                     first_mid: mid,
                     last_mid_change: None,
                     time_trail: TimeTrail::default(),
@@ -194,6 +256,23 @@ impl NameState {
         history.update_trail.push(history.latest);
         history.steps.push(at, mid);
         Ok(history.latest.number)
+    }
+
+    /// Folds `print`, signed against the mid before its instant.
+    pub fn apply_print(&mut self, print: &PrintUpdate) {
+        let at = print.known_at();
+        let mid = self
+            .history
+            .as_ref()
+            .and_then(|history| match history.quote.since() < at {
+                true => Some(history.latest.mid()),
+                false => history.before_instant,
+            });
+        let against_mid = mid.map(|mid| mid.side_of(print.price()));
+        match &mut self.prints {
+            Some(prints) => prints.apply(print, against_mid),
+            None => self.prints = Some(PrintHistory::first(print, against_mid)),
+        }
     }
 
     /// The number of the latest valid update, or `None` before the first.
@@ -218,7 +297,7 @@ impl NameState {
     }
 
     /// Every feature at `at` on a session of `hours`, or `None` before the first valid quote; `at` must not precede
-    /// the latest update.
+    /// the latest event folded.
     pub fn features(
         &self,
         at: DateTime<Utc>,
@@ -243,18 +322,22 @@ impl NameState {
         let sizes = |size: Shares| size.units() as f64;
         let touch_size = sizes(quote.bid_size()) + sizes(quote.ask_size());
         let index = |half_life: HalfLife| half_life.0 as usize;
+        let prints = || self.prints.as_ref().ok_or(Unmeasured::NoPrintYet);
+        let within = |window: PrintWindow| prints().and_then(|prints| prints.within(at, window));
+        let signed_ratio =
+            |volume: SignedVolume| ratio(volume.signed() as f64, volume.volume() as f64);
+        let mean_print_size = |prints: &PrintHistory| {
+            let total = prints.total();
+            total.all().volume() as f64 / total.prints() as f64
+        };
         Some(Features::measure(|feature| match feature {
             Feature::QuoteImbalance => ratio(
                 sizes(quote.bid_size()) - sizes(quote.ask_size()),
                 touch_size,
             ),
-            Feature::MicropriceOffset => {
-                let weighted = quote.bid().dollars() * sizes(quote.ask_size())
-                    + quote.ask().dollars() * sizes(quote.bid_size());
-                ratio(weighted, touch_size).map(|microprice| {
-                    10_000.0 * (microprice - now.mid.dollars()) / now.mid.dollars()
-                })
-            }
+            Feature::MicropriceOffset => now.book.microprice().map(|microprice| {
+                10_000.0 * (microprice - now.mid().dollars()) / now.mid().dollars()
+            }),
             Feature::SpreadBasisPoints => Ok(spread_basis_points(quote)),
             Feature::SpreadRelative => ratio(spread_basis_points(quote), mean_spread),
             Feature::OneTickSpread => Ok(match one_tick_wide(quote) {
@@ -274,10 +357,10 @@ impl NameState {
             }
             Feature::QuoteUpdatesAtRead => Ok(history.instant_updates as f64),
             Feature::Return(window) => back(window)
-                .map(|snapshot| snapshot.mid.step_to(now.mid))
+                .map(|snapshot| snapshot.mid().step_to(now.mid()))
                 .ok_or(Unmeasured::BeforeFirstLookback),
-            Feature::ReturnSinceOpen => Ok(history.first_mid.step_to(now.mid)),
-            Feature::LogMid => Ok(now.mid.dollars().ln()),
+            Feature::ReturnSinceOpen => Ok(history.first_mid.step_to(now.mid())),
+            Feature::LogMid => Ok(now.mid().dollars().ln()),
             Feature::OrderFlow(window) => since(window).and_then(|base| {
                 ratio(
                     (now.cumulative.flow - base.flow) as f64,
@@ -297,7 +380,7 @@ impl NameState {
             Feature::LargestMidStepSecondsFive => Ok(history.steps.at(at).unwrap_or(0.0)),
             Feature::DecayedMeanDistance(half_life) => history.decayed.mean_mid[index(half_life)]
                 .mean()
-                .map(|mean| 10_000.0 * (now.mid.dollars() / mean - 1.0))
+                .map(|mean| 10_000.0 * (now.mid().dollars() / mean - 1.0))
                 .ok_or(Unmeasured::ZeroDenominator),
             Feature::DecayedOrderFlow(half_life) => history.decayed.signed_flow[index(half_life)]
                 .mean()
@@ -309,6 +392,70 @@ impl NameState {
                     .sqrt()),
             Feature::MinutesSinceOpen => Ok(minutes_since_open),
             Feature::MinutesToClose => Ok(seconds(close - at) / 60.0),
+            Feature::TouchDepth => {
+                prints().and_then(|prints| ratio(touch_size / 2.0, mean_print_size(prints)))
+            }
+            Feature::TradeSign(window) => within(window).and_then(|sums| signed_ratio(sums.all())),
+            Feature::Sweep(window) => within(window).and_then(|sums| signed_ratio(sums.sweep())),
+            Feature::SecondsSinceSweep => prints()?
+                .last_sweep()
+                .map(|(swept_at, _)| seconds(at - swept_at))
+                .ok_or(Unmeasured::NoSweepYet),
+            Feature::LastSweepSide => prints()?
+                .last_sweep()
+                .map(|(_, side)| match side {
+                    Side::Buy => 1.0,
+                    Side::Sell => -1.0,
+                })
+                .ok_or(Unmeasured::NoSweepYet),
+            Feature::BlockSecondsOneHundredTwenty => {
+                within(PrintWindow::Seconds(SecondsBack::OneHundredTwenty))
+                    .and_then(|sums| signed_ratio(sums.block()))
+            }
+            Feature::OddLotPrintsFifty => within(PrintWindow::Prints(UpdatesBack::Fifty))
+                .and_then(|sums| signed_ratio(sums.odd_lot())),
+            Feature::RetailPrintsFifty => within(PrintWindow::Prints(UpdatesBack::Fifty))
+                .and_then(|sums| signed_ratio(sums.retail())),
+            Feature::RetailShare => within(PrintWindow::Prints(UpdatesBack::TwoHundredFifty))
+                .and_then(|sums| ratio(sums.retail().volume() as f64, sums.all().volume() as f64)),
+            Feature::OffExchangeShare => within(PrintWindow::Prints(UpdatesBack::TwoHundredFifty))
+                .and_then(|sums| ratio(sums.off_exchange() as f64, sums.all().volume() as f64)),
+            Feature::MidpointShare => within(PrintWindow::Prints(UpdatesBack::TwoHundredFifty))
+                .map(|sums| {
+                    sums.midpoints() as f64
+                        / f64::from(UpdatesBack::TwoHundredFifty.updates().get())
+                }),
+            Feature::PrintSizeRelative => {
+                let prints = prints()?;
+                let count = UpdatesBack::Fifty;
+                let sums = prints.within(at, PrintWindow::Prints(count))?;
+                ratio(
+                    sums.all().volume() as f64 / f64::from(count.updates().get()),
+                    mean_print_size(prints),
+                )
+            }
+            Feature::IntensitySeconds(back) => {
+                let prints = prints()?;
+                let recent = prints.within(at, PrintWindow::Seconds(back))?.prints() as f64
+                    / f64::from(back.seconds().get());
+                let session = ratio(prints.total().prints() as f64, seconds(at - open))?;
+                ratio(recent, session)
+            }
+            Feature::VolumeWeightedAveragePriceDistance => {
+                let total = prints()?.total();
+                let volume_weighted_average_price = total.dollars().units() as f64
+                    / total.all().volume() as f64
+                    / PRICE_SCALE as f64;
+                ratio(now.mid().dollars(), volume_weighted_average_price)
+                    .map(|relative| 10_000.0 * (relative - 1.0))
+            }
+            Feature::RangePosition => {
+                let range = prints()?.range().ok_or(Unmeasured::NoEligiblePrintYet)?;
+                ratio(
+                    now.mid().dollars() - range.low().dollars(),
+                    range.high().dollars() - range.low().dollars(),
+                )
+            }
         }))
     }
 }
@@ -323,6 +470,37 @@ impl DecayedState {
                 self.signed_flow[index].add(at, flow.signum(), flow.abs(), half_life);
             self.squared_return[index] =
                 self.squared_return[index].add(at, squared_return, half_life);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::common::monoid::laws;
+
+    /// Squared returns in whole sixteenths, so float sums are exact and the laws hold without tolerance.
+    fn any_cumulative() -> impl Strategy<Value = QuoteCumulative> {
+        (-1_000_000i64..1_000_000, 0..1_000_000i64, 0..1_000u32).prop_map(
+            |(flow, absolute_flow, sixteenths)| QuoteCumulative {
+                flow: i128::from(flow),
+                absolute_flow: i128::from(absolute_flow),
+                squared_return: f64::from(sixteenths) / 16.0,
+            },
+        )
+    }
+
+    proptest! {
+        /// Law 10: quote sums are a commutative monoid.
+        #[test]
+        fn property_quote_sums_are_a_monoid(
+            first in any_cumulative(),
+            second in any_cumulative(),
+            third in any_cumulative(),
+        ) {
+            laws::check(first, second, third)?;
         }
     }
 }

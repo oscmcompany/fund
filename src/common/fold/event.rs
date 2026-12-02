@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use chrono::{DateTime, Utc};
 
 use crate::common::market::quote_bars::StandingQuote;
+use crate::common::market::trade_bars::Eligibility;
 use crate::common::market::{Price, Shares, Symbol};
 
 /// Our own count of a name's events of one kind in the session, from 1, in tape order.
@@ -121,6 +122,8 @@ pub enum EventRefusal {
         venue_time: DateTime<Utc>,
         known_at: DateTime<Utc>,
     },
+    #[error("a print at {price} of no shares")]
+    NoShares { price: Price },
 }
 
 impl QuoteUpdate {
@@ -162,12 +165,101 @@ impl QuoteUpdate {
     }
 }
 
+/// Where a print executed: on an exchange, or off one (the trade reporting facilities).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintVenue {
+    Exchange,
+    OffExchange,
+}
+
+/// One print for a name, its condition codes already decoded by the reader that built it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintUpdate {
+    symbol: Symbol,
+    known_at: DateTime<Utc>,
+    venue_time: DateTime<Utc>,
+    price: Price,
+    shares: Shares,
+    sweep: bool,
+    venue: PrintVenue,
+    eligibility: Eligibility,
+}
+
+impl PrintUpdate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        venue_time: DateTime<Utc>,
+        price: Price,
+        shares: Shares,
+        sweep: bool,
+        venue: PrintVenue,
+        eligibility: Eligibility,
+    ) -> Result<Self, EventRefusal> {
+        if known_at < venue_time {
+            return Err(EventRefusal::ReceivedBeforeVenue {
+                venue_time,
+                known_at,
+            });
+        }
+        if shares.is_zero() {
+            return Err(EventRefusal::NoShares { price });
+        }
+        Ok(Self {
+            symbol,
+            known_at,
+            venue_time,
+            price,
+            shares,
+            sweep,
+            venue,
+            eligibility,
+        })
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    /// The SIP's stamp, the instant a decision may first read the print.
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.known_at
+    }
+
+    pub fn venue_time(&self) -> DateTime<Utc> {
+        self.venue_time
+    }
+
+    pub fn price(&self) -> Price {
+        self.price
+    }
+
+    pub fn shares(&self) -> Shares {
+        self.shares
+    }
+
+    /// Whether the print was an intermarket sweep.
+    pub fn sweep(&self) -> bool {
+        self.sweep
+    }
+
+    pub fn venue(&self) -> PrintVenue {
+        self.venue
+    }
+
+    pub fn eligibility(&self) -> Eligibility {
+        self.eligibility
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, TimeZone};
     use proptest::prelude::*;
 
     use super::*;
+    use crate::common::market::trade_bars::UpdateRules;
 
     fn instant(milliseconds: i64) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap() + TimeDelta::milliseconds(milliseconds)
@@ -207,6 +299,45 @@ mod tests {
                 venue_time: instant(1),
                 known_at: instant(0)
             })
+        );
+    }
+
+    fn print(known_at: i64, venue_time: i64, shares: u64) -> Result<PrintUpdate, EventRefusal> {
+        PrintUpdate::new(
+            Symbol::new("AAA").unwrap(),
+            instant(known_at),
+            instant(venue_time),
+            price(10_000_000),
+            Shares::from_units(shares),
+            false,
+            PrintVenue::Exchange,
+            Eligibility::Resolved(UpdateRules::EVERYTHING),
+        )
+    }
+
+    #[test]
+    fn test_a_print_is_refused_receipt_before_its_venue_stamp_or_no_shares() {
+        assert_eq!(
+            print(0, 1, 1),
+            Err(EventRefusal::ReceivedBeforeVenue {
+                venue_time: instant(1),
+                known_at: instant(0)
+            })
+        );
+        assert_eq!(
+            print(1, 1, 0),
+            Err(EventRefusal::NoShares {
+                price: price(10_000_000)
+            })
+        );
+        let accepted = print(1, 1, 1).unwrap();
+        assert_eq!(
+            (
+                accepted.known_at(),
+                accepted.venue_time(),
+                accepted.shares()
+            ),
+            (instant(1), instant(1), Shares::from_units(1))
         );
     }
 

@@ -21,6 +21,11 @@ impl Mid {
         self.0 as f64 / (2 * PRICE_SCALE) as f64
     }
 
+    /// Where `price` lies against this mid: above, at or below it, exactly.
+    pub fn side_of(self, price: Price) -> Ordering {
+        (2 * price.ticks()).cmp(&self.0)
+    }
+
     /// The move from this mid to `to`, in basis points.
     pub fn step_to(self, to: Self) -> f64 {
         10_000.0 * (to.0 as f64 / self.0 as f64 - 1.0)
@@ -96,6 +101,13 @@ impl UpdatesBack {
 pub enum QuoteWindow {
     Seconds(SecondsBack),
     Updates(UpdatesBack),
+}
+
+/// How far back a print feature reads: a span of seconds or a count of the name's prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrintWindow {
+    Seconds(SecondsBack),
+    Prints(UpdatesBack),
 }
 
 /// A history kept back to `SecondsBack::EighteenHundred` before its latest instant, one snapshot per instant (the
