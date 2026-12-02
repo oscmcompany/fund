@@ -9,6 +9,7 @@ use std::process::Command;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use fund::common::book::Side;
 use fund::common::cost::FillBound;
+use fund::common::fold::read::Read;
 use fund::common::fold::timing::{KnownAtSource, PointInTime};
 use fund::common::fold::{EventFold, FoldEvent, Members};
 use fund::common::journal::RunId;
@@ -18,7 +19,7 @@ use fund::common::laboratory::event_table::{
     DRAW_ORDER_MACROS, Draws, EntryWindow, EventClock, EventTable, EventTableRefusal,
     ForwardHorizons, Horizon, ReadDelay, RestingWindow, draw_order, draw_seed,
 };
-use fund::common::laboratory::forward::{Labeler, event_row};
+use fund::common::laboratory::forward::{Labeled, Labeler, event_row};
 use fund::common::laboratory::universe::{Universe, UniverseSize, universe};
 use fund::common::market::aggregate::TradeTotals;
 use fund::common::market::record::{BarInterval, Partition};
@@ -1464,10 +1465,10 @@ fn labeled(
     let members = Members::new(["AAA", "BBB"].map(|raw| Symbol::new(raw).unwrap()).into());
     let tape = quote_tape(file, TickProvider::Massive, &session, &members).unwrap();
     assert_eq!(tape.refused().count(), 0);
-    let mut fold = EventFold::open(&session, point_in_time, members).unwrap();
+    let mut fold = EventFold::open(&session, point_in_time, members.clone()).unwrap();
     let horizons = ForwardHorizons::from_seconds([NonZeroU32::new(horizon).unwrap()].into());
     let window = RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap());
-    let mut labeler = Labeler::new(&horizons, window, &session);
+    let mut labeler = Labeler::new(&horizons, window, &session, &members);
     let (open, _) = session.hours();
     let (mut reads, mut forwards) = (Vec::new(), Vec::new());
     let mut prints = prints.iter().peekable();
@@ -1505,14 +1506,48 @@ fn labeled(
         reads.push(read);
     });
     labeler.close(|forward| forwards.push(forward));
-    assert_eq!(reads.len(), forwards.len());
+    // Each read's labels by key: one per horizon, and its resting labels.
+    let mut by_read = BTreeMap::new();
+    for labeled in forwards {
+        let (key, horizon) = match &labeled {
+            Labeled::Horizon(forward) => (
+                (forward.symbol().clone(), forward.quote(), forward.at()),
+                Some(forward.label().horizon()),
+            ),
+            Labeled::Resting(forward) => (
+                (forward.symbol().clone(), forward.quote(), forward.at()),
+                None,
+            ),
+        };
+        let replaced = by_read
+            .entry(key)
+            .or_insert_with(BTreeMap::new)
+            .insert(horizon, labeled);
+        assert!(replaced.is_none());
+    }
+    let read_key = |read: &Read| (read.symbol().clone(), read.quote(), read.at());
+    let mut read_keys: Vec<_> = reads.iter().map(read_key).collect();
+    read_keys.sort();
+    assert_eq!(by_read.keys().cloned().collect::<Vec<_>>(), read_keys);
+    let expected: Vec<_> = horizons.horizons().map(Some).chain([None]).collect();
     reads
         .iter()
-        .zip(&forwards)
-        .map(|(read, forward)| {
+        .map(|read| {
+            let labels = &by_read[&read_key(read)];
+            let mut found: Vec<_> = labels.keys().copied().collect();
+            found.sort_by_key(|horizon| horizon.is_none());
+            assert_eq!(found, expected);
+            let at_horizon = |horizon| match &labels[&Some(horizon)] {
+                Labeled::Horizon(forward) => forward.clone(),
+                Labeled::Resting(_) => unreachable!("a horizon's key holds its label"),
+            };
+            let resting = match &labels[&None] {
+                Labeled::Resting(forward) => forward.clone(),
+                Labeled::Horizon(_) => unreachable!("the resting key holds the resting labels"),
+            };
             let mut values = Vec::new();
             for horizon in horizons.horizons() {
-                let label = forward.horizons()[&horizon].ok();
+                let label = at_horizon(horizon).label().label().ok();
                 values.extend([
                     label.map(|label| label.raw()),
                     label.and_then(|label| label.net().ok()),
@@ -1520,7 +1555,7 @@ fn labeled(
                     label.map(|label| label.spread()),
                 ]);
             }
-            let row = event_row(read, forward, Horizon::Close).unwrap();
+            let row = event_row(read, &at_horizon(Horizon::Close), &resting).unwrap();
             for (side, bound) in
                 Side::iter().flat_map(|side| FillBound::iter().map(move |bound| (side, bound)))
             {

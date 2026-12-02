@@ -63,6 +63,11 @@ impl Members {
             .chain(&self.indexes)
     }
 
+    /// The index a name's forward return is measured net of, SPY.
+    pub fn benchmark(&self) -> &Symbol {
+        &self.indexes[0]
+    }
+
     fn holds(&self, symbol: &Symbol) -> bool {
         self.traded.contains_key(symbol)
             || self.market.contains(symbol)

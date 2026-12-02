@@ -56,18 +56,29 @@ pub enum RestingLabelsRefusal {
     },
 }
 
-fn side_index(side: Side) -> usize {
+/// A side's position in a `[_; 2]` indexed by side, buy first.
+pub(crate) fn side_index(side: Side) -> usize {
     match side {
         Side::Buy => 0,
         Side::Sell => 1,
     }
 }
 
-fn bound_index(bound: FillBound) -> usize {
+/// A bound's position in a `[_; 2]` indexed by bound, optimistic first.
+pub(crate) fn bound_index(bound: FillBound) -> usize {
     match bound {
         FillBound::Optimistic => 0,
         FillBound::Conservative => 1,
     }
+}
+
+/// The session's mean relative spread in basis points as millionths of a mid given doubled, rounded to the nearest;
+/// `None` where it is negative (a tiny negative included, which would round to -0.0) or past a `Spread`'s range.
+pub fn trailing_spread(basis_points: f64, doubled_mid: i64) -> Option<Spread> {
+    let ticks = (basis_points * doubled_mid as f64 / 20_000.0).round();
+    // `u64::MAX as f64` rounds up to 2^64, so the bound is strict.
+    (basis_points >= 0.0 && (0.0..u64::MAX as f64).contains(&ticks))
+        .then(|| Spread::from_ticks(ticks as u64))
 }
 
 impl RestingLabels {

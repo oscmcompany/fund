@@ -10,14 +10,15 @@ use strum::IntoEnumIterator;
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
-use crate::common::fold::FoldEvent;
 use crate::common::fold::event::{EventNumber, QuoteSides};
 use crate::common::fold::read::{Feature, FeatureValue, Read};
 use crate::common::fold::timing::last_read;
+use crate::common::fold::{FoldEvent, Members};
 use crate::common::laboratory::entry::{
-    EventRow, ExitQuote, ExitUnread, RestingLabels, TouchAfterArrival, UnknownCause,
+    EventRow, ExitQuote, ExitUnread, RestingLabels, TouchAfterArrival, UnknownCause, bound_index,
+    side_index, trailing_spread,
 };
-use crate::common::market::quote_bars::{Spread, StandingQuote};
+use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::{Price, Symbol};
 use crate::common::order::DecisionQuote;
 use crate::common::time::calendar::TradingSession;
@@ -104,10 +105,14 @@ impl Default for RestingWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexUnquoted;
 
-/// `to`'s mid against `from`'s, in basis points.
-fn basis_points(from: &StandingQuote, to: &StandingQuote) -> f64 {
-    let doubled = |quote: &StandingQuote| (quote.bid().ticks() + quote.ask().ticks()) as f64;
-    10_000.0 * (doubled(to) / doubled(from) - 1.0)
+/// A quote's mid doubled, in ticks, so it stays an integer.
+fn doubled_mid(quote: &StandingQuote) -> i64 {
+    quote.bid().ticks() + quote.ask().ticks()
+}
+
+/// The move from one doubled mid to another, in basis points.
+fn basis_points(from: i64, to: i64) -> f64 {
+    10_000.0 * (to as f64 / from as f64 - 1.0)
 }
 
 /// A read's label at one horizon: the quote in force there and the moves to it, in basis points.
@@ -115,21 +120,14 @@ fn basis_points(from: &StandingQuote, to: &StandingQuote) -> f64 {
 pub struct HorizonLabel {
     exit: ExitQuote,
     raw: f64,
-    spread: f64,
     index: Result<f64, IndexUnquoted>,
 }
 
 impl HorizonLabel {
-    fn new(
-        touch: &StandingQuote,
-        exit: &StandingQuote,
-        index: Option<(&StandingQuote, &StandingQuote)>,
-    ) -> Self {
-        let (bid, ask) = (exit.bid().ticks(), exit.ask().ticks());
+    fn new(touch: &StandingQuote, exit: &StandingQuote, index: Option<(i64, i64)>) -> Self {
         Self {
             exit: ExitQuote::new(exit.bid(), exit.ask()).expect("a standing quote is uncrossed"),
-            raw: basis_points(touch, exit),
-            spread: 20_000.0 * (ask - bid) as f64 / (ask + bid) as f64,
+            raw: basis_points(doubled_mid(touch), doubled_mid(exit)),
             index: index
                 .map(|(at_read, at_exit)| basis_points(at_read, at_exit))
                 .ok_or(IndexUnquoted),
@@ -147,7 +145,8 @@ impl HorizonLabel {
 
     /// The exit's spread over its mid (`forward_spread_`).
     pub fn spread(&self) -> f64 {
-        self.spread
+        let (bid, ask) = (self.exit.bid().ticks(), self.exit.ask().ticks());
+        20_000.0 * (ask - bid) as f64 / (ask + bid) as f64
     }
 
     /// The index mid's return over the same span (`forward_spy_`).
@@ -161,17 +160,34 @@ impl HorizonLabel {
     }
 }
 
-/// Every label of one read, keyed as the read is.
+/// A read's label at one horizon, or why none was read there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtHorizon {
+    horizon: Horizon,
+    label: Result<HorizonLabel, ExitUnread>,
+}
+
+impl AtHorizon {
+    pub fn horizon(&self) -> Horizon {
+        self.horizon
+    }
+
+    pub fn label(&self) -> Result<HorizonLabel, ExitUnread> {
+        self.label
+    }
+}
+
+/// One of a read's labels, keyed as the read is and carrying the touch it was measured from.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Forward {
+pub struct Forward<L> {
     symbol: Symbol,
     quote: EventNumber,
     at: DateTime<Utc>,
-    horizons: BTreeMap<Horizon, Result<HorizonLabel, ExitUnread>>,
-    resting: Result<RestingLabels, UnknownCause>,
+    touch: StandingQuote,
+    label: L,
 }
 
-impl Forward {
+impl<L: Copy> Forward<L> {
     pub fn symbol(&self) -> &Symbol {
         &self.symbol
     }
@@ -184,33 +200,56 @@ impl Forward {
         self.at
     }
 
-    pub fn horizons(&self) -> &BTreeMap<Horizon, Result<HorizonLabel, ExitUnread>> {
-        &self.horizons
+    pub fn touch(&self) -> &StandingQuote {
+        &self.touch
     }
 
-    pub fn resting(&self) -> Result<RestingLabels, UnknownCause> {
-        self.resting
+    pub fn label(&self) -> L {
+        self.label
     }
 }
 
-/// An instant a pending label is resolved at: a horizon, or the end of its resting window.
+/// A label the labeler emits as its probe resolves: one per read and horizon, and one for the resting window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Labeled {
+    Horizon(Forward<AtHorizon>),
+    Resting(Forward<Result<RestingLabels, UnknownCause>>),
+}
+
+/// A probe resolved before the close: a delay after the read, or the end of its resting window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Probe {
-    Horizon(Horizon),
+    After(NonZeroU32),
     WindowEnd,
 }
 
-/// A read waiting for its probes, holding the last valid quotes it was read against.
+/// What every label of a read is measured from: its key, its touch and the index's doubled mid at it.
 #[derive(Debug, Clone, PartialEq)]
-struct PendingLabel {
+struct Tracked {
     symbol: Symbol,
     quote: EventNumber,
     at: DateTime<Utc>,
     touch: StandingQuote,
-    index: Option<StandingQuote>,
-    horizons: BTreeMap<Horizon, Result<HorizonLabel, ExitUnread>>,
-    fills: Vec<(Side, FillBound, TimeDelta)>,
-    resting: Option<Result<RestingLabels, UnknownCause>>,
+    index: Option<i64>,
+}
+
+impl Tracked {
+    fn forward<L>(&self, label: L) -> Forward<L> {
+        Forward {
+            symbol: self.symbol.clone(),
+            quote: self.quote,
+            at: self.at,
+            touch: self.touch.clone(),
+            label,
+        }
+    }
+}
+
+/// A read waiting for the probes before the close, with each side's first fill under each bound so far.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingLabel {
+    read: Tracked,
+    fills: [[Option<TimeDelta>; 2]; 2],
 }
 
 /// Why a read was not tracked.
@@ -230,19 +269,21 @@ pub enum TrackRefusal {
     },
 }
 
-/// Reads waiting for their horizons, each resolved by the last valid quotes (a locked one included) at or before its
-/// probe, and emitted once every probe is resolved, in read order.
+/// Reads waiting for their probes, each resolved by the last valid quotes (a locked one included) at or before it and
+/// emitted as it resolves; only a read's key, touch and index mid wait for the close.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Labeler {
     resting: RestingWindow,
     last_read: DateTime<Utc>,
     index: Symbol,
-    /// Each probe with the number of tracked labels it has resolved.
+    /// Each probe before the close with the number of tracked labels it has resolved.
     probes: Vec<(Probe, usize)>,
     quotes: BTreeMap<Symbol, StandingQuote>,
     pending: VecDeque<PendingLabel>,
-    /// How many labels were emitted, the count before `pending`'s front.
-    emitted: usize,
+    /// How many labels every probe before the close has resolved, the count before `pending`'s front.
+    dropped: usize,
+    /// The reads waiting only for the close.
+    closing: Vec<Tracked>,
     /// Per name, the tracked numbers of labels whose resting windows a print may still fall in.
     resting_open: BTreeMap<Symbol, VecDeque<usize>>,
     /// The latest instant tracked or observed, before which a read would see later quotes and miss prints.
@@ -250,26 +291,30 @@ pub struct Labeler {
 }
 
 impl Labeler {
-    /// A labeler of `session`, measuring each index return against SPY.
+    /// A labeler of `session`, measuring each index return against the members' benchmark.
     pub fn new(
         horizons: &ForwardHorizons,
         resting: RestingWindow,
         session: &TradingSession,
+        members: &Members,
     ) -> Self {
         let (_, close) = session.hours();
         Self {
             resting,
             last_read: last_read(close),
-            index: Symbol::new("SPY").expect("SPY is a symbol"),
+            index: members.benchmark().clone(),
             probes: horizons
-                .horizons()
-                .map(Probe::Horizon)
+                .0
+                .iter()
+                .copied()
+                .map(Probe::After)
                 .chain([Probe::WindowEnd])
                 .map(|probe| (probe, 0))
                 .collect(),
             quotes: BTreeMap::new(),
             pending: VecDeque::new(),
-            emitted: 0,
+            dropped: 0,
+            closing: Vec::new(),
             resting_open: BTreeMap::new(),
             through: None,
         }
@@ -301,41 +346,37 @@ impl Labeler {
             self.resting_open
                 .entry(symbol.clone())
                 .or_default()
-                .push_back(self.emitted + self.pending.len());
+                .push_back(self.dropped + self.pending.len());
         }
-        self.pending.push_back(PendingLabel {
+        let tracked = Tracked {
             symbol: symbol.clone(),
             quote: read.quote(),
             at,
             touch,
-            index: self.quotes.get(&self.index).cloned(),
-            horizons: BTreeMap::new(),
-            fills: Vec::new(),
-            resting: None,
+            index: self.quotes.get(&self.index).map(doubled_mid),
+        };
+        self.closing.push(tracked.clone());
+        self.pending.push_back(PendingLabel {
+            read: tracked,
+            fills: [[None; 2]; 2],
         });
         Ok(())
     }
 
-    /// Resolves every probe falling before the event's `known_at` (or, for a `Clock`, at or before its instant), emits
-    /// each label now whole, then takes the event's quote.
-    pub fn observe(&mut self, event: &FoldEvent, mut emit: impl FnMut(Forward)) {
+    /// Resolves every probe falling before the event's `known_at` (or, for a `Clock`, at or before its instant),
+    /// emitting each label as it resolves, then takes the event's quote.
+    pub fn observe(&mut self, event: &FoldEvent, mut emit: impl FnMut(Labeled)) {
         match event {
             FoldEvent::Quote(update) => {
                 let known_at = update.known_at();
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
                 match update.sides() {
-                    QuoteSides::TwoSided {
-                        bid,
-                        ask,
-                        bid_size,
-                        ask_size,
-                    } => {
-                        let quote = StandingQuote::new(known_at, bid, ask, bid_size, ask_size)
-                            .expect("a two-sided update is checked uncrossed");
-                        self.quotes.insert(update.symbol().clone(), quote);
+                    QuoteSides::TwoSided(sides) => {
+                        self.quotes
+                            .insert(update.symbol().clone(), sides.standing(known_at));
                     }
-                    QuoteSides::OneSided | QuoteSides::Crossed { .. } => {}
+                    QuoteSides::OneSided | QuoteSides::Crossed(_) => {}
                 }
             }
             FoldEvent::Clock(now) => {
@@ -356,7 +397,7 @@ impl Labeler {
         symbol: &Symbol,
         known_at: DateTime<Utc>,
         price: Price,
-        mut emit: impl FnMut(Forward),
+        mut emit: impl FnMut(Labeled),
     ) {
         self.resolve(|instant| instant < known_at, &mut emit);
         self.advance(known_at);
@@ -364,21 +405,19 @@ impl Labeler {
             return;
         };
         for number in open {
-            let label = &mut self.pending[number - self.emitted];
-            if label.at >= known_at {
+            let label = &mut self.pending[number - self.dropped];
+            if label.read.at >= known_at {
                 break;
             }
             for side in Side::iter() {
                 let limit = match side {
-                    Side::Buy => label.touch.bid(),
-                    Side::Sell => label.touch.ask(),
+                    Side::Buy => label.read.touch.bid(),
+                    Side::Sell => label.read.touch.ask(),
                 };
                 for bound in FillBound::iter() {
-                    let filled = label.fills.iter().any(|(each_side, each_bound, _)| {
-                        (*each_side, *each_bound) == (side, bound)
-                    });
-                    if !filled && bound.fills(side, limit, price) {
-                        label.fills.push((side, bound, known_at - label.at));
+                    let fill = &mut label.fills[side_index(side)][bound_index(bound)];
+                    if fill.is_none() && bound.fills(side, limit, price) {
+                        *fill = Some(known_at - label.read.at);
                     }
                 }
             }
@@ -386,11 +425,11 @@ impl Labeler {
     }
 
     /// Resolves every probe still pending against the last quotes and emits the labels.
-    pub fn close(mut self, mut emit: impl FnMut(Forward)) {
+    pub fn close(mut self, mut emit: impl FnMut(Labeled)) {
         self.resolve(|_| true, &mut emit);
     }
 
-    fn resolve(&mut self, due: impl Fn(DateTime<Utc>) -> bool, emit: &mut impl FnMut(Forward)) {
+    fn resolve(&mut self, due: impl Fn(DateTime<Utc>) -> bool, emit: &mut impl FnMut(Labeled)) {
         let Self {
             resting,
             last_read,
@@ -398,70 +437,71 @@ impl Labeler {
             probes,
             quotes,
             pending,
-            emitted,
+            dropped,
+            closing,
             resting_open,
             ..
         } = self;
+        let index_mid = quotes.get(index).map(doubled_mid);
         for (probe, resolved) in probes.iter_mut() {
-            let probe = *probe;
-            while let Some(label) = pending.get_mut(*resolved - *emitted) {
-                let instant = match probe {
-                    Probe::Horizon(Horizon::After(seconds)) => {
-                        label.at + TimeDelta::seconds(i64::from(seconds.get()))
-                    }
-                    Probe::Horizon(Horizon::Close) => *last_read,
-                    Probe::WindowEnd => label.at + resting.duration(),
+            while let Some(label) = pending.get(*resolved - *dropped) {
+                let read = &label.read;
+                let instant = match *probe {
+                    Probe::After(seconds) => read.at + TimeDelta::seconds(i64::from(seconds.get())),
+                    Probe::WindowEnd => read.at + resting.duration(),
                 };
                 let past = instant > *last_read;
                 if !past && !due(instant) {
                     break;
                 }
-                let quote = &quotes[&label.symbol];
-                match (probe, past) {
-                    (Probe::Horizon(horizon), true) => {
-                        label
-                            .horizons
-                            .insert(horizon, Err(ExitUnread::PastLastRead));
-                    }
-                    (Probe::Horizon(horizon), false) => {
-                        let index_quotes = label.index.as_ref().zip(quotes.get(index));
-                        let exit = HorizonLabel::new(&label.touch, quote, index_quotes);
-                        label.horizons.insert(horizon, Ok(exit));
-                    }
+                let quote = &quotes[&read.symbol];
+                emit(match (*probe, past) {
+                    (Probe::After(seconds), true) => Labeled::Horizon(read.forward(AtHorizon {
+                        horizon: Horizon::After(seconds),
+                        label: Err(ExitUnread::PastLastRead),
+                    })),
+                    (Probe::After(seconds), false) => Labeled::Horizon(read.forward(AtHorizon {
+                        horizon: Horizon::After(seconds),
+                        label: Ok(HorizonLabel::new(
+                            &read.touch,
+                            quote,
+                            read.index.zip(index_mid),
+                        )),
+                    })),
                     (Probe::WindowEnd, true) => {
-                        label.resting = Some(Err(UnknownCause::WindowPastLastRead));
+                        Labeled::Resting(read.forward(Err(UnknownCause::WindowPastLastRead)))
                     }
                     (Probe::WindowEnd, false) => {
                         resting_open
-                            .get_mut(&label.symbol)
+                            .get_mut(&read.symbol)
                             .and_then(VecDeque::pop_front)
                             .expect("a window inside the session is open until it ends");
                         let labels = RestingLabels::new(quote.bid(), quote.ask(), |side, bound| {
-                            label
-                                .fills
-                                .iter()
-                                .find(|(each_side, each_bound, _)| {
-                                    (*each_side, *each_bound) == (side, bound)
-                                })
-                                .map(|(_, _, after)| *after)
+                            label.fills[side_index(side)][bound_index(bound)]
                         })
                         .expect("fills follow arrival and a print through a limit is also at it");
-                        label.resting = Some(Ok(labels));
+                        Labeled::Resting(read.forward(Ok(labels)))
                     }
-                }
+                });
                 *resolved += 1;
             }
         }
-        while probes.iter().all(|(_, resolved)| *resolved > *emitted) {
-            let label = pending.pop_front().expect("a resolved label is pending");
-            *emitted += 1;
-            emit(Forward {
-                symbol: label.symbol,
-                quote: label.quote,
-                at: label.at,
-                horizons: label.horizons,
-                resting: label.resting.expect("every probe is resolved"),
-            });
+        while probes.iter().all(|(_, resolved)| *resolved > *dropped) {
+            pending.pop_front().expect("a resolved label is pending");
+            *dropped += 1;
+        }
+        if due(*last_read) {
+            for read in closing.drain(..) {
+                let label = HorizonLabel::new(
+                    &read.touch,
+                    &quotes[&read.symbol],
+                    read.index.zip(index_mid),
+                );
+                emit(Labeled::Horizon(read.forward(AtHorizon {
+                    horizon: Horizon::Close,
+                    label: Ok(label),
+                })));
+            }
         }
     }
 }
@@ -469,37 +509,34 @@ impl Labeler {
 /// Why a read and its labels make no event row.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum EventRowRefusal {
-    #[error("the labels of {forward:?} at {at} are not the read's at {read_at}")]
+    #[error("the label of {symbol} {forward:?} at {at} is not the read's, {read:?} at {read_at}")]
     OtherRead {
+        symbol: Symbol,
         forward: EventNumber,
         at: DateTime<Utc>,
+        read: EventNumber,
         read_at: DateTime<Utc>,
     },
     #[error("the read holds no valid touch: {touch:?}")]
     Untouched { touch: DecisionQuote },
+    #[error("the read's touch {read:?} is not the one its label was measured from, {forward:?}")]
+    TouchDiffers {
+        read: StandingQuote,
+        forward: StandingQuote,
+    },
     #[error("the trailing spread {value:?} converts to no spread")]
     TrailingSpread { value: FeatureValue },
-    #[error("the labels hold no horizon {horizon:?}")]
-    Unlabeled { horizon: Horizon },
     #[error(transparent)]
     TouchAfterArrival(TouchAfterArrival),
 }
 
-/// The event row `read` and its labels make at `horizon`, the session's mean spread taken in millionths at the touch's
-/// mid.
+/// The event row `read` makes with its label at one horizon and its resting labels, the session's mean spread taken
+/// in millionths at the touch's mid.
 pub fn event_row(
     read: &Read,
-    forward: &Forward,
-    horizon: Horizon,
+    exit: &Forward<AtHorizon>,
+    resting: &Forward<Result<RestingLabels, UnknownCause>>,
 ) -> Result<EventRow, EventRowRefusal> {
-    if (read.symbol(), read.quote(), read.at()) != (forward.symbol(), forward.quote(), forward.at())
-    {
-        return Err(EventRowRefusal::OtherRead {
-            forward: forward.quote(),
-            at: forward.at(),
-            read_at: read.at(),
-        });
-    }
     let last = match read.touch() {
         DecisionQuote::Quoted(last) => last,
         touch @ (DecisionQuote::OneSided { .. }
@@ -514,36 +551,51 @@ pub fn event_row(
         last.ask_size(),
     )
     .expect("a last quote is uncrossed");
+    for (symbol, quote, at, measured) in [
+        (exit.symbol(), exit.quote(), exit.at(), exit.touch()),
+        (
+            resting.symbol(),
+            resting.quote(),
+            resting.at(),
+            resting.touch(),
+        ),
+    ] {
+        if (symbol, quote, at) != (read.symbol(), read.quote(), read.at()) {
+            return Err(EventRowRefusal::OtherRead {
+                symbol: symbol.clone(),
+                forward: quote,
+                at,
+                read: read.quote(),
+                read_at: read.at(),
+            });
+        }
+        if *measured != touch {
+            return Err(EventRowRefusal::TouchDiffers {
+                read: touch,
+                forward: measured.clone(),
+            });
+        }
+    }
     let value = read.features().get(Feature::ScreenTrailingSpread);
-    let doubled = (touch.bid().ticks() + touch.ask().ticks()) as f64;
-    // Checking the basis points, not the rounded ticks, refuses a tiny negative that rounds to -0.0.
-    let ticks = value
+    let trailing_spread = value
         .ok()
-        .filter(|basis_points| *basis_points >= 0.0)
-        .map(|basis_points| (basis_points * doubled / 20_000.0).round());
-    // `u64::MAX as f64` rounds up to 2^64, so the bound is strict.
-    let trailing_spread = match ticks {
-        Some(ticks) if (0.0..u64::MAX as f64).contains(&ticks) => Spread::from_ticks(ticks as u64),
-        Some(_) | None => return Err(EventRowRefusal::TrailingSpread { value }),
-    };
-    let exit = forward
-        .horizons()
-        .get(&horizon)
-        .ok_or(EventRowRefusal::Unlabeled { horizon })?
-        .map(|label| label.exit());
+        .and_then(|basis_points| trailing_spread(basis_points, doubled_mid(&touch)))
+        .ok_or(EventRowRefusal::TrailingSpread { value })?;
     EventRow::new(
         read.symbol().clone(),
         read.at(),
         touch,
         trailing_spread,
-        exit,
-        forward.resting(),
+        exit.label().label().map(|label| label.exit()),
+        resting.label(),
     )
     .map_err(EventRowRefusal::TouchAfterArrival)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use chrono::{NaiveDate, NaiveTime, TimeZone};
     use proptest::prelude::*;
 
@@ -552,6 +604,7 @@ mod tests {
     use crate::common::fold::read::Features;
     use crate::common::laboratory::entry::Resting;
     use crate::common::market::Shares;
+    use crate::common::market::quote_bars::Spread;
     use crate::common::market::state::LastQuote;
     use crate::common::time::SessionDate;
 
@@ -575,12 +628,18 @@ mod tests {
     }
 
     fn two_sided(bid_cents: i64, ask_cents: i64) -> QuoteSides {
-        QuoteSides::TwoSided {
-            bid: cents(bid_cents),
-            ask: cents(ask_cents),
-            bid_size: Shares::whole(100).unwrap(),
-            ask_size: Shares::whole(200).unwrap(),
-        }
+        QuoteSides::of(
+            Some(cents(bid_cents)),
+            Some(cents(ask_cents)),
+            Shares::whole(100).unwrap(),
+            Shares::whole(200).unwrap(),
+        )
+    }
+
+    fn crossed(bid_cents: i64, ask_cents: i64) -> QuoteSides {
+        let sides = two_sided(bid_cents, ask_cents);
+        assert!(matches!(sides, QuoteSides::Crossed(_)), "{sides:?}");
+        sides
     }
 
     fn quote(raw: &str, milliseconds: i64, sides: QuoteSides) -> FoldEvent {
@@ -588,25 +647,32 @@ mod tests {
         FoldEvent::Quote(QuoteUpdate::new(symbol(raw), at, at, sides).unwrap())
     }
 
-    /// A read of `raw` at `milliseconds`, keyed by `number`, touching AAA's quote of `quoted_at`.
-    fn read(raw: &str, number: u64, milliseconds: i64, quoted_at: i64, bid: i64, ask: i64) -> Read {
+    fn number(number: u64) -> EventNumber {
         let mut quote = EventNumber::FIRST;
         for _ in 1..number {
             quote = quote.next();
         }
-        let touch = StandingQuote::new(
+        quote
+    }
+
+    fn standing(quoted_at: i64, bid: i64, ask: i64) -> StandingQuote {
+        StandingQuote::new(
             instant(quoted_at),
             cents(bid),
             cents(ask),
             Shares::whole(100).unwrap(),
             Shares::whole(200).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A read of `raw` at `milliseconds`, keyed by `quote`, touching a quote of `quoted_at`.
+    fn read(raw: &str, quote: u64, milliseconds: i64, quoted_at: i64, bid: i64, ask: i64) -> Read {
         Read::new(
             symbol(raw),
-            quote,
+            number(quote),
             instant(milliseconds),
-            DecisionQuote::Quoted(LastQuote::of_standing(&touch)),
+            DecisionQuote::Quoted(LastQuote::of_standing(&standing(quoted_at, bid, ask))),
             Features::measure(|_| Ok(20.0)),
         )
     }
@@ -618,11 +684,70 @@ mod tests {
     fn labeler(horizons: &[u32], resting: u32) -> Labeler {
         let horizons =
             ForwardHorizons::from_seconds(horizons.iter().copied().map(seconds).collect());
+        let members = Members::new(BTreeSet::from([symbol("AAA"), symbol("BBB")]));
         Labeler::new(
             &horizons,
             RestingWindow::from_seconds(seconds(resting)),
             &session(),
+            &members,
         )
+    }
+
+    /// Every label's key: symbol, quote number, read instant and the horizon, or `None` for the resting labels.
+    fn keys(labels: &[Labeled]) -> Vec<(String, u64, DateTime<Utc>, Option<Horizon>)> {
+        labels
+            .iter()
+            .map(|labeled| match labeled {
+                Labeled::Horizon(forward) => (
+                    forward.symbol().to_string(),
+                    forward.quote().get(),
+                    forward.at(),
+                    Some(forward.label().horizon()),
+                ),
+                Labeled::Resting(forward) => (
+                    forward.symbol().to_string(),
+                    forward.quote().get(),
+                    forward.at(),
+                    None,
+                ),
+            })
+            .collect()
+    }
+
+    /// The label of `raw`'s read at `at` for `horizon`.
+    fn at_horizon(labels: &[Labeled], raw: &str, at: i64, horizon: Horizon) -> Forward<AtHorizon> {
+        labels
+            .iter()
+            .find_map(|labeled| match labeled {
+                Labeled::Horizon(forward)
+                    if forward.symbol().as_str() == raw
+                        && forward.at() == instant(at)
+                        && forward.label().horizon() == horizon =>
+                {
+                    Some(forward.clone())
+                }
+                Labeled::Horizon(_) | Labeled::Resting(_) => None,
+            })
+            .unwrap()
+    }
+
+    /// The resting labels of `raw`'s read at `at`.
+    fn resting_of(
+        labels: &[Labeled],
+        raw: &str,
+        at: i64,
+    ) -> Forward<Result<RestingLabels, UnknownCause>> {
+        labels
+            .iter()
+            .find_map(|labeled| match labeled {
+                Labeled::Resting(forward)
+                    if forward.symbol().as_str() == raw && forward.at() == instant(at) =>
+                {
+                    Some(forward.clone())
+                }
+                Labeled::Horizon(_) | Labeled::Resting(_) => None,
+            })
+            .unwrap()
     }
 
     fn assert_near(value: f64, expected: f64) {
@@ -655,48 +780,49 @@ mod tests {
     #[test]
     fn test_each_horizon_reads_the_last_valid_quote_at_or_before_it() {
         let mut labeler = labeler(&[1, 5, 23_398], 60);
-        let mut forwards = Vec::new();
+        let mut labels = Vec::new();
         for event in [
             quote("SPY", 0, two_sided(50_000, 50_002)),
             quote("AAA", 0, two_sided(1000, 1002)),
         ] {
-            labeler.observe(&event, |forward| forwards.push(forward));
+            labeler.observe(&event, |labeled| labels.push(labeled));
         }
-        labeler.track(&read("AAA", 1, 500, 0, 1000, 1002)).unwrap();
+        labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
         for event in [
             // At the one-second probe itself, so it is read there.
             quote("AAA", 1_500, two_sided(1001, 1003)),
             // Neither a crossed nor a one-sided update outdates the last valid quote a probe reads.
-            quote(
-                "AAA",
-                2_000,
-                QuoteSides::Crossed {
-                    bid: cents(1010),
-                    ask: cents(1005),
-                },
-            ),
+            quote("AAA", 2_000, crossed(1010, 1005)),
             quote("AAA", 3_000, QuoteSides::OneSided),
             quote("SPY", 4_000, two_sided(50_100, 50_102)),
             // A locked quote is in force at the five-second probe.
             quote("AAA", 5_500, two_sided(1004, 1004)),
             quote("AAA", 5_501, two_sided(990, 992)),
         ] {
-            labeler.observe(&event, |forward| forwards.push(forward));
+            labeler.observe(&event, |labeled| labels.push(labeled));
         }
-        labeler.close(|forward| forwards.push(forward));
-        assert_eq!(forwards.len(), 1);
-        let forward = &forwards[0];
+        labeler.close(|labeled| labels.push(labeled));
+        let key = |horizon| ("AAA".to_string(), 2, instant(500), horizon);
         assert_eq!(
-            (
-                forward.symbol().as_str(),
-                forward.quote().get(),
-                forward.at()
-            ),
-            ("AAA", 1, instant(500))
+            keys(&labels),
+            [
+                key(Some(Horizon::After(seconds(1)))),
+                key(Some(Horizon::After(seconds(5)))),
+                key(Some(Horizon::After(seconds(23_398)))),
+                key(None),
+                key(Some(Horizon::Close)),
+            ]
         );
-        let after =
-            |seconds: u32| forward.horizons()[&Horizon::After(NonZeroU32::new(seconds).unwrap())];
-        let one = after(1).unwrap();
+        let after = |seconds: u32| {
+            at_horizon(
+                &labels,
+                "AAA",
+                500,
+                Horizon::After(NonZeroU32::new(seconds).unwrap()),
+            )
+        };
+        assert_eq!(after(1).touch(), &standing(0, 1000, 1002));
+        let one = after(1).label().label().unwrap();
         assert_eq!(
             one.exit(),
             ExitQuote::new(cents(1001), cents(1003)).unwrap()
@@ -705,7 +831,7 @@ mod tests {
         assert_near(one.spread(), 10_000.0 * 0.02 / 10.02);
         assert_eq!(one.index(), Ok(0.0));
         assert_near(one.net().unwrap(), one.raw());
-        let five = after(5).unwrap();
+        let five = after(5).label().label().unwrap();
         assert_eq!(
             five.exit(),
             ExitQuote::new(cents(1004), cents(1004)).unwrap()
@@ -722,30 +848,46 @@ mod tests {
         );
         // 14:30:00.5 plus 23,398 seconds is 20:59:58.5, the last horizon inside the session; the close reads the last
         // quote, at 20:59:59.
-        let last = after(23_398).unwrap();
+        let last = after(23_398).label().label().unwrap();
         assert_eq!(last.exit(), ExitQuote::new(cents(990), cents(992)).unwrap());
-        let close = forward.horizons()[&Horizon::Close].unwrap();
+        let close = at_horizon(&labels, "AAA", 500, Horizon::Close);
+        assert_eq!(close.touch(), &standing(0, 1000, 1002));
         assert_eq!(
-            close.exit(),
+            close.label().label().unwrap().exit(),
             ExitQuote::new(cents(990), cents(992)).unwrap()
         );
-        assert_eq!(forward.horizons().len(), 4);
     }
 
     #[test]
     fn test_a_horizon_past_the_last_read_is_unread_and_no_index_quote_measures_no_index_return() {
         let mut labeler = labeler(&[23_399], 60);
-        let mut forwards = Vec::new();
+        let mut labels = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        labeler.track(&read("AAA", 1, 500, 0, 1000, 1002)).unwrap();
-        labeler.observe(&quote("SPY", 1_000, two_sided(50_000, 50_002)), |_| {});
-        labeler.close(|forward| forwards.push(forward));
-        let forward = &forwards[0];
+        labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
+        // A horizon past the last read is labeled at the next event, not held for the close.
+        labeler.observe(&quote("SPY", 1_000, two_sided(50_000, 50_002)), |labeled| {
+            labels.push(labeled)
+        });
         assert_eq!(
-            forward.horizons()[&Horizon::After(seconds(23_399))],
+            keys(&labels),
+            [(
+                "AAA".to_string(),
+                2,
+                instant(500),
+                Some(Horizon::After(seconds(23_399)))
+            )]
+        );
+        labeler.close(|labeled| labels.push(labeled));
+        assert_eq!(
+            at_horizon(&labels, "AAA", 500, Horizon::After(seconds(23_399)))
+                .label()
+                .label(),
             Err(ExitUnread::PastLastRead)
         );
-        let close = forward.horizons()[&Horizon::Close].unwrap();
+        let close = at_horizon(&labels, "AAA", 500, Horizon::Close)
+            .label()
+            .label()
+            .unwrap();
         assert_eq!(close.raw(), 0.0);
         assert_eq!(
             (close.index(), close.net()),
@@ -756,11 +898,11 @@ mod tests {
     #[test]
     fn test_a_resting_order_fills_on_the_first_eligible_print_inside_its_window() {
         let mut labeler = labeler(&[1], 10);
-        let mut forwards = Vec::new();
+        let mut labels = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
         labeler.observe(&quote("BBB", 0, two_sided(2000, 2002)), |_| {});
-        labeler.track(&read("AAA", 1, 500, 0, 1000, 1002)).unwrap();
-        labeler.track(&read("BBB", 1, 500, 0, 2000, 2002)).unwrap();
+        labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
+        labeler.track(&read("BBB", 3, 500, 0, 2000, 2002)).unwrap();
         for (raw, milliseconds, price) in [
             // At arrival, so before the window opens.
             ("AAA", 500, 990),
@@ -776,35 +918,32 @@ mod tests {
                 &symbol(raw),
                 instant(milliseconds),
                 cents(price),
-                |forward| forwards.push(forward),
+                |labeled| labels.push(labeled),
             );
         }
         // A print after the window's end fills nothing.
-        labeler.observe(&quote("AAA", 10_500, two_sided(1005, 1008)), |_| {});
-        labeler.observe_eligible_print(&symbol("AAA"), instant(10_501), cents(1100), |_| {});
-        labeler.close(|forward| forwards.push(forward));
-        assert_eq!(
-            forwards
-                .iter()
-                .map(|forward| forward.symbol().as_str())
-                .collect::<Vec<_>>(),
-            vec!["AAA", "BBB"]
-        );
-        let labels = forwards[0].resting().unwrap();
+        labeler.observe(&quote("AAA", 10_500, two_sided(1005, 1008)), |labeled| {
+            labels.push(labeled)
+        });
+        labeler.observe_eligible_print(&symbol("AAA"), instant(10_501), cents(1100), |labeled| {
+            labels.push(labeled)
+        });
+        labeler.close(|labeled| labels.push(labeled));
+        let resting = |raw: &str| {
+            let rows = keys(&labels)
+                .into_iter()
+                .filter(|(symbol, _, _, horizon)| symbol == raw && horizon.is_none())
+                .count();
+            assert_eq!(rows, 1, "{raw}");
+            resting_of(&labels, raw, 500).label()
+        };
         let row = EventRow::new(
             symbol("AAA"),
             instant(500),
-            StandingQuote::new(
-                instant(0),
-                cents(1000),
-                cents(1002),
-                Shares::whole(100).unwrap(),
-                Shares::whole(200).unwrap(),
-            )
-            .unwrap(),
+            standing(0, 1000, 1002),
             Spread::from_ticks(0),
             Err(ExitUnread::PastLastRead),
-            Ok(labels),
+            resting("AAA"),
         )
         .unwrap();
         assert_eq!(
@@ -836,17 +975,10 @@ mod tests {
         let other = EventRow::new(
             symbol("BBB"),
             instant(500),
-            StandingQuote::new(
-                instant(0),
-                cents(2000),
-                cents(2002),
-                Shares::whole(100).unwrap(),
-                Shares::whole(200).unwrap(),
-            )
-            .unwrap(),
+            standing(0, 2000, 2002),
             Spread::from_ticks(0),
             Err(ExitUnread::PastLastRead),
-            forwards[1].resting(),
+            resting("BBB"),
         )
         .unwrap();
         assert_eq!(
@@ -867,48 +999,65 @@ mod tests {
     #[test]
     fn test_a_window_past_the_last_read_leaves_the_resting_labels_unknown() {
         let mut labeler = labeler(&[1], 60);
-        let mut forwards = Vec::new();
+        let mut labels = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
         // 20:59:00 plus a minute passes 20:59:59.
         labeler
-            .track(&read("AAA", 1, 23_340_000, 0, 1000, 1002))
+            .track(&read("AAA", 2, 23_340_000, 0, 1000, 1002))
             .unwrap();
-        labeler
-            .track(&read("AAA", 1, 23_339_000, 0, 1000, 1002))
-            .unwrap_err();
-        labeler.observe_eligible_print(&symbol("AAA"), instant(23_341_000), cents(900), |_| {});
-        labeler.close(|forward| forwards.push(forward));
-        assert_eq!(forwards[0].resting(), Err(UnknownCause::WindowPastLastRead));
+        assert_eq!(
+            labeler.track(&read("AAA", 3, 23_339_000, 0, 1000, 1002)),
+            Err(TrackRefusal::OutOfOrder {
+                through: instant(23_340_000),
+                at: instant(23_339_000)
+            })
+        );
+        labeler.observe_eligible_print(
+            &symbol("AAA"),
+            instant(23_341_000),
+            cents(900),
+            |labeled| labels.push(labeled),
+        );
+        labeler.close(|labeled| labels.push(labeled));
+        assert_eq!(
+            resting_of(&labels, "AAA", 23_340_000).label(),
+            Err(UnknownCause::WindowPastLastRead)
+        );
     }
 
     #[test]
-    fn test_labels_are_emitted_once_every_probe_is_due_in_read_order() {
+    fn test_labels_are_emitted_as_each_probe_resolves_and_only_the_close_waits_for_the_last_read() {
         let mut labeler = labeler(&[1], 1);
         let mut emitted = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        labeler.track(&read("AAA", 1, 0, 0, 1000, 1002)).unwrap();
-        labeler.track(&read("AAA", 1, 100, 0, 1000, 1002)).unwrap();
+        labeler.track(&read("AAA", 2, 0, 0, 1000, 1002)).unwrap();
+        labeler.track(&read("AAA", 3, 100, 0, 1000, 1002)).unwrap();
         let mut counts = Vec::new();
         for event in [
+            FoldEvent::Clock(instant(1_000)),
             FoldEvent::Clock(instant(23_398_999)),
             quote("AAA", 23_399_000, two_sided(1001, 1003)),
             FoldEvent::Clock(instant(23_399_000)),
         ] {
-            labeler.observe(&event, |forward| emitted.push(forward));
+            labeler.observe(&event, |labeled| emitted.push(labeled));
             counts.push(emitted.len());
         }
-        // The close's probe, at the last read, waits for a clock at it, and reads the quote stamped there.
-        assert_eq!(counts, vec![0, 0, 2]);
+        // The first read's horizon and window end at one second, the second's a tenth later; the close's probe, at
+        // the last read, waits for a clock at it, and reads the quote stamped there.
+        assert_eq!(counts, vec![2, 4, 4, 6]);
+        let close =
+            |quote: u64, at: i64| ("AAA".to_string(), quote, instant(at), Some(Horizon::Close));
+        assert_eq!(keys(&emitted[4..]), [close(2, 0), close(3, 100)]);
         assert_eq!(
-            emitted.iter().map(Forward::at).collect::<Vec<_>>(),
-            vec![instant(0), instant(100)]
-        );
-        assert_eq!(
-            emitted[0].horizons()[&Horizon::Close].unwrap().exit(),
+            at_horizon(&emitted, "AAA", 0, Horizon::Close)
+                .label()
+                .label()
+                .unwrap()
+                .exit(),
             ExitQuote::new(cents(1001), cents(1003)).unwrap()
         );
         let mut late = Vec::new();
-        labeler.close(|forward| late.push(forward));
+        labeler.close(|labeled| late.push(labeled));
         assert!(late.is_empty());
     }
 
@@ -916,17 +1065,17 @@ mod tests {
     fn test_a_read_is_refused_without_a_quote_out_of_order_or_after_the_last_read() {
         let mut labeler = labeler(&[1], 1);
         assert_eq!(
-            labeler.track(&read("AAA", 1, 0, 0, 1000, 1002)),
+            labeler.track(&read("AAA", 2, 0, 0, 1000, 1002)),
             Err(TrackRefusal::NoQuote {
                 symbol: symbol("AAA")
             })
         );
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
         labeler
-            .track(&read("AAA", 1, 1_000, 0, 1000, 1002))
+            .track(&read("AAA", 2, 1_000, 0, 1000, 1002))
             .unwrap();
         assert_eq!(
-            labeler.track(&read("AAA", 1, 999, 0, 1000, 1002)),
+            labeler.track(&read("AAA", 3, 999, 0, 1000, 1002)),
             Err(TrackRefusal::OutOfOrder {
                 through: instant(1_000),
                 at: instant(999)
@@ -935,25 +1084,25 @@ mod tests {
         // A read behind an observed event would take a later quote as its touch.
         labeler.observe(&quote("AAA", 2_000, two_sided(1001, 1003)), |_| {});
         assert_eq!(
-            labeler.track(&read("AAA", 1, 1_500, 0, 1000, 1002)),
+            labeler.track(&read("AAA", 3, 1_500, 0, 1000, 1002)),
             Err(TrackRefusal::OutOfOrder {
                 through: instant(2_000),
                 at: instant(1_500)
             })
         );
         labeler
-            .track(&read("AAA", 1, 2_000, 0, 1001, 1003))
+            .track(&read("AAA", 3, 2_000, 2_000, 1001, 1003))
             .unwrap();
         labeler.observe_eligible_print(&symbol("AAA"), instant(3_000), cents(1002), |_| {});
         assert_eq!(
-            labeler.track(&read("AAA", 1, 2_500, 0, 1001, 1003)),
+            labeler.track(&read("AAA", 4, 2_500, 2_000, 1001, 1003)),
             Err(TrackRefusal::OutOfOrder {
                 through: instant(3_000),
                 at: instant(2_500)
             })
         );
         assert_eq!(
-            labeler.track(&read("AAA", 1, 23_399_001, 0, 1000, 1002)),
+            labeler.track(&read("AAA", 4, 23_399_001, 2_000, 1001, 1003)),
             Err(TrackRefusal::AfterLastRead {
                 at: instant(23_399_001),
                 last_read: instant(23_399_000)
@@ -964,13 +1113,16 @@ mod tests {
     #[test]
     fn test_an_event_row_joins_a_read_to_its_labels_at_one_horizon() {
         let mut labeler = labeler(&[1], 1);
-        let mut forwards = Vec::new();
+        let mut labels = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        let first = read("AAA", 1, 500, 0, 1000, 1002);
+        let first = read("AAA", 2, 500, 0, 1000, 1002);
         labeler.track(&first).unwrap();
+        labeler.track(&read("AAA", 3, 600, 0, 1000, 1002)).unwrap();
         labeler.observe(&quote("AAA", 1_200, two_sided(1001, 1003)), |_| {});
-        labeler.close(|forward| forwards.push(forward));
-        let row = event_row(&first, &forwards[0], Horizon::After(seconds(1))).unwrap();
+        labeler.close(|labeled| labels.push(labeled));
+        let exit = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(1)));
+        let resting = resting_of(&labels, "AAA", 500);
+        let row = event_row(&first, &exit, &resting).unwrap();
         assert_eq!(
             row.exit(),
             Ok(ExitQuote::new(cents(1001), cents(1003)).unwrap())
@@ -981,19 +1133,41 @@ mod tests {
             (row.arrival(), row.touch().since()),
             (instant(500), instant(0))
         );
+        // Each read differs from the labels' in exactly one key field.
+        let other = |read: Read| EventRowRefusal::OtherRead {
+            symbol: symbol("AAA"),
+            forward: number(2),
+            at: instant(500),
+            read: read.quote(),
+            read_at: read.at(),
+        };
+        for differing in [
+            read("BBB", 2, 500, 0, 1000, 1002),
+            read("AAA", 3, 500, 0, 1000, 1002),
+            read("AAA", 2, 600, 0, 1000, 1002),
+        ] {
+            assert_eq!(
+                event_row(&differing, &exit, &resting),
+                Err(other(differing.clone()))
+            );
+        }
+        // The resting labels of the next read.
         assert_eq!(
-            event_row(&first, &forwards[0], Horizon::After(seconds(5))),
-            Err(EventRowRefusal::Unlabeled {
-                horizon: Horizon::After(seconds(5))
+            event_row(&first, &exit, &resting_of(&labels, "AAA", 600)),
+            Err(EventRowRefusal::OtherRead {
+                symbol: symbol("AAA"),
+                forward: number(3),
+                at: instant(600),
+                read: number(2),
+                read_at: instant(500)
             })
         );
-        let other = read("AAA", 2, 600, 0, 1000, 1002);
+        let retouched = read("AAA", 2, 500, 100, 1000, 1002);
         assert_eq!(
-            event_row(&other, &forwards[0], Horizon::Close),
-            Err(EventRowRefusal::OtherRead {
-                forward: EventNumber::FIRST,
-                at: instant(500),
-                read_at: instant(600)
+            event_row(&retouched, &exit, &resting),
+            Err(EventRowRefusal::TouchDiffers {
+                read: standing(100, 1000, 1002),
+                forward: standing(0, 1000, 1002)
             })
         );
         let crossed = DecisionQuote::Crossed {
@@ -1003,26 +1177,26 @@ mod tests {
         };
         let untouched = Read::new(
             symbol("AAA"),
-            EventNumber::FIRST,
+            number(2),
             instant(500),
             crossed,
             Features::measure(|_| Ok(1.0)),
         );
         assert_eq!(
-            event_row(&untouched, &forwards[0], Horizon::Close),
+            event_row(&untouched, &exit, &resting),
             Err(EventRowRefusal::Untouched { touch: crossed })
         );
         // A billionth of a basis point below zero rounds to -0.0 ticks, which the range alone would admit.
         for basis_points in [-1.0, -1e-9] {
             let negative = Read::new(
                 symbol("AAA"),
-                EventNumber::FIRST,
+                number(2),
                 instant(500),
                 first.touch(),
                 Features::measure(|_| Ok(basis_points)),
             );
             assert_eq!(
-                event_row(&negative, &forwards[0], Horizon::Close),
+                event_row(&negative, &exit, &resting),
                 Err(EventRowRefusal::TrailingSpread {
                     value: Ok(basis_points)
                 })
@@ -1048,8 +1222,8 @@ mod tests {
             .rev()
             .filter(|(milliseconds, name, _)| *name == raw && *milliseconds <= at)
             .find_map(|(_, _, sides)| match sides {
-                QuoteSides::TwoSided { bid, ask, .. } => Some((bid.ticks(), ask.ticks())),
-                QuoteSides::OneSided | QuoteSides::Crossed { .. } => None,
+                QuoteSides::TwoSided(sides) => Some((sides.bid().ticks(), sides.ask().ticks())),
+                QuoteSides::OneSided | QuoteSides::Crossed(_) => None,
             })
     }
 
@@ -1063,7 +1237,7 @@ mod tests {
                 .map(|(milliseconds, kind, bid, spread)| {
                     let sides = match kind {
                         0 => QuoteSides::OneSided,
-                        1 => QuoteSides::Crossed { bid: cents(bid + 1), ask: cents(bid) },
+                        1 => crossed(bid + 1, bid),
                         _ => two_sided(bid, bid + spread),
                     };
                     (milliseconds, ["AAA", "SPY"][usize::from(kind % 2)], sides)
@@ -1085,38 +1259,50 @@ mod tests {
             steps.sort_by_key(|(milliseconds, order, _)| (*milliseconds, *order));
             let horizons = [1, 7, 30];
             let mut labeler = labeler(&horizons, 20);
-            let mut forwards = Vec::new();
+            let mut labels = Vec::new();
             let mut pending_reads = reads.iter().copied().peekable();
-            let mut tracked = Vec::new();
+            // Each tracked read as (number, milliseconds, bid, ask), numbered from 2 so no key is the first.
+            let mut tracked: Vec<(u64, i64, i64, i64)> = Vec::new();
+            let track = |labeler: &mut Labeler, tracked: &mut Vec<(u64, i64, i64, i64)>, at: i64| {
+                if let Some((bid, ask)) = scanned(&quotes, "AAA", at) {
+                    let number = tracked.len() as u64 + 2;
+                    labeler.track(&read("AAA", number, at, 0, bid / 10_000, ask / 10_000)).unwrap();
+                    tracked.push((number, at, bid, ask));
+                }
+            };
             for (milliseconds, _, step) in &steps {
                 while let Some(at) = pending_reads.next_if(|at| at < milliseconds) {
-                    if let Some((bid, ask)) = scanned(&quotes, "AAA", at) {
-                        labeler.track(&read("AAA", 1, at, 0, bid / 10_000, ask / 10_000)).unwrap();
-                        tracked.push((at, bid, ask));
-                    }
+                    track(&mut labeler, &mut tracked, at);
                 }
                 match step {
-                    Step::Quote(event) => labeler.observe(event, |forward| forwards.push(forward)),
-                    Step::Print(at, price) => labeler.observe_eligible_print(&symbol("AAA"), instant(*at), cents(*price), |forward| forwards.push(forward)),
-                    Step::Clock(at) => labeler.observe(&FoldEvent::Clock(instant(*at)), |forward| forwards.push(forward)),
+                    Step::Quote(event) => labeler.observe(event, |labeled| labels.push(labeled)),
+                    Step::Print(at, price) => labeler.observe_eligible_print(&symbol("AAA"), instant(*at), cents(*price), |labeled| labels.push(labeled)),
+                    Step::Clock(at) => labeler.observe(&FoldEvent::Clock(instant(*at)), |labeled| labels.push(labeled)),
                 }
             }
             for at in pending_reads {
-                if let Some((bid, ask)) = scanned(&quotes, "AAA", at) {
-                    labeler.track(&read("AAA", 1, at, 0, bid / 10_000, ask / 10_000)).unwrap();
-                    tracked.push((at, bid, ask));
-                }
+                track(&mut labeler, &mut tracked, at);
             }
-            labeler.close(|forward| forwards.push(forward));
-            prop_assert_eq!(
-                forwards.iter().map(Forward::at).collect::<Vec<_>>(),
-                tracked.iter().map(|(at, _, _)| instant(*at)).collect::<Vec<_>>()
-            );
+            labeler.close(|labeled| labels.push(labeled));
+            let mut expected: Vec<_> = tracked
+                .iter()
+                .flat_map(|(number, at, _, _)| {
+                    horizons
+                        .iter()
+                        .map(|seconds| Some(Horizon::After(NonZeroU32::new(*seconds).unwrap())))
+                        .chain([None, Some(Horizon::Close)])
+                        .map(move |horizon| ("AAA".to_string(), *number, instant(*at), horizon))
+                })
+                .collect();
+            expected.sort();
+            let mut found = keys(&labels);
+            found.sort();
+            prop_assert_eq!(found, expected);
             let mid_return = |from: (i64, i64), to: (i64, i64)| 10_000.0 * ((to.0 + to.1) as f64 / (from.0 + from.1) as f64 - 1.0);
-            for (forward, (at, bid, ask)) in forwards.iter().zip(&tracked) {
+            for (_, at, bid, ask) in &tracked {
                 for seconds in horizons {
                     let exit = scanned(&quotes, "AAA", at + 1000 * i64::from(seconds)).unwrap();
-                    let label = forward.horizons()[&Horizon::After(NonZeroU32::new(seconds).unwrap())].unwrap();
+                    let label = at_horizon(&labels, "AAA", *at, Horizon::After(NonZeroU32::new(seconds).unwrap())).label().label().unwrap();
                     prop_assert_eq!((label.exit().bid().ticks(), label.exit().ask().ticks()), exit);
                     prop_assert!((label.raw() - mid_return((*bid, *ask), exit)).abs() < 1e-9);
                     let index = scanned(&quotes, "SPY", *at)
@@ -1142,7 +1328,7 @@ mod tests {
                     first,
                 )
                 .unwrap();
-                prop_assert_eq!(forward.resting(), Ok(expected));
+                prop_assert_eq!(resting_of(&labels, "AAA", *at).label(), Ok(expected));
             }
         }
     }

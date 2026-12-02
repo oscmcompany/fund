@@ -12,8 +12,8 @@ use strum::IntoEnumIterator;
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
 use crate::common::laboratory::entry::{
-    EventRow, ExitCrossed, ExitQuote, ExitUnread, Resting, RestingLabels, RestingLabelsRefusal,
-    TouchAfterArrival, UnknownCause,
+    self, EventRow, ExitCrossed, ExitQuote, ExitUnread, Resting, RestingLabels,
+    RestingLabelsRefusal, TouchAfterArrival, UnknownCause,
 };
 use crate::common::laboratory::event_table::Horizon;
 use crate::common::market::quote_bars::{QuoteSumsRefusal, Spread, StandingQuote};
@@ -290,12 +290,8 @@ fn exit_quote(
 
 /// The session's mean relative spread so far in basis points, as millionths of the arrival mid rounded to the nearest.
 fn trailing_spread(basis_points: f64, doubled_arrival: i64) -> Result<Spread, RowProblem> {
-    let ticks = (basis_points * doubled_arrival as f64 / 20_000.0).round();
-    // `u64::MAX as f64` rounds up to 2^64, so the bound is strict.
-    match basis_points >= 0.0 && (0.0..u64::MAX as f64).contains(&ticks) {
-        true => Ok(Spread::from_ticks(ticks as u64)),
-        false => Err(RowProblem::TrailingSpread { basis_points }),
-    }
+    entry::trailing_spread(basis_points, doubled_arrival)
+        .ok_or(RowProblem::TrailingSpread { basis_points })
 }
 
 /// The exit at the columns' horizon; a horizon after arrival past the last read has no quote.
