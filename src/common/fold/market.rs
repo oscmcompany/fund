@@ -339,10 +339,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(held(&market_set(&["CCC", "AAA", "BBB"])), names);
-        let three = universe_of(&names, size_of(3));
+        // Ranked CCC, AAA, BBB, so the first two by rank are not the first two by name.
+        let three = universe_of(&["CCC", "AAA", "BBB"], size_of(3));
         assert_eq!(
             held(&MarketSet::of(&three, size_of(2)).unwrap()),
-            ["AAA", "BBB"]
+            ["AAA", "CCC"]
         );
         let two = universe_of(&names, size_of(2));
         assert_eq!(

@@ -11,7 +11,7 @@ pub mod print;
 pub mod read;
 pub mod timing;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 
@@ -410,6 +410,7 @@ impl EventFold {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::num::NonZeroU16;
 
     use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
