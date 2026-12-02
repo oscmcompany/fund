@@ -3,13 +3,15 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 
+use super::context::{SessionContext, industry_number};
 use super::decay::{Decayed, DecayedMean, HalfLife};
 use super::event::{CrossedSides, EventNumber, PrintUpdate, QuoteSides, QuoteUpdate};
 use super::lookback::{
     LargestStep, Mid, PrintWindow, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail, UpdatesBack,
 };
-use super::print::{PrintHistory, SignedVolume};
-use super::read::{Feature, FeatureValue, Features, Unmeasured};
+use super::market::MarketFlow;
+use super::print::{PrintHistory, SignedVolume, print_side};
+use super::read::{Feature, FeatureValue, Features, IndexName, Unmeasured};
 use crate::common::book::Side;
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::LastQuote;
@@ -143,6 +145,25 @@ pub struct NameState {
     prints: Option<PrintHistory>,
 }
 
+/// What a read takes from beyond its own name: the session's hours, the index names' states and market flow.
+pub struct Surroundings<'a> {
+    pub(super) hours: (DateTime<Utc>, DateTime<Utc>),
+    pub(super) spy: Option<&'a NameState>,
+    pub(super) qqq: Option<&'a NameState>,
+    pub(super) market: &'a MarketFlow,
+}
+
+impl Surroundings<'_> {
+    /// The index's snapshot at or before `instant`, where it has held a valid quote by then.
+    fn index_at(&self, index: IndexName, instant: DateTime<Utc>) -> Option<QuoteSnapshot> {
+        let state = match index {
+            IndexName::Spy => self.spy,
+            IndexName::Qqq => self.qqq,
+        };
+        state?.history.as_ref()?.time_trail.at_or_before(instant)
+    }
+}
+
 fn spread_basis_points(quote: &StandingQuote) -> f64 {
     let spread = (quote.ask().ticks() - quote.bid().ticks()) as f64 / PRICE_SCALE as f64;
     10_000.0 * spread / Mid::of(quote.bid(), quote.ask()).dollars()
@@ -258,8 +279,8 @@ impl NameState {
         Ok(history.latest.number)
     }
 
-    /// Folds `print`, signed against the mid before its instant.
-    pub fn apply_print(&mut self, print: &PrintUpdate) {
+    /// Folds `print`, returning the side its price against the mid before its instant marks it, if any.
+    pub fn apply_print(&mut self, print: &PrintUpdate) -> Option<Side> {
         let at = print.known_at();
         let mid = self
             .history
@@ -273,6 +294,7 @@ impl NameState {
             Some(prints) => prints.apply(print, against_mid),
             None => self.prints = Some(PrintHistory::first(print, against_mid)),
         }
+        print_side(against_mid)
     }
 
     /// The number of the latest valid update, or `None` before the first.
@@ -296,15 +318,16 @@ impl NameState {
         }
     }
 
-    /// Every feature at `at` on a session of `hours`, or `None` before the first valid quote; `at` must not precede
-    /// the latest event folded.
+    /// Every feature at `at` in the name's `context`, or `None` before the first valid quote; `at` must not precede
+    /// the latest event folded anywhere in `surroundings`.
     pub fn features(
         &self,
         at: DateTime<Utc>,
-        hours: (DateTime<Utc>, DateTime<Utc>),
+        context: &SessionContext,
+        surroundings: &Surroundings,
     ) -> Option<Features> {
         let history = self.history.as_ref()?;
-        let (open, close) = hours;
+        let (open, close) = surroundings.hours;
         let now = history.latest;
         let quote = &history.quote;
         let back = |window: QuoteWindow| match window {
@@ -329,6 +352,16 @@ impl NameState {
         let mean_print_size = |prints: &PrintHistory| {
             let total = prints.total();
             total.all().volume() as f64 / total.prints() as f64
+        };
+        let index_now = |index: IndexName| {
+            surroundings
+                .index_at(index, at)
+                .ok_or(Unmeasured::NoIndexQuote)
+        };
+        let index_back = |index: IndexName, back: SecondsBack| {
+            surroundings
+                .index_at(index, at - back.duration())
+                .ok_or(Unmeasured::BeforeFirstLookback)
         };
         Some(Features::measure(|feature| match feature {
             Feature::QuoteImbalance => ratio(
@@ -456,6 +489,40 @@ impl NameState {
                     range.high().dollars() - range.low().dollars(),
                 )
             }
+            Feature::IndexLead { index, back } => {
+                let now = index_now(index)?.book.microprice()?;
+                let then = index_back(index, back)?.book.microprice()?;
+                ratio(now, then).map(|relative| 10_000.0 * (relative - 1.0))
+            }
+            Feature::IndexOrderFlowSecondsThirty => {
+                let now = index_now(IndexName::Spy)?.cumulative;
+                let base = index_back(IndexName::Spy, SecondsBack::Thirty)?.cumulative;
+                ratio(
+                    (now.flow - base.flow) as f64,
+                    (now.absolute_flow - base.absolute_flow) as f64,
+                )
+            }
+            Feature::MarketTradeSignSecondsThirty => {
+                surroundings.market.trade_sign(at, SecondsBack::Thirty)
+            }
+            Feature::ResidualReturnEighteenHundred => {
+                let span = SecondsBack::EighteenHundred;
+                let own =
+                    back(QuoteWindow::Seconds(span)).ok_or(Unmeasured::BeforeFirstLookback)?;
+                let index_now = index_now(IndexName::Spy)?.mid();
+                let index = index_back(IndexName::Spy, span)?.mid().step_to(index_now);
+                Ok(own.mid().step_to(now.mid()) - index)
+            }
+            Feature::DollarVolumeRank => Ok(f64::from(context.rank().get())),
+            Feature::OvernightGap => context
+                .previous_close()
+                .map(|close| Mid::of(close, close).step_to(history.first_mid))
+                .ok_or(Unmeasured::NoDailyHistory),
+            Feature::Beta => context.beta(),
+            Feature::DailyVolatilityTwenty => context.daily_volatility(),
+            Feature::PreviousReturn => context.previous_return(),
+            Feature::BetaDays => context.beta_days(),
+            Feature::Industry => Ok(industry_number(context.industry()) as f64),
         }))
     }
 }

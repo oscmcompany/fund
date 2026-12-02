@@ -15,13 +15,13 @@ pub use crate::common::fold::timing::{EmptyWindow, EntryWindow, ReadDelay};
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
+use crate::common::fold::context::{DAILY_RETURN_LIMIT, industry_number};
 use crate::common::fold::print::{
     BLOCK_DOLLARS, BLOCK_SHARES, RETAIL_BUY_HUNDREDTHS, RETAIL_SELL_HUNDREDTHS, ROUND_LOT_SHARES,
 };
 use crate::common::fold::timing::last_read;
 use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
-use crate::common::market::industry::Industry;
 use crate::common::market::record::BarInterval;
 use crate::common::storage::{
     Key, Provider, ReferenceKey, ReferenceTable, TickProvider, TradesKey,
@@ -43,9 +43,6 @@ CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'us-east-1');
 SET VARIABLE scratch = 's3://' || getenv('AWS_S3_PROFILE_BUCKET_NAME') || '/scratch/ticks';
 SET VARIABLE archive = 's3://' || getenv('AWS_S3_ARCHIVE_BUCKET_NAME');
 ";
-
-/// A daily return this large or larger in either direction is left out of the daily features.
-const DAILY_RETURN_LIMIT: f64 = 0.4;
 
 /// Massive's correction codes, and Alpaca's update labels, of a print withdrawn by a later correction or cancel.
 const MASSIVE_WITHDRAWN_CORRECTIONS: [&str; 3] = ["1", "8", "10"];
@@ -991,14 +988,6 @@ fn members(universe: &Universe, clock: EventClock) -> String {
         })
 }
 
-/// Ken French's number for `industry`, 1 to 12 in the order he lists them.
-fn industry_number(industry: Industry) -> usize {
-    Industry::iter()
-        .position(|listed| listed == industry)
-        .expect("every industry is listed")
-        + 1
-}
-
 /// The trading days before `session`, newest first, whose `provider` daily bars the table reads: back to the lookback's
 /// start or the first day `daily_bars` lacks, provided no lacked day falls between two held ones.
 fn daily_lookback(
@@ -1039,6 +1028,7 @@ mod tests {
     use super::*;
     use crate::common::laboratory::universe::{UniverseSize, universe};
     use crate::common::market::aggregate::TradeTotals;
+    use crate::common::market::industry::Industry;
     use crate::common::market::security_details::{
         CentralIndexKey, DetailsSnapshot, IndustryCode, SecurityDetails, SecurityType,
     };

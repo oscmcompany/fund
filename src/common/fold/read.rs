@@ -26,6 +26,39 @@ pub enum Unmeasured {
     NoSweepYet,
     /// No print of the name has been eligible to set the session's high and low.
     NoEligiblePrintYet,
+    /// The index name has held no valid quote.
+    NoIndexQuote,
+    /// The name's daily closes before the session hold no close, or no return, the value reads.
+    NoDailyHistory,
+    /// The name is SPY, the index its daily features are read against.
+    TheIndexItself,
+}
+
+/// The index names every fold holds beside its traded names, read for the cross-name features.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "UPPERCASE")]
+pub enum IndexName {
+    Spy,
+    Qqq,
+}
+
+impl IndexName {
+    pub fn symbol(self) -> Symbol {
+        Symbol::new(self.into()).expect("an index name is a symbol")
+    }
 }
 
 /// One input to a decision; `FeatureValue` rather than a measurement, which in this repository is a study's reading.
@@ -77,63 +110,95 @@ pub enum Feature {
     IntensitySeconds(SecondsBack),
     VolumeWeightedAveragePriceDistance,
     RangePosition,
+    /// The index's microprice now against the window back, in basis points.
+    IndexLead {
+        index: IndexName,
+        back: SecondsBack,
+    },
+    IndexOrderFlowSecondsThirty,
+    MarketTradeSignSecondsThirty,
+    ResidualReturnEighteenHundred,
+    DollarVolumeRank,
+    /// The session's first mid against the previous daily close, in basis points.
+    OvernightGap,
+    Beta,
+    DailyVolatilityTwenty,
+    PreviousReturn,
+    BetaDays,
+    Industry,
 }
 
-static ALL: LazyLock<Vec<Feature>> = LazyLock::new(|| {
-    let windows: Vec<QuoteWindow> = SecondsBack::iter()
-        .map(QuoteWindow::Seconds)
-        .chain(UpdatesBack::iter().map(QuoteWindow::Updates))
-        .collect();
-    let print_windows: Vec<PrintWindow> = SecondsBack::iter()
-        .map(PrintWindow::Seconds)
-        .chain(UpdatesBack::iter().map(PrintWindow::Prints))
-        .collect();
-    [
-        Feature::QuoteImbalance,
-        Feature::MicropriceOffset,
-        Feature::SpreadBasisPoints,
-        Feature::SpreadRelative,
-        Feature::OneTickSpread,
-        Feature::SecondsSinceMidChange,
-        Feature::ScreenQuoteAge,
-        Feature::ScreenTrailingSpread,
-        Feature::QuoteRate,
-        Feature::QuoteUpdatesAtRead,
-    ]
-    .into_iter()
-    .chain(windows.iter().copied().map(Feature::Return))
-    .chain([Feature::ReturnSinceOpen, Feature::LogMid])
-    .chain(windows.iter().copied().map(Feature::OrderFlow))
-    .chain(SecondsBack::iter().map(Feature::Volatility))
-    .chain([
-        Feature::VolatilityPerMinute,
-        Feature::LargestMidStepSecondsFive,
-    ])
-    .chain(HalfLife::all().map(Feature::DecayedMeanDistance))
-    .chain(HalfLife::all().map(Feature::DecayedOrderFlow))
-    .chain(HalfLife::all().map(Feature::DecayedVolatility))
-    .chain([Feature::MinutesSinceOpen, Feature::MinutesToClose])
-    .chain([Feature::TouchDepth])
-    .chain(print_windows.iter().copied().map(Feature::TradeSign))
-    .chain(print_windows.iter().copied().map(Feature::Sweep))
-    .chain([
-        Feature::SecondsSinceSweep,
-        Feature::LastSweepSide,
-        Feature::BlockSecondsOneHundredTwenty,
-        Feature::OddLotPrintsFifty,
-        Feature::RetailPrintsFifty,
-        Feature::RetailShare,
-        Feature::OffExchangeShare,
-        Feature::MidpointShare,
-        Feature::PrintSizeRelative,
-    ])
-    .chain(SecondsBack::iter().map(Feature::IntensitySeconds))
-    .chain([
-        Feature::VolumeWeightedAveragePriceDistance,
-        Feature::RangePosition,
-    ])
-    .collect()
-});
+static ALL: LazyLock<Vec<Feature>> =
+    LazyLock::new(|| {
+        let windows: Vec<QuoteWindow> = SecondsBack::iter()
+            .map(QuoteWindow::Seconds)
+            .chain(UpdatesBack::iter().map(QuoteWindow::Updates))
+            .collect();
+        let print_windows: Vec<PrintWindow> = SecondsBack::iter()
+            .map(PrintWindow::Seconds)
+            .chain(UpdatesBack::iter().map(PrintWindow::Prints))
+            .collect();
+        [
+            Feature::QuoteImbalance,
+            Feature::MicropriceOffset,
+            Feature::SpreadBasisPoints,
+            Feature::SpreadRelative,
+            Feature::OneTickSpread,
+            Feature::SecondsSinceMidChange,
+            Feature::ScreenQuoteAge,
+            Feature::ScreenTrailingSpread,
+            Feature::QuoteRate,
+            Feature::QuoteUpdatesAtRead,
+        ]
+        .into_iter()
+        .chain(windows.iter().copied().map(Feature::Return))
+        .chain([Feature::ReturnSinceOpen, Feature::LogMid])
+        .chain(windows.iter().copied().map(Feature::OrderFlow))
+        .chain(SecondsBack::iter().map(Feature::Volatility))
+        .chain([
+            Feature::VolatilityPerMinute,
+            Feature::LargestMidStepSecondsFive,
+        ])
+        .chain(HalfLife::all().map(Feature::DecayedMeanDistance))
+        .chain(HalfLife::all().map(Feature::DecayedOrderFlow))
+        .chain(HalfLife::all().map(Feature::DecayedVolatility))
+        .chain([Feature::MinutesSinceOpen, Feature::MinutesToClose])
+        .chain([Feature::TouchDepth])
+        .chain(print_windows.iter().copied().map(Feature::TradeSign))
+        .chain(print_windows.iter().copied().map(Feature::Sweep))
+        .chain([
+            Feature::SecondsSinceSweep,
+            Feature::LastSweepSide,
+            Feature::BlockSecondsOneHundredTwenty,
+            Feature::OddLotPrintsFifty,
+            Feature::RetailPrintsFifty,
+            Feature::RetailShare,
+            Feature::OffExchangeShare,
+            Feature::MidpointShare,
+            Feature::PrintSizeRelative,
+        ])
+        .chain(SecondsBack::iter().map(Feature::IntensitySeconds))
+        .chain([
+            Feature::VolumeWeightedAveragePriceDistance,
+            Feature::RangePosition,
+        ])
+        .chain(IndexName::iter().flat_map(|index| {
+            SecondsBack::iter().map(move |back| Feature::IndexLead { index, back })
+        }))
+        .chain([
+            Feature::IndexOrderFlowSecondsThirty,
+            Feature::MarketTradeSignSecondsThirty,
+            Feature::ResidualReturnEighteenHundred,
+            Feature::DollarVolumeRank,
+            Feature::OvernightGap,
+            Feature::Beta,
+            Feature::DailyVolatilityTwenty,
+            Feature::PreviousReturn,
+            Feature::BetaDays,
+            Feature::Industry,
+        ])
+        .collect()
+    });
 
 static POSITIONS: LazyLock<BTreeMap<Feature, usize>> = LazyLock::new(|| {
     ALL.iter()
@@ -211,6 +276,20 @@ impl Feature {
             Self::IntensitySeconds(back) => format!("intensity_seconds_{}", seconds(back)),
             Self::VolumeWeightedAveragePriceDistance => "vwap_distance".into(),
             Self::RangePosition => "range_position".into(),
+            Self::IndexLead { index, back } => {
+                let index: &str = index.into();
+                format!("{}_lead_seconds_{}", index.to_lowercase(), seconds(back))
+            }
+            Self::IndexOrderFlowSecondsThirty => "spy_order_flow_seconds_30".into(),
+            Self::MarketTradeSignSecondsThirty => "market_trade_sign_seconds_30".into(),
+            Self::ResidualReturnEighteenHundred => "residual_return_1800".into(),
+            Self::DollarVolumeRank => "dollar_volume_rank".into(),
+            Self::OvernightGap => "overnight_gap".into(),
+            Self::Beta => "beta".into(),
+            Self::DailyVolatilityTwenty => "daily_volatility_20".into(),
+            Self::PreviousReturn => "previous_return".into(),
+            Self::BetaDays => "beta_days".into(),
+            Self::Industry => "industry".into(),
         }
     }
 }
@@ -304,10 +383,11 @@ mod tests {
             Err(Unmeasured::ZeroDenominator)
         );
         let iterated: Vec<(Feature, FeatureValue)> = features.iter().collect();
-        assert_eq!(iterated.len(), 103);
+        assert_eq!(iterated.len(), 127);
         assert_eq!(iterated[0], (Feature::QuoteImbalance, Ok(15.0)));
         assert_eq!(iterated[63], (Feature::MinutesToClose, Ok(16.0)));
         assert_eq!(iterated[102], (Feature::RangePosition, Ok(14.0)));
+        assert_eq!(iterated[126], (Feature::Industry, Ok(8.0)));
         for (feature, value) in iterated {
             assert_eq!(features.get(feature), value);
         }
@@ -320,7 +400,7 @@ mod tests {
             .map(|feature| feature.column())
             .collect();
         assert_eq!(columns.iter().collect::<BTreeSet<_>>().len(), columns.len());
-        assert_eq!(columns.len(), 103);
+        assert_eq!(columns.len(), 127);
         for shared in [
             "quote_imbalance",
             "microprice_offset",
@@ -379,6 +459,22 @@ mod tests {
             "intensity_seconds_120",
             "vwap_distance",
             "range_position",
+            "spy_lead_seconds_5",
+            "spy_lead_seconds_30",
+            "spy_lead_seconds_120",
+            "qqq_lead_seconds_5",
+            "qqq_lead_seconds_30",
+            "qqq_lead_seconds_120",
+            "spy_order_flow_seconds_30",
+            "market_trade_sign_seconds_30",
+            "residual_return_1800",
+            "dollar_volume_rank",
+            "overnight_gap",
+            "beta",
+            "daily_volatility_20",
+            "previous_return",
+            "beta_days",
+            "industry",
         ] {
             assert!(columns.iter().any(|column| column == shared), "{shared}");
         }
