@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
 
+use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::{Price, Shares, Symbol};
 
 /// Our own count of a name's events of one kind in the session, from 1, in tape order.
@@ -30,18 +31,77 @@ impl EventNumber {
 /// The trader's rule: a locked quote (bid equal to ask) is valid, and a crossed or one-sided quote leaves none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteSides {
-    /// Its bid is not above its ask, which `QuoteUpdate::new` checks.
-    TwoSided {
-        bid: Price,
-        ask: Price,
-        bid_size: Shares,
-        ask_size: Shares,
-    },
+    TwoSided(TwoSides),
     OneSided,
-    Crossed {
-        bid: Price,
-        ask: Price,
-    },
+    Crossed(CrossedSides),
+}
+
+/// Both sides of a quote whose bid is not above its ask, sizes as quoted, zero included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TwoSides {
+    bid: Price,
+    ask: Price,
+    bid_size: Shares,
+    ask_size: Shares,
+}
+
+/// Both prices of a quote whose bid is above its ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossedSides {
+    bid: Price,
+    ask: Price,
+}
+
+impl QuoteSides {
+    /// Classifies a quote's sides, live and in replay alike: one-sided where a price is absent, crossed where the bid
+    /// is above the ask, and two-sided otherwise, locked included. A price that is zero or negative is not a `Price`,
+    /// so a caller passes it as absent.
+    pub fn of(bid: Option<Price>, ask: Option<Price>, bid_size: Shares, ask_size: Shares) -> Self {
+        match (bid, ask) {
+            (Some(bid), Some(ask)) if bid > ask => Self::Crossed(CrossedSides { bid, ask }),
+            (Some(bid), Some(ask)) => Self::TwoSided(TwoSides {
+                bid,
+                ask,
+                bid_size,
+                ask_size,
+            }),
+            (None, _) | (_, None) => Self::OneSided,
+        }
+    }
+}
+
+impl TwoSides {
+    pub fn bid(self) -> Price {
+        self.bid
+    }
+
+    pub fn ask(self) -> Price {
+        self.ask
+    }
+
+    pub fn bid_size(self) -> Shares {
+        self.bid_size
+    }
+
+    pub fn ask_size(self) -> Shares {
+        self.ask_size
+    }
+
+    /// The sides as the quote standing from `since`.
+    pub fn standing(self, since: DateTime<Utc>) -> StandingQuote {
+        StandingQuote::new(since, self.bid, self.ask, self.bid_size, self.ask_size)
+            .expect("two sides are never crossed")
+    }
+}
+
+impl CrossedSides {
+    pub fn bid(self) -> Price {
+        self.bid
+    }
+
+    pub fn ask(self) -> Price {
+        self.ask
+    }
 }
 
 /// One top-of-book update for a name.
@@ -61,8 +121,6 @@ pub enum EventRefusal {
         venue_time: DateTime<Utc>,
         known_at: DateTime<Utc>,
     },
-    #[error("two-sided with the bid {bid} above the ask {ask}")]
-    Crossed { bid: Price, ask: Price },
 }
 
 impl QuoteUpdate {
@@ -78,19 +136,12 @@ impl QuoteUpdate {
                 known_at,
             });
         }
-        match sides {
-            QuoteSides::TwoSided { bid, ask, .. } if bid > ask => {
-                Err(EventRefusal::Crossed { bid, ask })
-            }
-            QuoteSides::TwoSided { .. } | QuoteSides::OneSided | QuoteSides::Crossed { .. } => {
-                Ok(Self {
-                    symbol,
-                    known_at,
-                    venue_time,
-                    sides,
-                })
-            }
-        }
+        Ok(Self {
+            symbol,
+            known_at,
+            venue_time,
+            sides,
+        })
     }
 
     pub fn symbol(&self) -> &Symbol {
@@ -114,6 +165,7 @@ impl QuoteUpdate {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, TimeZone};
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -125,13 +177,13 @@ mod tests {
         Price::from_ticks(ticks).unwrap()
     }
 
-    fn two_sided(bid: i64, ask: i64) -> QuoteSides {
-        QuoteSides::TwoSided {
-            bid: price(bid),
-            ask: price(ask),
-            bid_size: Shares::whole(1).unwrap(),
-            ask_size: Shares::whole(2).unwrap(),
-        }
+    fn sides(bid: i64, ask: i64) -> QuoteSides {
+        QuoteSides::of(
+            Some(price(bid)),
+            Some(price(ask)),
+            Shares::whole(1).unwrap(),
+            Shares::whole(2).unwrap(),
+        )
     }
 
     fn update(
@@ -148,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_update_is_refused_receipt_before_its_venue_stamp_or_crossed_sides() {
+    fn test_an_update_is_refused_receipt_before_its_venue_stamp() {
         assert_eq!(
             update(0, 1, QuoteSides::OneSided),
             Err(EventRefusal::ReceivedBeforeVenue {
@@ -156,26 +208,15 @@ mod tests {
                 known_at: instant(0)
             })
         );
-        assert_eq!(
-            update(0, 0, two_sided(10_000_001, 10_000_000)),
-            Err(EventRefusal::Crossed {
-                bid: price(10_000_001),
-                ask: price(10_000_000)
-            })
-        );
     }
 
     #[test]
     fn test_an_update_is_accepted_at_both_boundaries_and_when_invalid_sides_are_declared() {
-        let crossed = QuoteSides::Crossed {
-            bid: price(10_000_001),
-            ask: price(10_000_000),
-        };
         for (known_at, venue_time, sides) in [
-            (0, 0, two_sided(10_000_000, 10_000_000)),
-            (5, 0, two_sided(10_000_000, 10_010_000)),
+            (0, 0, sides(10_000_000, 10_000_000)),
+            (5, 0, sides(10_000_000, 10_010_000)),
             (0, 0, QuoteSides::OneSided),
-            (0, 0, crossed),
+            (0, 0, sides(10_000_001, 10_000_000)),
         ] {
             let accepted = update(known_at, venue_time, sides).unwrap();
             assert_eq!(
@@ -187,6 +228,82 @@ mod tests {
                 ),
                 ("AAA", instant(known_at), instant(venue_time), sides)
             );
+        }
+    }
+
+    #[test]
+    fn test_sides_are_classified_locked_as_two_sided_and_zero_sizes_kept() {
+        let zero = Shares::from_units(0);
+        let locked = QuoteSides::of(Some(price(10_000_000)), Some(price(10_000_000)), zero, zero);
+        let QuoteSides::TwoSided(locked) = locked else {
+            panic!("a locked quote is two-sided: {locked:?}");
+        };
+        assert_eq!(
+            (
+                locked.bid().ticks(),
+                locked.ask().ticks(),
+                locked.bid_size(),
+                locked.ask_size()
+            ),
+            (10_000_000, 10_000_000, zero, zero)
+        );
+        let crossed = QuoteSides::of(Some(price(10_000_001)), Some(price(10_000_000)), zero, zero);
+        let QuoteSides::Crossed(crossed) = crossed else {
+            panic!("a bid a tick above the ask is crossed: {crossed:?}");
+        };
+        assert_eq!(
+            (crossed.bid().ticks(), crossed.ask().ticks()),
+            (10_000_001, 10_000_000)
+        );
+        assert_eq!(
+            QuoteSides::of(None, Some(price(1)), zero, zero),
+            QuoteSides::OneSided
+        );
+        assert_eq!(
+            QuoteSides::of(Some(price(1)), None, zero, zero),
+            QuoteSides::OneSided
+        );
+    }
+
+    /// A price a few ticks either side of ten dollars, so locked and crossed quotes are common.
+    fn any_price() -> impl Strategy<Value = Option<Price>> {
+        prop::option::weighted(0.9, (9_999_998..10_000_003i64).prop_map(price))
+    }
+
+    proptest! {
+        /// The classes partition every quote: one-sided exactly when a price is absent, crossed exactly when the bid
+        /// is above the ask, two-sided otherwise, each holding the prices and sizes it was given.
+        #[test]
+        fn property_sides_partition_every_quote(
+            bid in any_price(),
+            ask in any_price(),
+            bid_units in prop_oneof![Just(0u64), 0..1_000_000_000u64],
+            ask_units in prop_oneof![Just(0u64), 0..1_000_000_000u64],
+        ) {
+            let (bid_size, ask_size) = (Shares::from_units(bid_units), Shares::from_units(ask_units));
+            match (QuoteSides::of(bid, ask, bid_size, ask_size), bid, ask) {
+                (QuoteSides::OneSided, bid, ask) => prop_assert!(bid.is_none() || ask.is_none()),
+                (QuoteSides::Crossed(crossed), Some(bid), Some(ask)) => {
+                    prop_assert!(bid > ask);
+                    prop_assert_eq!((crossed.bid(), crossed.ask()), (bid, ask));
+                }
+                (QuoteSides::TwoSided(two), Some(bid), Some(ask)) => {
+                    prop_assert!(bid <= ask);
+                    prop_assert_eq!(
+                        (two.bid(), two.ask(), two.bid_size(), two.ask_size()),
+                        (bid, ask, bid_size, ask_size)
+                    );
+                    let standing = two.standing(instant(0));
+                    prop_assert_eq!(
+                        (standing.since(), standing.bid(), standing.ask(), standing.bid_size(), standing.ask_size()),
+                        (instant(0), bid, ask, bid_size, ask_size)
+                    );
+                }
+                (QuoteSides::Crossed(_) | QuoteSides::TwoSided(_), None, _)
+                | (QuoteSides::Crossed(_) | QuoteSides::TwoSided(_), _, None) => {
+                    prop_assert!(false, "a quote missing a price is one-sided");
+                }
+            }
         }
     }
 }
