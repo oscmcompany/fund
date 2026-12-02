@@ -445,10 +445,11 @@ mod tests {
             })
     }
 
-    /// Prints a whole number of seconds apart, so a seconds window's start lands on print instants.
+    /// Prints a whole number of seconds apart, so a seconds window's start lands on print instants, with occasional
+    /// long gaps so a history outlasts the longest seconds window.
     fn any_prints() -> impl Strategy<Value = Vec<(PrintUpdate, Option<Ordering>)>> {
         let one = (
-            0..4i64,
+            prop_oneof![4 => 0..4i64, 1 => 0..120i64],
             1..30_000_000i64,
             1..20_000u64,
             any::<bool>(),
