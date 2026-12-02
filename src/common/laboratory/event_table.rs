@@ -6,13 +6,16 @@ use std::fmt::Write;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::ops::RangeInclusive;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use strum::IntoEnumIterator;
 
 use self::depth::DepthColumns;
 
+pub use crate::common::fold::timing::{EmptyWindow, EntryWindow, ReadDelay};
+
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
+use crate::common::fold::timing::last_read;
 use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
 use crate::common::market::industry::Industry;
@@ -202,20 +205,6 @@ impl EventClock {
     }
 }
 
-/// The time from an event to the table's read of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadDelay(u32);
-
-impl ReadDelay {
-    pub fn from_milliseconds(milliseconds: u32) -> Self {
-        Self(milliseconds)
-    }
-
-    pub fn milliseconds(self) -> u32 {
-        self.0
-    }
-}
-
 /// Which of a name's events in the window a session's rows are drawn from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Draws {
@@ -244,29 +233,6 @@ impl Draws {
         NonZeroU16::new(narrowed)
             .map(Self::Sampled)
             .ok_or(DrawsRefusal::Zero)
-    }
-}
-
-/// The minutes after the open that events are drawn from, `[start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EntryWindow {
-    start: u16,
-    end: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the window from minute {start} to minute {end} is empty")]
-pub struct EmptyWindow {
-    start: u16,
-    end: u16,
-}
-
-impl EntryWindow {
-    pub fn new(start: u16, end: u16) -> Result<Self, EmptyWindow> {
-        match start < end {
-            true => Ok(Self { start, end }),
-            false => Err(EmptyWindow { start, end }),
-        }
     }
 }
 
@@ -440,10 +406,10 @@ impl EventTable {
         }
         let (opened, closed) = trading.hours();
         let session_minutes = (closed - opened).num_minutes();
-        if i64::from(self.window.end) > session_minutes {
+        if i64::from(self.window.end()) > session_minutes {
             return Err(EventTableRefusal::WindowPastClose {
                 session,
-                end: self.window.end,
+                end: self.window.end(),
                 session_minutes,
             });
         }
@@ -469,7 +435,7 @@ impl EventTable {
             None => (String::new(), "", "", String::new()),
         };
         // The last instant any read, drawn entry or forward probe, may land on.
-        let last_read = timestamp(closed - TimeDelta::seconds(1));
+        let last_read = timestamp(last_read(closed));
         let Dialect {
             time,
             not_withdrawn,
@@ -488,8 +454,8 @@ impl EventTable {
         );
         let block = format!("size >= {BLOCK_SHARES} OR price * size >= {BLOCK_DOLLARS}");
         let (events, kind) = self.clock.source();
-        let delay = self.delay.0;
-        let EntryWindow { start, end } = self.window;
+        let delay = self.delay.milliseconds();
+        let (start, end) = (self.window.start(), self.window.end());
         let cap = match self.draws {
             Draws::Sampled(count) => format!(
                 "\n    QUALIFY row_number() OVER (PARTITION BY ticker ORDER BY draw_order(draw_seed, event_number), \
@@ -1431,14 +1397,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_an_empty_window_is_refused() {
-        assert_eq!(
-            EntryWindow::new(15, 15),
-            Err(EmptyWindow { start: 15, end: 15 })
-        );
     }
 
     /// The lookback reads the provider's own bars of the 61 trading days before the session, or fewer when its history
