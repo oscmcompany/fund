@@ -15,6 +15,9 @@ pub use crate::common::fold::timing::{EmptyWindow, EntryWindow, ReadDelay};
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
+use crate::common::fold::print::{
+    BLOCK_DOLLARS, BLOCK_SHARES, RETAIL_BUY_HUNDREDTHS, RETAIL_SELL_HUNDREDTHS, ROUND_LOT_SHARES,
+};
 use crate::common::fold::timing::last_read;
 use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
@@ -43,19 +46,6 @@ SET VARIABLE archive = 's3://' || getenv('AWS_S3_ARCHIVE_BUCKET_NAME');
 
 /// A daily return this large or larger in either direction is left out of the daily features.
 const DAILY_RETURN_LIMIT: f64 = 0.4;
-
-/// A print of at least this many shares, or of at least `BLOCK_DOLLARS`, is a block.
-const BLOCK_SHARES: u32 = 10_000;
-
-const BLOCK_DOLLARS: u32 = 200_000;
-
-/// A print of fewer shares is an odd lot.
-const ROUND_LOT_SHARES: u32 = 100;
-
-/// The hundredths of a cent an off-exchange print's price ends in that mark it a retail buy, and a retail sell.
-const RETAIL_BUY_HUNDREDTHS: RangeInclusive<u8> = 61..=99;
-
-const RETAIL_SELL_HUNDREDTHS: RangeInclusive<u8> = 1..=39;
 
 /// Massive's correction codes, and Alpaca's update labels, of a print withdrawn by a later correction or cancel.
 const MASSIVE_WITHDRAWN_CORRECTIONS: [&str; 3] = ["1", "8", "10"];

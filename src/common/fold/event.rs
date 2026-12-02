@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use chrono::{DateTime, Utc};
 
 use crate::common::market::quote_bars::StandingQuote;
+use crate::common::market::trade_bars::Eligibility;
 use crate::common::market::{Price, Shares, Symbol};
 
 /// Our own count of a name's events of one kind in the session, from 1, in tape order.
@@ -121,6 +122,8 @@ pub enum EventRefusal {
         venue_time: DateTime<Utc>,
         known_at: DateTime<Utc>,
     },
+    #[error("a print at {price} of no shares")]
+    NoShares { price: Price },
 }
 
 impl QuoteUpdate {
@@ -159,6 +162,94 @@ impl QuoteUpdate {
 
     pub fn sides(&self) -> QuoteSides {
         self.sides
+    }
+}
+
+/// Where a print executed: on an exchange, or off one (the trade reporting facilities).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintVenue {
+    Exchange,
+    OffExchange,
+}
+
+/// One print for a name, its condition codes already decoded by the reader that built it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintUpdate {
+    symbol: Symbol,
+    known_at: DateTime<Utc>,
+    venue_time: DateTime<Utc>,
+    price: Price,
+    shares: Shares,
+    sweep: bool,
+    venue: PrintVenue,
+    eligibility: Eligibility,
+}
+
+impl PrintUpdate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        venue_time: DateTime<Utc>,
+        price: Price,
+        shares: Shares,
+        sweep: bool,
+        venue: PrintVenue,
+        eligibility: Eligibility,
+    ) -> Result<Self, EventRefusal> {
+        if known_at < venue_time {
+            return Err(EventRefusal::ReceivedBeforeVenue {
+                venue_time,
+                known_at,
+            });
+        }
+        if shares.is_zero() {
+            return Err(EventRefusal::NoShares { price });
+        }
+        Ok(Self {
+            symbol,
+            known_at,
+            venue_time,
+            price,
+            shares,
+            sweep,
+            venue,
+            eligibility,
+        })
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    /// The SIP's stamp, the instant a decision may first read the print.
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.known_at
+    }
+
+    pub fn venue_time(&self) -> DateTime<Utc> {
+        self.venue_time
+    }
+
+    pub fn price(&self) -> Price {
+        self.price
+    }
+
+    pub fn shares(&self) -> Shares {
+        self.shares
+    }
+
+    /// Whether the print was an intermarket sweep.
+    pub fn sweep(&self) -> bool {
+        self.sweep
+    }
+
+    pub fn venue(&self) -> PrintVenue {
+        self.venue
+    }
+
+    pub fn eligibility(&self) -> Eligibility {
+        self.eligibility
     }
 }
 

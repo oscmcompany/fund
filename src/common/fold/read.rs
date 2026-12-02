@@ -8,7 +8,7 @@ use strum::IntoEnumIterator;
 
 use super::decay::HalfLife;
 use super::event::EventNumber;
-use super::lookback::{QuoteWindow, SecondsBack, UpdatesBack};
+use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
 use crate::common::market::Symbol;
 use crate::common::order::DecisionQuote;
 
@@ -20,6 +20,12 @@ pub enum Unmeasured {
     ZeroDenominator,
     /// The name's mid has not changed since its first quote.
     NoMidChangeYet,
+    /// No print of the name, or for market flow no second of the market's prints, has been folded.
+    NoPrintYet,
+    /// No print of the name has been a sweep at a price off the mid.
+    NoSweepYet,
+    /// No print of the name has been eligible to set the session's high and low.
+    NoEligiblePrintYet,
 }
 
 /// One input to a decision; `FeatureValue` rather than a measurement, which in this repository is a study's reading.
@@ -52,12 +58,35 @@ pub enum Feature {
     DecayedVolatility(HalfLife),
     MinutesSinceOpen,
     MinutesToClose,
+    /// The touch's mean size over the session's mean print size.
+    TouchDepth,
+    /// Signed over total shares across the window, each print signed against the mid before its instant.
+    TradeSign(PrintWindow),
+    Sweep(PrintWindow),
+    SecondsSinceSweep,
+    LastSweepSide,
+    BlockSecondsOneHundredTwenty,
+    OddLotPrintsFifty,
+    /// Off-exchange shares signed by the retail side their price marks, over the last fifty prints.
+    RetailPrintsFifty,
+    RetailShare,
+    OffExchangeShare,
+    MidpointShare,
+    PrintSizeRelative,
+    /// The rate of prints across the window over the session's rate.
+    IntensitySeconds(SecondsBack),
+    VwapDistance,
+    RangePosition,
 }
 
 static ALL: LazyLock<Vec<Feature>> = LazyLock::new(|| {
     let windows: Vec<QuoteWindow> = SecondsBack::iter()
         .map(QuoteWindow::Seconds)
         .chain(UpdatesBack::iter().map(QuoteWindow::Updates))
+        .collect();
+    let print_windows: Vec<PrintWindow> = SecondsBack::iter()
+        .map(PrintWindow::Seconds)
+        .chain(UpdatesBack::iter().map(PrintWindow::Prints))
         .collect();
     [
         Feature::QuoteImbalance,
@@ -84,6 +113,22 @@ static ALL: LazyLock<Vec<Feature>> = LazyLock::new(|| {
     .chain(HalfLife::all().map(Feature::DecayedOrderFlow))
     .chain(HalfLife::all().map(Feature::DecayedVolatility))
     .chain([Feature::MinutesSinceOpen, Feature::MinutesToClose])
+    .chain([Feature::TouchDepth])
+    .chain(print_windows.iter().copied().map(Feature::TradeSign))
+    .chain(print_windows.iter().copied().map(Feature::Sweep))
+    .chain([
+        Feature::SecondsSinceSweep,
+        Feature::LastSweepSide,
+        Feature::BlockSecondsOneHundredTwenty,
+        Feature::OddLotPrintsFifty,
+        Feature::RetailPrintsFifty,
+        Feature::RetailShare,
+        Feature::OffExchangeShare,
+        Feature::MidpointShare,
+        Feature::PrintSizeRelative,
+    ])
+    .chain(SecondsBack::iter().map(Feature::IntensitySeconds))
+    .chain([Feature::VwapDistance, Feature::RangePosition])
     .collect()
 });
 
@@ -111,6 +156,10 @@ impl Feature {
         let window = |window: QuoteWindow| match window {
             QuoteWindow::Seconds(back) => format!("seconds_{}", seconds(back)),
             QuoteWindow::Updates(back) => format!("events_{}", back.updates()),
+        };
+        let print_window = |window: PrintWindow| match window {
+            PrintWindow::Seconds(back) => format!("seconds_{}", seconds(back)),
+            PrintWindow::Prints(back) => format!("events_{}", back.updates()),
         };
         match self {
             Self::QuoteImbalance => "quote_imbalance".into(),
@@ -144,6 +193,21 @@ impl Feature {
             }
             Self::MinutesSinceOpen => "minutes_since_open".into(),
             Self::MinutesToClose => "minutes_to_close".into(),
+            Self::TouchDepth => "touch_depth".into(),
+            Self::TradeSign(window) => format!("trade_sign_{}", print_window(window)),
+            Self::Sweep(window) => format!("sweep_{}", print_window(window)),
+            Self::SecondsSinceSweep => "seconds_since_sweep".into(),
+            Self::LastSweepSide => "last_sweep_side".into(),
+            Self::BlockSecondsOneHundredTwenty => "block_seconds_120".into(),
+            Self::OddLotPrintsFifty => "odd_lot_events_50".into(),
+            Self::RetailPrintsFifty => "retail_events_50".into(),
+            Self::RetailShare => "retail_share_events_250".into(),
+            Self::OffExchangeShare => "off_exchange_share_events_250".into(),
+            Self::MidpointShare => "midpoint_share_events_250".into(),
+            Self::PrintSizeRelative => "print_size_relative".into(),
+            Self::IntensitySeconds(back) => format!("intensity_seconds_{}", seconds(back)),
+            Self::VwapDistance => "vwap_distance".into(),
+            Self::RangePosition => "range_position".into(),
         }
     }
 }
@@ -237,9 +301,10 @@ mod tests {
             Err(Unmeasured::ZeroDenominator)
         );
         let iterated: Vec<(Feature, FeatureValue)> = features.iter().collect();
-        assert_eq!(iterated.len(), 64);
+        assert_eq!(iterated.len(), 103);
         assert_eq!(iterated[0], (Feature::QuoteImbalance, Ok(15.0)));
         assert_eq!(iterated[63], (Feature::MinutesToClose, Ok(16.0)));
+        assert_eq!(iterated[102], (Feature::RangePosition, Ok(14.0)));
         for (feature, value) in iterated {
             assert_eq!(features.get(feature), value);
         }
@@ -252,7 +317,7 @@ mod tests {
             .map(|feature| feature.column())
             .collect();
         assert_eq!(columns.iter().collect::<BTreeSet<_>>().len(), columns.len());
-        assert_eq!(columns.len(), 64);
+        assert_eq!(columns.len(), 103);
         for shared in [
             "quote_imbalance",
             "microprice_offset",
@@ -285,6 +350,32 @@ mod tests {
             "volatility_per_minute",
             "minutes_since_open",
             "minutes_to_close",
+            "touch_depth",
+            "trade_sign_seconds_5",
+            "trade_sign_seconds_30",
+            "trade_sign_seconds_120",
+            "trade_sign_events_10",
+            "trade_sign_events_50",
+            "trade_sign_events_250",
+            "sweep_seconds_5",
+            "sweep_seconds_30",
+            "sweep_seconds_120",
+            "sweep_events_10",
+            "sweep_events_50",
+            "sweep_events_250",
+            "seconds_since_sweep",
+            "last_sweep_side",
+            "block_seconds_120",
+            "odd_lot_events_50",
+            "retail_events_50",
+            "retail_share_events_250",
+            "off_exchange_share_events_250",
+            "midpoint_share_events_250",
+            "print_size_relative",
+            "intensity_seconds_30",
+            "intensity_seconds_120",
+            "vwap_distance",
+            "range_position",
         ] {
             assert!(columns.iter().any(|column| column == shared), "{shared}");
         }

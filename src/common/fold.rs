@@ -1,10 +1,11 @@
-//! The event fold: one session's members' quote updates folded in `known_at` order, emitting each scheduled read
-//! with the state as it stood at the read's instant, whichever clocks arrived between the events.
+//! The event fold: one session's members' quote updates and prints folded in `known_at` order, emitting each scheduled
+//! read with the state as it stood at the read's instant, whichever clocks arrived between the events.
 
 pub mod decay;
 pub mod event;
 pub mod lookback;
 pub mod name;
+pub mod print;
 pub mod read;
 pub mod timing;
 
@@ -12,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 
-use self::event::{EventNumber, QuoteUpdate};
+use self::event::{EventNumber, PrintUpdate, QuoteUpdate};
 use self::name::{InvalidQuote, NameState};
 use self::read::Read;
 use self::timing::{PointInTime, last_read};
@@ -23,6 +24,7 @@ use crate::common::time::calendar::TradingSession;
 #[derive(Debug, Clone, PartialEq)]
 pub enum FoldEvent {
     Quote(QuoteUpdate),
+    Print(PrintUpdate),
     Clock(DateTime<Utc>),
 }
 
@@ -85,6 +87,8 @@ pub enum FoldRefusal {
 pub enum Applied {
     /// A clock, which only releases the reads due at or before it.
     Clock,
+    /// A print, folded into its name's state; a print never schedules a read.
+    Print,
     /// A traded name's valid update whose read falls due at `at`, taking over any read of the name at that instant.
     Scheduled {
         at: DateTime<Utc>,
@@ -175,14 +179,33 @@ impl EventFold {
         event: &FoldEvent,
         mut emit: impl FnMut(Read),
     ) -> Result<Applied, FoldRefusal> {
-        let update = match event {
+        match event {
             FoldEvent::Clock(now) => {
                 self.release(|due| due <= *now, &mut emit);
-                return Ok(Applied::Clock);
+                Ok(Applied::Clock)
             }
-            FoldEvent::Quote(update) => update,
-        };
-        let (known_at, symbol) = (update.known_at(), update.symbol());
+            FoldEvent::Quote(update) => {
+                self.admit(update.known_at(), update.symbol(), &mut emit)?;
+                Ok(self.fold_quote(update))
+            }
+            FoldEvent::Print(print) => {
+                self.admit(print.known_at(), print.symbol(), &mut emit)?;
+                self.names
+                    .entry(print.symbol().clone())
+                    .or_default()
+                    .apply_print(print);
+                Ok(Applied::Print)
+            }
+        }
+    }
+
+    /// Refuses an event the fold cannot take, and otherwise releases the reads due before it and marks it folded.
+    fn admit(
+        &mut self,
+        known_at: DateTime<Utc>,
+        symbol: &Symbol,
+        emit: &mut impl FnMut(Read),
+    ) -> Result<(), FoldRefusal> {
         let (open, close) = self.hours;
         if let Some(folded_through) = self.folded_through.filter(|folded| known_at < *folded) {
             return Err(FoldRefusal::OutOfOrder {
@@ -202,18 +225,23 @@ impl EventFold {
                 close,
             });
         }
-        self.release(|due| due < known_at, &mut emit);
+        self.release(|due| due < known_at, emit);
         self.folded_through = Some(known_at);
+        Ok(())
+    }
+
+    fn fold_quote(&mut self, update: &QuoteUpdate) -> Applied {
+        let (known_at, symbol) = (update.known_at(), update.symbol());
         let number = self.names.entry(symbol.clone()).or_default().apply(update);
         let at = known_at + self.point_in_time.read_delay().duration();
-        Ok(match (number, self.unread(symbol, known_at, at)) {
+        match (number, self.unread(symbol, known_at, at)) {
             (Err(cause), _) => Applied::Unread(Unread::InvalidQuote(cause)),
             (Ok(_), Some(unread)) => Applied::Unread(unread),
             (Ok(number), None) => {
                 self.schedule(symbol, number, at);
                 Applied::Scheduled { at }
             }
-        })
+        }
     }
 
     /// Why a valid update known at `known_at` would not be read at `at`, or `None` where it would.
@@ -330,13 +358,14 @@ mod tests {
     use proptest::prelude::*;
 
     use super::decay::HalfLife;
-    use super::event::QuoteSides;
-    use super::lookback::{QuoteWindow, SecondsBack, UpdatesBack};
+    use super::event::{PrintVenue, QuoteSides};
+    use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use super::read::{Feature, Unmeasured};
     use super::timing::{EntryWindow, KnownAtSource, ReadDelay};
     use super::*;
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
+    use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::market::{Price, Shares};
     use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
@@ -394,6 +423,37 @@ mod tests {
     fn quote(raw: &str, milliseconds: i64, sides: QuoteSides) -> FoldEvent {
         let at = instant(milliseconds);
         FoldEvent::Quote(QuoteUpdate::new(symbol(raw), at, at, sides).unwrap())
+    }
+
+    /// A print of `raw` at `price_ticks`, eligible to set the session's high and low where `eligible`.
+    fn print(
+        raw: &str,
+        milliseconds: i64,
+        price_ticks: i64,
+        shares: u64,
+        sweep: bool,
+        venue: PrintVenue,
+        eligible: bool,
+    ) -> FoldEvent {
+        let at = instant(milliseconds);
+        let rules = UpdateRules {
+            volume: true,
+            high_low: eligible,
+            open_close: true,
+        };
+        FoldEvent::Print(
+            PrintUpdate::new(
+                symbol(raw),
+                at,
+                at,
+                Price::from_ticks(price_ticks).unwrap(),
+                Shares::whole(shares).unwrap(),
+                sweep,
+                venue,
+                Eligibility::Resolved(rules),
+            )
+            .unwrap(),
+        )
     }
 
     fn run(mut fold: EventFold, events: &[FoldEvent]) -> (EventFold, Vec<Read>) {
@@ -520,6 +580,109 @@ mod tests {
                 .get(Feature::OrderFlow(QuoteWindow::Seconds(SecondsBack::Five))),
             Err(Unmeasured::ZeroDenominator)
         );
+    }
+
+    #[test]
+    fn test_prints_are_signed_against_the_mid_before_their_instant_and_summed_by_class() {
+        use PrintVenue::{Exchange, OffExchange};
+        let events = [
+            quote("AAA", 0, two_sided(1000, 1002, 100, 300)),
+            quote("SPY", 0, two_sided(60000, 60002, 100, 100)),
+            // Stamped with the first quote, so no mid stood before it and it is unsigned.
+            print("AAA", 0, 10_020_000, 200, true, Exchange, true),
+            print("AAA", 1_000, 10_020_000, 300, true, Exchange, true),
+            quote("AAA", 2_000, two_sided(1001, 1003, 100, 300)),
+            // Above the 10.01 mid before its instant though below the 10.02 one stamped with it: a retail buy.
+            print("AAA", 2_000, 10_016_100, 50, false, OffExchange, false),
+            print("AAA", 3_000, 10_020_000, 20_000, false, Exchange, true),
+            quote("SPY", 4_000, two_sided(60010, 60012, 300, 100)),
+            print("AAA", 4_000, 10_013_700, 100, false, OffExchange, true),
+            print("BBB", 4_500, 20_000_000, 100, false, Exchange, true),
+            quote("AAA", 5_000, two_sided(1000, 1003, 100, 300)),
+        ];
+        let reads = closed(fold(500), &events);
+        assert_eq!(
+            reads.iter().map(Read::at).collect::<Vec<_>>(),
+            vec![instant(500), instant(2_500), instant(5_500)]
+        );
+        let five = PrintWindow::Seconds(SecondsBack::Five);
+        let first = reads[0].features();
+        assert_eq!(first.get(Feature::TradeSign(five)), Ok(0.0));
+        for (feature, cause) in [
+            (Feature::SecondsSinceSweep, Unmeasured::NoSweepYet),
+            (Feature::LastSweepSide, Unmeasured::NoSweepYet),
+            (Feature::RangePosition, Unmeasured::ZeroDenominator),
+        ] {
+            assert_eq!(first.get(feature), Err(cause), "{feature:?}");
+        }
+        assert_near(&reads[1], Feature::TradeSign(five), 0.636_363_636_363_636_4);
+        let read = &reads[2];
+        for (feature, expected) in [
+            (Feature::TradeSign(five), 0.012_224_938_875_305_624),
+            (
+                Feature::TradeSign(PrintWindow::Seconds(SecondsBack::Thirty)),
+                0.012_106_537_530_266_344,
+            ),
+            (Feature::Sweep(five), 1.0),
+            (
+                Feature::Sweep(PrintWindow::Seconds(SecondsBack::Thirty)),
+                0.6,
+            ),
+            (Feature::SecondsSinceSweep, 4.5),
+            (Feature::LastSweepSide, 1.0),
+            (Feature::BlockSecondsOneHundredTwenty, 0.0),
+            (Feature::TouchDepth, 0.048_426_150_121_065_374),
+            (
+                Feature::IntensitySeconds(SecondsBack::Thirty),
+                0.183_333_333_333_333_32,
+            ),
+            (Feature::IntensitySeconds(SecondsBack::Five), 0.88),
+            (Feature::VwapDistance, -4.950_167_867_114_885),
+            (Feature::RangePosition, 0.206_349_206_349_304_81),
+        ] {
+            assert_near(read, feature, expected);
+        }
+        assert_eq!(
+            read.features()
+                .get(Feature::TradeSign(PrintWindow::Prints(UpdatesBack::Ten))),
+            Err(Unmeasured::BeforeFirstLookback)
+        );
+    }
+
+    #[test]
+    fn test_count_windows_read_the_names_last_prints() {
+        use PrintVenue::{Exchange, OffExchange};
+        let mut events = vec![quote("AAA", 0, two_sided(1000, 1002, 100, 100))];
+        for index in 1..=260i64 {
+            let at = index * 10;
+            events.push(match (index, index % 2) {
+                // Every tenth an off-exchange buy at a whole cent, which marks no retail side.
+                (1..=210, _) if index % 10 == 0 => {
+                    print("AAA", at, 10_020_000, 100, false, OffExchange, true)
+                }
+                (1..=210, _) => print("AAA", at, 10_020_000, 100, false, Exchange, true),
+                (_, 1) => print("AAA", at, 10_016_100, 50, false, OffExchange, true),
+                (_, _) => print("AAA", at, 10_010_000, 10, false, Exchange, true),
+            });
+        }
+        events.push(quote("AAA", 3_000, two_sided(1000, 1002, 100, 100)));
+        let reads = closed(fold(500), &events);
+        let read = reads.last().unwrap();
+        assert_eq!(read.at(), instant(3_500));
+        for (feature, expected) in [
+            (Feature::OddLotPrintsFifty, 0.833_333_333_333_333_4),
+            (Feature::RetailPrintsFifty, 1.0),
+            (Feature::RetailShare, 0.058_139_534_883_720_93),
+            (Feature::OffExchangeShare, 0.151_162_790_697_674_4),
+            (Feature::MidpointShare, 0.1),
+            (Feature::PrintSizeRelative, 0.346_666_666_666_666_7),
+            (
+                Feature::TradeSign(PrintWindow::Prints(UpdatesBack::Ten)),
+                0.833_333_333_333_333_4,
+            ),
+        ] {
+            assert_near(read, feature, expected);
+        }
     }
 
     #[test]
@@ -822,10 +985,10 @@ mod tests {
         );
     }
 
-    /// A tape of quote updates for AAA, BBB and SPY over the first ninety seconds, mostly two-sided near ten dollars.
-    fn any_tape() -> impl Strategy<Value = Vec<FoldEvent>> {
+    /// A tape of quote updates and prints for `names` over the first ninety seconds, near ten dollars.
+    fn any_tape_of(names: &'static [&'static str]) -> impl Strategy<Value = Vec<FoldEvent>> {
         let update = (
-            0..3usize,
+            0..names.len(),
             0..1_500i64,
             0..10u8,
             990..1010i64,
@@ -842,17 +1005,40 @@ mod tests {
                     let sides = match kind {
                         0 => QuoteSides::OneSided,
                         1 => crossed(bid + 1, bid),
+                        2..=4 => {
+                            // A price at the cent, or ending in a retail sell's or a retail buy's hundredths of a cent.
+                            let ticks = (bid + spread) * 10_000
+                                + [0, 3_700, 6_100][(ask_shares % 3) as usize];
+                            let venue = match ask_shares % 4 {
+                                0 => PrintVenue::Exchange,
+                                _ => PrintVenue::OffExchange,
+                            };
+                            return print(
+                                names[name],
+                                at,
+                                ticks,
+                                bid_shares * 50,
+                                ask_shares % 2 == 0,
+                                venue,
+                                ask_shares % 5 > 0,
+                            );
+                        }
                         _ => two_sided(bid, bid + spread, bid_shares, ask_shares),
                     };
-                    quote(["AAA", "BBB", "SPY"][name], at, sides)
+                    quote(names[name], at, sides)
                 })
                 .collect()
         })
     }
 
+    fn any_tape() -> impl Strategy<Value = Vec<FoldEvent>> {
+        any_tape_of(&["AAA", "BBB", "SPY", "QQQ"])
+    }
+
     fn known_at(event: &FoldEvent) -> DateTime<Utc> {
         match event {
             FoldEvent::Quote(update) => update.known_at(),
+            FoldEvent::Print(print) => print.known_at(),
             FoldEvent::Clock(now) => *now,
         }
     }
@@ -895,8 +1081,11 @@ mod tests {
                     (FoldEvent::Quote(update), Applied::Scheduled { at }) => {
                         scheduled.insert((update.symbol().clone(), at));
                     }
-                    (FoldEvent::Quote(_), Applied::Unread(_) | Applied::Clock)
-                    | (FoldEvent::Clock(_), Applied::Clock | Applied::Scheduled { .. } | Applied::Unread(_)) => {}
+                    (FoldEvent::Quote(_), Applied::Unread(_) | Applied::Clock | Applied::Print)
+                    | (
+                        FoldEvent::Print(_) | FoldEvent::Clock(_),
+                        Applied::Clock | Applied::Print | Applied::Scheduled { .. } | Applied::Unread(_),
+                    ) => {}
                 }
             }
             fold.close(|read| reads.push(read));
@@ -922,6 +1111,13 @@ mod tests {
                     FoldEvent::Quote(update) => {
                         let at = update.known_at() + shift;
                         FoldEvent::Quote(QuoteUpdate::new(update.symbol().clone(), at, at, update.sides()).unwrap())
+                    }
+                    FoldEvent::Print(print) => {
+                        let at = print.known_at() + shift;
+                        FoldEvent::Print(PrintUpdate::new(
+                            print.symbol().clone(), at, at, print.price(), print.shares(), print.sweep(), print.venue(),
+                            print.eligibility(),
+                        ).unwrap())
                     }
                     FoldEvent::Clock(now) => FoldEvent::Clock(now + shift),
                 })
