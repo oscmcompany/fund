@@ -1310,6 +1310,14 @@ mod tests {
                         .map(|(from, to)| mid_return(from, to));
                     prop_assert_eq!(label.index().ok(), index);
                 }
+                // Every quote precedes the last read, so the close reads the session's last valid quotes.
+                let close = at_horizon(&labels, "AAA", *at, Horizon::Close).label().label().unwrap();
+                let last = scanned(&quotes, "AAA", i64::MAX).unwrap();
+                prop_assert_eq!((close.exit().bid().ticks(), close.exit().ask().ticks()), last);
+                let index = scanned(&quotes, "SPY", *at)
+                    .zip(scanned(&quotes, "SPY", i64::MAX))
+                    .map(|(from, to)| mid_return(from, to));
+                prop_assert_eq!(close.index().ok(), index);
                 let end = at + 20_000;
                 let window = scanned(&quotes, "AAA", end).unwrap();
                 let first = |side: Side, bound: FillBound| {
