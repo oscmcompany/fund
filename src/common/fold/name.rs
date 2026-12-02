@@ -441,12 +441,13 @@ impl NameState {
                 let session = ratio(prints.total().prints() as f64, seconds(at - open))?;
                 ratio(recent, session)
             }
-            Feature::VwapDistance => {
+            Feature::VolumeWeightedAveragePriceDistance => {
                 let total = prints()?.total();
-                let vwap = total.dollars().units() as f64
+                let volume_weighted_average_price = total.dollars().units() as f64
                     / total.all().volume() as f64
                     / PRICE_SCALE as f64;
-                ratio(now.mid().dollars(), vwap).map(|relative| 10_000.0 * (relative - 1.0))
+                ratio(now.mid().dollars(), volume_weighted_average_price)
+                    .map(|relative| 10_000.0 * (relative - 1.0))
             }
             Feature::RangePosition => {
                 let range = prints()?.range().ok_or(Unmeasured::NoEligiblePrintYet)?;

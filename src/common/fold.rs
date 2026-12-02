@@ -637,7 +637,10 @@ mod tests {
                 0.183_333_333_333_333_32,
             ),
             (Feature::IntensitySeconds(SecondsBack::Five), 0.88),
-            (Feature::VwapDistance, -4.950_167_867_114_885),
+            (
+                Feature::VolumeWeightedAveragePriceDistance,
+                -4.950_167_867_114_885,
+            ),
             (Feature::RangePosition, 0.206_349_206_349_304_81),
         ] {
             assert_near(read, feature, expected);

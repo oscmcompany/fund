@@ -75,7 +75,7 @@ pub enum Feature {
     PrintSizeRelative,
     /// The rate of prints across the window over the session's rate.
     IntensitySeconds(SecondsBack),
-    VwapDistance,
+    VolumeWeightedAveragePriceDistance,
     RangePosition,
 }
 
@@ -128,7 +128,10 @@ static ALL: LazyLock<Vec<Feature>> = LazyLock::new(|| {
         Feature::PrintSizeRelative,
     ])
     .chain(SecondsBack::iter().map(Feature::IntensitySeconds))
-    .chain([Feature::VwapDistance, Feature::RangePosition])
+    .chain([
+        Feature::VolumeWeightedAveragePriceDistance,
+        Feature::RangePosition,
+    ])
     .collect()
 });
 
@@ -206,7 +209,7 @@ impl Feature {
             Self::MidpointShare => "midpoint_share_events_250".into(),
             Self::PrintSizeRelative => "print_size_relative".into(),
             Self::IntensitySeconds(back) => format!("intensity_seconds_{}", seconds(back)),
-            Self::VwapDistance => "vwap_distance".into(),
+            Self::VolumeWeightedAveragePriceDistance => "vwap_distance".into(),
             Self::RangePosition => "range_position".into(),
         }
     }
