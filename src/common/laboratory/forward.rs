@@ -516,11 +516,15 @@ pub fn event_row(
     .expect("a last quote is uncrossed");
     let value = read.features().get(Feature::ScreenTrailingSpread);
     let doubled = (touch.bid().ticks() + touch.ask().ticks()) as f64;
-    let ticks = value.map(|basis_points| (basis_points * doubled / 20_000.0).round());
+    // Checking the basis points, not the rounded ticks, refuses a tiny negative that rounds to -0.0.
+    let ticks = value
+        .ok()
+        .filter(|basis_points| *basis_points >= 0.0)
+        .map(|basis_points| (basis_points * doubled / 20_000.0).round());
     // `u64::MAX as f64` rounds up to 2^64, so the bound is strict.
     let trailing_spread = match ticks {
-        Ok(ticks) if (0.0..u64::MAX as f64).contains(&ticks) => Spread::from_ticks(ticks as u64),
-        Ok(_) | Err(_) => return Err(EventRowRefusal::TrailingSpread { value }),
+        Some(ticks) if (0.0..u64::MAX as f64).contains(&ticks) => Spread::from_ticks(ticks as u64),
+        Some(_) | None => return Err(EventRowRefusal::TrailingSpread { value }),
     };
     let exit = forward
         .horizons()
@@ -1008,17 +1012,22 @@ mod tests {
             event_row(&untouched, &forwards[0], Horizon::Close),
             Err(EventRowRefusal::Untouched { touch: crossed })
         );
-        let negative = Read::new(
-            symbol("AAA"),
-            EventNumber::FIRST,
-            instant(500),
-            first.touch(),
-            Features::measure(|_| Ok(-1.0)),
-        );
-        assert_eq!(
-            event_row(&negative, &forwards[0], Horizon::Close),
-            Err(EventRowRefusal::TrailingSpread { value: Ok(-1.0) })
-        );
+        // A billionth of a basis point below zero rounds to -0.0 ticks, which the range alone would admit.
+        for basis_points in [-1.0, -1e-9] {
+            let negative = Read::new(
+                symbol("AAA"),
+                EventNumber::FIRST,
+                instant(500),
+                first.touch(),
+                Features::measure(|_| Ok(basis_points)),
+            );
+            assert_eq!(
+                event_row(&negative, &forwards[0], Horizon::Close),
+                Err(EventRowRefusal::TrailingSpread {
+                    value: Ok(basis_points)
+                })
+            );
+        }
     }
 
     /// AAA and SPY quotes and AAA prints over the first two minutes, with reads of AAA at whole tenths of a second.
