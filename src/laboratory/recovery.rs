@@ -58,32 +58,26 @@ impl AccruedCheck {
         }
     }
 
-    /// The check as journal settings: its verdict under `accrued_bar`, and a failure's kind and numbers beneath it.
-    /// A below-bar attempt is left out, since `recover` builds the check from the recovery it journals as `attempt`.
+    /// The check as journal settings: its verdict under `accrued_bar`, and a failure's kind and bounds beneath it.
+    /// A failure's attempt, recovered and expected strengths and standard errors are left out, as functions of the
+    /// `Recovery` it was read from, whose attempt, direction and `outputs` restate them.
     fn settings(self) -> Vec<(String, String)> {
         let verdict = ("accrued_bar".to_string(), <&str>::from(self).to_string());
         match self {
             Self::Cleared => vec![verdict],
             Self::Failed(shortfall) => {
                 let numbers = match shortfall {
-                    Shortfall::NoError => vec![],
-                    Shortfall::WrongDirection { recovered } => {
-                        vec![("recovered_strength_basis_points", recovered.value())]
-                    }
+                    Shortfall::NoError | Shortfall::WrongDirection { recovered: _ } => vec![],
                     Shortfall::BelowBar {
-                        standard_errors,
+                        standard_errors: _,
                         required,
                         attempt: _,
-                    } => vec![
-                        ("standard_errors", standard_errors),
-                        ("required_standard_errors", required),
-                    ],
+                    } => vec![("required_standard_errors", required)],
                     Shortfall::Inaccurate {
-                        expected,
+                        expected: _,
                         lower,
                         upper,
                     } => vec![
-                        ("expected_strength_basis_points", expected.value()),
                         ("lower_strength_basis_points", lower.value()),
                         ("upper_strength_basis_points", upper.value()),
                     ],
@@ -899,7 +893,9 @@ mod tests {
             Some("below_bar")
         );
         let number = |name: &str| setting(name).unwrap().parse::<f64>().unwrap();
-        assert!((number("accrued_bar.standard_errors") - 3.741_657).abs() < 1e-5);
+        assert_eq!(setting("accrued_bar.standard_errors"), None);
+        let recovered_output = ran.estimates()["recovered_strength_basis_points"];
+        assert!((recovered_output.t().unwrap() - 3.741_657).abs() < 1e-5);
         assert!((number("accrued_bar.required_standard_errors") - 4.0293).abs() < 1e-3);
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -935,7 +931,6 @@ mod tests {
             expected(&[
                 ("accrued_bar", "failed"),
                 ("accrued_bar.shortfall", "wrong_direction"),
-                ("accrued_bar.recovered_strength_basis_points", "-2.5"),
             ])
         );
         assert_eq!(
@@ -947,7 +942,6 @@ mod tests {
             expected(&[
                 ("accrued_bar", "failed"),
                 ("accrued_bar.shortfall", "below_bar"),
-                ("accrued_bar.standard_errors", "1.25"),
                 ("accrued_bar.required_standard_errors", "3.5"),
             ])
         );
@@ -960,7 +954,6 @@ mod tests {
             expected(&[
                 ("accrued_bar", "failed"),
                 ("accrued_bar.shortfall", "inaccurate"),
-                ("accrued_bar.expected_strength_basis_points", "40"),
                 ("accrued_bar.lower_strength_basis_points", "3.75"),
                 ("accrued_bar.upper_strength_basis_points", "16.25"),
             ])
