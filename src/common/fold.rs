@@ -55,9 +55,12 @@ impl Members {
         }
     }
 
-    /// Every name the fold accepts: the traded names, then the index names.
+    /// Every name the fold accepts: the traded, market and index names, a name in two of them given twice.
     pub fn names(&self) -> impl Iterator<Item = &Symbol> {
-        self.traded.iter().chain(&self.indexes)
+        self.traded
+            .keys()
+            .chain(self.market.iter())
+            .chain(&self.indexes)
     }
 
     fn holds(&self, symbol: &Symbol) -> bool {

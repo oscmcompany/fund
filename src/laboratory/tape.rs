@@ -370,7 +370,7 @@ pub fn quote_tape(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::num::NonZeroU16;
     use std::sync::Arc;
 
     use arrow_array::ArrayRef;
@@ -385,7 +385,10 @@ mod tests {
     use parquet::file::statistics::ValueStatistics;
 
     use crate::common::fold::EventFold;
+    use crate::common::fold::context::SessionContext;
+    use crate::common::fold::market::market_set;
     use crate::common::fold::timing::{EntryWindow, KnownAtSource, PointInTime, ReadDelay};
+    use crate::common::market::industry::Industry;
     use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
 
@@ -404,8 +407,20 @@ mod tests {
         Symbol::new(raw).unwrap()
     }
 
+    /// AAA and BBB traded, ranked in order with no daily closes, and the market set.
     fn members() -> Members {
-        Members::new(BTreeSet::from([symbol("AAA"), symbol("BBB")]))
+        let contexts = (1..).zip(["AAA", "BBB"]).map(|(rank, raw)| {
+            SessionContext::new(
+                session().date(),
+                &symbol(raw),
+                NonZeroU16::new(rank).unwrap(),
+                Industry::Other,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        Members::new(contexts, market_set(&["AAA", "BBB"]))
     }
 
     /// A cleaned quote row: ticker, SIP and participant milliseconds after the open, and bid, ask and sizes in cents
