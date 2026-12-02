@@ -346,6 +346,11 @@ mod tests {
             ["AAA", "CCC"]
         );
         let two = universe_of(&names, size_of(2));
+        // A universe cut at exactly the declared size holds every name the set needs.
+        assert_eq!(
+            held(&MarketSet::of(&two, size_of(2)).unwrap()),
+            ["AAA", "BBB"]
+        );
         assert_eq!(
             MarketSet::of(&two, size_of(3)),
             Err(MarketSetRefusal {
