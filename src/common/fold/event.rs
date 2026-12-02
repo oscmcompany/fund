@@ -259,6 +259,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::common::market::trade_bars::UpdateRules;
 
     fn instant(milliseconds: i64) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap() + TimeDelta::milliseconds(milliseconds)
@@ -298,6 +299,45 @@ mod tests {
                 venue_time: instant(1),
                 known_at: instant(0)
             })
+        );
+    }
+
+    fn print(known_at: i64, venue_time: i64, shares: u64) -> Result<PrintUpdate, EventRefusal> {
+        PrintUpdate::new(
+            Symbol::new("AAA").unwrap(),
+            instant(known_at),
+            instant(venue_time),
+            price(10_000_000),
+            Shares::from_units(shares),
+            false,
+            PrintVenue::Exchange,
+            Eligibility::Resolved(UpdateRules::EVERYTHING),
+        )
+    }
+
+    #[test]
+    fn test_a_print_is_refused_receipt_before_its_venue_stamp_or_no_shares() {
+        assert_eq!(
+            print(0, 1, 1),
+            Err(EventRefusal::ReceivedBeforeVenue {
+                venue_time: instant(1),
+                known_at: instant(0)
+            })
+        );
+        assert_eq!(
+            print(1, 1, 0),
+            Err(EventRefusal::NoShares {
+                price: price(10_000_000)
+            })
+        );
+        let accepted = print(1, 1, 1).unwrap();
+        assert_eq!(
+            (
+                accepted.known_at(),
+                accepted.venue_time(),
+                accepted.shares()
+            ),
+            (instant(1), instant(1), Shares::from_units(1))
         );
     }
 

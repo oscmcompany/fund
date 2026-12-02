@@ -19,6 +19,9 @@ pub const BLOCK_SHARES: u32 = 10_000;
 
 pub const BLOCK_DOLLARS: u32 = 200_000;
 
+/// `BLOCK_DOLLARS` in `DollarVolume` units.
+const BLOCK_DOLLAR_UNITS: u128 = BLOCK_DOLLARS as u128 * PRICE_SCALE as u128 * SHARE_SCALE as u128;
+
 /// A print of fewer shares is an odd lot.
 pub const ROUND_LOT_SHARES: u32 = 100;
 
@@ -102,10 +105,8 @@ impl PrintCumulative {
             false => SignedVolume::default(),
         };
         let dollars = DollarVolume::of(print.price(), print.shares());
-        let block_units =
-            u128::from(BLOCK_DOLLARS) * (PRICE_SCALE as u128) * u128::from(SHARE_SCALE);
         let block = print.shares().units() >= u64::from(BLOCK_SHARES) * SHARE_SCALE
-            || dollars.units() >= block_units;
+            || dollars.units() >= BLOCK_DOLLAR_UNITS;
         let retail = retail_side(print);
         Self {
             all: SignedVolume::of(units, sign),
@@ -141,7 +142,14 @@ impl PrintCumulative {
             off_exchange: self.off_exchange - base.off_exchange,
             prints: self.prints - base.prints,
             midpoints: self.midpoints - base.midpoints,
-            dollars: DollarVolume::from_units(self.dollars.units() - base.dollars.units()),
+            dollars: DollarVolume::from_units(
+                self.dollars
+                    .units()
+                    .checked_sub(base.dollars.units())
+                    .expect(
+                        "a base is an earlier state of the same sums, so it holds no more dollars",
+                    ),
+            ),
         }
     }
 
@@ -290,7 +298,10 @@ mod tests {
     use chrono::TimeZone;
     use proptest::prelude::*;
 
+    use strum::IntoEnumIterator;
+
     use super::*;
+    use crate::common::fold::lookback::{SecondsBack, UpdatesBack};
     use crate::common::market::trade_bars::UpdateRules;
     use crate::common::market::{Price, Shares, Symbol};
     use crate::common::monoid::laws;
@@ -434,7 +445,89 @@ mod tests {
             })
     }
 
+    /// Prints a whole number of seconds apart, so a seconds window's start lands on print instants.
+    fn any_prints() -> impl Strategy<Value = Vec<(PrintUpdate, Option<Ordering>)>> {
+        let one = (
+            0..4i64,
+            1..30_000_000i64,
+            1..20_000u64,
+            any::<bool>(),
+            any::<bool>(),
+            prop::option::of(prop::sample::select(vec![
+                Ordering::Less,
+                Ordering::Equal,
+                Ordering::Greater,
+            ])),
+        );
+        prop::collection::vec(one, 1..300).prop_map(|prints| {
+            let start = Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap();
+            let mut seconds = 0;
+            prints
+                .into_iter()
+                .map(
+                    |(gap, price_ticks, shares, off_exchange, sweep, against_mid)| {
+                        seconds += gap;
+                        let at = start + chrono::TimeDelta::seconds(seconds);
+                        let venue = match off_exchange {
+                            true => PrintVenue::OffExchange,
+                            false => PrintVenue::Exchange,
+                        };
+                        let print = PrintUpdate::new(
+                            Symbol::new("AAA").unwrap(),
+                            at,
+                            at,
+                            Price::from_ticks(price_ticks).unwrap(),
+                            Shares::whole(shares).unwrap(),
+                            sweep,
+                            venue,
+                            Eligibility::Resolved(UpdateRules::EVERYTHING),
+                        )
+                        .unwrap();
+                        (print, against_mid)
+                    },
+                )
+                .collect()
+        })
+    }
+
     proptest! {
+        /// Law 7, prints: every window read after each print equals a filter-and-sum over the prints folded so far.
+        #[test]
+        fn property_print_windows_equal_a_scan_of_the_prints(prints in any_prints(), ahead in 0..3i64) {
+            let mut history: Option<PrintHistory> = None;
+            for (folded, (print, against_mid)) in prints.iter().enumerate() {
+                match &mut history {
+                    Some(history) => history.apply(print, *against_mid),
+                    None => history = Some(PrintHistory::first(print, *against_mid)),
+                }
+                let history = history.as_ref().unwrap();
+                let so_far = &prints[..=folded];
+                let at = print.known_at() + chrono::TimeDelta::seconds(ahead);
+                let sum = |kept: &[(PrintUpdate, Option<Ordering>)]| {
+                    kept.iter().fold(PrintCumulative::empty(), |sums, (print, against_mid)| {
+                        sums.combine(PrintCumulative::of(print, *against_mid))
+                    })
+                };
+                for back in SecondsBack::iter() {
+                    let start = at - back.duration();
+                    let kept: Vec<_> = so_far
+                        .iter()
+                        .filter(|(print, _)| print.known_at() > start)
+                        .cloned()
+                        .collect();
+                    prop_assert_eq!(history.within(at, PrintWindow::Seconds(back)), Ok(sum(&kept)));
+                }
+                for back in UpdatesBack::iter() {
+                    let count = usize::from(back.updates().get());
+                    let expected = match so_far.len() > count {
+                        true => Ok(sum(&so_far[so_far.len() - count..])),
+                        false => Err(Unmeasured::BeforeFirstLookback),
+                    };
+                    prop_assert_eq!(history.within(at, PrintWindow::Prints(back)), expected);
+                }
+            }
+        }
+
         /// Law 10: print sums are a commutative monoid, and `since` takes back what `combine` added.
         #[test]
         fn property_print_sums_are_a_monoid(

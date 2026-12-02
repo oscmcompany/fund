@@ -943,10 +943,72 @@ mod tests {
                     close: instant(23_400_000),
                 },
             ),
+            (
+                print(
+                    "AAA",
+                    9_999,
+                    10_000_000,
+                    100,
+                    false,
+                    PrintVenue::Exchange,
+                    true,
+                ),
+                FoldRefusal::OutOfOrder {
+                    folded_through: instant(10_000),
+                    known_at: instant(9_999),
+                },
+            ),
+            (
+                print(
+                    "CCC",
+                    20_000,
+                    10_000_000,
+                    100,
+                    false,
+                    PrintVenue::Exchange,
+                    true,
+                ),
+                FoldRefusal::NotAMember {
+                    symbol: symbol("CCC"),
+                },
+            ),
+            (
+                print(
+                    "AAA",
+                    23_400_000,
+                    10_000_000,
+                    100,
+                    false,
+                    PrintVenue::Exchange,
+                    true,
+                ),
+                FoldRefusal::OutsideSession {
+                    known_at: instant(23_400_000),
+                    open: instant(0),
+                    close: instant(23_400_000),
+                },
+            ),
         ] {
             assert_eq!(fold.apply(&event, |_| emitted += 1), Err(refusal));
         }
         assert_eq!((emitted, &fold), (0, &before));
+        let mut printed = fold.clone();
+        assert_eq!(
+            printed.apply(
+                &print(
+                    "AAA",
+                    10_000,
+                    10_000_000,
+                    100,
+                    false,
+                    PrintVenue::Exchange,
+                    true
+                ),
+                |_| emitted += 1
+            ),
+            Ok(Applied::Print)
+        );
+        assert_ne!(printed, before);
         assert_eq!(
             fold.read(&symbol("AAA"), instant(9_000)),
             Err(ReadRefusal::BeforeFolded {
