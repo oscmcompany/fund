@@ -26,6 +26,10 @@ impl UniverseSize {
     pub fn new(names: NonZeroU16) -> Self {
         Self(names)
     }
+
+    pub fn names(self) -> NonZeroU16 {
+        self.0
+    }
 }
 
 /// One name of a universe, ranked first for the largest prior-month dollar volume.

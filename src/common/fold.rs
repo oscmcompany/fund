@@ -1,23 +1,28 @@
 //! The event fold: one session's members' quote updates and prints folded in `known_at` order, emitting each scheduled
 //! read with the state as it stood at the read's instant, whichever clocks arrived between the events.
 
+pub mod context;
 pub mod decay;
 pub mod event;
 pub mod lookback;
+pub mod market;
 pub mod name;
 pub mod print;
 pub mod read;
 pub mod timing;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 
+use self::context::SessionContext;
 use self::event::{EventNumber, PrintUpdate, QuoteUpdate};
-use self::name::{InvalidQuote, NameState};
-use self::read::Read;
+use self::market::{MarketFlow, MarketSet};
+use self::name::{InvalidQuote, NameState, Surroundings};
+use self::read::{IndexName, Read};
 use self::timing::{PointInTime, last_read};
-use crate::common::market::Symbol;
+use crate::common::market::{DollarVolume, Symbol};
+use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 
 /// One input to the fold; time itself arrives as `Clock`.
@@ -28,24 +33,32 @@ pub enum FoldEvent {
     Clock(DateTime<Utc>),
 }
 
-/// The names a fold accepts: the declared traded names, which alone are read, and the index names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The names a fold accepts: the declared traded names, which alone are read, each with its session's context, the
+/// market names whose prints market flow sums, and the index names.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Members {
-    traded: BTreeSet<Symbol>,
+    traded: BTreeMap<Symbol, SessionContext>,
+    market: MarketSet,
     indexes: [Symbol; 2],
 }
 
 impl Members {
-    pub fn new(traded: BTreeSet<Symbol>) -> Self {
-        let index = |raw| Symbol::new(raw).expect("an index name is a symbol");
+    /// Each context keyed by the name it was built for, so a context can sit under no other name.
+    pub fn new(traded: impl IntoIterator<Item = SessionContext>, market: MarketSet) -> Self {
         Self {
-            traded,
-            indexes: [index("SPY"), index("QQQ")],
+            traded: traded
+                .into_iter()
+                .map(|context| (context.symbol().clone(), context))
+                .collect(),
+            market,
+            indexes: [IndexName::Spy.symbol(), IndexName::Qqq.symbol()],
         }
     }
 
     fn holds(&self, symbol: &Symbol) -> bool {
-        self.traded.contains(symbol) || self.indexes.contains(symbol)
+        self.traded.contains_key(symbol)
+            || self.market.contains(symbol)
+            || self.indexes.contains(symbol)
     }
 }
 
@@ -57,11 +70,25 @@ struct DueRead {
     at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the entry window ends at {end}, after the session's close at {close}")]
-pub struct OpenRefusal {
-    end: DateTime<Utc>,
-    close: DateTime<Utc>,
+/// Why a fold was not opened.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpenRefusal {
+    #[error("the entry window ends at {end}, after the session's close at {close}")]
+    WindowPastClose {
+        end: DateTime<Utc>,
+        close: DateTime<Utc>,
+    },
+    #[error("{symbol}'s context was built for {built_for}, not the session {session}")]
+    ContextOfAnotherSession {
+        symbol: Symbol,
+        built_for: SessionDate,
+        session: SessionDate,
+    },
+    #[error("the market set was selected for {selected_for}, not the session {session}")]
+    MarketOfAnotherSession {
+        selected_for: SessionDate,
+        session: SessionDate,
+    },
 }
 
 /// Why an event was not folded; a refused event leaves the fold as it was.
@@ -101,8 +128,8 @@ pub enum Applied {
 pub enum Unread {
     /// One-sided or crossed, so no valid quote keys a read.
     InvalidQuote(InvalidQuote),
-    /// An index name, folded for its state and never read.
-    IndexName,
+    /// An index or market name, folded for its state and never read.
+    NotTraded,
     /// Known outside the entry window `[start, end)`.
     OutsideEntryWindow {
         known_at: DateTime<Utc>,
@@ -142,6 +169,7 @@ pub struct EventFold {
     hours: (DateTime<Utc>, DateTime<Utc>),
     members: Members,
     names: BTreeMap<Symbol, NameState>,
+    market: MarketFlow,
     /// In instant order, since every read is its update's instant plus one constant delay.
     due: VecDeque<DueRead>,
     folded_through: Option<DateTime<Utc>>,
@@ -150,7 +178,8 @@ pub struct EventFold {
 }
 
 impl EventFold {
-    /// A fold of `session`, refusing an entry window that ends after the close.
+    /// A fold of `session`, refusing an entry window that ends after the close, a context built for another session,
+    /// whose daily closes may include this one's, or a market set selected for another session.
     pub fn open(
         session: &TradingSession,
         point_in_time: PointInTime,
@@ -159,13 +188,32 @@ impl EventFold {
         let (open, close) = session.hours();
         let (_, end) = point_in_time.entry_window().instants(open);
         if end > close {
-            return Err(OpenRefusal { end, close });
+            return Err(OpenRefusal::WindowPastClose { end, close });
+        }
+        let date = session.date();
+        members
+            .traded
+            .iter()
+            .find(|(_, context)| context.session() != date)
+            .map(|(symbol, context)| OpenRefusal::ContextOfAnotherSession {
+                symbol: symbol.clone(),
+                built_for: context.session(),
+                session: date,
+            })
+            .map_or(Ok(()), Err)?;
+        let selected_for = members.market.session();
+        if selected_for != date {
+            return Err(OpenRefusal::MarketOfAnotherSession {
+                selected_for,
+                session: date,
+            });
         }
         Ok(Self {
             point_in_time,
             hours: (open, close),
             members,
             names: BTreeMap::new(),
+            market: MarketFlow::default(),
             due: VecDeque::new(),
             folded_through: None,
             released_through: None,
@@ -190,10 +238,15 @@ impl EventFold {
             }
             FoldEvent::Print(print) => {
                 self.admit(print.known_at(), print.symbol(), &mut emit)?;
-                self.names
+                let side = self
+                    .names
                     .entry(print.symbol().clone())
                     .or_default()
                     .apply_print(print);
+                if self.members.market.contains(print.symbol()) {
+                    let dollars = DollarVolume::of(print.price(), print.shares());
+                    self.market.add(print.known_at(), side, dollars);
+                }
                 Ok(Applied::Print)
             }
         }
@@ -254,8 +307,8 @@ impl EventFold {
         let (open, close) = self.hours;
         let (start, end) = self.point_in_time.entry_window().instants(open);
         let last_read = last_read(close);
-        if !self.members.traded.contains(symbol) {
-            return Some(Unread::IndexName);
+        if !self.members.traded.contains_key(symbol) {
+            return Some(Unread::NotTraded);
         }
         if known_at < start || known_at >= end {
             return Some(Unread::OutsideEntryWindow {
@@ -293,12 +346,27 @@ impl EventFold {
         }
     }
 
+    /// What a read of any name takes from beyond it.
+    fn surroundings(&self) -> Surroundings<'_> {
+        let [spy, qqq] = &self.members.indexes;
+        Surroundings {
+            hours: self.hours,
+            spy: self.names.get(spy),
+            qqq: self.names.get(qqq),
+            market: &self.market,
+        }
+    }
+
     fn release(&mut self, is_due: impl Fn(DateTime<Utc>) -> bool, emit: &mut impl FnMut(Read)) {
         while let Some(due) = self.due.pop_front_if(|due| is_due(due.at)) {
             self.released_through = Some(due.at);
             let name = &self.names[&due.symbol];
             let features = name
-                .features(due.at, self.hours)
+                .features(
+                    due.at,
+                    &self.members.traded[&due.symbol],
+                    &self.surroundings(),
+                )
                 .expect("a read is scheduled only from a valid quote");
             emit(Read::new(
                 due.symbol,
@@ -330,18 +398,18 @@ impl EventFold {
         if let Some(folded_through) = self.folded_through.filter(|folded| at < *folded) {
             return Err(ReadRefusal::BeforeFolded { folded_through, at });
         }
-        if !self.members.traded.contains(symbol) {
+        let Some(context) = self.members.traded.get(symbol) else {
             return Err(ReadRefusal::NotTraded {
                 symbol: symbol.clone(),
             });
-        }
+        };
         let no_quote = || ReadRefusal::NoQuoteYet {
             symbol: symbol.clone(),
         };
         let name = self.names.get(symbol).ok_or_else(no_quote)?;
         let (quote, features) = name
             .latest()
-            .zip(name.features(at, self.hours))
+            .zip(name.features(at, context, &self.surroundings()))
             .ok_or_else(no_quote)?;
         Ok(Read::new(symbol.clone(), quote, at, name.touch(), features))
     }
@@ -354,15 +422,21 @@ impl EventFold {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU16;
+
     use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
     use proptest::prelude::*;
 
+    use super::context::{SessionContext, weekdays_before};
     use super::decay::HalfLife;
     use super::event::{PrintVenue, QuoteSides};
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
+    use super::market::{market_set, market_set_for};
     use super::read::{Feature, Unmeasured};
     use super::timing::{EntryWindow, KnownAtSource, ReadDelay};
     use super::*;
+    use crate::common::market::industry::Industry;
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{
@@ -387,6 +461,24 @@ mod tests {
         Symbol::new(raw).unwrap()
     }
 
+    /// Members trading `traded`, ranked in order and with no daily closes, and summing `market`'s prints.
+    fn members(traded: &[&str], market: &[&str]) -> Members {
+        let contexts = (1..).zip(traded).map(|(rank, raw)| {
+            SessionContext::new(
+                &weekdays_before(SessionDate::from_date(
+                    NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+                )),
+                &symbol(raw),
+                NonZeroU16::new(rank).unwrap(),
+                Industry::Other,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        Members::new(contexts, market_set(market))
+    }
+
     /// A fold trading AAA and BBB, drawing from the first minute and reading `delay` milliseconds after.
     fn fold(delay: u32) -> EventFold {
         let point_in_time = PointInTime::new(
@@ -394,7 +486,7 @@ mod tests {
             EntryWindow::new(0, 1).unwrap(),
             KnownAtSource::SipStamp,
         );
-        let members = Members::new([symbol("AAA"), symbol("BBB")].into_iter().collect());
+        let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
         EventFold::open(&session(), point_in_time, members).unwrap()
     }
 
@@ -405,7 +497,7 @@ mod tests {
             EntryWindow::new(0, 10).unwrap(),
             KnownAtSource::SipStamp,
         );
-        let members = Members::new([symbol("AAA"), symbol("BBB")].into_iter().collect());
+        let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
         EventFold::open(&session(), point_in_time, members).unwrap()
     }
 
@@ -634,6 +726,24 @@ mod tests {
             (Feature::SecondsSinceSweep, Unmeasured::NoSweepYet),
             (Feature::LastSweepSide, Unmeasured::NoSweepYet),
             (Feature::RangePosition, Unmeasured::ZeroDenominator),
+            (
+                Feature::MarketTradeSignSecondsThirty,
+                Unmeasured::NoPrintYet,
+            ),
+            (
+                Feature::IndexLead {
+                    index: IndexName::Spy,
+                    back: SecondsBack::Five,
+                },
+                Unmeasured::BeforeFirstLookback,
+            ),
+            (
+                Feature::IndexLead {
+                    index: IndexName::Qqq,
+                    back: SecondsBack::Five,
+                },
+                Unmeasured::NoIndexQuote,
+            ),
         ] {
             assert_eq!(first.get(feature), Err(cause), "{feature:?}");
         }
@@ -664,6 +774,17 @@ mod tests {
                 -4.950_167_867_114_885,
             ),
             (Feature::RangePosition, 0.206_349_206_349_304_81),
+            (
+                Feature::MarketTradeSignSecondsThirty,
+                0.011_992_766_816_965_072,
+            ),
+            (
+                Feature::IndexLead {
+                    index: IndexName::Spy,
+                    back: SecondsBack::Five,
+                },
+                1.749_970_833_819_780_6,
+            ),
         ] {
             assert_near(read, feature, expected);
         }
@@ -752,6 +873,87 @@ mod tests {
     }
 
     #[test]
+    fn test_index_features_read_the_index_name_at_and_before_the_read() {
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(0),
+            EntryWindow::new(0, 31).unwrap(),
+            KnownAtSource::SipStamp,
+        );
+        let fold = EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"])).unwrap();
+        let reads = closed(
+            fold,
+            &[
+                quote("SPY", 0, two_sided(60000, 60002, 100, 100)),
+                quote("AAA", 0, two_sided(1000, 1002, 100, 100)),
+                quote("SPY", 1_800_000, two_sided(60010, 60012, 300, 100)),
+                quote("AAA", 1_800_000, two_sided(1001, 1003, 100, 100)),
+            ],
+        );
+        let read = reads.last().unwrap();
+        assert_eq!(read.at(), instant(1_800_000));
+        assert_near(
+            read,
+            Feature::ResidualReturnEighteenHundred,
+            8.323_371_100_658_061,
+        );
+        assert_near(read, Feature::IndexOrderFlowSecondsThirty, 1.0);
+        assert_eq!(
+            reads[0]
+                .features()
+                .get(Feature::ResidualReturnEighteenHundred),
+            Err(Unmeasured::BeforeFirstLookback)
+        );
+    }
+
+    #[test]
+    fn test_a_read_holds_its_names_session_context() {
+        let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let closes = |closes: &[(u32, i64)]| -> BTreeMap<SessionDate, Price> {
+            closes
+                .iter()
+                .map(|(day, cents)| {
+                    let date = NaiveDate::from_ymd_opt(2026, 2, *day).unwrap();
+                    (
+                        SessionDate::from_date(date),
+                        Price::from_ticks(cents * 10_000).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let context = SessionContext::new(
+            &weekdays_before(date),
+            &symbol("AAA"),
+            NonZeroU16::new(7).unwrap(),
+            Industry::Energy,
+            &closes(&[(25, 2_000), (26, 2_040), (27, 2_020)]),
+            &closes(&[(25, 50_000), (26, 50_500), (27, 50_000)]),
+        )
+        .unwrap();
+        let members = Members::new([context], market_set(&["ZZZ"]));
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(0),
+            EntryWindow::new(0, 1).unwrap(),
+            KnownAtSource::SipStamp,
+        );
+        let fold = EventFold::open(&session(), point_in_time, members).unwrap();
+        let reads = closed(
+            fold,
+            &[
+                quote("AAA", 0, two_sided(2020, 2022, 100, 100)),
+                quote("AAA", 1_000, two_sided(2030, 2032, 100, 100)),
+            ],
+        );
+        let read = &reads[1];
+        assert_eq!(read.features().get(Feature::DollarVolumeRank), Ok(7.0));
+        assert_eq!(read.features().get(Feature::Industry), Ok(4.0));
+        assert_eq!(read.features().get(Feature::BetaDays), Ok(2.0));
+        // The session's first mid against the last close, however the mid has moved since.
+        assert_near(read, Feature::OvernightGap, 4.950_495_049_504_955);
+        assert_near(read, Feature::PreviousReturn, -98.039_215_686_274_16);
+        assert_near(read, Feature::Beta, 1.497_609_989_269_337_3);
+    }
+
+    #[test]
     fn test_decayed_features_weigh_each_update_by_its_age() {
         let events = [
             quote("AAA", 0, two_sided(1000, 1002, 100, 300)),
@@ -830,7 +1032,7 @@ mod tests {
             EntryWindow::new(389, 390).unwrap(),
             KnownAtSource::SipStamp,
         );
-        let members = Members::new([symbol("AAA")].into_iter().collect());
+        let members = members(&["AAA"], &["ZZZ"]);
         let fold = EventFold::open(&session(), point_in_time, members).unwrap();
         let reads = closed(
             fold,
@@ -878,7 +1080,7 @@ mod tests {
                     at: instant(900),
                     released_through: instant(900),
                 }),
-                Applied::Unread(Unread::IndexName),
+                Applied::Unread(Unread::NotTraded),
                 Applied::Unread(Unread::InvalidQuote(InvalidQuote::OneSided)),
                 Applied::Unread(Unread::InvalidQuote(InvalidQuote::Crossed(crossed_sides))),
                 Applied::Unread(Unread::OutsideEntryWindow {
@@ -893,12 +1095,8 @@ mod tests {
             EntryWindow::new(389, 390).unwrap(),
             KnownAtSource::SipStamp,
         );
-        let mut late = EventFold::open(
-            &session(),
-            point_in_time,
-            Members::new([symbol("AAA")].into()),
-        )
-        .unwrap();
+        let mut late =
+            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"])).unwrap();
         assert_eq!(
             late.apply(
                 &quote("AAA", 23_397_501, two_sided(1000, 1001, 1, 1)),
@@ -1105,10 +1303,56 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         assert_eq!(
-            EventFold::open(&session(), late, Members::new(BTreeSet::new())),
-            Err(OpenRefusal {
+            EventFold::open(&session(), late, members(&[], &["ZZZ"])),
+            Err(OpenRefusal::WindowPastClose {
                 end: instant(23_460_000),
                 close: instant(23_400_000)
+            })
+        );
+        // A context built for the next session or the one before is refused alike.
+        let today = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        for built_for in [today.plus_calendar_days(1), today.plus_calendar_days(-3)] {
+            let context = SessionContext::new(
+                &weekdays_before(built_for),
+                &symbol("AAA"),
+                NonZeroU16::MIN,
+                Industry::Other,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                EventFold::open(
+                    &session(),
+                    PointInTime::new(
+                        ReadDelay::from_milliseconds(0),
+                        EntryWindow::new(0, 1).unwrap(),
+                        KnownAtSource::SipStamp,
+                    ),
+                    Members::new([context], market_set(&["ZZZ"])),
+                ),
+                Err(OpenRefusal::ContextOfAnotherSession {
+                    symbol: symbol("AAA"),
+                    built_for,
+                    session: today,
+                })
+            );
+        }
+        // A market set ranked for the next session is refused, naming both sessions.
+        let tomorrow = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 3).unwrap());
+        assert_eq!(
+            EventFold::open(
+                &session(),
+                PointInTime::new(
+                    ReadDelay::from_milliseconds(0),
+                    EntryWindow::new(0, 1).unwrap(),
+                    KnownAtSource::SipStamp,
+                ),
+                Members::new([], market_set_for(tomorrow, &["ZZZ"])),
+            ),
+            Err(OpenRefusal::MarketOfAnotherSession {
+                selected_for: tomorrow,
+                session: today,
             })
         );
     }
@@ -1272,6 +1516,39 @@ mod tests {
             let mut again = 0;
             folded.apply(&FoldEvent::Clock(now), |_| again += 1).unwrap();
             prop_assert_eq!((again, folded), (0, before));
+        }
+
+        /// Law 8: a name's reads depend on no other traded name, nor on any name outside the market and index names.
+        #[test]
+        fn property_a_name_folded_apart_reads_the_same(
+            tape in any_tape_of(&["AAA", "BBB", "CCC", "SPY", "QQQ"]),
+            delay in 0..2_000u32,
+        ) {
+            let fold_of = |traded: &[&str]| {
+                // Ten minutes covers the whole tape, so every span up to the longest is read.
+                let point_in_time = PointInTime::new(
+                    ReadDelay::from_milliseconds(delay),
+                    EntryWindow::new(0, 10).unwrap(),
+                    KnownAtSource::SipStamp,
+                );
+                EventFold::open(&session(), point_in_time, members(traded, &["AAA", "BBB"])).unwrap()
+            };
+            let without_ccc: Vec<FoldEvent> = tape
+                .iter()
+                .filter(|event| match event {
+                    FoldEvent::Quote(update) => update.symbol().as_str() != "CCC",
+                    FoldEvent::Print(print) => print.symbol().as_str() != "CCC",
+                    FoldEvent::Clock(_) => true,
+                })
+                .cloned()
+                .collect();
+            let together: Vec<Read> = closed(fold_of(&["AAA", "BBB", "CCC"]), &tape)
+                .into_iter()
+                .filter(|read| read.symbol().as_str() == "AAA")
+                .collect();
+            let apart = closed(fold_of(&["AAA"]), &without_ccc);
+            prop_assert!(apart.iter().all(|read| read.symbol().as_str() == "AAA"));
+            prop_assert_eq!(together, apart);
         }
 
         /// Law 5: clocks strictly before the next event emit the same reads and leave `folded_through` alone.
