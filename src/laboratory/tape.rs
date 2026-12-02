@@ -333,7 +333,10 @@ mod tests {
 
     /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
     fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
-        let (sip, participant) = stamps(provider);
+        let (sip, participant) = match provider {
+            TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
+            TickProvider::Alpaca => ("timestamp", None),
+        };
         let nanoseconds = |milliseconds: i64| instant(milliseconds).timestamp_nanos_opt().unwrap();
         let timestamps = |values: Vec<Option<i64>>| -> ArrayRef {
             Arc::new(TimestampNanosecondArray::from(values))
@@ -360,10 +363,14 @@ mod tests {
                 rows.iter().map(|row| row.2.map(nanoseconds)).collect(),
             ));
         }
-        for (index, (name, (precision, per_unit))) in SIDES
-            .into_iter()
-            .zip([(18, 10_000), (18, 10_000), (20, 1_000_000), (20, 1_000_000)])
-            .enumerate()
+        for (index, (name, precision, per_unit)) in [
+            ("bid_price", 18, 10_000),
+            ("ask_price", 18, 10_000),
+            ("bid_size", 20, 1_000_000),
+            ("ask_size", 20, 1_000_000),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let scaled = rows
                 .iter()
