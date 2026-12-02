@@ -47,15 +47,12 @@ impl DailyLookback {
         &self.days
     }
 
-    /// The closes on or after the lookback's oldest day, none where it holds no day.
+    /// The closes on the lookback's own days, so one on a weekend, a holiday or before the lookback is never read.
     fn within(&self, closes: &BTreeMap<SessionDate, Price>) -> BTreeMap<SessionDate, Price> {
-        match self.days.last() {
-            Some(oldest) => closes
-                .range(oldest..)
-                .map(|(day, close)| (*day, *close))
-                .collect(),
-            None => BTreeMap::new(),
-        }
+        self.days
+            .iter()
+            .filter_map(|day| closes.get(day).map(|close| (*day, *close)))
+            .collect()
     }
 }
 
@@ -326,6 +323,12 @@ mod tests {
         .unwrap()
     }
 
+    /// The `count` latest trading days before the 2nd of March, oldest first.
+    fn trading_days(count: usize) -> Vec<SessionDate> {
+        let lookback = weekdays_before(day(3, 2));
+        lookback.days().iter().take(count).rev().copied().collect()
+    }
+
     fn assert_near(value: FeatureValue, expected: f64) {
         let value = value.unwrap();
         assert!(
@@ -400,8 +403,10 @@ mod tests {
 
     #[test]
     fn test_daily_volatility_reads_only_the_latest_twenty_closes() {
-        let mut held = vec![(day(1, 1), 1_000), (day(1, 2), 1_300), (day(1, 3), 1_313)];
-        held.extend((4..=22).map(|date| (day(1, date), 1_313)));
+        let held: Vec<(SessionDate, i64)> = trading_days(22)
+            .into_iter()
+            .zip([1_000, 1_300].into_iter().chain(std::iter::repeat(1_313)))
+            .collect();
         let context = context("AAA", &closes(&held), &BTreeMap::new());
         assert_near(context.daily_volatility(), 22.360_679_774_997_916);
         assert_eq!(context.beta(), Err(Unmeasured::NoDailyHistory));
@@ -490,14 +495,17 @@ mod tests {
         );
         assert_near(under.previous_return(), -3_999.99);
         // The latest twenty closes' returns all refused, while an older one was kept.
-        let mut held = vec![(day(1, 1), 1_000_000), (day(1, 2), 1_010_000)];
-        held.extend((3..=23).map(|date| {
-            let ticks = match date % 2 {
-                0 => 1_010_000,
-                _ => 2_020_000,
-            };
-            (day(1, date), ticks)
-        }));
+        let held: Vec<(SessionDate, i64)> = (0..)
+            .zip(trading_days(23))
+            .map(|(position, day)| {
+                let ticks = match (position, position % 2) {
+                    (0, _) => 1_000_000,
+                    (_, 0) => 2_020_000,
+                    _ => 1_010_000,
+                };
+                (day, ticks)
+            })
+            .collect();
         let refused = context("AAA", &ticks(&held), &BTreeMap::new());
         assert_eq!(
             (refused.daily_volatility(), refused.previous_return()),
@@ -526,5 +534,29 @@ mod tests {
                 session: day(3, 2),
             })
         );
+    }
+
+    #[test]
+    fn test_a_close_on_a_day_the_lookback_does_not_hold_is_not_read() {
+        // Saturday the 28th is not a trading day, so its closes change neither the previous close nor the beta days.
+        let own = closes(&[
+            (day(2, 23), 1_000),
+            (day(2, 24), 1_050),
+            (day(2, 25), 1_029),
+            (day(2, 26), 2_000),
+            (day(2, 27), 2_020),
+            (day(2, 28), 2_030),
+        ]);
+        let index = closes(&[
+            (day(2, 23), 50_000),
+            (day(2, 24), 50_500),
+            (day(2, 25), 49_490),
+            (day(2, 27), 50_479),
+            (day(2, 28), 50_600),
+        ]);
+        let context = context("AAA", &own, &index);
+        assert_eq!(context.previous_close(), Price::from_ticks(20_200_000).ok());
+        assert_near(context.previous_return(), 100.0);
+        assert_eq!(context.beta_days(), Ok(2.0));
     }
 }
