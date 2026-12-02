@@ -4,12 +4,12 @@
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::decay::{Decayed, DecayedMean, HalfLife};
-use super::event::{EventNumber, QuoteSides, QuoteUpdate};
+use super::event::{CrossedSides, EventNumber, QuoteSides, QuoteUpdate};
 use super::lookback::{LargestStep, Mid, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail};
 use super::read::{Feature, FeatureValue, Features, Unmeasured};
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::LastQuote;
-use crate::common::market::{PRICE_SCALE, Price, Shares};
+use crate::common::market::{PRICE_SCALE, Shares};
 use crate::common::order::{DecisionQuote, QuoteAbsence};
 
 /// The price ticks in a cent, the widest a rounded spread may be and still be one tick wide.
@@ -57,7 +57,7 @@ pub struct QuoteSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidQuote {
     OneSided,
-    Crossed { bid: Price, ask: Price },
+    Crossed(CrossedSides),
 }
 
 /// One decayed value per half-life for each decayed quantity, in `HalfLife::all()` order.
@@ -124,25 +124,18 @@ impl NameState {
     /// Folds `update`, returning its number where it put a valid quote in force.
     pub fn apply(&mut self, update: &QuoteUpdate) -> Option<EventNumber> {
         let at = update.known_at();
-        let (bid, ask, bid_size, ask_size) = match update.sides() {
-            QuoteSides::TwoSided {
-                bid,
-                ask,
-                bid_size,
-                ask_size,
-            } => (bid, ask, bid_size, ask_size),
+        let quote = match update.sides() {
+            QuoteSides::TwoSided(sides) => sides.standing(at),
             QuoteSides::OneSided => {
                 self.outdated = Some((at, InvalidQuote::OneSided));
                 return None;
             }
-            QuoteSides::Crossed { bid, ask } => {
-                self.outdated = Some((at, InvalidQuote::Crossed { bid, ask }));
+            QuoteSides::Crossed(crossed) => {
+                self.outdated = Some((at, InvalidQuote::Crossed(crossed)));
                 return None;
             }
         };
-        let quote = StandingQuote::new(at, bid, ask, bid_size, ask_size)
-            .expect("a two-sided update is checked uncrossed");
-        let mid = Mid::of(bid, ask);
+        let mid = Mid::of(quote.bid(), quote.ask());
         self.outdated = None;
         let history = match self.history.take() {
             Some(mut history) => {
@@ -211,10 +204,10 @@ impl NameState {
     pub fn touch(&self) -> DecisionQuote {
         match (&self.history, self.outdated) {
             (_, Some((quoted_at, InvalidQuote::OneSided))) => DecisionQuote::OneSided { quoted_at },
-            (_, Some((quoted_at, InvalidQuote::Crossed { bid, ask }))) => DecisionQuote::Crossed {
+            (_, Some((quoted_at, InvalidQuote::Crossed(crossed)))) => DecisionQuote::Crossed {
                 quoted_at,
-                bid,
-                ask,
+                bid: crossed.bid(),
+                ask: crossed.ask(),
             },
             (Some(history), None) => DecisionQuote::Quoted(LastQuote::of_standing(&history.quote)),
             (None, None) => DecisionQuote::Unquoted {
@@ -299,7 +292,8 @@ impl NameState {
                 ratio(now.cumulative.squared_return, minutes_since_open)
                     .map(|per_minute| 10_000.0 * per_minute.sqrt())
             }
-            Feature::LargestMidStepSecondsFive => Ok(history.steps.at(at)),
+            // The event table reads no step in the window as zero while a quote stands.
+            Feature::LargestMidStepSecondsFive => Ok(history.steps.at(at).unwrap_or(0.0)),
             Feature::DecayedMeanDistance(half_life) => history.decayed.mean_mid[index(half_life)]
                 .mean()
                 .map(|mean| 10_000.0 * (now.mid.dollars() / mean - 1.0))
