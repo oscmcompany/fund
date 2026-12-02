@@ -351,6 +351,11 @@ impl ExecutionPair {
     pub fn markout(&self) -> &MarkoutForecast {
         &self.markout
     }
+
+    /// How many inputs each order row the pair reads holds.
+    pub fn width(&self) -> usize {
+        self.fill.0.width()
+    }
 }
 
 /// Records `own`'s readings in `diagnostics` under `prefix`.

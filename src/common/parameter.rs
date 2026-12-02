@@ -62,6 +62,8 @@ pub enum Parameter {
     OpeningSettleMinutes,
     /// How many names, ranked by prior-month dollar volume, market flow sums the prints of.
     MarketUniverseSize,
+    /// Milliseconds after a quote update before its read is taken.
+    ReadDelayMilliseconds,
 }
 
 impl Parameter {
@@ -207,6 +209,7 @@ mod tests {
                 "FUND_ORDER_OPEN_SECONDS",
                 "FUND_OPENING_SETTLE_MINUTES",
                 "FUND_MARKET_UNIVERSE_SIZE",
+                "FUND_READ_DELAY_MILLISECONDS",
             ]
         );
     }

@@ -11,8 +11,39 @@ use strum::IntoEnumIterator;
 
 use self::depth::DepthColumns;
 
-pub use crate::common::fold::timing::{EmptyWindow, EntryWindow, ReadDelay};
+pub use crate::common::fold::timing::ReadDelay;
 pub use crate::common::laboratory::forward::{ForwardHorizons, Horizon, RestingWindow};
+
+/// The minutes after the open that the SQL table draws events from, `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryWindow {
+    start: u16,
+    end: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the window from minute {start} to minute {end} is empty")]
+pub struct EmptyWindow {
+    start: u16,
+    end: u16,
+}
+
+impl EntryWindow {
+    pub fn new(start: u16, end: u16) -> Result<Self, EmptyWindow> {
+        match start < end {
+            true => Ok(Self { start, end }),
+            false => Err(EmptyWindow { start, end }),
+        }
+    }
+
+    pub fn start(self) -> u16 {
+        self.start
+    }
+
+    pub fn end(self) -> u16 {
+        self.end
+    }
+}
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
@@ -21,6 +52,7 @@ use crate::common::fold::print::{
     BLOCK_DOLLARS, BLOCK_SHARES, RETAIL_BUY_HUNDREDTHS, RETAIL_SELL_HUNDREDTHS, ROUND_LOT_SHARES,
 };
 use crate::common::fold::timing::last_read;
+use crate::common::laboratory::sample::{fnv_1a, mix};
 use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
 use crate::common::market::record::BarInterval;
@@ -103,23 +135,10 @@ CREATE OR REPLACE MACRO draw_order(seed, event_number) AS
     draw_mix((seed::UBIGINT + draw_mix(event_number::UBIGINT % 4294967296::UBIGINT)) % 4294967296::UBIGINT);
 ";
 
-/// MurmurHash3's 32-bit finalizer, which `draw_mix` spells in SQL.
-fn mix(mut hash: u32) -> u32 {
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x85eb_ca6b);
-    hash ^= hash >> 13;
-    hash = hash.wrapping_mul(0xc2b2_ae35);
-    hash ^ (hash >> 16)
-}
-
 /// FNV-1a over `symbol/session/kind`, so a name's draws differ across sessions and clocks.
 pub fn draw_seed(symbol: &Symbol, session: SessionDate, clock: EventClock) -> u32 {
     let (_, kind) = clock.source();
-    format!("{}/{session}/{kind}", symbol.as_str())
-        .bytes()
-        .fold(0x811c_9dc5, |hash, byte| {
-            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-        })
+    fnv_1a(format!("{}/{session}/{kind}", symbol.as_str()).as_bytes())
 }
 
 /// Where an event falls in its name's draw, lowest first; only the low 32 bits of `event_number` count.

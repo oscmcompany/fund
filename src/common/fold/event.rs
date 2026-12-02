@@ -15,6 +15,10 @@ pub struct EventNumber(NonZeroU64);
 impl EventNumber {
     pub const FIRST: Self = Self(NonZeroU64::MIN);
 
+    pub fn new(number: NonZeroU64) -> Self {
+        Self(number)
+    }
+
     pub fn get(self) -> u64 {
         self.0.get()
     }

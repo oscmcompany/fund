@@ -135,6 +135,38 @@ impl RestingLabels {
             fills,
         })
     }
+
+    pub fn window_bid(self) -> Price {
+        self.window_bid
+    }
+
+    pub fn window_ask(self) -> Price {
+        self.window_ask
+    }
+
+    /// Time from arrival to the first fill on `side` under `bound`, or `None` when unfilled.
+    pub fn fill(self, side: Side, bound: FillBound) -> Option<TimeDelta> {
+        self.fills[side_index(side)][bound_index(bound)]
+    }
+
+    /// What became of an order resting on `side` at `touch` under `bound`.
+    pub fn resting(self, touch: &StandingQuote, side: Side, bound: FillBound) -> Resting {
+        match self.fill(side, bound) {
+            Some(after) => Resting::Filled {
+                after,
+                price: match side {
+                    Side::Buy => touch.bid(),
+                    Side::Sell => touch.ask(),
+                },
+            },
+            None => Resting::Unfilled {
+                cross_at_window: match side {
+                    Side::Buy => self.window_ask,
+                    Side::Sell => self.window_bid,
+                },
+            },
+        }
+    }
 }
 
 /// The far touch at a horizon after arrival, which an exit takes.
@@ -248,23 +280,9 @@ impl EventRow {
     /// The `side` order's label under `bound`: a fill is at the touch's own side, an unfilled order crosses to the
     /// window's far side.
     pub fn resting(&self, side: Side, bound: FillBound) -> Resting {
-        match &self.resting {
-            Err(cause) => Resting::Unknown(*cause),
-            Ok(labels) => match labels.fills[side_index(side)][bound_index(bound)] {
-                Some(after) => Resting::Filled {
-                    after,
-                    price: match side {
-                        Side::Buy => self.touch.bid(),
-                        Side::Sell => self.touch.ask(),
-                    },
-                },
-                None => Resting::Unfilled {
-                    cross_at_window: match side {
-                        Side::Buy => labels.window_ask,
-                        Side::Sell => labels.window_bid,
-                    },
-                },
-            },
+        match self.resting {
+            Err(cause) => Resting::Unknown(cause),
+            Ok(labels) => labels.resting(&self.touch, side, bound),
         }
     }
 }

@@ -13,7 +13,7 @@ use fund::common::fold::context::{DailyLookback, SessionContext};
 use fund::common::fold::event::{PrintUpdate, PrintVenue};
 use fund::common::fold::market::MarketSet;
 use fund::common::fold::read::Read;
-use fund::common::fold::timing::{KnownAtSource, PointInTime};
+use fund::common::fold::timing::{EntryWindow as FoldEntryWindow, KnownAtSource, PointInTime};
 use fund::common::fold::{EventFold, FoldEvent, Members};
 use fund::common::journal::RunId;
 use fund::common::laboratory::entry::{EventRow, ExitUnread, Resting, UnknownCause};
@@ -1679,7 +1679,8 @@ FROM 'table/rows_massive_2025-06-16.parquet' ORDER BY ticker, key;
         prints.sort_by_key(|(_, milliseconds, _)| *milliseconds);
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(delay),
-            entry_window,
+            FoldEntryWindow::new(entry_window.start(), 390 - entry_window.end()),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let labeled = labeled(file, point_in_time, horizon, window_seconds, &prints);

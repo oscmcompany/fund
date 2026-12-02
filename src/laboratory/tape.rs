@@ -129,6 +129,15 @@ pub struct SessionTape {
 }
 
 impl SessionTape {
+    /// A tape built directly from fold events, as synthetic recovery and tests pass to `walk`.
+    pub fn from_events(events: Vec<FoldEvent>) -> Self {
+        Self {
+            events,
+            refused: Refusals::default(),
+            repaired: StampRepairs::default(),
+        }
+    }
+
     pub fn events(&self) -> &[FoldEvent] {
         &self.events
     }
@@ -421,6 +430,7 @@ mod tests {
     use crate::common::fold::context::{SessionContext, weekdays_before};
     use crate::common::fold::market::market_set;
     use crate::common::fold::timing::{EntryWindow, KnownAtSource, PointInTime, ReadDelay};
+    use crate::common::laboratory::forward::Horizon;
     use crate::common::market::industry::Industry;
     use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
@@ -947,7 +957,8 @@ mod tests {
         .unwrap();
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(500),
-            EntryWindow::new(0, 1).unwrap(),
+            EntryWindow::new(0, 389),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let mut fold = EventFold::open(&session(), point_in_time, members()).unwrap();

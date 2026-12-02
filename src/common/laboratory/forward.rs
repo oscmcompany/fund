@@ -319,6 +319,17 @@ impl Labeler {
         }
     }
 
+    /// Whether this labeler emits labels at `horizon`.
+    pub fn tracks(&self, horizon: Horizon) -> bool {
+        match horizon {
+            Horizon::Close => true,
+            Horizon::After(seconds) => self
+                .probes
+                .iter()
+                .any(|(probe, _)| *probe == Probe::After(seconds)),
+        }
+    }
+
     /// Holds `read` for labeling against the quotes observed so far, refusing it when it precedes a read tracked or an
     /// event observed, as it never does when each read the fold emits is tracked before its event is observed.
     pub fn track(&mut self, read: &Read) -> Result<(), TrackRefusal> {

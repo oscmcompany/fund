@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, Utc};
 
 use crate::common::book::{Cash, ValuationRefusal};
+use crate::common::fold::timing::PointInTime;
 use crate::common::laboratory::blocks::{BlocksRefusal, Coarsening, Observations, coarsen};
 use crate::common::laboratory::estimate::{
     Control, Estimate, EstimateRefusal, Treatment, flipped_share, paired, summarize,
@@ -338,6 +339,30 @@ fn checks(
     .map_err(CheckRefusal::Experiment)
 }
 
+/// One arm's trades beside the `PointInTime` it was walked under, so two arms compared must share one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeSet {
+    point_in_time: PointInTime,
+    trades: Vec<Trade>,
+}
+
+impl TradeSet {
+    pub fn new(point_in_time: PointInTime, trades: Vec<Trade>) -> Self {
+        Self {
+            point_in_time,
+            trades,
+        }
+    }
+
+    pub fn point_in_time(&self) -> PointInTime {
+        self.point_in_time
+    }
+
+    pub fn trades(&self) -> &[Trade] {
+        &self.trades
+    }
+}
+
 /// The coarsening a trade comparison's paired gains are journaled under.
 const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 
@@ -346,6 +371,11 @@ const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 pub enum CompareTradesError {
     #[error("a trade comparison needs at least one session to read")]
     NoSessions,
+    #[error("candidate point-in-time {candidate:?} differs from baseline {baseline:?}")]
+    PointInTimeDiffers {
+        candidate: PointInTime,
+        baseline: PointInTime,
+    },
     #[error("the {arm} arm could not be booked: {cause}")]
     Booking {
         arm: &'static str,
@@ -406,8 +436,8 @@ fn trade_differences(
 )]
 pub fn compare_trades(
     study: &mut Study,
-    candidate: Arm<Vec<Trade>>,
-    baseline: Arm<Vec<Trade>>,
+    candidate: Arm<TradeSet>,
+    baseline: Arm<TradeSet>,
     terms: &Terms,
     calendar: &TradingCalendar,
     borrows: &Borrows,
@@ -417,32 +447,50 @@ pub fn compare_trades(
     if sessions.is_empty() {
         return Err(CompareTradesError::NoSessions);
     }
+    let point_in_time = candidate.payload.point_in_time;
+    if point_in_time != baseline.payload.point_in_time {
+        return Err(CompareTradesError::PointInTimeDiffers {
+            candidate: point_in_time,
+            baseline: baseline.payload.point_in_time,
+        });
+    }
     let parameters = Parameters::new(
         [
             (
-                <&str>::from(ArmSide::Candidate),
+                <&str>::from(ArmSide::Candidate).to_string(),
                 candidate.name.as_str().to_string(),
             ),
             (
-                <&str>::from(ArmSide::Baseline),
+                <&str>::from(ArmSide::Baseline).to_string(),
                 baseline.name.as_str().to_string(),
             ),
-            (INDEX, benchmark.symbol.as_str().to_string()),
-            ("borrow", borrows.provenance().flag()),
+            (INDEX.to_string(), benchmark.symbol.as_str().to_string()),
+            ("borrow".to_string(), borrows.provenance().flag()),
         ]
         .into_iter()
+        .chain(
+            point_in_time
+                .settings()
+                .into_iter()
+                .map(|(parameter, value)| (parameter.to_string(), value)),
+        )
         .chain(
             benchmark
                 .risk_free
                 .settings()
                 .iter()
-                .map(|(name, value)| (name.as_str(), value.clone())),
+                .map(|(name, value)| (name.as_str().to_string(), value.clone())),
         )
-        .chain(terms.settings()),
+        .chain(
+            terms
+                .settings()
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value)),
+        ),
     )
     .map_err(CompareTradesError::Experiment)?;
-    let booked = |arm: Arm<Vec<Trade>>, side: ArmSide| {
-        book(terms, calendar, borrows, sessions, arm.payload).map_err(|cause| {
+    let booked = |arm: Arm<TradeSet>, side: ArmSide| {
+        book(terms, calendar, borrows, sessions, arm.payload.trades).map_err(|cause| {
             CompareTradesError::Booking {
                 arm: side.into(),
                 cause,
@@ -1600,8 +1648,24 @@ pub(crate) mod tests {
         )
     }
 
-    fn trade_arm(name: &str, trades: Vec<Trade>) -> Arm<Vec<Trade>> {
-        Arm::new(trades, name, &Parameters::default()).unwrap()
+    fn default_point_in_time() -> PointInTime {
+        use crate::common::fold::timing::{EntryWindow, KnownAtSource, ReadDelay};
+        use crate::common::laboratory::forward::Horizon;
+        PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(15, 10),
+            Horizon::Close,
+            KnownAtSource::SipStamp,
+        )
+    }
+
+    fn trade_arm(name: &str, trades: Vec<Trade>) -> Arm<TradeSet> {
+        Arm::new(
+            TradeSet::new(default_point_in_time(), trades),
+            name,
+            &Parameters::default(),
+        )
+        .unwrap()
     }
 
     fn fit_sessions() -> BTreeSet<SessionDate> {
@@ -1674,6 +1738,9 @@ pub(crate) mod tests {
             "TimeDelta { secs: 600, nanos: 0 }"
         );
         assert_eq!(settings["index"], "SPY");
+        assert_eq!(settings["read_delay_milliseconds"], "1000");
+        assert_eq!(settings["opening_settle_minutes"], "15");
+        assert_eq!(settings["flat_before_close_minutes"], "10");
         assert!(settings.contains_key("fees"));
         let metrics: BTreeMap<&str, f64> = ran
             .metrics()
@@ -1793,6 +1860,62 @@ pub(crate) mod tests {
                 &benchmark,
             ),
             Err(CompareTradesError::NothingTaken)
+        ));
+        assert!(experiments(&directory).is_empty());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Two arms walked under different point-in-time settings cannot be compared and journal nothing.
+    #[test]
+    fn test_trade_arms_with_different_point_in_time_are_refused() {
+        use crate::common::fold::timing::{EntryWindow, KnownAtSource, ReadDelay};
+        use crate::common::laboratory::forward::Horizon;
+
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        let fast = PointInTime::new(
+            ReadDelay::from_milliseconds(500),
+            EntryWindow::new(15, 10),
+            Horizon::Close,
+            KnownAtSource::SipStamp,
+        );
+        let slow = default_point_in_time();
+        let candidate = Arm::new(
+            TradeSet::new(fast, vec![round_trip("AAA", 90.0, 50.51, 0, 0)]),
+            "candidate_trades",
+            &Parameters::default(),
+        )
+        .unwrap();
+        let baseline = Arm::new(
+            TradeSet::new(slow, vec![round_trip("BBB", 10.0, 50.51, 0, 10)]),
+            "baseline_trades",
+            &Parameters::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            compare_trades(
+                &mut study,
+                candidate,
+                baseline,
+                &terms(),
+                &calendar_between(0, 2),
+                &snapshot_borrows(),
+                &fit_sessions(),
+                &benchmark,
+            ),
+            Err(CompareTradesError::PointInTimeDiffers {
+                candidate,
+                baseline,
+            }) if candidate == fast && baseline == slow
         ));
         assert!(experiments(&directory).is_empty());
         std::fs::remove_dir_all(&directory).unwrap();
