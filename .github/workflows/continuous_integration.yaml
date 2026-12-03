@@ -83,8 +83,9 @@ jobs:
         with:
           cache-on-failure: false
           shared-key: rust-continuous-integration
-          save-if: true
-          add-rust-environment-hash-key: false
+          # The key carries the toolchain and lockfile hash, since a cache entry
+          # is immutable and a fixed key never refreshes; only master saves.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # Deliberately no llvm-cov cache. It restored target/llvm-cov-target at a
       # cost of 117-180s on every Rust pull request and bought nothing: measured
       # across runs 32381409920 and 32383074109, the Rust checks took 370s with
@@ -107,8 +108,11 @@ jobs:
       # CI only, so no laptop or host carries the tool; it fetches the RustSec
       # database, so a new advisory fails the next Rust pull request by design.
       # Last, so a fresh advisory never hides the build and test results.
+      - name: Install cargo-deny
+        if: ${{ !cancelled() && steps.changes.outputs.rust == 'true' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
       - name: Check dependency advisories, licences and sources
         if: ${{ !cancelled() && steps.changes.outputs.rust == 'true' }}
-        run: |
-          cargo install --locked --version 0.20.2 cargo-deny
-          cargo deny --workspace check
+        run: cargo deny --workspace check
