@@ -44,9 +44,11 @@ futures-util = { version = "0.3.34", default-features = false, features = [
   "sink",
   "std",
 ] }
+# `zstd` reads the scratch ticks, which are written compressed with it.
 parquet = { version = "60.0.0", default-features = false, features = [
   "arrow",
   "snap",
+  "zstd",
 ] }
 # Draws the synthetic market; no `sys_rng` or `thread_rng`, so every generator is seeded by its caller.
 rand = { version = "0.10.3", default-features = false, features = [

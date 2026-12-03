@@ -59,6 +59,10 @@ impl MarketSet {
     pub fn contains(&self, symbol: &Symbol) -> bool {
         self.names.contains(symbol)
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Symbol> {
+        self.names.iter()
+    }
 }
 
 /// Signed and total dollars through the end of a second, in `DollarVolume` units.

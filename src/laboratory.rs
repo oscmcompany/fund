@@ -10,6 +10,7 @@ pub mod registry;
 pub mod replay;
 pub mod risk_free;
 pub mod source;
+pub mod tape;
 
 use std::fs::File;
 use std::io;
