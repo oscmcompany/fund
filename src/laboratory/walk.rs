@@ -31,7 +31,8 @@ use crate::common::laboratory::trades::{Trade, TradeShape};
 use crate::common::learning::boosting::ensemble::{Booster, WidthError};
 use crate::common::learning::component::{Component, Diagnostics};
 use crate::common::learning::execution::{
-    ExecutionPair, ExecutionRefusal, OrderInputs, OrderInputsRefusal, order_inputs,
+    ExecutionPair, ExecutionRefusal, FillForecast, LossRefusal, MarkoutForecast, OrderInputs,
+    OrderInputsRefusal, order_inputs,
 };
 use crate::common::learning::matrix::Matrix;
 use crate::common::learning::registry::{Fitted, Inputs, InputsRefusal, Weights, WeightsRefusal};
@@ -163,14 +164,16 @@ impl ForecastModel {
 }
 
 /// Why an execution-pair entry rule could not be assembled.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum EntryRuleRefusal {
     #[error(transparent)]
     Inputs(#[from] InputsRefusal),
     #[error(transparent)]
     OrderInputs(#[from] OrderInputsRefusal),
     #[error(transparent)]
-    Width(#[from] WidthError),
+    Weights(#[from] WeightsRefusal),
+    #[error(transparent)]
+    Loss(#[from] LossRefusal),
 }
 
 /// The execution pair and its validated input order, boxed inside `EntryRule::Choose`.
@@ -191,21 +194,22 @@ pub enum EntryRule {
 }
 
 impl EntryRule {
-    /// Chooses between crossing and resting under `bound` by scoring `pair` inline on `inputs` at each admitted read.
+    /// Chooses between crossing and resting under `bound` by scoring `fill` and `markout` on the order rows built
+    /// from `inputs` at each admitted read. Refused unless each weights names those rows' columns in order.
     pub fn choose(
-        pair: ExecutionPair,
+        fill: &Weights<Booster>,
+        markout: &Weights<Booster>,
         inputs: Vec<Feature>,
         bound: FillBound,
     ) -> Result<Self, EntryRuleRefusal> {
-        let names = feature_inputs(&inputs)?;
-        let order_inputs = order_inputs(&names)?;
-        let actual = order_inputs.inputs().names().len();
-        if actual != pair.width() {
-            return Err(EntryRuleRefusal::Width(WidthError {
-                expected: pair.width(),
-                actual,
-            }));
-        }
+        let order_inputs = order_inputs(&feature_inputs(&inputs)?)?;
+        fill.read_by(order_inputs.inputs())?;
+        markout.read_by(order_inputs.inputs())?;
+        let pair = ExecutionPair::new(
+            FillForecast::new(fill.fitted().clone())?,
+            MarkoutForecast::new(markout.fitted().clone())?,
+        )
+        .expect("both weights read the order inputs, so their widths agree");
         Ok(Self::Choose(Box::new(ExecutionChoice {
             pair,
             inputs,
@@ -1001,7 +1005,6 @@ mod tests {
     use crate::common::laboratory::sample::{InclusionRate, SampleSeed, SpikeFloor};
     use crate::common::learning::boosting::ensemble::{Settings, Stopping};
     use crate::common::learning::boosting::{Fraction, Penalty};
-    use crate::common::learning::execution::{FillForecast, MarkoutForecast};
     use crate::common::learning::loss::Loss;
     use crate::common::learning::matrix::{Matrix, Sample};
     use crate::common::learning::registry::Inputs;
@@ -1226,8 +1229,8 @@ mod tests {
         ]
     }
 
-    /// A constant execution pair of `width` inputs predicting fill probability ~0.75 and `markout_millionths`.
-    fn constant_execution_pair(width: usize, markout_millionths: f64) -> ExecutionPair {
+    /// A one-round booster over `width` inputs descending `loss` toward `labels`, so it scores every row alike.
+    fn constant_booster(width: usize, labels: &[f64; 4], loss: Loss) -> Booster {
         let data = vec![0.0; width * 4];
         let matrix = Matrix::new(&data, NonZeroUsize::new(width).unwrap()).unwrap();
         let settings = Settings {
@@ -1239,29 +1242,76 @@ mod tests {
             penalty: Penalty::new(1.0).unwrap(),
             seed: 0,
         };
-        let fill_labels = [1.0, 1.0, 1.0, 0.0];
-        let fill_sample = Sample::new(matrix, &fill_labels, Loss::Logistic).unwrap();
-        let fill_booster = Booster::fit(
-            &fill_sample,
+        let sample = Sample::new(matrix, labels, loss).unwrap();
+        Booster::fit(
+            &sample,
             Stopping::Fixed { rounds: 1 },
             &settings,
             &Sequential,
-        )
-        .unwrap();
-        let markout_labels = [markout_millionths; 4];
-        let markout_sample = Sample::new(matrix, &markout_labels, Loss::SquaredError).unwrap();
-        let markout_booster = Booster::fit(
-            &markout_sample,
-            Stopping::Fixed { rounds: 1 },
-            &settings,
-            &Sequential,
-        )
-        .unwrap();
-        ExecutionPair::new(
-            FillForecast::new(fill_booster).unwrap(),
-            MarkoutForecast::new(markout_booster).unwrap(),
         )
         .unwrap()
+    }
+
+    /// Fill and markout weights reading `names`, predicting fill probability ~0.75 and `markout_millionths`.
+    fn constant_execution_weights(
+        names: &Inputs,
+        markout_millionths: f64,
+    ) -> (Weights<Booster>, Weights<Booster>) {
+        let fill = constant_booster(names.width(), &[1.0, 1.0, 1.0, 0.0], Loss::Logistic);
+        let markout = constant_booster(names.width(), &[markout_millionths; 4], Loss::SquaredError);
+        (
+            Weights::new(names.clone(), fill).unwrap(),
+            Weights::new(names.clone(), markout).unwrap(),
+        )
+    }
+
+    /// The thirteen order-input names the side-signed features produce.
+    fn order_input_names() -> Inputs {
+        order_inputs(&feature_inputs(&side_signed_features()).unwrap())
+            .unwrap()
+            .inputs()
+            .clone()
+    }
+
+    #[test]
+    fn test_an_entry_rule_is_refused_execution_weights_out_of_order_or_off_loss() {
+        let mut swapped = order_input_names().names().to_vec();
+        swapped.swap(0, 1);
+        let (fill, markout) =
+            constant_execution_weights(&Inputs::try_from(swapped).unwrap(), 5_000.0);
+        assert_eq!(
+            EntryRule::choose(
+                &fill,
+                &markout,
+                side_signed_features(),
+                FillBound::Optimistic
+            ),
+            Err(EntryRuleRefusal::Weights(WeightsRefusal::Order {
+                position: 0,
+                expected: "quote_imbalance".into(),
+                stored: "microprice_offset".into(),
+            }))
+        );
+        let (fill, markout) = constant_execution_weights(&order_input_names(), 5_000.0);
+        assert_eq!(
+            EntryRule::choose(
+                &markout,
+                &markout,
+                side_signed_features(),
+                FillBound::Optimistic
+            ),
+            Err(EntryRuleRefusal::Loss(LossRefusal {
+                expected: Loss::Logistic,
+                fitted: Loss::SquaredError,
+            }))
+        );
+        assert_eq!(
+            EntryRule::choose(&fill, &fill, side_signed_features(), FillBound::Optimistic),
+            Err(EntryRuleRefusal::Loss(LossRefusal {
+                expected: Loss::SquaredError,
+                fitted: Loss::Logistic,
+            }))
+        );
     }
 
     #[test]
@@ -1339,21 +1389,25 @@ mod tests {
         .unwrap();
         let tiny_sizing = Sizing::new(DollarVolume::from_units(1), DepthCap::Uncapped).unwrap();
 
-        // EntryRule::choose refuses a pair whose width does not match order inputs (13).
-        let wrong_width_pair = constant_execution_pair(1, 5_000.0);
+        // EntryRule::choose refuses weights that read fewer names than the order inputs (13).
+        let one = Inputs::try_from(vec!["quote_imbalance".to_string()]).unwrap();
+        let (narrow_fill, narrow_markout) = constant_execution_weights(&one, 5_000.0);
         assert_eq!(
             EntryRule::choose(
-                wrong_width_pair,
+                &narrow_fill,
+                &narrow_markout,
                 side_signed_features(),
                 FillBound::Optimistic,
             ),
-            Err(EntryRuleRefusal::Width(WidthError {
-                expected: 1,
-                actual: 13,
+            Err(EntryRuleRefusal::Weights(WeightsRefusal::Count {
+                expected: 13,
+                stored: 1,
             }))
         );
+        let (fill, markout) = constant_execution_weights(&order_input_names(), 5_000.0);
         let choose_rest = EntryRule::choose(
-            constant_execution_pair(13, 5_000.0),
+            &fill,
+            &markout,
             side_signed_features(),
             FillBound::Optimistic,
         )
