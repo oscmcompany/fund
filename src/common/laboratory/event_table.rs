@@ -56,6 +56,7 @@ use crate::common::laboratory::sample::{fnv_1a, mix};
 use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
 use crate::common::market::record::BarInterval;
+use crate::common::market::trade_bars::{ConditionCode, ConditionLetter};
 use crate::common::storage::{
     Key, Provider, ReferenceKey, ReferenceTable, TickKey, TickKind, TickProvider, TradesKey,
 };
@@ -78,6 +79,22 @@ SET VARIABLE archive = 's3://' || getenv('AWS_S3_ARCHIVE_BUCKET_NAME');
 const MASSIVE_WITHDRAWN_CORRECTIONS: [&str; 3] = ["1", "8", "10"];
 
 const ALPACA_WITHDRAWN_UPDATES: [&str; 2] = ["corrected", "canceled"];
+
+/// Massive's code, and Alpaca's letter, for an intermarket sweep, which this table's SQL and the session tape both read.
+pub const MASSIVE_SWEEP: ConditionCode = ConditionCode::new(14);
+
+pub const ALPACA_SWEEP: ConditionLetter = ConditionLetter::of('F');
+
+/// The exchange Massive, and Alpaca, report an off-exchange print on (the trade reporting facilities), read alike.
+pub const MASSIVE_OFF_EXCHANGE: &str = "4";
+
+pub const ALPACA_OFF_EXCHANGE: &str = "D";
+
+/// The SQL for `instant` moved `nanoseconds` later, kept to the nanosecond; adding an interval to a `TIMESTAMP_NS`
+/// instead yields a microsecond `TIMESTAMP`, which falls before an update stamped within the same microsecond.
+fn later(instant: &str, nanoseconds: &str) -> String {
+    format!("make_timestamp_ns(epoch_ns({instant}) + {nanoseconds})")
+}
 
 /// `values` as a SQL list of string literals.
 fn quoted(values: &[&str]) -> String {
@@ -151,8 +168,8 @@ pub fn draw_order(seed: u32, event_number: u64) -> u32 {
 struct Dialect {
     time: &'static str,
     not_withdrawn: String,
-    sweep: &'static str,
-    off_exchange: &'static str,
+    sweep: String,
+    off_exchange: String,
     eligible: &'static str,
 }
 
@@ -164,8 +181,11 @@ fn dialect(provider: TickProvider) -> Dialect {
                 "coalesce(correction, '0') NOT IN ({})",
                 quoted(&MASSIVE_WITHDRAWN_CORRECTIONS)
             ),
-            sweep: "list_contains(string_split(coalesce(conditions, ''), ','), '14')",
-            off_exchange: "exchange = '4'",
+            sweep: format!(
+                "list_contains(string_split(coalesce(conditions, ''), ','), '{}')",
+                MASSIVE_SWEEP.get()
+            ),
+            off_exchange: format!("exchange = '{MASSIVE_OFF_EXCHANGE}'"),
             eligible: "eligible(conditions)",
         },
         TickProvider::Alpaca => Dialect {
@@ -174,8 +194,11 @@ fn dialect(provider: TickProvider) -> Dialect {
                 "coalesce(\"update\", '') NOT IN ({})",
                 quoted(&ALPACA_WITHDRAWN_UPDATES)
             ),
-            sweep: "list_contains(coalesce(conditions, []), 'F')",
-            off_exchange: "exchange = 'D'",
+            sweep: format!(
+                "list_contains(coalesce(conditions, []), '{}')",
+                ALPACA_SWEEP.get()
+            ),
+            off_exchange: format!("exchange = '{ALPACA_OFF_EXCHANGE}'"),
             eligible: "eligible_letters(conditions, tape)",
         },
     }
@@ -402,7 +425,10 @@ impl EventTable {
         );
         let block = format!("size >= {BLOCK_SHARES} OR price * size >= {BLOCK_DOLLARS}");
         let (events, kind) = self.clock.source();
-        let delay = self.delay.milliseconds();
+        let arrival = later(
+            "timestamp",
+            &(u64::from(self.delay.milliseconds()) * 1_000_000).to_string(),
+        );
         let (start, end) = (self.window.start(), self.window.end());
         let cap = match self.draws {
             Draws::Sampled(count) => format!(
@@ -413,10 +439,10 @@ impl EventTable {
         };
         let entries = format!(
             "CREATE TEMP TABLE entries AS
-    SELECT ticker, '{kind}' AS kind, event_number AS key, timestamp + INTERVAL {delay} MILLISECOND AS arrival
+    SELECT ticker, '{kind}' AS kind, event_number AS key, {arrival} AS arrival
     FROM {events} JOIN universe USING (ticker)
     WHERE timestamp >= {open} + INTERVAL {start} MINUTE AND timestamp < {open} + INTERVAL {end} MINUTE
-      AND timestamp + INTERVAL {delay} MILLISECOND <= {last_read}{cap};
+      AND {arrival} <= {last_read}{cap};
 "
         );
         let horizons = named(&self.horizons);
@@ -450,6 +476,14 @@ impl EventTable {
             format!("10000 * (spy_forward_{name} / spy_mid - 1) AS forward_spy_{name}")
         });
         let resting = self.resting.seconds();
+        let probe = later("arrival", "seconds::BIGINT * 1000000000");
+        let window_end =
+            |arrival: &str| later(arrival, &(u64::from(resting) * 1_000_000_000).to_string());
+        let (entries_end, started_end, ended_end) = (
+            window_end("entries.arrival"),
+            window_end("started.arrival"),
+            window_end("ended.arrival"),
+        );
         let (mut fill_times, mut resting_labels, mut resting_columns) =
             (String::new(), String::new(), String::new());
         for (side, bound) in
@@ -614,9 +648,9 @@ CREATE TEMP TABLE quote_probes AS
             ('SPY', 'now', 0), ('SPY', 'back_5', -5), ('SPY', 'back_30', -30), ('SPY', 'back_120', -120), ('SPY', 'back_1800', -1800),
             ('QQQ', 'now', 0), ('QQQ', 'back_5', -5), ('QQQ', 'back_30', -30), ('QQQ', 'back_120', -120)
         ) AS offsets(source, probe, seconds))
-    SELECT sources.ticker, kind, key, arrival, sources.source, read_ticker, probe, arrival + to_seconds(seconds) AS probe_time
+    SELECT sources.ticker, kind, key, arrival, sources.source, read_ticker, probe, {probe} AS probe_time
     FROM sources JOIN offsets USING (source)
-    WHERE arrival + to_seconds(seconds) <= {last_read}
+    WHERE {probe} <= {last_read}
     UNION ALL
     SELECT ticker, kind, key, arrival, source, read_ticker, 'forward_close', {last_read}
     FROM sources WHERE source IN ('own', 'SPY');
@@ -644,7 +678,7 @@ CREATE TEMP TABLE mid_steps AS
         FROM (SELECT * FROM steps UNION ALL SELECT * FROM reads))
     SELECT ticker, kind, key, largest AS largest_mid_step_seconds_5 FROM windowed WHERE key IS NOT NULL;
 CREATE TEMP TABLE trade_probes AS
-    SELECT ticker, kind, key, arrival, probe, arrival + to_seconds(seconds) AS probe_time
+    SELECT ticker, kind, key, arrival, probe, {probe} AS probe_time
     FROM entries, (VALUES ('now', 0), ('back_5', -5), ('back_30', -30), ('back_120', -120)) AS offsets(probe, seconds);
 CREATE TEMP TABLE trade_probed AS
     SELECT trade_probes.*, trade_states.* EXCLUDE (ticker)
@@ -657,7 +691,7 @@ CREATE TEMP TABLE trade_events_back AS
     JOIN trade_events ON trade_events.ticker = now.ticker AND trade_events.event_number = now.event_number - windows.window_length;
 CREATE TEMP TABLE market_probed AS
     WITH probes AS (
-        SELECT ticker, kind, key, probe, arrival + to_seconds(seconds) AS probe_time
+        SELECT ticker, kind, key, probe, {probe} AS probe_time
         FROM entries, (VALUES ('now', 0), ('back_30', -30)) AS offsets(probe, seconds))
     SELECT probes.*, market_flow.cumulative_signed_dollars, market_flow.cumulative_dollars
     FROM probes ASOF LEFT JOIN market_flow ON probes.probe_time >= market_flow.timestamp;
@@ -669,7 +703,7 @@ CREATE TEMP TABLE resting AS
         SELECT entries.ticker, entries.kind, entries.key, entries.arrival, quote_states.bid, quote_states.ask
         FROM entries ASOF LEFT JOIN quote_states
           ON entries.ticker = quote_states.ticker AND entries.arrival >= quote_states.timestamp
-        WHERE entries.arrival + INTERVAL {resting} SECOND <= {last_read}),
+        WHERE {entries_end} <= {last_read}),
     started AS (
         SELECT touched.*, start_print.event_number AS start_event
         FROM touched ASOF LEFT JOIN trade_states start_print
@@ -677,11 +711,11 @@ CREATE TEMP TABLE resting AS
     ended AS (
         SELECT started.*, end_print.event_number AS end_event
         FROM started ASOF LEFT JOIN trade_states end_print
-          ON started.ticker = end_print.ticker AND started.arrival + INTERVAL {resting} SECOND >= end_print.timestamp),
+          ON started.ticker = end_print.ticker AND {started_end} >= end_print.timestamp),
     windowed AS (
         SELECT ended.*, window_quote.bid AS bid_at_window, window_quote.ask AS ask_at_window
         FROM ended ASOF LEFT JOIN quote_states window_quote
-          ON ended.ticker = window_quote.ticker AND ended.arrival + INTERVAL {resting} SECOND >= window_quote.timestamp),
+          ON ended.ticker = window_quote.ticker AND {ended_end} >= window_quote.timestamp),
     spans AS (
         SELECT ticker, kind, key, bid, ask, unnest(range(coalesce(start_event, 0) + 1, end_event + 1)) AS event_number
         FROM windowed WHERE bid IS NOT NULL AND end_event > coalesce(start_event, 0)),
@@ -1157,7 +1191,9 @@ mod tests {
         assert!(statements.contains("TIMESTAMP '2025-11-28 14:30:00' + INTERVAL 210 MINUTE"));
         assert!(statements.contains("< TIMESTAMP '2025-11-28 18:00:00'"));
         assert!(statements.contains("210 - minutes_since_open AS minutes_to_close"));
-        assert!(statements.contains("timestamp + INTERVAL 1000 MILLISECOND AS arrival"));
+        assert!(
+            statements.contains("make_timestamp_ns(epoch_ns(timestamp) + 1000000000) AS arrival")
+        );
         let saturday = date(2025, 11, 29);
         assert_eq!(
             table(TickProvider::Massive, 210).statements(
@@ -1242,8 +1278,10 @@ mod tests {
             "10000 * (mid_forward_60 / mid - 1) AS raw_60, 10000 * (mid_forward_close / mid - 1) AS raw_close",
             "raw_15 - 10000 * (spy_forward_15 / spy_mid - 1) AS net_15",
             "spread_forward_30 AS forward_spread_30",
-            "entries.arrival + INTERVAL 60 SECOND <= TIMESTAMP '2025-06-16 19:59:59'",
+            "make_timestamp_ns(epoch_ns(entries.arrival) + 60000000000) <= TIMESTAMP '2025-06-16 19:59:59'",
             "forward_sell_entry_price_conservative,\n        forward_bid_at_window",
+            "list_contains(string_split(coalesce(conditions, ''), ','), '14') AS sweep",
+            "exchange = '4' AS off_exchange",
         ] {
             assert!(defaults.contains(spelled), "{spelled}");
         }
@@ -1261,7 +1299,7 @@ mod tests {
             "AS raw_seconds_30",
             "AS net_2",
             "AS forward_spy_5",
-            "started.arrival + INTERVAL 15 SECOND >= end_print.timestamp",
+            "make_timestamp_ns(epoch_ns(started.arrival) + 15000000000) >= end_print.timestamp",
         ] {
             assert!(study.contains(spelled), "{spelled}");
         }
@@ -1292,7 +1330,7 @@ mod tests {
         let every = build(Draws::Every);
         assert!(!every.contains("draw_order(draw_seed"));
         assert!(every.contains(
-            "AND timestamp + INTERVAL 1000 MILLISECOND <= TIMESTAMP '2025-06-16 19:59:59';\n"
+            "AND make_timestamp_ns(epoch_ns(timestamp) + 1000000000) <= TIMESTAMP '2025-06-16 19:59:59';\n"
         ));
     }
 

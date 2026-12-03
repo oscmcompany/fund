@@ -296,7 +296,7 @@ fn write_conditions(directory: &Path) {
 /// Whether AAA also prints the probes of what may set the high, at 13:50 UTC, or `DIPS` at 13:40 UTC, either shifting
 /// its later print numbers, or BBB quotes nothing before 13:35 UTC, or AAA quotes one spike, a mid of 101.00 at
 /// 13:50:01 UTC between the grid's 100.600 and 100.601, tied with a mid of 99.01 that sorts before it, and nothing from
-/// 13:50:10 to 13:50:24 UTC.
+/// 13:50:10 to 13:50:24 UTC, or AAA quotes a mid of 100.50 half a microsecond after 13:50:01 UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Probes {
     Without,
@@ -304,6 +304,7 @@ enum Probes {
     Dips,
     Unquoted,
     Spike,
+    Nanosecond,
 }
 
 /// AAA's prints below the grid's, as milliseconds after the open, price in ten-thousandths of a dollar, and whether
@@ -401,12 +402,12 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let probe_trades = match probes {
-        Probes::Without | Probes::Unquoted | Probes::Spike => String::new(),
+        Probes::Without | Probes::Unquoted | Probes::Spike | Probes::Nanosecond => String::new(),
         Probes::With => format!("UNION ALL {probe_trades}"),
         Probes::Dips => format!("UNION ALL SELECT * FROM (VALUES {dips})"),
     };
     let unquoted = match probes {
-        Probes::Without | Probes::With | Probes::Dips => "",
+        Probes::Without | Probes::With | Probes::Dips | Probes::Nanosecond => "",
         Probes::Unquoted => "WHERE NOT (ticker = 'BBB' AND step < 150)",
         Probes::Spike => "WHERE NOT (ticker = 'AAA' AND step BETWEEN 605 AND 612)",
     };
@@ -426,6 +427,14 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         101.01::DECIMAL(18, 6), 200::DECIMAL(20, 6), 'Q', 'P', ['R'], 'A'
         UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 99.00::DECIMAL(18, 6), 100::DECIMAL(20, 6),
         99.02::DECIMAL(18, 6), 200::DECIMAL(20, 6), 'Q', 'P', ['R'], 'A'"
+        }
+        (Probes::Nanosecond, TickProvider::Massive) => {
+            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01.000000500', NULL::TIMESTAMP_NS,
+        100.49::DECIMAL(18, 6), 100.51::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)"
+        }
+        (Probes::Nanosecond, TickProvider::Alpaca) => {
+            "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01.000000500', 100.49::DECIMAL(18, 6),
+        100::DECIMAL(20, 6), 100.51::DECIMAL(18, 6), 200::DECIMAL(20, 6), 'Q', 'P', ['R'], 'A'"
         }
     };
     format!(
@@ -706,6 +715,30 @@ WHERE ticker = 'AAA' AND arrival < TIMESTAMP '2025-06-16 13:50:09' ORDER BY arri
 13:50:08.500,1
 "
     );
+}
+
+/// With no read delay, an update stamped half a microsecond past 13:50:01 UTC is read at its own instant, so the book
+/// in force at the read is that update's 100.49 bid, aged nothing, rather than the grid's 100.59 from 13:50:00.
+#[test]
+fn test_a_read_at_no_delay_sees_its_own_nanosecond_update() {
+    let table = EventTable::new(
+        TickProvider::Massive,
+        EventClock::QuoteUpdates,
+        ReadDelay::from_milliseconds(0),
+        Draws::Every,
+        EntryWindow::new(20, 21).unwrap(),
+    );
+    let (stdout, stderr) = run(
+        table,
+        TickProvider::Massive,
+        Probes::Nanosecond,
+        "
+SELECT round(screen_bid, 2), screen_quote_age, typeof(arrival)
+FROM 'table/rows_massive_2025-06-16.parquet'
+WHERE ticker = 'AAA' AND arrival > TIMESTAMP '2025-06-16 13:50:00.5' AND arrival < TIMESTAMP '2025-06-16 13:50:01.5';
+",
+    );
+    assert_eq!(stdout, "100.49,0.0,TIMESTAMP_NS\n", "{stderr}");
 }
 
 /// Three quote updates per name, each read half a second after it, so the quote in force at the read is the drawn
