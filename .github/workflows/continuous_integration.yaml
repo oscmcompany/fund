@@ -29,8 +29,8 @@ jobs:
         uses: dorny/paths-filter@v3
         id: changes
         with:
-          # The toolchain file and devenv define what both halves share, so they
-          # trigger both.
+          # The toolchain file, devenv and this workflow define what both halves
+          # share, so they trigger both.
           filters: |
             rust:
               - 'src/**'
@@ -50,6 +50,7 @@ jobs:
               - 'devenv.nix'
               - 'devenv.yaml'
               - 'devenv.lock'
+              - '.github/workflows/continuous_integration.yaml'
             base:
               - '**/*.nix'
               - '**/*.md'
@@ -83,8 +84,8 @@ jobs:
         with:
           cache-on-failure: false
           shared-key: rust-continuous-integration
-          # The key carries the toolchain and lockfile hash, since a cache entry
-          # is immutable and a fixed key never refreshes; only master saves.
+          # Leave add-rust-environment-hash-key at its default so the key carries
+          # the toolchain and lockfile hash; only master saves.
           save-if: ${{ github.ref == 'refs/heads/master' }}
       # Deliberately no llvm-cov cache. It restored target/llvm-cov-target at a
       # cost of 117-180s on every Rust pull request and bought nothing: measured
