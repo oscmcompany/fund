@@ -29,8 +29,8 @@ jobs:
         uses: dorny/paths-filter@v3
         id: changes
         with:
-          # The toolchain file and devenv define what both halves share, so they
-          # trigger both.
+          # The toolchain file, devenv and this workflow define what both halves
+          # share, so they trigger both.
           filters: |
             rust:
               - 'src/**'
@@ -50,6 +50,7 @@ jobs:
               - 'devenv.nix'
               - 'devenv.yaml'
               - 'devenv.lock'
+              - '.github/workflows/continuous_integration.yaml'
             base:
               - '**/*.nix'
               - '**/*.md'
@@ -83,8 +84,9 @@ jobs:
         with:
           cache-on-failure: false
           shared-key: rust-continuous-integration
-          save-if: true
-          add-rust-environment-hash-key: false
+          # Leave add-rust-environment-hash-key at its default so the key carries
+          # the toolchain and lockfile hash; only master saves.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # Deliberately no llvm-cov cache. It restored target/llvm-cov-target at a
       # cost of 117-180s on every Rust pull request and bought nothing: measured
       # across runs 32381409920 and 32383074109, the Rust checks took 370s with
@@ -107,8 +109,11 @@ jobs:
       # CI only, so no laptop or host carries the tool; it fetches the RustSec
       # database, so a new advisory fails the next Rust pull request by design.
       # Last, so a fresh advisory never hides the build and test results.
+      - name: Install cargo-deny
+        if: ${{ !cancelled() && steps.changes.outputs.rust == 'true' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
       - name: Check dependency advisories, licences and sources
         if: ${{ !cancelled() && steps.changes.outputs.rust == 'true' }}
-        run: |
-          cargo install --locked --version 0.20.2 cargo-deny
-          cargo deny --workspace check
+        run: cargo deny --workspace check
