@@ -220,6 +220,13 @@ impl Feature {
         POSITIONS[&self]
     }
 
+    /// The feature whose `column` is `column`, if any.
+    pub fn from_column(column: &str) -> Option<Feature> {
+        ALL.iter()
+            .copied()
+            .find(|feature| feature.column() == column)
+    }
+
     /// The feature's column name, the event table's spelling where it has one.
     pub fn column(self) -> String {
         let seconds = |back: SecondsBack| back.seconds().get();

@@ -6,5 +6,6 @@ pub mod component;
 pub mod execution;
 pub mod loss;
 pub mod matrix;
+pub mod recipe;
 pub mod registry;
 pub mod ridge;
