@@ -9,6 +9,12 @@ use std::process::Command;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use fund::common::book::Side;
 use fund::common::cost::FillBound;
+use fund::common::fold::context::{DailyLookback, SessionContext};
+use fund::common::fold::event::{PrintUpdate, PrintVenue};
+use fund::common::fold::market::MarketSet;
+use fund::common::fold::read::Read;
+use fund::common::fold::timing::{KnownAtSource, PointInTime};
+use fund::common::fold::{EventFold, FoldEvent, Members};
 use fund::common::journal::RunId;
 use fund::common::laboratory::entry::{EventRow, ExitUnread, Resting, UnknownCause};
 use fund::common::laboratory::event_table::depth::DepthColumns;
@@ -16,13 +22,14 @@ use fund::common::laboratory::event_table::{
     DRAW_ORDER_MACROS, Draws, EntryWindow, EventClock, EventTable, EventTableRefusal,
     ForwardHorizons, Horizon, ReadDelay, RestingWindow, draw_order, draw_seed,
 };
+use fund::common::laboratory::forward::{Labeled, Labeler, event_row};
 use fund::common::laboratory::universe::{Universe, UniverseSize, universe};
 use fund::common::market::aggregate::TradeTotals;
 use fund::common::market::record::{BarInterval, Partition};
 use fund::common::market::security_details::{SecurityDetails, SecurityType};
 use fund::common::market::trade_bars::{
-    Condition, ConditionCode, ConditionLetter, ConditionStatus, HighLow, OpenClose, TradeBar,
-    TradeConditions, TradeSums, UpdateRules,
+    Condition, ConditionCode, ConditionLetter, ConditionStatus, Eligibility, HighLow, OpenClose,
+    TradeBar, TradeConditions, TradeSums, UpdateRules,
 };
 use fund::common::market::{DollarVolume, Price, Shares, StampedPrice, Symbol, TradeCount};
 use fund::common::storage::{
@@ -32,6 +39,7 @@ use fund::common::storage::{
 use fund::common::time::calendar::{TradingCalendar, TradingSession};
 use fund::common::time::{SessionDate, SessionRange};
 use fund::laboratory::event_rows::{Untouched, event_rows};
+use fund::laboratory::tape::quote_tape;
 use fund::storage::provenance::{Provenance, Subscription};
 use fund::storage::reference::{
     decode_details_snapshot, encode_conditions, encode_security_details,
@@ -1441,6 +1449,258 @@ fn test_the_reader_keeps_untouched_rows_and_unknown_labels_apart() {
                 minute.resting(side, bound),
                 Resting::Unknown(UnknownCause::WindowPastLastRead)
             );
+        }
+    }
+}
+
+/// Each of AAA's and BBB's reads the fold takes of the table's own quotes file, keyed by name and arrival, with the
+/// labeler's labels at `horizon` and the close, as the table spells them: four targets per horizon, then each side's
+/// and bound's filled, seconds to fill and entry price.
+fn labeled(
+    file: bytes::Bytes,
+    point_in_time: PointInTime,
+    horizon: u32,
+    window_seconds: u32,
+    prints: &[(&str, i64, i64)],
+) -> BTreeMap<(String, i64), Vec<Option<f64>>> {
+    let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+    let session = TradingSession::new(date(6, 16), at(9, 30), at(16, 0)).unwrap();
+    let universe = named();
+    let lookback = DailyLookback::before(&calendar(), session.date());
+    let contexts = universe.members().iter().map(|member| {
+        SessionContext::new(
+            &lookback,
+            member.symbol(),
+            member.rank(),
+            member.industry(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    });
+    let market = MarketSet::of(&universe, UniverseSize::new(NonZeroU16::new(10).unwrap())).unwrap();
+    let members = Members::new(contexts, market);
+    let tape = quote_tape(file, TickProvider::Massive, &session, &members).unwrap();
+    assert_eq!(tape.refused().count(), 0);
+    let mut fold = EventFold::open(&session, point_in_time, members).unwrap();
+    let horizons = ForwardHorizons::from_seconds([NonZeroU32::new(horizon).unwrap()].into());
+    let window = RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap());
+    let mut labeler = Labeler::new(&horizons, window, &session);
+    let (open, _) = session.hours();
+    let (mut reads, mut forwards) = (Vec::new(), Vec::new());
+    let mut prints = prints.iter().peekable();
+    for event in tape.events() {
+        let known_at = match event {
+            FoldEvent::Quote(update) => update.known_at(),
+            FoldEvent::Print(print) => print.known_at(),
+            FoldEvent::Clock(now) => *now,
+        };
+        // Each print stamped at or before the next quote is folded first, as the table's prints are regular sales.
+        while let Some((raw, milliseconds, price)) = prints.next_if(|(_, milliseconds, _)| {
+            open + TimeDelta::milliseconds(*milliseconds) <= known_at
+        }) {
+            let printed = open + TimeDelta::milliseconds(*milliseconds);
+            let print = FoldEvent::Print(
+                PrintUpdate::new(
+                    Symbol::new(raw).unwrap(),
+                    printed,
+                    printed,
+                    fixture_price(*price),
+                    Shares::whole(100).unwrap(),
+                    false,
+                    PrintVenue::Exchange,
+                    Eligibility::Resolved(UpdateRules::EVERYTHING),
+                )
+                .unwrap(),
+            );
+            fold.apply(&print, |read| {
+                labeler.track(&read).unwrap();
+                reads.push(read);
+            })
+            .unwrap();
+            labeler.observe(&print, |forward| forwards.push(forward));
+        }
+        fold.apply(event, |read| {
+            labeler.track(&read).unwrap();
+            reads.push(read);
+        })
+        .unwrap();
+        labeler.observe(event, |forward| forwards.push(forward));
+    }
+    fold.close(|read| {
+        labeler.track(&read).unwrap();
+        reads.push(read);
+    });
+    labeler.close(|forward| forwards.push(forward));
+    // Each read's labels by key: one per horizon, and its resting labels.
+    let mut by_read = BTreeMap::new();
+    for labeled in forwards {
+        let (key, horizon) = match &labeled {
+            Labeled::Horizon(forward) => (
+                (forward.symbol().clone(), forward.quote(), forward.at()),
+                Some(forward.label().horizon()),
+            ),
+            Labeled::Resting(forward) => (
+                (forward.symbol().clone(), forward.quote(), forward.at()),
+                None,
+            ),
+        };
+        let replaced = by_read
+            .entry(key)
+            .or_insert_with(BTreeMap::new)
+            .insert(horizon, labeled);
+        assert!(replaced.is_none());
+    }
+    let read_key = |read: &Read| (read.symbol().clone(), read.quote(), read.at());
+    let mut read_keys: Vec<_> = reads.iter().map(read_key).collect();
+    read_keys.sort();
+    assert_eq!(by_read.keys().cloned().collect::<Vec<_>>(), read_keys);
+    let expected: Vec<_> = horizons.horizons().map(Some).chain([None]).collect();
+    reads
+        .iter()
+        .map(|read| {
+            let labels = &by_read[&read_key(read)];
+            let mut found: Vec<_> = labels.keys().copied().collect();
+            found.sort_by_key(|horizon| horizon.is_none());
+            assert_eq!(found, expected);
+            let at_horizon = |horizon| match &labels[&Some(horizon)] {
+                Labeled::Horizon(forward) => forward.clone(),
+                Labeled::Resting(_) => unreachable!("a horizon's key holds its label"),
+            };
+            let resting = match &labels[&None] {
+                Labeled::Resting(forward) => forward.clone(),
+                Labeled::Horizon(_) => unreachable!("the resting key holds the resting labels"),
+            };
+            let mut values = Vec::new();
+            for horizon in horizons.horizons() {
+                let label = at_horizon(horizon).label().label().ok();
+                values.extend([
+                    label.map(|label| label.raw()),
+                    label.and_then(|label| label.net().ok()),
+                    label.and_then(|label| label.index().ok()),
+                    label.map(|label| label.spread()),
+                ]);
+            }
+            let row = event_row(read, &at_horizon(Horizon::Close), &resting).unwrap();
+            for (side, bound) in
+                Side::iter().flat_map(|side| FillBound::iter().map(move |bound| (side, bound)))
+            {
+                values.extend(match row.resting(side, bound) {
+                    Resting::Filled { after, price } => [
+                        Some(1.0),
+                        Some(after.num_nanoseconds().unwrap() as f64 / 1e9),
+                        Some(price.dollars()),
+                    ],
+                    Resting::Unfilled { cross_at_window } => {
+                        [Some(0.0), None, Some(cross_at_window.dollars())]
+                    }
+                    Resting::Unknown(_) => [None, None, None],
+                });
+            }
+            let key = (
+                read.symbol().as_str().to_string(),
+                read.at().timestamp_nanos_opt().unwrap(),
+            );
+            (key, values)
+        })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(6))]
+
+    /// The labeler, over the fold's reads of the very quotes file the table reads, gives every arrival the table draws
+    /// the table's own targets and resting labels; AAA's spike ties at 13:50:01 are stored in the reverse of the
+    /// table's order, so a tape keeping the stored order reads the other mid there.
+    #[test]
+    fn test_the_labeler_agrees_with_the_table(
+        spike in any::<bool>(),
+        delay in prop_oneof![Just(1000_u32), Just(500), 0..3000_u32],
+        horizon in 1..120_u32,
+        window_seconds in 1..90_u32,
+    ) {
+        let (probes, entry_window) = match spike {
+            true => (Probes::Spike, EntryWindow::new(20, 21).unwrap()),
+            false => (Probes::Dips, EntryWindow::new(9, 11).unwrap()),
+        };
+        let table = EventTable::new(
+            TickProvider::Massive,
+            EventClock::QuoteUpdates,
+            ReadDelay::from_milliseconds(delay),
+            Draws::Every,
+            entry_window,
+        )
+        .with_resting_window(RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap()))
+        .with_horizons(ForwardHorizons::from_seconds([NonZeroU32::new(horizon).unwrap()].into()));
+        let suffix = Horizon::After(NonZeroU32::new(horizon).unwrap()).suffix();
+        let (stdout, stderr, file) = run_then(
+            table,
+            TickProvider::Massive,
+            probes,
+            &format!(
+                "
+SELECT ticker, epoch_ns(arrival), raw_{suffix}, net_{suffix}, forward_spy_{suffix}, forward_spread_{suffix},
+    raw_close, net_close, forward_spy_close, forward_spread_close,
+    COLUMNS('forward_(buy|sell)_(filled|fill_seconds|entry_price)_.*')::DOUBLE
+FROM 'table/rows_massive_2025-06-16.parquet' ORDER BY ticker, key;
+"
+            ),
+            |directory| {
+                std::fs::read(directory.join(
+                    "scratch/ticks/kind=quotes/provider=massive/session=2025-06-16/data.parquet",
+                ))
+            },
+        );
+        let file = bytes::Bytes::from(file.unwrap_or_else(|error| panic!("{error}: {stderr}")));
+        let mut table_rows: BTreeMap<(String, i64), Vec<Option<f64>>> = BTreeMap::new();
+        for line in stdout.lines() {
+            let cells: Vec<&str> = line.split(',').collect();
+            let values: Vec<Option<f64>> = cells[2..]
+                .iter()
+                .map(|cell| match *cell {
+                    "" | "NULL" => None,
+                    cell => Some(cell.parse().unwrap()),
+                })
+                .collect();
+            let key = (cells[0].to_string(), cells[1].parse().unwrap());
+            // Updates tied at an instant are read at its last, so every row of one arrival carries the same labels.
+            if let Some(earlier) = table_rows.insert(key, values.clone()) {
+                prop_assert_eq!(earlier, values);
+            }
+        }
+        let grid = (0..7800_i64).flat_map(|print| {
+            ["AAA", "BBB"].map(|raw| (raw, 1000 + 3000 * print, 1_000_000 + 15 * print))
+        });
+        let dips = DIPS
+            .iter()
+            .filter(|(_, _, dip)| !spike && *dip == Dip::Eligible)
+            .map(|(milliseconds, price, _)| ("AAA", *milliseconds, *price));
+        let mut prints: Vec<(&str, i64, i64)> = grid.chain(dips).collect();
+        prints.sort_by_key(|(_, milliseconds, _)| *milliseconds);
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(delay),
+            entry_window,
+            KnownAtSource::SipStamp,
+        );
+        let labeled = labeled(file, point_in_time, horizon, window_seconds, &prints);
+        // Two names over one minute, less AAA's gap, or over two.
+        prop_assert!(table_rows.len() >= 50, "{}{}", stdout, stderr);
+        prop_assert_eq!(table_rows.keys().collect::<Vec<_>>(), labeled.keys().collect::<Vec<_>>());
+        for (key, values) in &table_rows {
+            let ours = &labeled[key];
+            prop_assert_eq!(values.len(), ours.len());
+            for (column, (theirs, ours)) in values.iter().zip(ours).enumerate() {
+                match (theirs, ours) {
+                    (Some(theirs), Some(ours)) => prop_assert!(
+                        (theirs - ours).abs() <= 1e-9 * theirs.abs().max(1.0),
+                        "{:?} column {}: {} against {}", key, column, theirs, ours
+                    ),
+                    (None, None) => {}
+                    (Some(_), None) | (None, Some(_)) => {
+                        prop_assert!(false, "{:?} column {}: {:?} against {:?}", key, column, theirs, ours)
+                    }
+                }
+            }
         }
     }
 }

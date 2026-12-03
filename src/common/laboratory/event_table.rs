@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
 
 use chrono::{DateTime, Utc};
@@ -12,6 +12,7 @@ use strum::IntoEnumIterator;
 use self::depth::DepthColumns;
 
 pub use crate::common::fold::timing::{EmptyWindow, EntryWindow, ReadDelay};
+pub use crate::common::laboratory::forward::{ForwardHorizons, Horizon, RestingWindow};
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
@@ -220,77 +221,15 @@ impl Draws {
     }
 }
 
-/// The delays after arrival at which the forward targets are read, each named by its whole minutes or else by
-/// `seconds_` and its seconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForwardHorizons(BTreeSet<NonZeroU32>);
-
-impl ForwardHorizons {
-    pub fn from_seconds(seconds: BTreeSet<NonZeroU32>) -> Self {
-        Self(seconds)
-    }
-
-    /// Each horizon's name in the columns it adds beside its seconds, shortest first.
-    fn named(&self) -> Vec<(String, u32)> {
-        self.0
-            .iter()
-            .map(|seconds| (Horizon::After(*seconds).suffix(), seconds.get()))
-            .collect()
-    }
-}
-
-/// A horizon the forward columns are read at: a delay after arrival, or the session's last read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Horizon {
-    After(NonZeroU32),
-    Close,
-}
-
-impl Horizon {
-    /// The suffix of the horizon's forward columns: its whole minutes, else `seconds_` and its seconds, or `close`.
-    pub fn suffix(self) -> String {
-        match self {
-            Self::After(seconds) => match seconds.get() % 60 {
-                0 => (seconds.get() / 60).to_string(),
-                _ => format!("seconds_{seconds}"),
-            },
-            Self::Close => "close".to_string(),
-        }
-    }
-}
-
-/// One, five, fifteen, thirty and sixty minutes.
-impl Default for ForwardHorizons {
-    fn default() -> Self {
-        Self(
-            [60, 300, 900, 1800, 3600]
-                .into_iter()
-                .filter_map(NonZeroU32::new)
-                .collect(),
-        )
-    }
-}
-
-/// How long each side's order rests at the touch in force at arrival; a row whose window passes the last read has no
-/// resting labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RestingWindow(NonZeroU32);
-
-impl RestingWindow {
-    pub fn from_seconds(seconds: NonZeroU32) -> Self {
-        Self(seconds)
-    }
-
-    pub fn seconds(self) -> u32 {
-        self.0.get()
-    }
-}
-
-/// Sixty seconds.
-impl Default for RestingWindow {
-    fn default() -> Self {
-        Self(NonZeroU32::new(60).expect("sixty is not zero"))
-    }
+/// Each horizon after arrival's name in the columns it adds beside its seconds, shortest first.
+fn named(horizons: &ForwardHorizons) -> Vec<(String, u32)> {
+    horizons
+        .horizons()
+        .filter_map(|horizon| match horizon {
+            Horizon::After(seconds) => Some((horizon.suffix(), seconds.get())),
+            Horizon::Close => None,
+        })
+        .collect()
 }
 
 /// What a table draws and how it reads it, the same for every session it is built over.
@@ -457,7 +396,7 @@ impl EventTable {
       AND timestamp + INTERVAL {delay} MILLISECOND <= {last_read}{cap};
 "
         );
-        let horizons = self.horizons.named();
+        let horizons = named(&self.horizons);
         // The reader derives `raw_` and `forward_spread_` plus `Horizon::Close.suffix()`, so the writer names
         // those two columns through the same suffix.
         let close_suffix = Horizon::Close.suffix();
@@ -1019,6 +958,8 @@ fn daily_lookback(
 #[cfg(test)]
 mod tests {
     use chrono::{Datelike, Months, NaiveDate, NaiveTime};
+
+    use std::num::NonZeroU32;
 
     use super::*;
     use crate::common::laboratory::universe::{UniverseSize, universe};
