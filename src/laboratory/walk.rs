@@ -41,7 +41,7 @@ use crate::common::monoid::{Monoid, Tally};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::compare::TradeSet;
-use crate::laboratory::tape::SessionTape;
+use crate::laboratory::tape::{SessionTape, TapeContents};
 
 /// A fitted model read inline on one read's feature vector, dispatched statically over the closed model set.
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +357,8 @@ pub enum WalkDecisionRefusal {
 /// Why walking a session failed whole.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WalkRefusal {
+    #[error("the tape holds quotes only, so resting fills and print features cannot be measured")]
+    QuotesOnlyTape,
     #[error("two arms share the name `{}`", .name.as_str())]
     DuplicateArm { name: Name },
     #[error("arm `{}` asks for horizon {horizon:?}, which the labeler does not track", .arm.as_str())]
@@ -371,13 +373,9 @@ pub enum WalkRefusal {
         longest: Horizon,
     },
     #[error(
-        "arm `{}` asks for horizon Close while flattening {flatten_before_close} minutes before close",
-        .arm.as_str()
+        "horizon Close cannot run with arms while flattening {flatten_before_close} minutes before close"
     )]
-    CloseArmUnderFlatten {
-        arm: Name,
-        flatten_before_close: u16,
-    },
+    CloseHorizonUnderFlatten { flatten_before_close: u16 },
     #[error("the fold and labeler disagreed on a read: {0}")]
     Seam(#[from] EventRowRefusal),
     #[error("the fold refused an event: {0}")]
@@ -842,21 +840,24 @@ pub fn walk(
     sample: &mut SampleWriter,
     labels: &mut LabelWriter,
 ) -> Result<Walked, WalkRefusal> {
+    match tape.contents() {
+        TapeContents::QuotesOnly => return Err(WalkRefusal::QuotesOnlyTape),
+        TapeContents::Complete => {}
+    }
     let point_in_time = fold.point_in_time();
     let longest = point_in_time.longest_horizon();
     let flatten_before_close = point_in_time.entry_window().flatten_before_close();
+    if longest == Horizon::Close && flatten_before_close > 0 && !arms.is_empty() {
+        return Err(WalkRefusal::CloseHorizonUnderFlatten {
+            flatten_before_close,
+        });
+    }
     let mut seen_arms = BTreeSet::new();
     let mut trades: BTreeMap<(Name, Threshold), Vec<Trade>> = BTreeMap::new();
     for arm in arms {
         if !seen_arms.insert(arm.name.clone()) {
             return Err(WalkRefusal::DuplicateArm {
                 name: arm.name.clone(),
-            });
-        }
-        if arm.horizon == Horizon::Close && flatten_before_close > 0 {
-            return Err(WalkRefusal::CloseArmUnderFlatten {
-                arm: arm.name.clone(),
-                flatten_before_close,
             });
         }
         if arm.horizon > longest {
@@ -1019,9 +1020,9 @@ mod tests {
     fn cost_model() -> CostModel {
         // 24 fills alternating $0.009 and $0.011/share -> mean $0.01/share with a small positive error.
         let estimate = (0..24)
-            .map(|index| match index % 2 {
-                0 => CostEstimate::of(PerShare::from_millionths(9_000).unwrap()),
-                _ => CostEstimate::of(PerShare::from_millionths(11_000).unwrap()),
+            .map(|index| match index % 2 == 0 {
+                true => CostEstimate::of(PerShare::from_millionths(9_000).unwrap()),
+                false => CostEstimate::of(PerShare::from_millionths(11_000).unwrap()),
             })
             .fold(CostEstimate::empty(), CostEstimate::combine);
         let fees = FeeRegime::CommissionFree {
@@ -1720,28 +1721,69 @@ mod tests {
             })
         );
 
-        // Close arm under non-zero flatten_before_close.
+        // Close declaration (with either Close or finite arm) under non-zero flatten_before_close.
         let flatten_point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(1_000),
             EntryWindow::new(0, 10),
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        assert_eq!(
+        // With no arms, sampling alone under Close + flatten is allowed.
+        assert!(
             walk(
                 &trading,
                 &empty_tape,
                 EventFold::open(&trading, flatten_point_in_time, members_one.clone()).unwrap(),
                 Labeler::new(&horizons, RestingWindow::default(), &trading),
-                &[arm_with("close_arm", Horizon::Close)],
+                &[],
+                &design,
+                &mut sample_writer,
+                &mut label_writer,
+            )
+            .is_ok()
+        );
+        for horizon in [Horizon::Close, thirty] {
+            assert_eq!(
+                walk(
+                    &trading,
+                    &empty_tape,
+                    EventFold::open(&trading, flatten_point_in_time, members_one.clone()).unwrap(),
+                    Labeler::new(&horizons, RestingWindow::default(), &trading),
+                    &[arm_with("flattened", horizon)],
+                    &design,
+                    &mut sample_writer,
+                    &mut label_writer,
+                ),
+                Err(WalkRefusal::CloseHorizonUnderFlatten {
+                    flatten_before_close: 10,
+                })
+            );
+        }
+
+        // Quotes-only tape is refused before walking.
+        let quotes_only = crate::laboratory::tape::quote_tape(
+            crate::laboratory::tape::tests::file(
+                crate::common::storage::TickProvider::Alpaca,
+                &[],
+                6,
+            ),
+            crate::common::storage::TickProvider::Alpaca,
+            &trading,
+            &members_one,
+        )
+        .unwrap();
+        assert_eq!(
+            walk(
+                &trading,
+                &quotes_only,
+                EventFold::open(&trading, close_point_in_time, members_one.clone()).unwrap(),
+                Labeler::new(&horizons, RestingWindow::default(), &trading),
+                &[arm_with("same", thirty)],
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
             ),
-            Err(WalkRefusal::CloseArmUnderFlatten {
-                arm: Name::new("close_arm").unwrap(),
-                flatten_before_close: 10,
-            })
+            Err(WalkRefusal::QuotesOnlyTape)
         );
 
         // Arm horizon past declared longest_horizon.

@@ -18,9 +18,9 @@ impl Horizon {
     /// The suffix of the horizon's forward columns: its whole minutes, else `seconds_` and its seconds, or `close`.
     pub fn suffix(self) -> String {
         match self {
-            Self::After(seconds) => match seconds.get() % 60 {
-                0 => (seconds.get() / 60).to_string(),
-                _ => format!("seconds_{seconds}"),
+            Self::After(seconds) => match seconds.get().is_multiple_of(60) {
+                true => (seconds.get() / 60).to_string(),
+                false => format!("seconds_{seconds}"),
             },
             Self::Close => "close".to_string(),
         }
@@ -50,8 +50,8 @@ pub fn last_read(close: DateTime<Utc>) -> DateTime<Utc> {
     close - TimeDelta::seconds(1)
 }
 
-/// The session's entry window: open from `after_open` minutes after the open until `flatten_before_close` minutes
-/// before the session's calendar close less the arm's longest horizon.
+/// The session's entry window: open from `after_open` minutes after the open until the earlier of
+/// `flatten_before_close` minutes before close and `last_read`, less the arm's longest finite horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryWindow {
     after_open: u16,
@@ -81,13 +81,15 @@ impl EntryWindow {
         self.flatten_before_close
     }
 
-    /// The last instant an entry may be made on `session`: the flatten less the horizon, with `Close` held to the
-    /// last read.
+    /// The last instant an entry may be made on `session`: the earlier of the flatten and `last_read` less a finite
+    /// horizon, or the flatten itself for `Close`.
     pub fn entry_end(self, session: &TradingSession, longest: Horizon) -> DateTime<Utc> {
         let (_, close) = session.hours();
         let flatten = close - TimeDelta::minutes(i64::from(self.flatten_before_close));
         match longest {
-            Horizon::After(seconds) => flatten - TimeDelta::seconds(i64::from(seconds.get())),
+            Horizon::After(seconds) => {
+                flatten.min(last_read(close)) - TimeDelta::seconds(i64::from(seconds.get()))
+            }
             Horizon::Close => flatten,
         }
     }
@@ -229,6 +231,15 @@ mod tests {
             Ok((
                 Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
                 Utc.with_ymd_and_hms(2026, 3, 2, 20, 50, 0).unwrap(),
+            ))
+        );
+        // With zero flatten minutes, a finite horizon is still bounded by last_read (20:59:59) less the horizon.
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        assert_eq!(
+            EntryWindow::new(15, 0).instants(&full, thirty),
+            Ok((
+                Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 3, 2, 20, 59, 29).unwrap(),
             ))
         );
         // On a 210-minute half day, 15 after open and 195 before close leave nothing even at Close.

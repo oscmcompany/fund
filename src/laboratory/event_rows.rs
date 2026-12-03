@@ -323,11 +323,11 @@ fn exit(
     }
 }
 
-/// The resting labels under the SQL event table's default sixty-second resting window: unknown when all four are null,
-/// as when the window passes the last read.
+/// The resting labels under `window`: unknown when all four are null, as when the window passes the last read.
 fn resting(
     columns: &Columns,
     arrival: DateTime<Utc>,
+    window: RestingWindow,
     row: usize,
 ) -> Result<Result<RestingLabels, UnknownCause>, RowProblem> {
     let mut fills = Vec::new();
@@ -345,7 +345,7 @@ fn resting(
     match known {
         0 => Ok(Err(UnknownCause::WindowPastLastRead)),
         4 => RestingLabels::new(
-            arrival + RestingWindow::default().duration(),
+            arrival + window.duration(),
             columns.price("forward_bid_at_window", row)?,
             columns.price("forward_ask_at_window", row)?,
             |side, bound| {
@@ -362,7 +362,11 @@ fn resting(
 }
 
 /// One row: an event row, or an untouched one.
-fn decode(columns: &Columns, row: usize) -> Result<Result<EventRow, Untouched>, RowProblem> {
+fn decode(
+    columns: &Columns,
+    window: RestingWindow,
+    row: usize,
+) -> Result<Result<EventRow, Untouched>, RowProblem> {
     let symbol = Symbol::new(columns.string("ticker", row)?).map_err(RowProblem::Symbol)?;
     let arrival = columns.arrival(row)?;
     let (written, derived) = (columns.string("session", row)?, SessionDate::at(arrival));
@@ -397,7 +401,7 @@ fn decode(columns: &Columns, row: usize) -> Result<Result<EventRow, Untouched>, 
             doubled_arrival,
         )?,
         exit(columns, doubled_arrival, row)?,
-        resting(columns, arrival, row)?,
+        resting(columns, arrival, window, row)?,
     )
     .map_err(RowProblem::TouchAfterArrival)?;
     for (side, bound) in sides_and_bounds() {
@@ -419,11 +423,12 @@ fn decode(columns: &Columns, row: usize) -> Result<Result<EventRow, Untouched>, 
     Ok(Ok(event))
 }
 
-/// Every row of the event table file `bytes` read at `horizon` under the default sixty-second resting window, in the
-/// file's order; a row with no quote at arrival is `Untouched`.
+/// Every row of the event table file `bytes` read at `horizon` with the table's `resting` window, in the file's order;
+/// a row with no quote at arrival is `Untouched`.
 pub fn event_rows(
     bytes: bytes::Bytes,
     horizon: Horizon,
+    resting: RestingWindow,
 ) -> Result<Vec<Result<EventRow, Untouched>>, EventRowsRefusal> {
     let parquet = |error: &dyn std::fmt::Display| EventRowsRefusal::Parquet {
         reason: error.to_string(),
@@ -446,10 +451,11 @@ pub fn event_rows(
         let batch = batch.map_err(|error| parquet(&error))?;
         let columns = Columns::new(&batch, horizon)?;
         for row in 0..batch.num_rows() {
-            let decoded = decode(&columns, row).map_err(|problem| EventRowsRefusal::Row {
-                row: rows.len(),
-                problem,
-            })?;
+            let decoded =
+                decode(&columns, resting, row).map_err(|problem| EventRowsRefusal::Row {
+                    row: rows.len(),
+                    problem,
+                })?;
             rows.push(decoded);
         }
     }

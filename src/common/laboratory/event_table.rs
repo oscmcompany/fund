@@ -325,6 +325,10 @@ impl EventTable {
         Self { resting, ..self }
     }
 
+    pub fn resting_window(&self) -> RestingWindow {
+        self.resting
+    }
+
     /// The statements writing the universe's session's rows to `table/rows_<provider>_<session>.parquet` and its
     /// members to `table/universe_<session>.parquet`, reading the daily bars among `daily_bars` that are the table's
     /// provider's and the conditions snapshot of `conditions_as_of`; run after `BUCKET_PREAMBLE` or another binding of

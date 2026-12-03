@@ -341,7 +341,7 @@ struct RestingRow {
     window_bid_ticks: Option<i64>,
     window_ask_ticks: Option<i64>,
     filled: [Option<bool>; 4],
-    fill_milliseconds: [Option<i64>; 4],
+    fill_nanoseconds: [Option<i64>; 4],
     entry_price_ticks: [Option<i64>; 4],
 }
 
@@ -372,7 +372,7 @@ fn resting_columns(rows: &[RestingRow]) -> Vec<ArrayRef> {
             rows.iter().map(|row| row.filled[index]),
         )));
         columns.push(Arc::new(Int64Array::from_iter(
-            rows.iter().map(|row| row.fill_milliseconds[index]),
+            rows.iter().map(|row| row.fill_nanoseconds[index]),
         )));
         columns.push(Arc::new(Int64Array::from_iter(
             rows.iter().map(|row| row.entry_price_ticks[index]),
@@ -430,7 +430,7 @@ impl LabelWriter {
                 true,
             ));
             resting_fields.push(Field::new(
-                format!("forward_{side}_fill_milliseconds_{bound}"),
+                format!("forward_{side}_fill_nanoseconds_{bound}"),
                 DataType::Int64,
                 true,
             ));
@@ -495,18 +495,19 @@ impl LabelWriter {
         forward: &Forward<Result<RestingLabels, UnknownCause>>,
     ) -> Result<(), WriteRefusal> {
         let mut filled = [None; 4];
-        let mut fill_milliseconds = [None; 4];
+        let mut fill_nanoseconds = [None; 4];
         let mut entry_price_ticks = [None; 4];
         let (window_bid_ticks, window_ask_ticks) = match forward.label() {
             Ok(labels) => {
                 for (index, (side, bound)) in sides_and_bounds().into_iter().enumerate() {
                     match labels.resting(forward.touch(), side, bound) {
                         Resting::Filled { after, price } => {
-                            let _ = after
-                                .num_nanoseconds()
-                                .expect("a fill delta inside a session fits i64 nanoseconds");
                             filled[index] = Some(true);
-                            fill_milliseconds[index] = Some(after.num_milliseconds());
+                            fill_nanoseconds[index] = Some(
+                                after
+                                    .num_nanoseconds()
+                                    .expect("a fill delta inside a session fits i64 nanoseconds"),
+                            );
                             entry_price_ticks[index] = Some(price.ticks());
                         }
                         Resting::Unfilled { cross_at_window } => {
@@ -531,7 +532,7 @@ impl LabelWriter {
             window_bid_ticks,
             window_ask_ticks,
             filled,
-            fill_milliseconds,
+            fill_nanoseconds,
             entry_price_ticks,
         })
     }
@@ -808,12 +809,13 @@ mod tests {
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
         );
         labeler.track(&early_read).unwrap();
-        // A print at the bid fills the optimistic resting buy after 9 s.
+        // A print at the bid 9 s and 500 us after the read preserves submillisecond fill precision.
+        let fill_instant = instant(10) + TimeDelta::microseconds(500);
         let print = FoldEvent::Print(
             PrintUpdate::new(
                 Symbol::new("AAA").unwrap(),
-                instant(10),
-                instant(10),
+                fill_instant,
+                fill_instant,
                 price(1_000),
                 Shares::whole(100).unwrap(),
                 false,
@@ -889,13 +891,13 @@ mod tests {
         );
         assert_eq!(
             first_resting
-                .column_by_name("forward_buy_fill_milliseconds_optimistic")
+                .column_by_name("forward_buy_fill_nanoseconds_optimistic")
                 .unwrap()
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .unwrap()
                 .value(0),
-            9_000
+            9_000_500_000
         );
         assert!(
             !first_resting

@@ -120,10 +120,18 @@ impl StampRepairs {
     }
 }
 
+/// Whether a session tape carries only quotes or a full merged event stream with prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapeContents {
+    QuotesOnly,
+    Complete,
+}
+
 /// A session's events in fold order, ending with a `Clock` at the close, and the rows refused as events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionTape {
     events: Vec<FoldEvent>,
+    contents: TapeContents,
     refused: Refusals<RowRefusal>,
     repaired: StampRepairs,
 }
@@ -133,9 +141,14 @@ impl SessionTape {
     pub fn from_events(events: Vec<FoldEvent>) -> Self {
         Self {
             events,
+            contents: TapeContents::Complete,
             refused: Refusals::default(),
             repaired: StampRepairs::default(),
         }
+    }
+
+    pub fn contents(&self) -> TapeContents {
+        self.contents
     }
 
     pub fn events(&self) -> &[FoldEvent] {
@@ -392,6 +405,7 @@ pub fn quote_tape(
     rows.sort_unstable();
     let mut tape = SessionTape {
         events: Vec::with_capacity(rows.len() + 1),
+        contents: TapeContents::QuotesOnly,
         refused,
         repaired: StampRepairs::default(),
     };
@@ -411,7 +425,7 @@ pub fn quote_tape(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::NonZeroU16;
     use std::sync::Arc;
 
@@ -468,13 +482,13 @@ mod tests {
 
     /// A cleaned quote row: ticker, SIP and participant milliseconds after the open, and bid, ask and sizes in cents
     /// and whole shares, scaled to millionths as the file stores them.
-    type Row = (&'static str, Option<i64>, Option<i64>, [Option<i64>; 4]);
+    pub(crate) type Row = (&'static str, Option<i64>, Option<i64>, [Option<i64>; 4]);
 
     /// The milliseconds after the open a stored stamp of zero nanoseconds lies at, 2026-03-02 14:30 UTC before 1970.
     const ZERO_STAMP: i64 = -1_772_461_800_000;
 
     /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
-    fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
+    pub(crate) fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
         let (known_at_column, participant) = match provider {
             TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
             TickProvider::Alpaca => ("timestamp", None),
