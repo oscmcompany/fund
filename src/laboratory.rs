@@ -11,6 +11,7 @@ pub mod replay;
 pub mod risk_free;
 pub mod source;
 pub mod tape;
+pub mod walk;
 
 use std::fs::File;
 use std::io;

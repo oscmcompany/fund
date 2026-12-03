@@ -20,7 +20,7 @@ use self::event::{EventNumber, PrintUpdate, QuoteUpdate};
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
-use self::timing::{PointInTime, last_read};
+use self::timing::{EmptyWindow, PointInTime, last_read};
 use crate::common::market::{DollarVolume, Symbol};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
@@ -81,11 +81,8 @@ struct DueRead {
 /// Why a fold was not opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpenRefusal {
-    #[error("the entry window ends at {end}, after the session's close at {close}")]
-    WindowPastClose {
-        end: DateTime<Utc>,
-        close: DateTime<Utc>,
-    },
+    #[error(transparent)]
+    EmptyEntryWindow(#[from] EmptyWindow),
     #[error("{symbol}'s context was built for {built_for}, not the session {session}")]
     ContextOfAnotherSession {
         symbol: Symbol,
@@ -138,9 +135,10 @@ pub enum Unread {
     InvalidQuote(InvalidQuote),
     /// An index or market name, folded for its state and never read.
     NotTraded,
-    /// Known outside the entry window `[start, end)`.
+    /// Known before the entry window's `start`, or read at or after its `end`.
     OutsideEntryWindow {
         known_at: DateTime<Utc>,
+        at: DateTime<Utc>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     },
@@ -175,6 +173,7 @@ pub enum ReadRefusal {
 pub struct EventFold {
     point_in_time: PointInTime,
     hours: (DateTime<Utc>, DateTime<Utc>),
+    entry_window: (DateTime<Utc>, DateTime<Utc>),
     members: Members,
     names: BTreeMap<Symbol, NameState>,
     market: MarketFlow,
@@ -186,18 +185,15 @@ pub struct EventFold {
 }
 
 impl EventFold {
-    /// A fold of `session`, refusing an entry window that ends after the close, a context built for another session,
-    /// whose daily closes may include this one's, or a market set selected for another session.
+    /// A fold of `session`, refusing an empty entry window on the session, a context built for another session, whose
+    /// daily closes may include this one's, or a market set selected for another session.
     pub fn open(
         session: &TradingSession,
         point_in_time: PointInTime,
         members: Members,
     ) -> Result<Self, OpenRefusal> {
         let (open, close) = session.hours();
-        let (_, end) = point_in_time.entry_window().instants(open);
-        if end > close {
-            return Err(OpenRefusal::WindowPastClose { end, close });
-        }
+        let entry_window = point_in_time.instants(session)?;
         let date = session.date();
         members
             .traded
@@ -219,6 +215,7 @@ impl EventFold {
         Ok(Self {
             point_in_time,
             hours: (open, close),
+            entry_window,
             members,
             names: BTreeMap::new(),
             market: MarketFlow::default(),
@@ -226,6 +223,10 @@ impl EventFold {
             folded_through: None,
             released_through: None,
         })
+    }
+
+    pub fn point_in_time(&self) -> PointInTime {
+        self.point_in_time
     }
 
     /// Emits each read due strictly before the event's `known_at` (or, for a `Clock`, at or before its instant), then
@@ -312,15 +313,16 @@ impl EventFold {
         known_at: DateTime<Utc>,
         at: DateTime<Utc>,
     ) -> Option<Unread> {
-        let (open, close) = self.hours;
-        let (start, end) = self.point_in_time.entry_window().instants(open);
+        let (_, close) = self.hours;
+        let (start, end) = self.entry_window;
         let last_read = last_read(close);
         if !self.members.traded.contains_key(symbol) {
             return Some(Unread::NotTraded);
         }
-        if known_at < start || known_at >= end {
+        if known_at < start || at >= end {
             return Some(Unread::OutsideEntryWindow {
                 known_at,
+                at,
                 start,
                 end,
             });
@@ -442,7 +444,7 @@ mod tests {
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use super::market::{market_set, market_set_for};
     use super::read::{Feature, Unmeasured};
-    use super::timing::{EntryWindow, KnownAtSource, ReadDelay};
+    use super::timing::{EntryWindow, Horizon, KnownAtSource, ReadDelay};
     use super::*;
     use crate::common::market::industry::Industry;
     use crate::common::market::quote_bars::StandingQuote;
@@ -491,7 +493,8 @@ mod tests {
     fn fold(delay: u32) -> EventFold {
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(delay),
-            EntryWindow::new(0, 1).unwrap(),
+            EntryWindow::new(0, 389),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
@@ -502,7 +505,8 @@ mod tests {
     fn wide_fold(delay: u32) -> EventFold {
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(delay),
-            EntryWindow::new(0, 10).unwrap(),
+            EntryWindow::new(0, 380),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
@@ -884,7 +888,8 @@ mod tests {
     fn test_index_features_read_the_index_name_at_and_before_the_read() {
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(0),
-            EntryWindow::new(0, 31).unwrap(),
+            EntryWindow::new(0, 359),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let fold = EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"])).unwrap();
@@ -940,7 +945,8 @@ mod tests {
         let members = Members::new([context], market_set(&["ZZZ"]));
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(0),
-            EntryWindow::new(0, 1).unwrap(),
+            EntryWindow::new(0, 389),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let fold = EventFold::open(&session(), point_in_time, members).unwrap();
@@ -1037,7 +1043,8 @@ mod tests {
     fn test_no_read_falls_after_the_last_read() {
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(1_500),
-            EntryWindow::new(389, 390).unwrap(),
+            EntryWindow::new(389, 0),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA"], &["ZZZ"]);
@@ -1072,8 +1079,8 @@ mod tests {
             quote("AAA", 400, two_sided(1000, 1003, 1, 1)),
             quote("SPY", 700, two_sided(60000, 60001, 1, 1)),
             quote("AAA", 800, QuoteSides::OneSided),
+            quote("BBB", 59_500, two_sided(1000, 1001, 1, 1)),
             quote("BBB", 59_999, crossed(1001, 1000)),
-            quote("BBB", 60_000, two_sided(1000, 1001, 1, 1)),
         ] {
             outcomes.push(fold.apply(&event, |_| {}).unwrap());
         }
@@ -1090,17 +1097,19 @@ mod tests {
                 }),
                 Applied::Unread(Unread::NotTraded),
                 Applied::Unread(Unread::InvalidQuote(InvalidQuote::OneSided)),
-                Applied::Unread(Unread::InvalidQuote(InvalidQuote::Crossed(crossed_sides))),
                 Applied::Unread(Unread::OutsideEntryWindow {
-                    known_at: instant(60_000),
+                    known_at: instant(59_500),
+                    at: instant(60_000),
                     start: instant(0),
                     end: instant(60_000),
                 }),
+                Applied::Unread(Unread::InvalidQuote(InvalidQuote::Crossed(crossed_sides))),
             ]
         );
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(1_500),
-            EntryWindow::new(389, 390).unwrap(),
+            EntryWindow::new(389, 0),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let mut late =
@@ -1174,14 +1183,14 @@ mod tests {
     fn test_only_traded_names_inside_the_window_are_read() {
         let events = [
             quote("SPY", 0, two_sided(60000, 60001, 100, 100)),
-            quote("BBB", 59_999, two_sided(1000, 1001, 100, 100)),
-            quote("BBB", 60_000, two_sided(1000, 1001, 100, 100)),
+            quote("BBB", 59_499, two_sided(1000, 1001, 100, 100)),
+            quote("BBB", 59_500, two_sided(1000, 1001, 100, 100)),
         ];
         let reads = closed(fold(500), &events);
         assert_eq!(reads.len(), 1);
         assert_eq!(
             (reads[0].symbol().as_str(), reads[0].at()),
-            ("BBB", instant(60_499))
+            ("BBB", instant(59_999))
         );
     }
 
@@ -1305,17 +1314,18 @@ mod tests {
             EventNumber::FIRST
         );
         assert_eq!(fold.next_due(), Some(instant(10_500)));
-        let late = PointInTime::new(
+        let squeezed = PointInTime::new(
             ReadDelay::from_milliseconds(0),
-            EntryWindow::new(389, 391).unwrap(),
+            EntryWindow::new(389, 1),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         assert_eq!(
-            EventFold::open(&session(), late, members(&[], &["ZZZ"])),
-            Err(OpenRefusal::WindowPastClose {
-                end: instant(23_460_000),
-                close: instant(23_400_000)
-            })
+            EventFold::open(&session(), squeezed, members(&[], &["ZZZ"])),
+            Err(OpenRefusal::EmptyEntryWindow(EmptyWindow {
+                start: instant(23_340_000),
+                end: instant(23_340_000),
+            }))
         );
         // A context built for the next session or the one before is refused alike.
         let today = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
@@ -1334,7 +1344,8 @@ mod tests {
                     &session(),
                     PointInTime::new(
                         ReadDelay::from_milliseconds(0),
-                        EntryWindow::new(0, 1).unwrap(),
+                        EntryWindow::new(0, 389),
+                        Horizon::Close,
                         KnownAtSource::SipStamp,
                     ),
                     Members::new([context], market_set(&["ZZZ"])),
@@ -1353,7 +1364,8 @@ mod tests {
                 &session(),
                 PointInTime::new(
                     ReadDelay::from_milliseconds(0),
-                    EntryWindow::new(0, 1).unwrap(),
+                    EntryWindow::new(0, 389),
+                    Horizon::Close,
                     KnownAtSource::SipStamp,
                 ),
                 Members::new([], market_set_for(tomorrow, &["ZZZ"])),
@@ -1536,7 +1548,8 @@ mod tests {
                 // Ten minutes covers the whole tape, so every span up to the longest is read.
                 let point_in_time = PointInTime::new(
                     ReadDelay::from_milliseconds(delay),
-                    EntryWindow::new(0, 10).unwrap(),
+                    EntryWindow::new(0, 380),
+                    Horizon::Close,
                     KnownAtSource::SipStamp,
                 );
                 EventFold::open(&session(), point_in_time, members(traded, &["AAA", "BBB"])).unwrap()

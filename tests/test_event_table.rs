@@ -13,10 +13,12 @@ use fund::common::fold::context::{DailyLookback, SessionContext};
 use fund::common::fold::event::{PrintUpdate, PrintVenue};
 use fund::common::fold::market::MarketSet;
 use fund::common::fold::read::Read;
-use fund::common::fold::timing::{KnownAtSource, PointInTime};
+use fund::common::fold::timing::{EntryWindow as FoldEntryWindow, KnownAtSource, PointInTime};
 use fund::common::fold::{EventFold, FoldEvent, Members};
 use fund::common::journal::RunId;
-use fund::common::laboratory::entry::{EventRow, ExitUnread, Resting, UnknownCause};
+use fund::common::laboratory::entry::{
+    Entry, EventRow, ExitUnread, How, Resting, UnknownCause, enter,
+};
 use fund::common::laboratory::event_table::depth::DepthColumns;
 use fund::common::laboratory::event_table::{
     DRAW_ORDER_MACROS, Draws, EntryWindow, EventClock, EventTable, EventTableRefusal,
@@ -552,13 +554,14 @@ fn read_rows(
     probes: Probes,
     horizons: &[Horizon],
 ) -> Vec<Vec<Result<EventRow, Untouched>>> {
+    let resting = table.resting_window();
     let (_, stderr, bytes) = run_then(table, TickProvider::Massive, probes, "", |directory| {
         std::fs::read(directory.join("table/rows_massive_2025-06-16.parquet"))
     });
     let bytes = bytes::Bytes::from(bytes.unwrap_or_else(|error| panic!("{error}: {stderr}")));
     horizons
         .iter()
-        .map(|horizon| event_rows(bytes.clone(), *horizon).unwrap())
+        .map(|horizon| event_rows(bytes.clone(), *horizon, resting).unwrap())
         .collect()
 }
 
@@ -1396,6 +1399,34 @@ fn test_the_reader_reads_each_row_as_the_fixture_implies() {
         filled > 0 && unfilled > 0,
         "{filled} filled, {unfilled} unfilled"
     );
+
+    // A non-default 15-second resting window sets unfilled fallback entry instants to arrival + 15 s.
+    let short_window = RestingWindow::from_seconds(NonZeroU32::new(15).unwrap());
+    let short_table = EventTable::new(
+        TickProvider::Massive,
+        EventClock::Prints,
+        ReadDelay::from_milliseconds(500),
+        Draws::Sampled(NonZeroU16::new(20).unwrap()),
+        EntryWindow::new(9, 11).unwrap(),
+    )
+    .with_resting_window(short_window);
+    let short_rows = read_rows(short_table, Probes::Dips, &[Horizon::Close]).remove(0);
+    let mut checked_unfilled = 0;
+    for decoded in short_rows {
+        let Ok(row) = decoded else { continue };
+        for side in Side::iter() {
+            for bound in FillBound::iter() {
+                match enter(&row, side, Entry::Rest(bound)) {
+                    Ok(entered) if entered.how() == How::RestThenCrossed => {
+                        assert_eq!(entered.at(), row.arrival() + TimeDelta::seconds(15));
+                        checked_unfilled += 1;
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(checked_unfilled > 0);
 }
 
 /// A print before its name's first quote reads as untouched, and a window and a one-minute horizon past the last
@@ -1679,10 +1710,17 @@ FROM 'table/rows_massive_2025-06-16.parquet' ORDER BY ticker, key;
         prints.sort_by_key(|(_, milliseconds, _)| *milliseconds);
         let point_in_time = PointInTime::new(
             ReadDelay::from_milliseconds(delay),
-            entry_window,
+            FoldEntryWindow::new(entry_window.start(), 390 - entry_window.end()),
+            Horizon::Close,
             KnownAtSource::SipStamp,
         );
         let labeled = labeled(file, point_in_time, horizon, window_seconds, &prints);
+        let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+        let session = TradingSession::new(date(6, 16), at(9, 30), at(16, 0)).unwrap();
+        let (_, end) = point_in_time.instants(&session).unwrap();
+        let end_nanoseconds = end.timestamp_nanos_opt().unwrap();
+        // The SQL bounds `known_at < end`, whereas the fold bounds the read instant `at < end`.
+        table_rows.retain(|(_, arrival), _| *arrival < end_nanoseconds);
         // Two names over one minute, less AAA's gap, or over two.
         prop_assert!(table_rows.len() >= 50, "{}{}", stdout, stderr);
         prop_assert_eq!(table_rows.keys().collect::<Vec<_>>(), labeled.keys().collect::<Vec<_>>());
