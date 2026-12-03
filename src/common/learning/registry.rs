@@ -187,7 +187,13 @@ impl<M: Fitted> Weights<M> {
                 cause: error.to_string(),
             })?;
         let weights = Self::new(fields.inputs, fields.fitted)?;
-        let (expected, stored) = (expected.names(), weights.inputs.names());
+        weights.read_by(expected)?;
+        Ok(weights)
+    }
+
+    /// Refused unless `expected` names the inputs the weights read, in the same order.
+    pub fn read_by(&self, expected: &Inputs) -> Result<(), WeightsRefusal> {
+        let (expected, stored) = (expected.names(), self.inputs.names());
         match expected
             .iter()
             .zip(stored)
@@ -202,7 +208,7 @@ impl<M: Fitted> Weights<M> {
                 expected: expected.len(),
                 stored: stored.len(),
             }),
-            None => Ok(weights),
+            None => Ok(()),
         }
     }
 }

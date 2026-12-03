@@ -15,7 +15,7 @@ use crate::common::cost::{FillBound, PerShare};
 use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, Read, Unmeasured};
 use crate::common::fold::timing::{Horizon, PointInTime};
-use crate::common::fold::{EventFold, FoldEvent, FoldRefusal};
+use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, Members, OpenRefusal};
 use crate::common::laboratory::admission::{ExpectRefusal, Threshold, Thresholds, expect};
 use crate::common::laboratory::entry::{
     Entry, EntryRefusal, ExitUnread, RestingLabels, UnknownCause, basis_points_millionths,
@@ -23,7 +23,8 @@ use crate::common::laboratory::entry::{
 };
 use crate::common::laboratory::experiment::Name;
 use crate::common::laboratory::forward::{
-    AtHorizon, EventRowRefusal, Forward, Labeled, Labeler, TrackRefusal, event_row_from_parts,
+    AtHorizon, EventRowRefusal, Forward, ForwardHorizons, Labeled, Labeler, RestingWindow,
+    TrackRefusal, event_row_from_parts,
 };
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
 use crate::common::laboratory::trades::{Trade, TradeShape};
@@ -33,7 +34,7 @@ use crate::common::learning::execution::{
     ExecutionPair, ExecutionRefusal, OrderInputs, OrderInputsRefusal, order_inputs,
 };
 use crate::common::learning::matrix::Matrix;
-use crate::common::learning::registry::{Inputs, InputsRefusal};
+use crate::common::learning::registry::{Fitted, Inputs, InputsRefusal, Weights, WeightsRefusal};
 use crate::common::learning::ridge::Ridge;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol};
@@ -75,11 +76,35 @@ impl Scorer {
     }
 }
 
+impl From<Ridge> for Scorer {
+    fn from(ridge: Ridge) -> Self {
+        Self::Ridge(ridge)
+    }
+}
+
+impl From<Booster> for Scorer {
+    fn from(booster: Booster) -> Self {
+        Self::Booster(booster)
+    }
+}
+
+/// The registry's names of `features`' columns, in order.
+fn feature_inputs(features: &[Feature]) -> Result<Inputs, InputsRefusal> {
+    Inputs::try_from(
+        features
+            .iter()
+            .map(|feature| feature.column())
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// Why a forecast model could not be assembled.
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelRefusal {
     #[error(transparent)]
-    Width(#[from] WidthError),
+    Inputs(#[from] InputsRefusal),
+    #[error(transparent)]
+    Weights(#[from] WeightsRefusal),
     #[error("a calibration slope must be finite and non-negative, got {slope}")]
     InvalidSlope { slope: f64 },
 }
@@ -94,31 +119,30 @@ pub struct ForecastModel {
 }
 
 impl ForecastModel {
-    pub fn new(
-        scorer: Scorer,
+    /// The model `weights` hold, refused unless they read `inputs`' columns in this order.
+    pub fn new<M: Fitted + Clone + Into<Scorer>>(
+        weights: &Weights<M>,
         inputs: Vec<Feature>,
         calibration_slope: f64,
     ) -> Result<Self, ModelRefusal> {
-        if inputs.len() != scorer.width() {
-            return Err(ModelRefusal::Width(WidthError {
-                expected: scorer.width(),
-                actual: inputs.len(),
-            }));
-        }
+        weights.read_by(&feature_inputs(&inputs)?)?;
         if !calibration_slope.is_finite() || calibration_slope < 0.0 {
             return Err(ModelRefusal::InvalidSlope {
                 slope: calibration_slope,
             });
         }
         Ok(Self {
-            scorer,
+            scorer: weights.fitted().clone().into(),
             inputs,
             calibration_slope,
         })
     }
 
-    pub fn uncalibrated(scorer: Scorer, inputs: Vec<Feature>) -> Result<Self, ModelRefusal> {
-        Self::new(scorer, inputs, 1.0)
+    pub fn uncalibrated<M: Fitted + Clone + Into<Scorer>>(
+        weights: &Weights<M>,
+        inputs: Vec<Feature>,
+    ) -> Result<Self, ModelRefusal> {
+        Self::new(weights, inputs, 1.0)
     }
 
     /// Calibrated basis-points forecast for `read`, or `None` when the raw score is missing or non-finite.
@@ -132,7 +156,7 @@ impl ForecastModel {
         let raw = self
             .scorer
             .score_row(buffer)
-            .expect("input width is checked at construction");
+            .expect("the weights read the features, checked at construction");
         let calibrated = raw * self.calibration_slope;
         calibrated.is_finite().then_some(calibrated)
     }
@@ -173,12 +197,7 @@ impl EntryRule {
         inputs: Vec<Feature>,
         bound: FillBound,
     ) -> Result<Self, EntryRuleRefusal> {
-        let names = Inputs::try_from(
-            inputs
-                .iter()
-                .map(|feature| feature.column())
-                .collect::<Vec<_>>(),
-        )?;
+        let names = feature_inputs(&inputs)?;
         let order_inputs = order_inputs(&names)?;
         let actual = order_inputs.inputs().names().len();
         if actual != pair.width() {
@@ -359,6 +378,11 @@ pub enum WalkDecisionRefusal {
 pub enum WalkRefusal {
     #[error("the tape holds quotes only, so resting fills and print features cannot be measured")]
     QuotesOnlyTape,
+    #[error(transparent)]
+    Open(#[from] OpenRefusal),
+    /// Reads whose decisions still wait on a label once the labeler has drained at the close.
+    #[error("{decisions} decisions at {reads} reads were unresolved at the close")]
+    Unresolved { reads: usize, decisions: usize },
     #[error("two arms share the name `{}`", .name.as_str())]
     DuplicateArm { name: Name },
     #[error("arm `{}` asks for horizon {horizon:?}, which the labeler does not track", .arm.as_str())]
@@ -574,7 +598,18 @@ impl<'a> WalkState<'a> {
         for labeled in buffers.labels.drain(..) {
             self.on_labeled(labeled, sinks.labels)?;
         }
-        Ok(())
+        match self.pending.is_empty() {
+            true => Ok(()),
+            false => Err(WalkRefusal::Unresolved {
+                reads: self.pending.len(),
+                decisions: self
+                    .pending
+                    .values()
+                    .flat_map(|read| &read.decisions)
+                    .filter(|decision| !decision.resolved)
+                    .count(),
+            }),
+        }
     }
 
     fn on_read(
@@ -824,14 +859,46 @@ impl<'a> WalkState<'a> {
     }
 }
 
-/// Walks `tape` through `fold` and `labeler`, scoring every arm inline at each read, writing sampled reads and their
-/// labels, and collecting the trades admitted at each threshold.
+/// Walks `tape` through a fold of `members` under `point_in_time` and a labeler at `horizons`, both of `session`,
+/// scoring every arm inline at each read, writing sampled reads and their labels, and collecting the trades admitted
+/// at each threshold.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one distinct input or sink of a single session walk"
 )]
 pub fn walk(
     session: &TradingSession,
+    tape: &SessionTape,
+    point_in_time: PointInTime,
+    members: Members,
+    horizons: &ForwardHorizons,
+    resting: RestingWindow,
+    arms: &[WalkArm],
+    design: &SampleDesign,
+    sample: &mut SampleWriter,
+    labels: &mut LabelWriter,
+) -> Result<Walked, WalkRefusal> {
+    let fold = EventFold::open(session, point_in_time, members)?;
+    let labeler = Labeler::new(horizons, resting, session);
+    walk_folded(
+        session.date(),
+        tape,
+        fold,
+        labeler,
+        arms,
+        design,
+        sample,
+        labels,
+    )
+}
+
+/// `walk` over a fold and labeler already built, which a test may seed apart to break their seam.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one distinct input or sink of a single session walk"
+)]
+fn walk_folded(
+    date: SessionDate,
     tape: &SessionTape,
     mut fold: EventFold,
     mut labeler: Labeler,
@@ -840,10 +907,6 @@ pub fn walk(
     sample: &mut SampleWriter,
     labels: &mut LabelWriter,
 ) -> Result<Walked, WalkRefusal> {
-    match tape.contents() {
-        TapeContents::QuotesOnly => return Err(WalkRefusal::QuotesOnlyTape),
-        TapeContents::Complete => {}
-    }
     let point_in_time = fold.point_in_time();
     let longest = point_in_time.longest_horizon();
     let flatten_before_close = point_in_time.entry_window().flatten_before_close();
@@ -877,9 +940,13 @@ pub fn walk(
             trades.insert((arm.name.clone(), threshold), Vec::new());
         }
     }
+    match tape.contents() {
+        TapeContents::QuotesOnly => return Err(WalkRefusal::QuotesOnlyTape),
+        TapeContents::Complete => {}
+    }
 
     let mut state = WalkState {
-        date: session.date(),
+        date,
         arms,
         design,
         trades,
@@ -937,6 +1004,7 @@ mod tests {
     use crate::common::learning::execution::{FillForecast, MarkoutForecast};
     use crate::common::learning::loss::Loss;
     use crate::common::learning::matrix::{Matrix, Sample};
+    use crate::common::learning::registry::Inputs;
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
@@ -1008,13 +1076,110 @@ mod tests {
     }
 
     /// A tiny ridge predicting `+200 * quote_imbalance` in basis points, so positive imbalance buys and negative sells.
-    fn ridge_model() -> ForecastModel {
+    fn ridge_weights() -> Weights<Ridge> {
         let values = [-1.0, 0.0, 1.0, -0.5, 0.5];
         let labels: Vec<f64> = values.iter().map(|value| 200.0 * value).collect();
         let matrix = Matrix::new(&values, NonZeroUsize::MIN).unwrap();
         let sample = Sample::new(matrix, &labels, Loss::SquaredError).unwrap();
         let ridge = Ridge::fit(&sample, Penalty::new(1e-9).unwrap()).unwrap();
-        ForecastModel::uncalibrated(Scorer::Ridge(ridge), vec![Feature::QuoteImbalance]).unwrap()
+        Weights::new(
+            Inputs::try_from(vec!["quote_imbalance".to_string()]).unwrap(),
+            ridge,
+        )
+        .unwrap()
+    }
+
+    fn ridge_model() -> ForecastModel {
+        ForecastModel::uncalibrated(&ridge_weights(), vec![Feature::QuoteImbalance]).unwrap()
+    }
+
+    #[test]
+    fn test_a_forecast_is_the_raw_score_times_the_calibration_slope() {
+        let trading = session();
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 385),
+            Horizon::After(NonZeroU32::new(30).unwrap()),
+            KnownAtSource::SipStamp,
+        );
+        let mut fold = EventFold::open(
+            &trading,
+            point_in_time,
+            members(&trading, market_set(&["AAA"])),
+        )
+        .unwrap();
+        // Imbalance (900 - 100) / 1000 = 0.8, which the ridge scores 160 bp.
+        fold.apply(&sided_quote("AAA", 0, 1_000, 1_002, 900, 100), |_| {})
+            .unwrap();
+        let read = fold.read(&symbol("AAA"), instant(1)).unwrap();
+        let score = |slope| {
+            ForecastModel::new(&ridge_weights(), vec![Feature::QuoteImbalance], slope)
+                .unwrap()
+                .score(&read, &mut Vec::new())
+                .unwrap()
+        };
+        assert!((score(1.0) - 160.0).abs() < 1e-6, "{}", score(1.0));
+        assert!((score(2.0) - 320.0).abs() < 1e-6, "{}", score(2.0));
+    }
+
+    #[test]
+    fn test_a_forecast_model_is_refused_features_its_weights_do_not_read_in_order() {
+        let values = [1.0, 0.0, 0.0, 1.0];
+        let matrix = Matrix::new(&values, NonZeroUsize::new(2).unwrap()).unwrap();
+        let sample = Sample::new(matrix, &[1.0, -1.0], Loss::SquaredError).unwrap();
+        let ridge = Ridge::fit(&sample, Penalty::new(1.0).unwrap()).unwrap();
+        let names = ["quote_imbalance", "microprice_offset"].map(String::from);
+        let weights = Weights::new(Inputs::try_from(names.to_vec()).unwrap(), ridge).unwrap();
+        assert_eq!(
+            ForecastModel::new(
+                &weights,
+                vec![Feature::MicropriceOffset, Feature::QuoteImbalance],
+                1.0
+            ),
+            Err(ModelRefusal::Weights(WeightsRefusal::Order {
+                position: 0,
+                expected: "microprice_offset".into(),
+                stored: "quote_imbalance".into(),
+            }))
+        );
+        assert_eq!(
+            ForecastModel::new(&weights, vec![Feature::QuoteImbalance], 1.0),
+            Err(ModelRefusal::Weights(WeightsRefusal::Count {
+                expected: 1,
+                stored: 2
+            }))
+        );
+        assert_eq!(
+            ForecastModel::new(
+                &weights,
+                vec![Feature::QuoteImbalance, Feature::QuoteImbalance],
+                1.0
+            ),
+            Err(ModelRefusal::Inputs(InputsRefusal::Repeated {
+                name: "quote_imbalance".into(),
+                first: 0,
+                second: 1
+            }))
+        );
+        assert_eq!(
+            ForecastModel::new(
+                &weights,
+                vec![Feature::QuoteImbalance, Feature::MicropriceOffset],
+                -1.0
+            ),
+            Err(ModelRefusal::InvalidSlope { slope: -1.0 })
+        );
+        let model = ForecastModel::new(
+            &weights,
+            vec![Feature::QuoteImbalance, Feature::MicropriceOffset],
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(
+            model.inputs,
+            vec![Feature::QuoteImbalance, Feature::MicropriceOffset]
+        );
+        assert_eq!(model.scorer, Scorer::Ridge(weights.fitted().clone()));
     }
 
     fn cost_model() -> CostModel {
@@ -1144,16 +1309,11 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members_one = members(&trading, market_set(&["AAA"]));
-        let fold = EventFold::open(&trading, point_in_time, members_one).unwrap();
         let horizons = ForwardHorizons::from_seconds(BTreeSet::from([
             NonZeroU32::new(10).unwrap(),
             NonZeroU32::new(30).unwrap(),
         ]));
-        let labeler = Labeler::new(
-            &horizons,
-            RestingWindow::from_seconds(NonZeroU32::new(15).unwrap()),
-            &trading,
-        );
+        let resting = RestingWindow::from_seconds(NonZeroU32::new(15).unwrap());
         let events = vec![
             quote("SPY", 0, 50_000, 50_002, 100),
             // t=0: bid 900 x ask 100 -> imbalance +0.8 -> Buy forecast +160 bp.
@@ -1166,7 +1326,7 @@ mod tests {
             quote("AAA", 62, 1_004, 1_006, 100),
             FoldEvent::Clock(trading.hours().1),
         ];
-        let tape = SessionTape::from_events(events);
+        let tape = SessionTape::from_events(events).unwrap();
         let thresholds = Thresholds::new(vec![
             Threshold::from_hundredths(5_000),
             Threshold::from_hundredths(1_000),
@@ -1249,8 +1409,10 @@ mod tests {
         let walked = walk(
             &trading,
             &tape,
-            fold,
-            labeler,
+            point_in_time,
+            members_one,
+            &horizons,
+            resting,
             &arms,
             &design,
             &mut sample_writer,
@@ -1444,26 +1606,17 @@ mod tests {
             thirty,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(
-            &trading,
-            point_in_time,
-            members(&trading, market_set(&["AAA"])),
-        )
-        .unwrap();
         let horizons =
             ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
-        let labeler = Labeler::new(
-            &horizons,
-            RestingWindow::from_seconds(NonZeroU32::new(15).unwrap()),
-            &trading,
-        );
         // Read 1 (t=1s) is quiet and triggers a Buy; Read 2 (t=31s) is quiet (same mid 10.01) and flat (imbalance 0).
         let tape = SessionTape::from_events(vec![
             quote("SPY", 0, 50_000, 50_002, 100),
+            print("SPY", 0, 50_001, 100),
             sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
             quote("AAA", 31, 1_000, 1_002, 100),
             FoldEvent::Clock(trading.hours().1),
-        ]);
+        ])
+        .unwrap();
         let thresholds = Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap();
         let sizing = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
@@ -1490,8 +1643,10 @@ mod tests {
         let walked = walk(
             &trading,
             &tape,
-            fold,
-            labeler,
+            point_in_time,
+            members(&trading, market_set(&["AAA"])),
+            &horizons,
+            RestingWindow::from_seconds(NonZeroU32::new(15).unwrap()),
             &[arm],
             &design,
             &mut sample_writer,
@@ -1541,25 +1696,15 @@ mod tests {
             thirty,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(
-            &trading,
-            point_in_time,
-            members(&trading, market_set(&["AAA"])),
-        )
-        .unwrap();
         let horizons =
             ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
-        let labeler = Labeler::new(
-            &horizons,
-            RestingWindow::from_seconds(NonZeroU32::new(60).unwrap()),
-            &trading,
-        );
         let tape = SessionTape::from_events(vec![
             quote("SPY", 0, 50_000, 50_002, 100),
             sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
             print("AAA", 45, 1_000, 100),
             FoldEvent::Clock(trading.hours().1),
-        ]);
+        ])
+        .unwrap();
         let arm = WalkArm::new(
             Name::new("rest_slow").unwrap(),
             ridge_model(),
@@ -1574,8 +1719,10 @@ mod tests {
         let walked = walk(
             &trading,
             &tape,
-            fold,
-            labeler,
+            point_in_time,
+            members(&trading, market_set(&["AAA"])),
+            &horizons,
+            RestingWindow::from_seconds(NonZeroU32::new(60).unwrap()),
             &[arm],
             &design,
             &mut sample_writer,
@@ -1609,23 +1756,14 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(
-            &trading,
-            late_point_in_time,
-            members(&trading, market_set(&["AAA"])),
-        )
-        .unwrap();
-        let labeler = Labeler::new(
-            &horizons,
-            RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
-            &trading,
-        );
         // 23,380 s + 1 s read = 23,381 s; + 30 s = 23,411 s > last_read (23,399 s).
         let tape = SessionTape::from_events(vec![
             quote("SPY", 0, 50_000, 50_002, 100),
+            print("SPY", 0, 50_001, 100),
             sided_quote("AAA", 23_380, 1_000, 1_002, 900, 100),
             FoldEvent::Clock(trading.hours().1),
-        ]);
+        ])
+        .unwrap();
         let arm = WalkArm::new(
             Name::new("cross_late").unwrap(),
             ridge_model(),
@@ -1640,8 +1778,10 @@ mod tests {
         let walked = walk(
             &trading,
             &tape,
-            fold,
-            labeler,
+            late_point_in_time,
+            members(&trading, market_set(&["AAA"])),
+            &horizons,
+            RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
             &[arm],
             &design,
             &mut sample_writer,
@@ -1694,7 +1834,11 @@ mod tests {
                 sizing,
             )
         };
-        let empty_tape = SessionTape::from_events(vec![]);
+        let empty_tape = SessionTape::from_events(vec![
+            print("SPY", 0, 50_001, 100),
+            FoldEvent::Clock(trading.hours().1),
+        ])
+        .unwrap();
         let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
         let mut label_writer = LabelWriter::new().unwrap();
 
@@ -1709,8 +1853,10 @@ mod tests {
             walk(
                 &trading,
                 &empty_tape,
-                EventFold::open(&trading, close_point_in_time, members_one.clone()).unwrap(),
-                Labeler::new(&horizons, RestingWindow::default(), &trading),
+                close_point_in_time,
+                members_one.clone(),
+                &horizons,
+                RestingWindow::default(),
                 &[arm_with("same", thirty), arm_with("same", thirty)],
                 &design,
                 &mut sample_writer,
@@ -1733,8 +1879,10 @@ mod tests {
             walk(
                 &trading,
                 &empty_tape,
-                EventFold::open(&trading, flatten_point_in_time, members_one.clone()).unwrap(),
-                Labeler::new(&horizons, RestingWindow::default(), &trading),
+                flatten_point_in_time,
+                members_one.clone(),
+                &horizons,
+                RestingWindow::default(),
                 &[],
                 &design,
                 &mut sample_writer,
@@ -1747,8 +1895,10 @@ mod tests {
                 walk(
                     &trading,
                     &empty_tape,
-                    EventFold::open(&trading, flatten_point_in_time, members_one.clone()).unwrap(),
-                    Labeler::new(&horizons, RestingWindow::default(), &trading),
+                    flatten_point_in_time,
+                    members_one.clone(),
+                    &horizons,
+                    RestingWindow::default(),
                     &[arm_with("flattened", horizon)],
                     &design,
                     &mut sample_writer,
@@ -1776,8 +1926,10 @@ mod tests {
             walk(
                 &trading,
                 &quotes_only,
-                EventFold::open(&trading, close_point_in_time, members_one.clone()).unwrap(),
-                Labeler::new(&horizons, RestingWindow::default(), &trading),
+                close_point_in_time,
+                members_one.clone(),
+                &horizons,
+                RestingWindow::default(),
                 &[arm_with("same", thirty)],
                 &design,
                 &mut sample_writer,
@@ -1797,8 +1949,10 @@ mod tests {
             walk(
                 &trading,
                 &empty_tape,
-                EventFold::open(&trading, thirty_point_in_time, members_one.clone()).unwrap(),
-                Labeler::new(&horizons, RestingWindow::default(), &trading),
+                thirty_point_in_time,
+                members_one.clone(),
+                &horizons,
+                RestingWindow::default(),
                 &[arm_with("too_long", sixty)],
                 &design,
                 &mut sample_writer,
@@ -1816,8 +1970,10 @@ mod tests {
             walk(
                 &trading,
                 &empty_tape,
-                EventFold::open(&trading, close_point_in_time, members_one.clone()).unwrap(),
-                Labeler::new(&horizons, RestingWindow::default(), &trading),
+                close_point_in_time,
+                members_one.clone(),
+                &horizons,
+                RestingWindow::default(),
                 &[arm_with("untracked", two_minutes)],
                 &design,
                 &mut sample_writer,
@@ -1840,9 +1996,13 @@ mod tests {
         // Pre-seed the fold at t=0 with 10.00 x 10.02 so its read at t=1 differs from stale_labeler's 9.90 x 9.92.
         fold.apply(&sided_quote("AAA", 0, 1_000, 1_002, 900, 100), |_| {})
             .unwrap();
-        let tape = SessionTape::from_events(vec![FoldEvent::Clock(trading.hours().1)]);
-        let seam_result = walk(
-            &trading,
+        let tape = SessionTape::from_events(vec![
+            print("SPY", 0, 50_001, 100),
+            FoldEvent::Clock(trading.hours().1),
+        ])
+        .unwrap();
+        let seam_result = walk_folded(
+            trading.date(),
             &tape,
             fold,
             stale_labeler,
@@ -1857,6 +2017,106 @@ mod tests {
                 Err(WalkRefusal::Seam(EventRowRefusal::TouchDiffers { .. }))
             ),
             "{seam_result:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_decision_still_pending_at_the_close_refuses_the_walk() {
+        let trading = session();
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 385),
+            thirty,
+            KnownAtSource::SipStamp,
+        );
+        let fold = EventFold::open(
+            &trading,
+            point_in_time,
+            members(&trading, market_set(&["AAA"])),
+        )
+        .unwrap();
+        let horizons =
+            ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
+        let labeler = Labeler::new(&horizons, RestingWindow::default(), &trading);
+        let arm = WalkArm::new(
+            Name::new("cross").unwrap(),
+            ridge_model(),
+            cost_model(),
+            Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap(),
+            thirty,
+            EntryRule::Cross,
+            Sizing::new(
+                DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+                DepthCap::Uncapped,
+            )
+            .unwrap(),
+        );
+        let design = SampleDesign::new(
+            SampleSeed::new(1),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let arms = [arm];
+        let mut state = WalkState {
+            date: trading.date(),
+            arms: &arms,
+            design: &design,
+            trades: BTreeMap::new(),
+            reads: 0,
+            strata: Tally::empty(),
+            unmeasured: Tally::empty(),
+            refused: Tally::empty(),
+            pending: BTreeMap::new(),
+            score_buffer: Vec::new(),
+            order_row_buffer: Vec::new(),
+            order_buffer: Vec::new(),
+        };
+        let touch = StandingQuote::new(
+            instant(0),
+            price(1_000),
+            price(1_002),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap();
+        let decision = |resolved| PendingDecision {
+            arm_index: 0,
+            thresholds: vec![Threshold::from_hundredths(1_000)],
+            side: Side::Buy,
+            entry: Entry::Cross,
+            horizon_label: None,
+            resting_label: None,
+            resolved,
+        };
+        // A read no labeler tracked, so no label ever resolves its decisions.
+        state.pending.insert(
+            (symbol("AAA"), EventNumber::FIRST, instant(1)),
+            PendingRead {
+                symbol: symbol("AAA"),
+                quote: EventNumber::FIRST,
+                at: instant(1),
+                touch,
+                trailing_spread: trailing_spread(20.0, 20_020_000).unwrap(),
+                decisions: vec![decision(true), decision(false), decision(false)],
+            },
+        );
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
+        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sinks = Sinks {
+            sample: &mut sample_writer,
+            labels: &mut label_writer,
+        };
+        let mut buffers = Buffers {
+            reads: Vec::new(),
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            state.finish(fold, labeler, &mut sinks, &mut buffers),
+            Err(WalkRefusal::Unresolved {
+                reads: 1,
+                decisions: 2
+            })
         );
     }
 }
