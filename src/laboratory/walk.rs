@@ -35,6 +35,7 @@ use crate::common::learning::execution::{
     OrderInputsRefusal, order_inputs,
 };
 use crate::common::learning::matrix::Matrix;
+use crate::common::learning::recipe::{Recipe, RecipeRefusal};
 use crate::common::learning::registry::{Fitted, Inputs, InputsRefusal, Weights, WeightsRefusal};
 use crate::common::learning::ridge::Ridge;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
@@ -103,30 +104,30 @@ fn feature_inputs(features: &[Feature]) -> Result<Inputs, InputsRefusal> {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelRefusal {
     #[error(transparent)]
-    Inputs(#[from] InputsRefusal),
+    Recipe(#[from] RecipeRefusal),
     #[error(transparent)]
     Weights(#[from] WeightsRefusal),
     #[error("a calibration slope must be finite and non-negative, got {slope}")]
     InvalidSlope { slope: f64 },
 }
 
-/// A fitted `Scorer` bound to the `Feature` order it expects and its calibration slope, predicting returns in basis
+/// A fitted `Scorer` bound to the recipe that builds its rows and its calibration slope, predicting returns in basis
 /// points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForecastModel {
     scorer: Scorer,
-    inputs: Vec<Feature>,
+    recipe: Recipe,
     calibration_slope: f64,
 }
 
 impl ForecastModel {
-    /// The model `weights` hold, refused unless they read `inputs`' columns in this order.
+    /// The model `weights` hold, refused unless they read `recipe`'s inputs in this order.
     pub fn new<M: Fitted + Clone + Into<Scorer>>(
         weights: &Weights<M>,
-        inputs: Vec<Feature>,
+        recipe: Recipe,
         calibration_slope: f64,
     ) -> Result<Self, ModelRefusal> {
-        weights.read_by(&feature_inputs(&inputs)?)?;
+        weights.read_by(&recipe.inputs())?;
         if !calibration_slope.is_finite() || calibration_slope < 0.0 {
             return Err(ModelRefusal::InvalidSlope {
                 slope: calibration_slope,
@@ -134,30 +135,25 @@ impl ForecastModel {
         }
         Ok(Self {
             scorer: weights.fitted().clone().into(),
-            inputs,
+            recipe,
             calibration_slope,
         })
     }
 
     pub fn uncalibrated<M: Fitted + Clone + Into<Scorer>>(
         weights: &Weights<M>,
-        inputs: Vec<Feature>,
+        recipe: Recipe,
     ) -> Result<Self, ModelRefusal> {
-        Self::new(weights, inputs, 1.0)
+        Self::new(weights, recipe, 1.0)
     }
 
     /// Calibrated basis-points forecast for `read`, or `None` when the raw score is missing or non-finite.
     fn score(&self, read: &Read, buffer: &mut Vec<f64>) -> Option<f64> {
-        buffer.clear();
-        buffer.extend(
-            self.inputs
-                .iter()
-                .map(|feature| read.features().get(*feature).unwrap_or(f64::NAN)),
-        );
+        self.recipe.row(read.features(), buffer);
         let raw = self
             .scorer
             .score_row(buffer)
-            .expect("the weights read the features, checked at construction");
+            .expect("the weights read the recipe's inputs, checked at construction");
         let calibrated = raw * self.calibration_slope;
         calibrated.is_finite().then_some(calibrated)
     }
@@ -1007,6 +1003,7 @@ mod tests {
     use crate::common::learning::boosting::{Fraction, Penalty};
     use crate::common::learning::loss::Loss;
     use crate::common::learning::matrix::{Matrix, Sample};
+    use crate::common::learning::recipe::{Cutoff, Derivation};
     use crate::common::learning::registry::Inputs;
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
@@ -1093,7 +1090,11 @@ mod tests {
     }
 
     fn ridge_model() -> ForecastModel {
-        ForecastModel::uncalibrated(&ridge_weights(), vec![Feature::QuoteImbalance]).unwrap()
+        ForecastModel::uncalibrated(
+            &ridge_weights(),
+            Recipe::raw(&[Feature::QuoteImbalance]).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1116,13 +1117,72 @@ mod tests {
             .unwrap();
         let read = fold.read(&symbol("AAA"), instant(1)).unwrap();
         let score = |slope| {
-            ForecastModel::new(&ridge_weights(), vec![Feature::QuoteImbalance], slope)
-                .unwrap()
-                .score(&read, &mut Vec::new())
-                .unwrap()
+            ForecastModel::new(
+                &ridge_weights(),
+                Recipe::raw(&[Feature::QuoteImbalance]).unwrap(),
+                slope,
+            )
+            .unwrap()
+            .score(&read, &mut Vec::new())
+            .unwrap()
         };
         assert!((score(1.0) - 160.0).abs() < 1e-6, "{}", score(1.0));
         assert!((score(2.0) - 320.0).abs() < 1e-6, "{}", score(2.0));
+    }
+
+    #[test]
+    fn test_a_forecast_model_scores_a_derived_input_its_weights_name() {
+        let trading = session();
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 385),
+            Horizon::After(NonZeroU32::new(30).unwrap()),
+            KnownAtSource::SipStamp,
+        );
+        let mut fold = EventFold::open(
+            &trading,
+            point_in_time,
+            members(&trading, market_set(&["AAA"])),
+        )
+        .unwrap();
+        // Imbalance 0.8 again, gated on itself.
+        fold.apply(&sided_quote("AAA", 0, 1_000, 1_002, 900, 100), |_| {})
+            .unwrap();
+        let read = fold.read(&symbol("AAA"), instant(1)).unwrap();
+        let gated = |beyond: f64| {
+            Recipe::new(vec![Derivation::Gated {
+                value: Feature::QuoteImbalance,
+                gate: Feature::QuoteImbalance,
+                beyond: Cutoff::new(beyond).unwrap(),
+            }])
+            .unwrap()
+        };
+        let weights = |recipe: &Recipe| {
+            Weights::new(recipe.inputs(), ridge_weights().fitted().clone()).unwrap()
+        };
+        let score = |beyond| {
+            let recipe = gated(beyond);
+            ForecastModel::uncalibrated(&weights(&recipe), recipe)
+                .unwrap()
+                .score(&read, &mut Vec::new())
+        };
+        assert!(
+            (score(0.5).unwrap() - 160.0).abs() < 1e-6,
+            "{:?}",
+            score(0.5)
+        );
+        assert_eq!(score(0.8), None);
+        assert_eq!(
+            ForecastModel::uncalibrated(
+                &weights(&gated(0.5)),
+                Recipe::raw(&[Feature::QuoteImbalance]).unwrap()
+            ),
+            Err(ModelRefusal::Weights(WeightsRefusal::Order {
+                position: 0,
+                expected: "quote_imbalance".into(),
+                stored: "gated(quote_imbalance,quote_imbalance,0.5)".into(),
+            }))
+        );
     }
 
     #[test]
@@ -1136,7 +1196,7 @@ mod tests {
         assert_eq!(
             ForecastModel::new(
                 &weights,
-                vec![Feature::MicropriceOffset, Feature::QuoteImbalance],
+                Recipe::raw(&[Feature::MicropriceOffset, Feature::QuoteImbalance]).unwrap(),
                 1.0
             ),
             Err(ModelRefusal::Weights(WeightsRefusal::Order {
@@ -1146,7 +1206,11 @@ mod tests {
             }))
         );
         assert_eq!(
-            ForecastModel::new(&weights, vec![Feature::QuoteImbalance], 1.0),
+            ForecastModel::new(
+                &weights,
+                Recipe::raw(&[Feature::QuoteImbalance]).unwrap(),
+                1.0
+            ),
             Err(ModelRefusal::Weights(WeightsRefusal::Count {
                 expected: 1,
                 stored: 2
@@ -1155,32 +1219,20 @@ mod tests {
         assert_eq!(
             ForecastModel::new(
                 &weights,
-                vec![Feature::QuoteImbalance, Feature::QuoteImbalance],
-                1.0
-            ),
-            Err(ModelRefusal::Inputs(InputsRefusal::Repeated {
-                name: "quote_imbalance".into(),
-                first: 0,
-                second: 1
-            }))
-        );
-        assert_eq!(
-            ForecastModel::new(
-                &weights,
-                vec![Feature::QuoteImbalance, Feature::MicropriceOffset],
+                Recipe::raw(&[Feature::QuoteImbalance, Feature::MicropriceOffset]).unwrap(),
                 -1.0
             ),
             Err(ModelRefusal::InvalidSlope { slope: -1.0 })
         );
         let model = ForecastModel::new(
             &weights,
-            vec![Feature::QuoteImbalance, Feature::MicropriceOffset],
+            Recipe::raw(&[Feature::QuoteImbalance, Feature::MicropriceOffset]).unwrap(),
             0.5,
         )
         .unwrap();
         assert_eq!(
-            model.inputs,
-            vec![Feature::QuoteImbalance, Feature::MicropriceOffset]
+            model.recipe.inputs().names(),
+            ["quote_imbalance", "microprice_offset"]
         );
         assert_eq!(model.scorer, Scorer::Ridge(weights.fitted().clone()));
     }
