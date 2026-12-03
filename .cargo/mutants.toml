@@ -1,0 +1,21 @@
+# Settings for `mutate-rust`, which runs cargo-mutants over the lines a diff changes.
+
+profile = "mutants"
+
+# Nextest stops at the first failing test, and each mutant runs only the unit tests of the library and its binaries,
+# trading the integration binaries' reach for their link and run time.
+test_tool = "nextest"
+additional_cargo_test_args = ["--lib", "--bins"]
+
+# A function whose Kani proof pins its result on every input has no mutant the proof would not already refute; a
+# function a proof only generates inputs from, bounds, or reads on both sides of its assertion stays in.
+exclude_re = [
+  '\bShares::whole\b',
+  '\bShares::checked_plus\b',
+  '\bFill::change\b',
+  '\bFill::cost\b',
+]
+
+# A mutant that loops is killed soon after the baseline's time rather than at the default five-fold grace.
+timeout_multiplier = 1.5
+build_timeout_multiplier = 2.0

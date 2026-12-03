@@ -57,6 +57,7 @@ in {
     cargo-llvm-cov
     cargo-machete
     cargo-mutants
+    cargo-nextest # mutate-rust
     charm-freeze # snapshot
     curl
     duckdb # start-duckdb and check-views
@@ -72,10 +73,17 @@ in {
     yamllint
   ];
 
+  # In place reuses the `mutants` profile's build cache, so only a machine's first run builds cold.
   scripts.mutate-rust.exec = ''
     set -euo pipefail
     echo "Running mutation tests on the lines changed in ''${1:?a unified diff file}"
-    cargo mutants --in-diff "$1" --output target --copy-vcs true
+    status=0
+    cargo mutants --in-diff "$1" --in-place --output target || status=$?
+    if grep -rl --include='*.rs' "changed by cargo-mutants" src tests studies; then
+      echo "A mutant is still in the tree; restore the files above before anything else" >&2
+      exit 1
+    fi
+    [ "$status" -eq 0 ] || exit "$status"
     echo "Every mutant in the diff was caught"
   '';
 

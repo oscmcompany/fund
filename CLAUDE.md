@@ -109,9 +109,10 @@ This is a collection of guidelines and references.
   published calendar
 - Judge new code on whether a mutation to it fails a test rather than on the coverage line rate alone; CI does not run
   mutations, so run `mutate-rust <diff>` locally once per pull request that adds logic, over its whole diff just before
-  opening it, with nothing else building and a cap near 15 minutes, then again only for a later commit that adds new
-  logic, over that commit's diff; never run it at a commit, on every push or inside the `reviewer`; record its survivors
-  in the pull request body, and expect a function that only wraps a network call to survive
+  opening it, with nothing else building or editing the tree, which it mutates in place, and a cap near 15 minutes,
+  then again only for a later commit that adds new logic, over that commit's diff; never run it at a commit, on every
+  push or inside the `reviewer`; record its survivors in the pull request body, and expect a function that only wraps
+  a network call to survive
 - Run `prove-rust` locally when a change touches money arithmetic, the ledger or the book; its Kani harnesses
   under `cfg(kani)` are compiled by nothing else, so CI never sees a proof break
 - When fixing a bug, write tests that reproduce the bug before fixing it, then verify the tests pass after

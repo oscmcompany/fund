@@ -111,3 +111,8 @@ codegen-units = 256
 
 [profile.study.package."*"]
 opt-level = 3
+
+# Mutation runs rebuild and relink the crate once per mutant and never debug it, so they carry no debuginfo.
+[profile.mutants]
+inherits = "dev"
+debug = false
