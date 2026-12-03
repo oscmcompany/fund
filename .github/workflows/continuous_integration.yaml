@@ -78,6 +78,11 @@ jobs:
         run: |
           source host/versions
           nix profile install --accept-flake-config "github:cachix/devenv/v${DEVENV_VERSION}"
+      # The cache key hashes every installed toolchain, so only the pinned one
+      # may be installed.
+      - name: Remove the runner image's own Rust
+        if: steps.changes.outputs.rust == 'true'
+        run: rustup toolchain uninstall stable
       - name: Cache Rust dependencies
         if: steps.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@v2
