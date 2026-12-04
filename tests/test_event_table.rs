@@ -25,7 +25,7 @@ use fund::common::laboratory::event_table::{
     ForwardHorizons, Horizon, ReadDelay, RestingWindow, draw_order, draw_seed,
 };
 use fund::common::laboratory::forward::{Labeled, Labeler, event_row};
-use fund::common::laboratory::universe::{Universe, UniverseSize, universe};
+use fund::common::laboratory::universe::{Admission, Universe, UniverseSize, universe};
 use fund::common::market::aggregate::TradeTotals;
 use fund::common::market::record::{BarInterval, Partition};
 use fund::common::market::security_details::{SecurityDetails, SecurityType};
@@ -134,6 +134,7 @@ fn named() -> Universe {
         &snapshot,
         |_, _| true,
         UniverseSize::new(NonZeroU16::new(10).unwrap()),
+        Admission::CommonStocks,
     )
     .unwrap()
 }

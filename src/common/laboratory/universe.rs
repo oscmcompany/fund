@@ -1,4 +1,4 @@
-//! The names a session's study covers: the largest common stocks by dollar volume over the calendar month before the
+//! The names a session's study covers: the largest admitted names by dollar volume over the calendar month before the
 //! session, among those every tick provider holds, as known before the session opened.
 
 use std::cmp::Reverse;
@@ -8,6 +8,7 @@ use std::num::NonZeroU16;
 use chrono::{Datelike, Months};
 use strum::IntoEnumIterator;
 
+use crate::common::fold::read::IndexName;
 use crate::common::market::industry::Industry;
 use crate::common::market::record::BarInterval;
 use crate::common::market::security_details::{
@@ -30,6 +31,14 @@ impl UniverseSize {
     pub fn names(self) -> NonZeroU16 {
         self.0
     }
+}
+
+/// Which security types a universe ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    CommonStocks,
+    /// Common stocks and the exchange-traded funds whose symbol is an `IndexName`.
+    CommonStocksAndIndexes,
 }
 
 /// One name of a universe, ranked first for the largest prior-month dollar volume.
@@ -75,7 +84,7 @@ impl Member {
 pub struct Screened {
     traded: u32,
     undescribed: u32,
-    not_common_stock: u32,
+    not_admitted: u32,
     unheld: u32,
 }
 
@@ -91,15 +100,15 @@ impl Screened {
     pub fn new(
         traded: u32,
         undescribed: u32,
-        not_common_stock: u32,
+        not_admitted: u32,
         unheld: u32,
     ) -> Result<Self, ScreenedOutnumbersTraded> {
-        let screened_out = u64::from(undescribed) + u64::from(not_common_stock) + u64::from(unheld);
+        let screened_out = u64::from(undescribed) + u64::from(not_admitted) + u64::from(unheld);
         match screened_out <= u64::from(traded) {
             true => Ok(Self {
                 traded,
                 undescribed,
-                not_common_stock,
+                not_admitted,
                 unheld,
             }),
             false => Err(ScreenedOutnumbersTraded {
@@ -118,18 +127,19 @@ impl Screened {
         self.undescribed
     }
 
-    pub fn not_common_stock(&self) -> u32 {
-        self.not_common_stock
+    /// Described, but as a security type the admission does not rank.
+    pub fn not_admitted(&self) -> u32 {
+        self.not_admitted
     }
 
-    /// A common stock some tick provider does not hold.
+    /// An admitted name some tick provider does not hold.
     pub fn unheld(&self) -> u32 {
         self.unheld
     }
 
-    /// Held common stocks, ranked or past the size limit.
+    /// Held admitted names, ranked or past the size limit.
     pub fn passed(&self) -> u32 {
-        self.traded - self.undescribed - self.not_common_stock - self.unheld
+        self.traded - self.undescribed - self.not_admitted - self.unheld
     }
 }
 
@@ -197,14 +207,15 @@ pub enum UniverseRefusal {
     Empty { screened: Screened },
 }
 
-/// The `size` common stocks of `details` with the most dollar volume in `daily_bars` over the calendar month before
-/// `session`, among those `held` says every tick provider holds; ties rank alphabetically.
+/// The `size` names of `details` that `admission` admits with the most dollar volume in `daily_bars` over the calendar
+/// month before `session`, among those `held` says every tick provider holds; ties rank alphabetically.
 pub fn universe<'a>(
     session: SessionDate,
     daily_bars: impl IntoIterator<Item = &'a TradeBar>,
     details: &DetailsSnapshot,
     held: impl Fn(TickProvider, &Symbol) -> bool,
     size: UniverseSize,
+    admission: Admission,
 ) -> Result<Universe, UniverseRefusal> {
     if details.as_of() >= session {
         return Err(UniverseRefusal::DetailsNotBeforeSession {
@@ -261,28 +272,16 @@ pub fn universe<'a>(
             screened.undescribed += 1;
             continue;
         };
-        match detail.security_type() {
+        match detail
+            .security_type()
+            .map(|kind| admits(admission, kind, symbol))
+        {
             None => screened.undescribed += 1,
-            Some(SecurityType::CommonStock) => {
-                match TickProvider::iter().all(|provider| held(provider, symbol)) {
-                    true => ranked.push((dollar_volume, *detail)),
-                    false => screened.unheld += 1,
-                }
-            }
-            Some(
-                SecurityType::ExchangeTradedFund
-                | SecurityType::Warrant
-                | SecurityType::DepositaryReceipt
-                | SecurityType::Fund
-                | SecurityType::Unit
-                | SecurityType::StructuredProduct
-                | SecurityType::PreferredStock
-                | SecurityType::ExchangeTradedSecurity
-                | SecurityType::ExchangeTradedNote
-                | SecurityType::ExchangeTradedVehicle
-                | SecurityType::Right
-                | SecurityType::Index,
-            ) => screened.not_common_stock += 1,
+            Some(false) => screened.not_admitted += 1,
+            Some(true) => match TickProvider::iter().all(|provider| held(provider, symbol)) {
+                true => ranked.push((dollar_volume, *detail)),
+                false => screened.unheld += 1,
+            },
         }
     }
     ranked.sort_by_key(|(dollar_volume, detail)| (Reverse(*dollar_volume), detail.symbol()));
@@ -304,6 +303,34 @@ pub fn universe<'a>(
             members,
             screened,
         }),
+    }
+}
+
+/// Whether `admission` ranks `symbol`, described as `kind`.
+fn admits(admission: Admission, kind: SecurityType, symbol: &Symbol) -> bool {
+    match (admission, kind) {
+        (
+            Admission::CommonStocks | Admission::CommonStocksAndIndexes,
+            SecurityType::CommonStock,
+        ) => true,
+        (Admission::CommonStocksAndIndexes, SecurityType::ExchangeTradedFund) => {
+            symbol.as_str().parse::<IndexName>().is_ok()
+        }
+        (Admission::CommonStocks, SecurityType::ExchangeTradedFund)
+        | (
+            Admission::CommonStocks | Admission::CommonStocksAndIndexes,
+            SecurityType::Warrant
+            | SecurityType::DepositaryReceipt
+            | SecurityType::Fund
+            | SecurityType::Unit
+            | SecurityType::StructuredProduct
+            | SecurityType::PreferredStock
+            | SecurityType::ExchangeTradedSecurity
+            | SecurityType::ExchangeTradedNote
+            | SecurityType::ExchangeTradedVehicle
+            | SecurityType::Right
+            | SecurityType::Index,
+        ) => false,
     }
 }
 
@@ -403,6 +430,7 @@ mod tests {
             &DetailsSnapshot::new(session(6, 13), described.to_vec()),
             held,
             size(2),
+            Admission::CommonStocks,
         )
         .unwrap();
         assert_eq!(symbols(&universe), ["BBB", "AAA"]);
@@ -422,6 +450,60 @@ mod tests {
         assert_eq!(universe.beyond_size(), 1);
     }
 
+    /// An index fund ranks by its dollar volume like any common stock only under the opt-in, while a fund whose symbol
+    /// names no index and an index-named symbol of another type are never admitted.
+    #[test]
+    fn test_index_funds_are_admitted_only_when_asked_for() {
+        let bars = [
+            bar("AAA", session(5, 2), 200),
+            bar("SPY", session(5, 2), 900),
+            bar("QQQ", session(5, 2), 100),
+            bar("IWM", session(5, 2), 800),
+            bar("XYZ", session(5, 2), 700),
+        ];
+        let described = [
+            details("AAA", Some(SecurityType::CommonStock)),
+            details("SPY", Some(SecurityType::ExchangeTradedFund)),
+            details("QQQ", Some(SecurityType::ExchangeTradedFund)),
+            details("IWM", Some(SecurityType::ExchangeTradedFund)),
+            details("XYZ", Some(SecurityType::Index)),
+        ];
+        let snapshot = DetailsSnapshot::new(session(6, 13), described.to_vec());
+        let build = |admission| {
+            universe(
+                session(6, 16),
+                &bars,
+                &snapshot,
+                |_, _| true,
+                size(5),
+                admission,
+            )
+            .unwrap()
+        };
+        let indexes = build(Admission::CommonStocksAndIndexes);
+        assert_eq!(symbols(&indexes), ["SPY", "AAA", "QQQ"]);
+        assert_eq!(indexes.screened(), Screened::new(5, 0, 2, 0).unwrap());
+        let common = build(Admission::CommonStocks);
+        assert_eq!(symbols(&common), ["AAA"]);
+        assert_eq!(common.screened(), Screened::new(5, 0, 4, 0).unwrap());
+        let index_typed = universe(
+            session(6, 16),
+            &bars,
+            &DetailsSnapshot::new(
+                session(6, 13),
+                vec![
+                    details("AAA", Some(SecurityType::CommonStock)),
+                    details("SPY", Some(SecurityType::Index)),
+                ],
+            ),
+            |_, _| true,
+            size(5),
+            Admission::CommonStocksAndIndexes,
+        )
+        .unwrap();
+        assert_eq!(symbols(&index_typed), ["AAA"]);
+    }
+
     /// A bar of the session or after it, details postdating it, a bar not daily, a repeated bar or description and a
     /// screen leaving nobody are each refused with what produced the refusal.
     #[test]
@@ -429,7 +511,14 @@ mod tests {
         let common = [details("AAA", Some(SecurityType::CommonStock))];
         let build = |bars: &[TradeBar], as_of: SessionDate| {
             let snapshot = DetailsSnapshot::new(as_of, common.to_vec());
-            universe(session(6, 16), bars, &snapshot, |_, _| true, size(5))
+            universe(
+                session(6, 16),
+                bars,
+                &snapshot,
+                |_, _| true,
+                size(5),
+                Admission::CommonStocks,
+            )
         };
         assert_eq!(
             build(&[bar("AAA", session(6, 16), 1)], session(6, 13)),
@@ -480,7 +569,8 @@ mod tests {
                 &[bar("AAA", session(5, 2), 1)],
                 &DetailsSnapshot::new(session(6, 13), twice.to_vec()),
                 |_, _| true,
-                size(5)
+                size(5),
+                Admission::CommonStocks,
             ),
             Err(UniverseRefusal::RepeatedDetails {
                 symbol: symbol("AAA"),
@@ -565,7 +655,7 @@ mod tests {
             let held_by = |_: TickProvider, symbol: &Symbol| held.contains(symbol.as_str());
             let snapshot = DetailsSnapshot::new(session(6, 1), described);
             let build = |bars: &[TradeBar], names: u16| {
-                universe(session(6, 16), bars, &snapshot, held_by, size(names))
+                universe(session(6, 16), bars, &snapshot, held_by, size(names), Admission::CommonStocks)
             };
             let mut reversed = bars.clone();
             reversed.reverse();
@@ -573,7 +663,7 @@ mod tests {
             let every = match build(&bars, 8) {
                 Ok(every) => every,
                 Err(UniverseRefusal::Empty { screened }) => {
-                    prop_assert_eq!(screened.traded(), screened.not_common_stock() + screened.unheld());
+                    prop_assert_eq!(screened.traded(), screened.not_admitted() + screened.unheld());
                     return Ok(());
                 }
                 Err(refusal) => return Err(TestCaseError::fail(format!("{refusal}"))),
@@ -596,7 +686,7 @@ mod tests {
             let screened = every.screened();
             prop_assert_eq!(
                 screened.traded(),
-                screened.undescribed() + screened.not_common_stock() + screened.unheld()
+                screened.undescribed() + screened.not_admitted() + screened.unheld()
                     + u32::try_from(every.members().len()).unwrap()
             );
             prop_assert_eq!(usize::try_from(screened.passed()).unwrap(), every.members().len());
