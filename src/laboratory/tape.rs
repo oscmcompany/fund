@@ -29,6 +29,8 @@ use crate::common::storage::{ObjectKey, TickKey, TickKind, TickProvider};
 use crate::common::time::calendar::TradingSession;
 use crate::storage::{Bucket, BucketError};
 
+pub mod stream;
+
 /// The scale of the cleaned ticks' decimals: millionths, which a `Price`'s ticks and a `Shares`' units also count.
 const DECIMAL_SCALE: i8 = 6;
 
