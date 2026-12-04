@@ -42,6 +42,12 @@ enum TickFile {
     },
     #[cfg(test)]
     Held(Bytes),
+    /// Bytes held whose next read fails once `armed` is set, which that read clears.
+    #[cfg(test)]
+    Failing {
+        file: Bytes,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 /// A byte position as an index into bytes held in memory.
@@ -68,7 +74,7 @@ impl TickFile {
         match self {
             Self::Stored { length, .. } => *length,
             #[cfg(test)]
-            Self::Held(file) => file.len() as u64,
+            Self::Held(file) | Self::Failing { file, .. } => file.len() as u64,
         }
     }
 
@@ -82,6 +88,13 @@ impl TickFile {
             } => scratch.get_range(key, tag, start..end).await?,
             #[cfg(test)]
             Self::Held(file) => file.slice(offset(start)..offset(end)),
+            #[cfg(test)]
+            Self::Failing { file, armed } => {
+                match armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    true => return Err(parquet("an injected read failure")),
+                    false => file.slice(offset(start)..offset(end)),
+                }
+            }
         };
         Ok(ranges
             .iter()
@@ -241,6 +254,29 @@ fn session_groups(
     (groups, bounds)
 }
 
+/// A row group's decoded batches and its place among the groups a cursor reads.
+struct FetchedGroup {
+    place: usize,
+    batches: Vec<RecordBatch>,
+}
+
+/// Why a stream returned no chunk: a row group was not fetched and the stream is unchanged, so the call may be
+/// repeated, or a refusal met taking a group's rows ended the stream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChunkRefusal {
+    #[error("a row group was not fetched: {0}")]
+    Unfetched(TapeRefusal),
+    #[error("the stream ended: {0}")]
+    Ended(TapeRefusal),
+}
+
+/// Whether a stream may still be read: chunks remain, the last has been returned, or a refusal ended it.
+enum Progress {
+    Streaming,
+    Closed,
+    Failed(TapeRefusal),
+}
+
 /// One tick file read a row group at a time, its rows held until every row of their instant has been read.
 struct TickCursor<R> {
     file: TickFile,
@@ -296,18 +332,12 @@ impl<R: TickRow> TickCursor<R> {
         }
     }
 
-    /// Reads the next row group, refusing a stamp before one already read.
-    async fn advance(
-        &mut self,
-        provider: TickProvider,
-        hours: Hours,
-        names: &BTreeMap<&str, &Symbol>,
-        conditions: &TradeConditions,
-    ) -> Result<(), TapeRefusal> {
+    /// The next row group's batches, fetched without changing the cursor, so a failed or abandoned fetch leaves the
+    /// group to be fetched again; `None` once every group is read.
+    async fn fetch(&self, provider: TickProvider) -> Result<Option<FetchedGroup>, TapeRefusal> {
         let Some(&group) = self.groups.get(self.next_group) else {
-            return Ok(());
+            return Ok(None);
         };
-        self.next_group += 1;
         let schema = self.metadata.file_metadata().schema_descr();
         let mask = ProjectionMask::columns(schema, R::columns(provider));
         let mut decoder = ParquetPushDecoderBuilder::try_new_decoder(Arc::clone(&self.metadata))
@@ -316,20 +346,61 @@ impl<R: TickRow> TickCursor<R> {
             .with_projection(mask)
             .build()
             .map_err(parquet)?;
+        let mut batches = Vec::new();
         loop {
             match decoder.try_decode().map_err(parquet)? {
                 DecodeResult::NeedsData(ranges) => {
                     let data = self.file.read(&ranges).await?;
                     decoder.push_ranges(ranges, data).map_err(parquet)?;
                 }
-                DecodeResult::Data(batch) => {
-                    self.check_sorted(&batch, provider, hours)?;
-                    let rows =
-                        R::read(&batch, provider, hours, names, conditions, &mut self.noted)?;
-                    self.pending.extend(rows);
+                DecodeResult::Data(batch) => batches.push(batch),
+                DecodeResult::Finished => {
+                    return Ok(Some(FetchedGroup {
+                        place: self.next_group,
+                        batches,
+                    }));
                 }
-                DecodeResult::Finished => return Ok(()),
             }
+        }
+    }
+
+    /// Takes a fetched group's rows, refusing a stamp before one already read; a refusal leaves the cursor part-way
+    /// through the group.
+    fn take(
+        &mut self,
+        fetched: FetchedGroup,
+        provider: TickProvider,
+        hours: Hours,
+        names: &BTreeMap<&str, &Symbol>,
+        conditions: &TradeConditions,
+    ) -> Result<(), TapeRefusal> {
+        self.next_group = fetched.place + 1;
+        for batch in fetched.batches {
+            self.check_sorted(&batch, provider, hours)?;
+            let rows = R::read(&batch, provider, hours, names, conditions, &mut self.noted)?;
+            self.pending.extend(rows);
+        }
+        Ok(())
+    }
+
+    /// Fetches and takes the next row group, telling a fetch that failed with the cursor unchanged from a refusal
+    /// that left it part-way through the group.
+    async fn advance(
+        &mut self,
+        provider: TickProvider,
+        hours: Hours,
+        names: &BTreeMap<&str, &Symbol>,
+        conditions: &TradeConditions,
+    ) -> Result<(), ChunkRefusal> {
+        match self
+            .fetch(provider)
+            .await
+            .map_err(ChunkRefusal::Unfetched)?
+        {
+            Some(fetched) => self
+                .take(fetched, provider, hours, names, conditions)
+                .map_err(ChunkRefusal::Ended),
+            None => Ok(()),
         }
     }
 
@@ -399,7 +470,8 @@ pub struct TapeStream {
     hours: Hours,
     names: Vec<Symbol>,
     conditions: TradeConditions,
-    closed: bool,
+    progress: Progress,
+    contents: TapeContents,
 }
 
 impl TapeStream {
@@ -444,15 +516,27 @@ impl TapeStream {
             hours,
             names,
             conditions: conditions.clone(),
-            closed: false,
+            progress: Progress::Streaming,
+            contents: TapeContents::QuotesOnly,
         })
     }
 
+    /// `Complete` once a returned chunk has held a print, as `SessionTape::contents` reads its events, else
+    /// `QuotesOnly`.
     pub fn contents(&self) -> TapeContents {
-        match self.trades {
-            Some(_) => TapeContents::Complete,
-            None => TapeContents::QuotesOnly,
+        self.contents
+    }
+
+    /// `events` as a chunk, noting whether it holds a print.
+    fn chunk(&mut self, events: Vec<FoldEvent>) -> TapeChunk {
+        let printed = events.iter().any(|event| match event {
+            FoldEvent::Print(_) => true,
+            FoldEvent::Quote(_) | FoldEvent::Clock(_) => false,
+        });
+        if printed {
+            self.contents = TapeContents::Complete;
         }
+        TapeChunk { events }
     }
 
     /// The rows refused so far, every one of the session's once the last chunk is read.
@@ -479,44 +563,57 @@ impl TapeStream {
             .map_or(Frontier::Exhausted, TickCursor::frontier)
     }
 
-    /// The next instants' events, the last chunk closed by the `Clock`, and `None` after it.
-    pub async fn next_chunk(&mut self) -> Result<Option<TapeChunk>, TapeRefusal> {
+    /// The next instants' events, the last chunk closed by the `Clock`, and `None` after it; an `Ended` refusal is
+    /// returned by this and every later call.
+    pub async fn next_chunk(&mut self) -> Result<Option<TapeChunk>, ChunkRefusal> {
+        match &self.progress {
+            Progress::Streaming => {}
+            Progress::Closed => return Ok(None),
+            Progress::Failed(cause) => return Err(ChunkRefusal::Ended(cause.clone())),
+        }
         let names: BTreeMap<&str, &Symbol> = self
             .names
             .iter()
             .map(|name| (name.as_str(), name))
             .collect();
-        while !self.closed {
+        loop {
             let (quoted, printed) = (self.quotes.frontier(), self.trades_frontier());
-            match (quoted.min(printed), &mut self.trades) {
+            let advanced = match (quoted.min(printed), &mut self.trades) {
                 (Frontier::Exhausted, _) => {
                     let mut events = release(&mut self.quotes, self.trades.as_mut(), None);
                     events.push(FoldEvent::Clock(self.hours.1));
-                    self.closed = true;
-                    return Ok(Some(TapeChunk { events }));
+                    self.progress = Progress::Closed;
+                    return Ok(Some(self.chunk(events)));
                 }
                 (Frontier::Unread | Frontier::Through(_), Some(trades)) if printed < quoted => {
                     trades
                         .advance(self.provider, self.hours, &names, &self.conditions)
-                        .await?;
+                        .await
                 }
                 (Frontier::Unread | Frontier::Through(_), Some(_) | None) => {
                     self.quotes
                         .advance(self.provider, self.hours, &names, &self.conditions)
-                        .await?;
+                        .await
+                }
+            };
+            match advanced {
+                Ok(()) => {}
+                Err(refusal @ ChunkRefusal::Unfetched(_)) => return Err(refusal),
+                Err(ChunkRefusal::Ended(cause)) => {
+                    self.progress = Progress::Failed(cause.clone());
+                    return Err(ChunkRefusal::Ended(cause));
                 }
             }
             match self.quotes.frontier().min(self.trades_frontier()) {
                 Frontier::Through(bound) => {
                     let events = release(&mut self.quotes, self.trades.as_mut(), Some(bound));
                     if !events.is_empty() {
-                        return Ok(Some(TapeChunk { events }));
+                        return Ok(Some(self.chunk(events)));
                     }
                 }
                 Frontier::Unread | Frontier::Exhausted => {}
             }
         }
-        Ok(None)
     }
 }
 
@@ -543,7 +640,12 @@ mod tests {
     };
     use crate::laboratory::tape::{SessionTape, merged_tape, quote_tape};
 
-    type Streamed = (Vec<TapeChunk>, Refusals<RowRefusal>, StampRepairs);
+    type Streamed = (
+        Vec<TapeChunk>,
+        Refusals<RowRefusal>,
+        StampRepairs,
+        TapeContents,
+    );
 
     fn run<T>(future: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
@@ -574,11 +676,19 @@ mod tests {
             )
             .await?;
             let mut chunks = Vec::new();
-            while let Some(chunk) = stream.next_chunk().await? {
+            let cause = |refusal| match refusal {
+                ChunkRefusal::Unfetched(cause) | ChunkRefusal::Ended(cause) => cause,
+            };
+            while let Some(chunk) = stream.next_chunk().await.map_err(cause)? {
                 chunks.push(chunk);
             }
             assert_eq!(stream.next_chunk().await, Ok(None));
-            Ok((chunks, stream.refused(), stream.repaired()))
+            Ok((
+                chunks,
+                stream.refused(),
+                stream.repaired(),
+                stream.contents(),
+            ))
         })
     }
 
@@ -712,7 +822,7 @@ mod tests {
     }
 
     fn assert_same(streamed: Streamed, whole: &SessionTape) -> Result<(), TestCaseError> {
-        let (chunks, refused, repaired) = streamed;
+        let (chunks, refused, repaired, contents) = streamed;
         assert_chunked(&chunks)?;
         let events: Vec<FoldEvent> = chunks
             .into_iter()
@@ -721,6 +831,7 @@ mod tests {
         prop_assert_eq!(events.as_slice(), whole.events());
         prop_assert_eq!(&refused, whole.refused());
         prop_assert_eq!(&repaired, whole.repaired());
+        prop_assert_eq!(contents, whole.contents());
         Ok(())
     }
 
@@ -880,12 +991,83 @@ mod tests {
             quote("AAA", Some(10)),
             quote("AAA", Some(20)),
         ];
-        let (chunks, _, _) = streamed(provider, grouped_file(provider, &rows, 6, 2), None).unwrap();
+        let (chunks, _, _, _) =
+            streamed(provider, grouped_file(provider, &rows, 6, 2), None).unwrap();
         let events: Vec<FoldEvent> = chunks
             .into_iter()
             .flat_map(TapeChunk::into_events)
             .collect();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1], FoldEvent::Clock(instant(23_400_000)));
+    }
+
+    /// A failed read of a group is retried by the next call, so the chunks after the failure are still the whole tape,
+    /// whether the group is one of several or the file's only one.
+    #[test]
+    fn test_a_failed_group_read_is_retried_rather_than_skipped() {
+        let provider = TickProvider::Alpaca;
+        let rows = [
+            quote("AAA", Some(0)),
+            quote("AAA", Some(10)),
+            quote("AAA", Some(20)),
+            quote("AAA", Some(30)),
+        ];
+        for group_rows in [1, 4] {
+            let whole = quote_tape(
+                grouped_file(provider, &rows, 6, group_rows),
+                provider,
+                &session(),
+                &members(),
+            )
+            .unwrap();
+            let events = run(async {
+                let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let file = TickFile::Failing {
+                    file: grouped_file(provider, &rows, 6, group_rows),
+                    armed: Arc::clone(&armed),
+                };
+                let mut stream =
+                    TapeStream::of(file, None, provider, &session(), names(), &conditions())
+                        .await
+                        .unwrap();
+                armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(
+                    stream.next_chunk().await,
+                    Err(ChunkRefusal::Unfetched(TapeRefusal::Parquet {
+                        reason: "an injected read failure".to_string()
+                    }))
+                );
+                let mut events = Vec::new();
+                while let Some(chunk) = stream.next_chunk().await.unwrap() {
+                    events.extend(chunk.into_events());
+                }
+                events
+            });
+            assert_eq!(events.len(), 5);
+            assert_eq!(events.as_slice(), whole.events());
+        }
+    }
+
+    /// A refusal met while a group's rows are being taken ends the stream: every later call returns it again rather
+    /// than reading on from a cursor left part-way through the group.
+    #[test]
+    fn test_a_refusal_inside_a_group_refuses_every_later_chunk() {
+        let provider = TickProvider::Alpaca;
+        let backwards = [quote("AAA", Some(1_000)), quote("ZZZ", Some(500))];
+        let unsorted = TapeRefusal::Unsorted {
+            kind: TickKind::Quotes,
+            after: instant(1_000),
+            at: instant(500),
+        };
+        let (first, second) = run(async {
+            let file = TickFile::Held(grouped_file(provider, &backwards, 6, 2));
+            let mut stream =
+                TapeStream::of(file, None, provider, &session(), names(), &conditions())
+                    .await
+                    .unwrap();
+            (stream.next_chunk().await, stream.next_chunk().await)
+        });
+        assert_eq!(first, Err(ChunkRefusal::Ended(unsorted.clone())));
+        assert_eq!(second, Err(ChunkRefusal::Ended(unsorted)));
     }
 }
