@@ -104,6 +104,13 @@ impl From<Symbol> for String {
     }
 }
 
+/// A symbol looked up by its spelling, which orders, compares and hashes as the symbol does.
+impl std::borrow::Borrow<str> for Symbol {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl std::fmt::Display for Symbol {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)

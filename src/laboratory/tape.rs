@@ -2,7 +2,7 @@
 //! codes included, decoded here rather than in SQL, the members' rows inside the session kept, and each instant's
 //! events in the order the event table numbers them.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use arrow_array::{
     Array, Decimal128Array, ListArray, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -339,21 +339,24 @@ fn millionths<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Decimal128Ar
     Ok(array)
 }
 
+/// A session's hours, open to close.
+type Hours = (DateTime<Utc>, DateTime<Utc>);
+
 /// Whether ticker statistics may hold one of `names`: only an exact max and a min can bound a group out.
-fn may_hold(statistics: Option<&Statistics>, names: &BTreeMap<&str, &Symbol>) -> bool {
+fn may_hold(statistics: Option<&Statistics>, names: &BTreeSet<Symbol>) -> bool {
     let bounds = statistics
         .filter(|each| each.max_is_exact())
         .and_then(|each| each.min_bytes_opt().zip(each.max_bytes_opt()));
     match bounds {
         Some((least, most)) => names
-            .keys()
-            .any(|name| (least..=most).contains(&name.as_bytes())),
+            .iter()
+            .any(|name| (least..=most).contains(&name.as_str().as_bytes())),
         None => true,
     }
 }
 
 /// The row groups whose ticker statistics may hold a member.
-fn holding(metadata: &ParquetMetaData, names: &BTreeMap<&str, &Symbol>) -> Vec<usize> {
+fn holding(metadata: &ParquetMetaData, names: &BTreeSet<Symbol>) -> Vec<usize> {
     let ticker = metadata
         .file_metadata()
         .schema_descr()
@@ -372,7 +375,7 @@ fn holding(metadata: &ParquetMetaData, names: &BTreeMap<&str, &Symbol>) -> Vec<u
 /// `columns` of the row groups of `file` that may hold one of `names`.
 fn batches<'a>(
     file: Bytes,
-    names: &BTreeMap<&str, &Symbol>,
+    names: &BTreeSet<Symbol>,
     columns: impl IntoIterator<Item = &'a str>,
 ) -> Result<ParquetRecordBatchReader, TapeRefusal> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet)?;
@@ -438,8 +441,8 @@ struct Stamped<'a> {
 fn stamped_rows<'a>(
     batch: &RecordBatch,
     provider: TickProvider,
-    hours: (DateTime<Utc>, DateTime<Utc>),
-    names: &BTreeMap<&str, &'a Symbol>,
+    hours: Hours,
+    names: &'a BTreeSet<Symbol>,
     unstamped: &mut Refusals<RowRefusal>,
 ) -> Result<Vec<(usize, Stamped<'a>)>, TapeRefusal> {
     let (known_at_column, participant) = stamps(provider);
@@ -459,7 +462,7 @@ fn stamped_rows<'a>(
         let member = tickers
             .is_valid(row)
             .then(|| tickers.value(row))
-            .and_then(|ticker| names.get(ticker).copied());
+            .and_then(|ticker| names.get(ticker));
         let Some(symbol) = member else {
             continue;
         };
@@ -545,8 +548,8 @@ fn quote_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
 fn quote_rows(
     batch: &RecordBatch,
     provider: TickProvider,
-    hours: (DateTime<Utc>, DateTime<Utc>),
-    names: &BTreeMap<&str, &Symbol>,
+    hours: Hours,
+    names: &BTreeSet<Symbol>,
     noted: &mut Noted,
 ) -> Result<Vec<QuoteRow>, TapeRefusal> {
     let sides = [
@@ -669,8 +672,8 @@ fn print_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
 fn print_rows(
     batch: &RecordBatch,
     provider: TickProvider,
-    hours: (DateTime<Utc>, DateTime<Utc>),
-    names: &BTreeMap<&str, &Symbol>,
+    hours: Hours,
+    names: &BTreeSet<Symbol>,
     table: &TradeConditions,
     noted: &mut Noted,
 ) -> Result<Vec<PrintUpdate>, TapeRefusal> {
@@ -776,12 +779,9 @@ fn print_order(print: &PrintUpdate) -> (DateTime<Utc>, &Symbol, Price, Shares, b
     )
 }
 
-/// The members' names as a file spells them.
-fn spelled(members: &Members) -> BTreeMap<&str, &Symbol> {
-    members
-        .names()
-        .map(|symbol| (symbol.as_str(), symbol))
-        .collect()
+/// The members' names, looked up by a file's spelling.
+fn spelled(members: &Members) -> BTreeSet<Symbol> {
+    members.names().cloned().collect()
 }
 
 /// `updates` in the event table's order with `prints` merged in by `print_order`: at one instant names in symbol order,
@@ -806,7 +806,7 @@ fn whole_quotes(
     file: Bytes,
     provider: TickProvider,
     session: &TradingSession,
-    names: &BTreeMap<&str, &Symbol>,
+    names: &BTreeSet<Symbol>,
     noted: &mut Noted,
 ) -> Result<Vec<QuoteUpdate>, TapeRefusal> {
     let mut rows = Vec::new();
@@ -867,6 +867,7 @@ pub fn merged_tape(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroU16;
     use std::sync::Arc;
 
@@ -1369,10 +1370,7 @@ pub(crate) mod tests {
         let bytes = file(TickProvider::Massive, &rows, 6);
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
         let members = members();
-        let names: BTreeMap<&str, &Symbol> = members
-            .names()
-            .map(|symbol| (symbol.as_str(), symbol))
-            .collect();
+        let names: BTreeSet<Symbol> = members.names().cloned().collect();
         assert_eq!(holding(builder.metadata(), &names), vec![0, 2]);
     }
 
@@ -1463,10 +1461,7 @@ pub(crate) mod tests {
     #[test]
     fn test_a_group_is_bounded_out_only_by_an_exact_max() {
         let members = members();
-        let names: BTreeMap<&str, &Symbol> = members
-            .names()
-            .map(|symbol| (symbol.as_str(), symbol))
-            .collect();
+        let names: BTreeSet<Symbol> = members.names().cloned().collect();
         // A writer that truncates a max without raising it can store `AB` for a group holding `ABZ`.
         let bounded = |max_is_exact| {
             Statistics::ByteArray(
