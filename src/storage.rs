@@ -12,8 +12,11 @@ pub mod reference;
 pub mod scratch;
 pub mod trade_bars;
 
+use std::ops::Range;
+
 use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
+use bytes::Bytes;
 
 use crate::common::storage::{EntityTag, ObjectKey, SeriesPrefix, StorageClass};
 use crate::ingest::VariableRefusal;
@@ -265,24 +268,82 @@ impl Bucket {
 
     /// The tag of the version under `key` now, without reading it; `None` when the object is gone.
     pub async fn tag(&self, key: &impl ObjectKey) -> Result<Option<EntityTag>, BucketError> {
+        Ok(self.extent(key).await?.map(|(_, tag)| tag))
+    }
+
+    /// The byte length and tag of the version under `key` now, without reading it; `None` when nothing is there.
+    pub async fn extent(
+        &self,
+        key: &impl ObjectKey,
+    ) -> Result<Option<(u64, EntityTag)>, BucketError> {
+        let path = key.path();
+        let Some(response) = self.head(&path).await? else {
+            return Ok(None);
+        };
+        let failed = |reason: String| BucketError::Get {
+            path: path.clone(),
+            reason,
+        };
+        let length = response
+            .content_length()
+            .ok_or_else(|| failed("no content length".to_string()))?;
+        let length =
+            u64::try_from(length).map_err(|_| failed(format!("a content length of {length}")))?;
+        let tag = response
+            .e_tag()
+            .ok_or_else(|| failed("no entity tag".to_string()))?;
+        Ok(Some((length, EntityTag::new(tag))))
+    }
+
+    /// The bytes in `range` of the version under `key` tagged `tag`, refused unless that version is still there and
+    /// the whole range is; an empty range reads and checks nothing, and no range is checksummed, since S3 checksums
+    /// cover only a whole object.
+    pub async fn get_range(
+        &self,
+        key: &impl ObjectKey,
+        tag: &EntityTag,
+        range: Range<u64>,
+    ) -> Result<Bytes, BucketError> {
         let path = key.path();
         let failed = |reason: String| BucketError::Get {
             path: path.clone(),
             reason,
         };
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let response = self
+            .s3_client
+            .get_object()
+            .bucket(&self.bucket_name)
+            .key(&path)
+            .if_match(tag.as_str())
+            .range(format!("bytes={}-{}", range.start, range.end - 1))
+            .send()
+            .await
+            .map_err(|error| failed(aws_sdk_s3::error::DisplayErrorContext(error).to_string()))?;
+        let body = response
+            .body
+            .collect()
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .into_bytes();
+        whole_range(path, body, range)
+    }
+
+    async fn head(
+        &self,
+        path: &str,
+    ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>, BucketError> {
         match self
             .s3_client
             .head_object()
             .bucket(&self.bucket_name)
-            .key(&path)
+            .key(path)
             .send()
             .await
         {
-            Ok(response) => Ok(Some(EntityTag::new(
-                response
-                    .e_tag()
-                    .ok_or_else(|| failed("no entity tag".to_string()))?,
-            ))),
+            Ok(response) => Ok(Some(response)),
             Err(error)
                 if error
                     .as_service_error()
@@ -290,9 +351,10 @@ impl Bucket {
             {
                 Ok(None)
             }
-            Err(error) => Err(failed(
-                aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
-            )),
+            Err(error) => Err(BucketError::Get {
+                path: path.to_string(),
+                reason: aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
+            }),
         }
     }
 
@@ -389,6 +451,17 @@ fn read_back(path: String, written: &[u8], read: Option<Vec<u8>>) -> Result<(), 
     }
 }
 
+/// `body` when it is exactly as long as `range`, refused otherwise.
+fn whole_range(path: String, body: Bytes, range: Range<u64>) -> Result<Bytes, BucketError> {
+    match body.len() as u64 == range.end - range.start {
+        true => Ok(body),
+        false => Err(BucketError::Get {
+            reason: format!("{} bytes where {range:?} was asked for", body.len()),
+            path,
+        }),
+    }
+}
+
 #[derive(Clone, Copy, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 enum Condition<'a> {
@@ -424,6 +497,104 @@ mod tests {
             Err(BucketError::Unverifiable {
                 path: "data/equity/stage=raw/quotes/provider=massive/year=2021/month=08/day=23/data.csv.gz"
                     .to_string()
+            })
+        );
+    }
+
+    struct LiveKey(String);
+
+    impl ObjectKey for LiveKey {
+        fn path(&self) -> String {
+            self.0.clone()
+        }
+
+        fn storage_class(&self) -> StorageClass {
+            StorageClass::Standard
+        }
+    }
+
+    /// A range read returns the bytes it names from the version its tag names, and refuses a rewritten object and a
+    /// range running past the end.
+    #[tokio::test]
+    #[ignore = "writes a scratch object to the bucket AWS_S3_PROFILE_BUCKET_NAME names, which must be a development \
+                bucket"]
+    async fn live_a_range_reads_only_the_tagged_version_and_the_whole_range() {
+        use futures_util::FutureExt;
+
+        let bucket = std::env::var("AWS_S3_PROFILE_BUCKET_NAME").unwrap();
+        assert!(
+            bucket.contains("development"),
+            "refusing to write a test object into {bucket}"
+        );
+        let configuration = aws_config::load_from_env().await;
+        let profile = Bucket::profile(&configuration).unwrap();
+        let key = LiveKey(format!(
+            "scratch/live-range-test/{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let path = key.path();
+        let exercised = std::panic::AssertUnwindSafe(async {
+            profile
+                .put(&key, b"0123456789abcdef".to_vec())
+                .await
+                .unwrap();
+            let (length, tag) = profile.extent(&key).await.unwrap().unwrap();
+            assert_eq!(length, 16);
+            assert_eq!(profile.tag(&key).await.unwrap(), Some(tag.clone()));
+            assert_eq!(
+                profile.get_range(&key, &tag, 3..9).await,
+                Ok(Bytes::from_static(b"345678"))
+            );
+            assert_eq!(
+                profile.get_range(&key, &tag, 14..19).await,
+                Err(BucketError::Get {
+                    path: path.clone(),
+                    reason: "2 bytes where 14..19 was asked for".to_string()
+                })
+            );
+            profile
+                .put(&key, b"fedcba9876543210".to_vec())
+                .await
+                .unwrap();
+            match profile.get_range(&key, &tag, 3..9).await {
+                Err(BucketError::Get {
+                    path: refused,
+                    reason,
+                }) => {
+                    assert_eq!(refused, path);
+                    assert!(reason.contains("PreconditionFailed"), "{reason}");
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+        .catch_unwind()
+        .await;
+        let deleted = profile.delete(&key).await;
+        match exercised {
+            Ok(()) => {}
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        deleted.unwrap();
+        assert_eq!(profile.extent(&key).await.unwrap(), None);
+    }
+
+    #[test]
+    fn test_a_range_read_is_refused_unless_its_body_is_the_whole_range() {
+        let path = || "data/a.parquet".to_string();
+        let body = |length: usize| Bytes::from(vec![7; length]);
+        assert_eq!(whole_range(path(), body(4), 10..14), Ok(body(4)));
+        assert_eq!(
+            whole_range(path(), body(3), 10..14),
+            Err(BucketError::Get {
+                path: path(),
+                reason: "3 bytes where 10..14 was asked for".to_string()
+            })
+        );
+        assert_eq!(
+            whole_range(path(), body(5), 10..14),
+            Err(BucketError::Get {
+                path: path(),
+                reason: "5 bytes where 10..14 was asked for".to_string()
             })
         );
     }
