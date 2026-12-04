@@ -268,15 +268,7 @@ impl Bucket {
 
     /// The tag of the version under `key` now, without reading it; `None` when the object is gone.
     pub async fn tag(&self, key: &impl ObjectKey) -> Result<Option<EntityTag>, BucketError> {
-        let path = key.path();
-        let Some(response) = self.head(&path).await? else {
-            return Ok(None);
-        };
-        let tag = response.e_tag().ok_or_else(|| BucketError::Get {
-            path,
-            reason: "no entity tag".to_string(),
-        })?;
-        Ok(Some(EntityTag::new(tag)))
+        Ok(self.extent(key).await?.map(|(_, tag)| tag))
     }
 
     /// The byte length and tag of the version under `key` now, without reading it; `None` when nothing is there.
@@ -507,6 +499,72 @@ mod tests {
                     .to_string()
             })
         );
+    }
+
+    struct LiveKey(String);
+
+    impl ObjectKey for LiveKey {
+        fn path(&self) -> String {
+            self.0.clone()
+        }
+
+        fn storage_class(&self) -> StorageClass {
+            StorageClass::Standard
+        }
+    }
+
+    /// A range read returns the bytes it names from the version its tag names, and refuses a rewritten object and a
+    /// range running past the end.
+    #[tokio::test]
+    #[ignore = "writes a scratch object to the bucket AWS_S3_PROFILE_BUCKET_NAME names, which must be a development \
+                bucket"]
+    async fn live_a_range_reads_only_the_tagged_version_and_the_whole_range() {
+        let bucket = std::env::var("AWS_S3_PROFILE_BUCKET_NAME").unwrap();
+        assert!(
+            bucket.contains("development"),
+            "refusing to write a test object into {bucket}"
+        );
+        let configuration = aws_config::load_from_env().await;
+        let profile = Bucket::profile(&configuration).unwrap();
+        let key = LiveKey(format!(
+            "scratch/live-range-test/{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let path = key.path();
+        profile
+            .put(&key, b"0123456789abcdef".to_vec())
+            .await
+            .unwrap();
+        let (length, tag) = profile.extent(&key).await.unwrap().unwrap();
+        assert_eq!(length, 16);
+        assert_eq!(profile.tag(&key).await.unwrap(), Some(tag.clone()));
+        let read = profile.get_range(&key, &tag, 3..9).await;
+        let past_end = profile.get_range(&key, &tag, 14..19).await;
+        profile
+            .put(&key, b"fedcba9876543210".to_vec())
+            .await
+            .unwrap();
+        let stale = profile.get_range(&key, &tag, 3..9).await;
+        profile.delete(&key).await.unwrap();
+        assert_eq!(profile.extent(&key).await.unwrap(), None);
+        assert_eq!(read, Ok(Bytes::from_static(b"345678")));
+        assert_eq!(
+            past_end,
+            Err(BucketError::Get {
+                path: path.clone(),
+                reason: "2 bytes where 14..19 was asked for".to_string()
+            })
+        );
+        match stale {
+            Err(BucketError::Get {
+                path: refused,
+                reason,
+            }) => {
+                assert_eq!(refused, path);
+                assert!(reason.contains("PreconditionFailed"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

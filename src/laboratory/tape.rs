@@ -1640,7 +1640,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn merged(provider: TickProvider, quotes: &[Row], prints: &[PrintRow]) -> SessionTape {
+    fn tape_of(provider: TickProvider, quotes: &[Row], prints: &[PrintRow]) -> SessionTape {
         merged_tape(
             file(provider, quotes, 6),
             trades_file(provider, prints),
@@ -1742,7 +1742,7 @@ pub(crate) mod tests {
                 "1",
             ),
         ];
-        let tape = merged(TickProvider::Massive, &quotes, &prints);
+        let tape = tape_of(TickProvider::Massive, &quotes, &prints);
         let everything = Eligibility::Resolved(UpdateRules::EVERYTHING);
         let volume_only = Eligibility::Resolved(UpdateRules::VOLUME_ONLY);
         let unknown = Eligibility::Unresolved(Unplaced::UnknownCode {
@@ -1830,7 +1830,7 @@ pub(crate) mod tests {
                 "C",
             ),
         ];
-        let tape = merged(TickProvider::Alpaca, &quotes, &prints);
+        let tape = tape_of(TickProvider::Alpaca, &quotes, &prints);
         let unknown = Eligibility::Unresolved(Unplaced::UnknownLetter {
             tape: Tape::ConsolidatedTape,
             letter: ConditionLetter::new("Q").unwrap(),
@@ -1877,7 +1877,7 @@ pub(crate) mod tests {
             [Some(1000), Some(1001), None, Some(100)],
         )];
         let prints: [PrintRow; 1] = [("BBB", None, None, Some(1000), Some(100), None, "11", "1")];
-        let tape = merged(TickProvider::Massive, &quotes, &prints);
+        let tape = tape_of(TickProvider::Massive, &quotes, &prints);
         assert_eq!(tape.refused().count(), 2);
         assert_eq!(
             tape.refused().first(),
@@ -1920,7 +1920,7 @@ pub(crate) mod tests {
     #[test]
     fn test_each_unreadable_print_is_refused_by_its_cause() {
         let refusal = |provider, row: PrintRow| {
-            let tape = merged(provider, &[], &[row]);
+            let tape = tape_of(provider, &[], &[row]);
             assert_eq!(tape.events(), [FoldEvent::Clock(instant(23_400_000))]);
             (tape.refused().count(), tape.refused().first().cloned())
         };
