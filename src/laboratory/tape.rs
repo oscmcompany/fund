@@ -58,6 +58,13 @@ pub enum TapeRefusal {
         expected: &'static str,
         found: String,
     },
+    /// A stamp before the one read ahead of it, which a reader that takes files as time-sorted cannot place.
+    #[error("the {kind} stamp {at} follows {after}")]
+    Unsorted {
+        kind: TickKind,
+        after: DateTime<Utc>,
+        at: DateTime<Utc>,
+    },
 }
 
 fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
@@ -139,6 +146,15 @@ impl StampRepairs {
         }
     }
 
+    /// These repairs and then `later`'s, as if each of `later`'s had been noted after these.
+    fn then(self, later: Self) -> Self {
+        Self {
+            absent: self.absent.then(later.absent),
+            zero: self.zero.then(later.zero),
+            after_sip: self.after_sip.then(later.after_sip),
+        }
+    }
+
     pub fn absent(&self) -> &Refusals<StampRepaired> {
         &self.absent
     }
@@ -150,6 +166,25 @@ impl StampRepairs {
     pub fn after_sip(&self) -> &Refusals<StampRepaired> {
         &self.after_sip
     }
+}
+
+/// What reading one kind of tick noted: rows refused for want of a SIP stamp, rows refused once stamped, and the
+/// stamps repaired; a tape tallies the quotes' before the trades', each with its unstamped rows first.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Noted {
+    unstamped: Refusals<RowRefusal>,
+    refused: Refusals<RowRefusal>,
+    repaired: StampRepairs,
+}
+
+/// The refusals and repairs of `quotes` then `trades`.
+fn tallied(quotes: Noted, trades: Noted) -> (Refusals<RowRefusal>, StampRepairs) {
+    let refused = quotes
+        .unstamped
+        .then(quotes.refused)
+        .then(trades.unstamped)
+        .then(trades.refused);
+    (refused, quotes.repaired.then(trades.repaired))
 }
 
 /// Whether a session tape carries only quotes or prints too.
@@ -236,11 +271,12 @@ impl SessionTape {
         &self.repaired
     }
 
-    fn empty() -> Self {
+    fn tallied(events: Vec<FoldEvent>, quotes: Noted, trades: Noted) -> Self {
+        let (refused, repaired) = tallied(quotes, trades);
         Self {
-            events: Vec::new(),
-            refused: Refusals::default(),
-            repaired: StampRepairs::default(),
+            events,
+            refused,
+            repaired,
         }
     }
 }
@@ -396,13 +432,13 @@ struct Stamped<'a> {
     participant: ParticipantStamp,
 }
 
-/// Reads each member's row of a batch stamped inside `session`'s hours, refusing one with no SIP stamp into `tape`.
+/// Reads each member's row of a batch stamped inside `hours`, refusing one with no SIP stamp into `unstamped`.
 fn stamped_rows<'a>(
     batch: &RecordBatch,
     provider: TickProvider,
-    session: &TradingSession,
+    hours: (DateTime<Utc>, DateTime<Utc>),
     names: &BTreeMap<&str, &'a Symbol>,
-    tape: &mut SessionTape,
+    unstamped: &mut Refusals<RowRefusal>,
 ) -> Result<Vec<(usize, Stamped<'a>)>, TapeRefusal> {
     let (known_at_column, participant) = stamps(provider);
     let tickers = typed::<StringArray>(batch, "ticker", "a string")?;
@@ -415,7 +451,7 @@ fn stamped_rows<'a>(
             .is_valid(row)
             .then(|| DateTime::from_timestamp_nanos(array.value(row)))
     };
-    let (open, close) = session.hours();
+    let (open, close) = hours;
     let mut rows = Vec::new();
     for row in 0..batch.num_rows() {
         let member = tickers
@@ -426,7 +462,7 @@ fn stamped_rows<'a>(
             continue;
         };
         let Some(known_at) = at(known, row) else {
-            tape.refused.note(RowRefusal::NoSipStamp {
+            unstamped.note(RowRefusal::NoSipStamp {
                 symbol: symbol.clone(),
             });
             continue;
@@ -451,14 +487,14 @@ fn stamped_rows<'a>(
 
 /// A member's quote as read, each side's raw millionths kept to order an instant's updates.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct QuoteRow<'a> {
+struct QuoteRow {
     known_at: DateTime<Utc>,
-    symbol: &'a Symbol,
+    symbol: Symbol,
     sides: [Option<i128>; 4],
     participant: ParticipantStamp,
 }
 
-impl QuoteRow<'_> {
+impl QuoteRow {
     /// The row as an update, its sides classified as live classifies them, with any repair of its venue stamp.
     fn update(self) -> Result<(QuoteUpdate, Option<StampRepaired>), RowRefusal> {
         let [bid, ask, bid_size, ask_size] = self.sides;
@@ -475,8 +511,8 @@ impl QuoteRow<'_> {
             sized(bid_size, SIDES[2])?,
             sized(ask_size, SIDES[3])?,
         );
-        let (venue_time, repaired) = venue_time(self.symbol, self.known_at, self.participant);
-        let update = QuoteUpdate::new(self.symbol.clone(), self.known_at, venue_time, sides)
+        let (venue_time, repaired) = venue_time(&self.symbol, self.known_at, self.participant);
+        let update = QuoteUpdate::new(self.symbol, self.known_at, venue_time, sides)
             .expect("a venue stamp after the SIP's is repaired to it");
         Ok((update, repaired))
     }
@@ -494,37 +530,43 @@ fn size(raw: Option<i128>) -> Option<Shares> {
         .map(Shares::from_units)
 }
 
-/// The members' quotes inside the session in the event table's order (bid, ask, bid size, ask size at an instant).
-fn quote_updates(
-    file: Bytes,
-    provider: TickProvider,
-    session: &TradingSession,
-    names: &BTreeMap<&str, &Symbol>,
-    tape: &mut SessionTape,
-) -> Result<Vec<QuoteUpdate>, TapeRefusal> {
+/// The columns a provider's cleaned quotes are read from.
+fn quote_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
     let (known_at_column, participant) = stamps(provider);
-    let columns = ["ticker", known_at_column]
+    ["ticker", known_at_column]
         .into_iter()
         .chain(participant)
-        .chain(SIDES);
-    let mut rows = Vec::new();
-    for batch in batches(file, names, columns)? {
-        let batch = batch.map_err(parquet)?;
-        let sides = [
-            millionths(&batch, SIDES[0])?,
-            millionths(&batch, SIDES[1])?,
-            millionths(&batch, SIDES[2])?,
-            millionths(&batch, SIDES[3])?,
-        ];
-        for (row, stamped) in stamped_rows(&batch, provider, session, names, tape)? {
-            rows.push(QuoteRow {
-                known_at: stamped.known_at,
-                symbol: stamped.symbol,
-                sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
-                participant: stamped.participant,
-            });
-        }
-    }
+        .chain(SIDES)
+}
+
+/// The members' quotes of one batch stamped inside `hours`, in the batch's order.
+fn quote_rows(
+    batch: &RecordBatch,
+    provider: TickProvider,
+    hours: (DateTime<Utc>, DateTime<Utc>),
+    names: &BTreeMap<&str, &Symbol>,
+    noted: &mut Noted,
+) -> Result<Vec<QuoteRow>, TapeRefusal> {
+    let sides = [
+        millionths(batch, SIDES[0])?,
+        millionths(batch, SIDES[1])?,
+        millionths(batch, SIDES[2])?,
+        millionths(batch, SIDES[3])?,
+    ];
+    let stamped = stamped_rows(batch, provider, hours, names, &mut noted.unstamped)?;
+    Ok(stamped
+        .into_iter()
+        .map(|(row, stamped)| QuoteRow {
+            known_at: stamped.known_at,
+            symbol: stamped.symbol.clone(),
+            sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
+            participant: stamped.participant,
+        })
+        .collect())
+}
+
+/// `rows` as updates in the event table's order (bid, ask, bid size, ask size at an instant), the unreadable refused.
+fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteUpdate> {
     rows.sort_unstable();
     let mut updates = Vec::with_capacity(rows.len());
     for row in rows {
@@ -532,13 +574,13 @@ fn quote_updates(
             Ok((update, repaired)) => {
                 updates.push(update);
                 if let Some(repaired) = repaired {
-                    tape.repaired.note(repaired);
+                    noted.repaired.note(repaired);
                 }
             }
-            Err(refusal) => tape.refused.note(refusal),
+            Err(refusal) => noted.refused.note(refusal),
         }
     }
-    Ok(updates)
+    updates
 }
 
 /// How a provider spells a print's conditions: Massive's comma-separated codes, or Alpaca's letters read by tape.
@@ -606,115 +648,115 @@ impl Conditions<'_> {
     }
 }
 
-/// The members' prints inside the session, each classified by `table`, in `print_order`; no correction or update label
-/// is read, so a print later withdrawn (or labelled `incorrect`) is kept as live sees it, where the event table drops
-/// the withdrawn ones.
-fn print_updates(
-    file: Bytes,
-    provider: TickProvider,
-    session: &TradingSession,
-    names: &BTreeMap<&str, &Symbol>,
-    table: &TradeConditions,
-    tape: &mut SessionTape,
-) -> Result<Vec<PrintUpdate>, TapeRefusal> {
+/// The columns a provider's cleaned trades are read from.
+fn print_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
     let (known_at_column, participant) = stamps(provider);
     let condition_columns: &[&str] = match provider {
         TickProvider::Massive => &["conditions"],
         TickProvider::Alpaca => &["conditions", "tape"],
     };
-    let columns = ["ticker", known_at_column, "price", "size", "exchange"]
+    ["ticker", known_at_column, "price", "size", "exchange"]
         .into_iter()
         .chain(participant)
-        .chain(condition_columns.iter().copied());
+        .chain(condition_columns.iter().copied())
+}
+
+/// The members' prints of one batch stamped inside `hours`, each classified by `table`, in the batch's order; no
+/// correction or update label is read, so a print later withdrawn (or labelled `incorrect`) is kept as live sees it,
+/// where the event table drops the withdrawn ones.
+fn print_rows(
+    batch: &RecordBatch,
+    provider: TickProvider,
+    hours: (DateTime<Utc>, DateTime<Utc>),
+    names: &BTreeMap<&str, &Symbol>,
+    table: &TradeConditions,
+    noted: &mut Noted,
+) -> Result<Vec<PrintUpdate>, TapeRefusal> {
     let off_exchange = match provider {
         TickProvider::Massive => MASSIVE_OFF_EXCHANGE,
         TickProvider::Alpaca => ALPACA_OFF_EXCHANGE,
     };
     let mut prints = Vec::new();
-    for batch in batches(file, names, columns)? {
-        let batch = batch.map_err(parquet)?;
-        let (prices, sizes) = (millionths(&batch, "price")?, millionths(&batch, "size")?);
-        let exchanges = typed::<StringArray>(&batch, "exchange", "a string")?;
-        let conditions = match provider {
-            TickProvider::Massive => {
-                Conditions::Codes(typed::<StringArray>(&batch, "conditions", "a string")?)
-            }
-            TickProvider::Alpaca => Conditions::Letters {
-                letters: typed::<ListArray>(&batch, "conditions", "a list of strings")?,
-                tapes: typed::<StringArray>(&batch, "tape", "a string")?,
-            },
-        };
-        for (row, stamped) in stamped_rows(&batch, provider, session, names, tape)? {
-            let Stamped {
-                symbol,
+    let (prices, sizes) = (millionths(batch, "price")?, millionths(batch, "size")?);
+    let exchanges = typed::<StringArray>(batch, "exchange", "a string")?;
+    let conditions = match provider {
+        TickProvider::Massive => {
+            Conditions::Codes(typed::<StringArray>(batch, "conditions", "a string")?)
+        }
+        TickProvider::Alpaca => Conditions::Letters {
+            letters: typed::<ListArray>(batch, "conditions", "a list of strings")?,
+            tapes: typed::<StringArray>(batch, "tape", "a string")?,
+        },
+    };
+    for (row, stamped) in stamped_rows(batch, provider, hours, names, &mut noted.unstamped)? {
+        let Stamped {
+            symbol,
+            known_at,
+            participant,
+        } = stamped;
+        let value = |array: &Decimal128Array| array.is_valid(row).then(|| array.value(row));
+        let refused = match (price(value(prices)), size(value(sizes))) {
+            (None, _) => Err(RowRefusal::NoPrice {
+                symbol: symbol.clone(),
                 known_at,
-                participant,
-            } = stamped;
-            let value = |array: &Decimal128Array| array.is_valid(row).then(|| array.value(row));
-            let refused = match (price(value(prices)), size(value(sizes))) {
-                (None, _) => Err(RowRefusal::NoPrice {
-                    symbol: symbol.clone(),
-                    known_at,
-                }),
-                (Some(_), None) => Err(RowRefusal::NoSize {
-                    symbol: symbol.clone(),
-                    known_at,
-                    column: "size",
-                }),
-                (Some(price), Some(shares)) => Ok((price, shares)),
-            };
-            let read = refused.and_then(|(price, shares)| {
-                let (sweep, eligibility) =
-                    conditions.read(row, table).map_err(|cause| match cause {
-                        Unreadable::Condition(spelled) => RowRefusal::Condition {
-                            symbol: symbol.clone(),
-                            known_at,
-                            spelled,
-                        },
-                        Unreadable::Tape(spelled) => RowRefusal::Tape {
-                            symbol: symbol.clone(),
-                            known_at,
-                            spelled,
-                        },
-                    })?;
-                let venue = match exchanges.is_valid(row) && exchanges.value(row) == off_exchange {
-                    true => PrintVenue::OffExchange,
-                    false => PrintVenue::Exchange,
-                };
-                let (venue_time, repaired) = venue_time(symbol, known_at, participant);
-                let print = PrintUpdate::new(
-                    symbol.clone(),
-                    known_at,
-                    venue_time,
-                    price,
-                    shares,
-                    sweep,
-                    venue,
-                    eligibility,
-                )
-                .map_err(|refusal| match refusal {
-                    EventRefusal::NoShares { .. } => RowRefusal::NoShares {
+            }),
+            (Some(_), None) => Err(RowRefusal::NoSize {
+                symbol: symbol.clone(),
+                known_at,
+                column: "size",
+            }),
+            (Some(price), Some(shares)) => Ok((price, shares)),
+        };
+        let read = refused.and_then(|(price, shares)| {
+            let (sweep, eligibility) =
+                conditions.read(row, table).map_err(|cause| match cause {
+                    Unreadable::Condition(spelled) => RowRefusal::Condition {
                         symbol: symbol.clone(),
                         known_at,
+                        spelled,
                     },
-                    EventRefusal::ReceivedBeforeVenue { .. } => {
-                        unreachable!("a venue stamp after the SIP's is repaired to it")
-                    }
+                    Unreadable::Tape(spelled) => RowRefusal::Tape {
+                        symbol: symbol.clone(),
+                        known_at,
+                        spelled,
+                    },
                 })?;
-                Ok((print, repaired))
-            });
-            match read {
-                Ok((print, repaired)) => {
-                    prints.push(print);
-                    if let Some(repaired) = repaired {
-                        tape.repaired.note(repaired);
-                    }
+            let venue = match exchanges.is_valid(row) && exchanges.value(row) == off_exchange {
+                true => PrintVenue::OffExchange,
+                false => PrintVenue::Exchange,
+            };
+            let (venue_time, repaired) = venue_time(symbol, known_at, participant);
+            let print = PrintUpdate::new(
+                symbol.clone(),
+                known_at,
+                venue_time,
+                price,
+                shares,
+                sweep,
+                venue,
+                eligibility,
+            )
+            .map_err(|refusal| match refusal {
+                EventRefusal::NoShares { .. } => RowRefusal::NoShares {
+                    symbol: symbol.clone(),
+                    known_at,
+                },
+                EventRefusal::ReceivedBeforeVenue { .. } => {
+                    unreachable!("a venue stamp after the SIP's is repaired to it")
                 }
-                Err(refusal) => tape.refused.note(refusal),
+            })?;
+            Ok((print, repaired))
+        });
+        match read {
+            Ok((print, repaired)) => {
+                prints.push(print);
+                if let Some(repaired) = repaired {
+                    noted.repaired.note(repaired);
+                }
             }
+            Err(refusal) => noted.refused.note(refusal),
         }
     }
-    prints.sort_by(|left, right| print_order(left).cmp(&print_order(right)));
     Ok(prints)
 }
 
@@ -740,37 +782,10 @@ fn spelled(members: &Members) -> BTreeMap<&str, &Symbol> {
         .collect()
 }
 
-/// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
-/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the
-/// SIP's), an instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the
-/// close.
-pub fn quote_tape(
-    file: Bytes,
-    provider: TickProvider,
-    session: &TradingSession,
-    members: &Members,
-) -> Result<SessionTape, TapeRefusal> {
-    let mut tape = SessionTape::empty();
-    let updates = quote_updates(file, provider, session, &spelled(members), &mut tape)?;
-    tape.events = updates.into_iter().map(FoldEvent::Quote).collect();
-    tape.events.push(FoldEvent::Clock(session.hours().1));
-    Ok(tape)
-}
-
-/// `quote_tape` with the members' prints from a cleaned trades file merged in, stamped as quotes are and classified by
-/// `conditions`; at one instant a name's quotes come before its prints, which the fold signs alike in either order.
-pub fn merged_tape(
-    quotes: Bytes,
-    trades: Bytes,
-    provider: TickProvider,
-    session: &TradingSession,
-    members: &Members,
-    conditions: &TradeConditions,
-) -> Result<SessionTape, TapeRefusal> {
-    let names = spelled(members);
-    let mut tape = SessionTape::empty();
-    let updates = quote_updates(quotes, provider, session, &names, &mut tape)?;
-    let prints = print_updates(trades, provider, session, &names, conditions, &mut tape)?;
+/// `updates` in the event table's order with `prints` merged in by `print_order`: at one instant names in symbol order,
+/// and a name's quotes before its prints, which the fold signs alike in either order.
+fn merged(updates: Vec<QuoteUpdate>, mut prints: Vec<PrintUpdate>) -> Vec<FoldEvent> {
+    prints.sort_by(|left, right| print_order(left).cmp(&print_order(right)));
     let mut events = Vec::with_capacity(updates.len() + prints.len() + 1);
     let mut prints = prints.into_iter().peekable();
     for update in updates {
@@ -781,9 +796,71 @@ pub fn merged_tape(
         events.push(FoldEvent::Quote(update));
     }
     events.extend(prints.map(FoldEvent::Print));
+    events
+}
+
+/// The quotes of `file`, as `quote_rows` reads them, in the event table's order.
+fn whole_quotes(
+    file: Bytes,
+    provider: TickProvider,
+    session: &TradingSession,
+    names: &BTreeMap<&str, &Symbol>,
+    noted: &mut Noted,
+) -> Result<Vec<QuoteUpdate>, TapeRefusal> {
+    let mut rows = Vec::new();
+    for batch in batches(file, names, quote_columns(provider))? {
+        let batch = batch.map_err(parquet)?;
+        rows.extend(quote_rows(&batch, provider, session.hours(), names, noted)?);
+    }
+    Ok(quote_events(rows, noted))
+}
+
+/// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
+/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the
+/// SIP's), an instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the
+/// close.
+pub fn quote_tape(
+    file: Bytes,
+    provider: TickProvider,
+    session: &TradingSession,
+    members: &Members,
+) -> Result<SessionTape, TapeRefusal> {
+    let mut quoted = Noted::default();
+    let updates = whole_quotes(file, provider, session, &spelled(members), &mut quoted)?;
+    let mut events: Vec<FoldEvent> = updates.into_iter().map(FoldEvent::Quote).collect();
     events.push(FoldEvent::Clock(session.hours().1));
-    tape.events = events;
-    Ok(tape)
+    Ok(SessionTape::tallied(events, quoted, Noted::default()))
+}
+
+/// `quote_tape` with the members' prints from a cleaned trades file merged in, stamped as quotes are and classified by
+/// `conditions`, in `merged`'s order.
+pub fn merged_tape(
+    quotes: Bytes,
+    trades: Bytes,
+    provider: TickProvider,
+    session: &TradingSession,
+    members: &Members,
+    conditions: &TradeConditions,
+) -> Result<SessionTape, TapeRefusal> {
+    let names = spelled(members);
+    let (mut quoted, mut printed) = (Noted::default(), Noted::default());
+    let updates = whole_quotes(quotes, provider, session, &names, &mut quoted)?;
+    let mut prints = Vec::new();
+    for batch in batches(trades, &names, print_columns(provider))? {
+        let batch = batch.map_err(parquet)?;
+        let hours = session.hours();
+        prints.extend(print_rows(
+            &batch,
+            provider,
+            hours,
+            &names,
+            conditions,
+            &mut printed,
+        )?);
+    }
+    let mut events = merged(updates, prints);
+    events.push(FoldEvent::Clock(session.hours().1));
+    Ok(SessionTape::tallied(events, quoted, printed))
 }
 
 #[cfg(test)]
@@ -814,13 +891,13 @@ pub(crate) mod tests {
     use arrow_array::builder::{ListBuilder, StringBuilder};
 
     /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
-    fn session() -> TradingSession {
+    pub(super) fn session() -> TradingSession {
         let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
         let at = |hour, minute| NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
         TradingSession::new(date, at(9, 30), at(16, 0)).unwrap()
     }
 
-    fn instant(milliseconds: i64) -> DateTime<Utc> {
+    pub(super) fn instant(milliseconds: i64) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 3, 2, 14, 30, 0).unwrap() + TimeDelta::milliseconds(milliseconds)
     }
 
@@ -829,7 +906,7 @@ pub(crate) mod tests {
     }
 
     /// AAA and BBB traded, ranked in order with no daily closes, and the market set.
-    fn members() -> Members {
+    pub(super) fn members() -> Members {
         let contexts = (1..).zip(["AAA", "BBB"]).map(|(rank, raw)| {
             SessionContext::new(
                 &weekdays_before(session().date()),
@@ -849,10 +926,20 @@ pub(crate) mod tests {
     pub(crate) type Row = (&'static str, Option<i64>, Option<i64>, [Option<i64>; 4]);
 
     /// The milliseconds after the open a stored stamp of zero nanoseconds lies at, 2026-03-02 14:30 UTC before 1970.
-    const ZERO_STAMP: i64 = -1_772_461_800_000;
+    pub(super) const ZERO_STAMP: i64 = -1_772_461_800_000;
 
     /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
     pub(crate) fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
+        grouped_file(provider, rows, scale, 2)
+    }
+
+    /// `file` in row groups of `group_rows`.
+    pub(super) fn grouped_file(
+        provider: TickProvider,
+        rows: &[Row],
+        scale: i8,
+        group_rows: usize,
+    ) -> Bytes {
         let (known_at_column, participant) = match provider {
             TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
             TickProvider::Alpaca => ("timestamp", None),
@@ -913,7 +1000,7 @@ pub(crate) mod tests {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
-            .set_max_row_group_row_count(Some(2))
+            .set_max_row_group_row_count(Some(group_rows))
             .build();
         let mut writer =
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -1398,7 +1485,7 @@ pub(crate) mod tests {
 
     /// A cleaned trade row: ticker, SIP and participant milliseconds after the open, price in cents, whole shares,
     /// conditions comma-separated (absent for none), exchange and tape.
-    type PrintRow = (
+    pub(super) type PrintRow = (
         &'static str,
         Option<i64>,
         Option<i64>,
@@ -1411,6 +1498,15 @@ pub(crate) mod tests {
 
     /// `rows` in `provider`'s spelling of cleaned trades: Massive's codes as one string, Alpaca's letters as a list.
     fn trades_file(provider: TickProvider, rows: &[PrintRow]) -> Bytes {
+        grouped_trades_file(provider, rows, 2)
+    }
+
+    /// `trades_file` in row groups of `group_rows`.
+    pub(super) fn grouped_trades_file(
+        provider: TickProvider,
+        rows: &[PrintRow],
+        group_rows: usize,
+    ) -> Bytes {
         let (known_at_column, participant) = stamps(provider);
         let nanoseconds = |milliseconds: i64| instant(milliseconds).timestamp_nanos_opt().unwrap();
         let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
@@ -1487,7 +1583,7 @@ pub(crate) mod tests {
         columns.push(conditions);
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
         let properties = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(2))
+            .set_max_row_group_row_count(Some(group_rows))
             .build();
         let mut writer =
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -1496,7 +1592,7 @@ pub(crate) mod tests {
     }
 
     /// Code 14 (`F`) sets everything, a sweep; code 37 (`I`) counts volume only.
-    fn conditions() -> TradeConditions {
+    pub(super) fn conditions() -> TradeConditions {
         let letter = |spelled| Some(ConditionLetter::new(spelled).unwrap());
         let current = |rules, spelled| {
             Condition::new(
@@ -1768,6 +1864,29 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(tape.refused().count(), 0);
+    }
+
+    /// A quote refused once stamped is tallied before a later file's unstamped print, though the print comes first in
+    /// time, so a tape read whole and one read in chunks name the same first refusal.
+    #[test]
+    fn test_the_quotes_refusals_are_tallied_before_the_trades() {
+        let quotes: [Row; 1] = [(
+            "AAA",
+            Some(5_000),
+            None,
+            [Some(1000), Some(1001), None, Some(100)],
+        )];
+        let prints: [PrintRow; 1] = [("BBB", None, None, Some(1000), Some(100), None, "11", "1")];
+        let tape = merged(TickProvider::Massive, &quotes, &prints);
+        assert_eq!(tape.refused().count(), 2);
+        assert_eq!(
+            tape.refused().first(),
+            Some(&RowRefusal::NoSize {
+                symbol: symbol("AAA"),
+                known_at: instant(5_000),
+                column: "bid_size",
+            })
+        );
     }
 
     #[test]

@@ -92,6 +92,14 @@ impl<R> Refusals<R> {
         self.first.get_or_insert(refusal);
     }
 
+    /// These refusals and then `later`'s, as if each of `later`'s had been noted after these.
+    pub(crate) fn then(self, later: Self) -> Self {
+        Self {
+            count: self.count + later.count,
+            first: self.first.or(later.first),
+        }
+    }
+
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -608,5 +616,23 @@ mod tests {
             Delivered::order_book(&Dataset::new("XNAS.ITCH").unwrap(), session).path(),
             "scratch/databento/dataset=XNAS.ITCH/schema=mbo/year=2026/month=10/day=14/xnas-itch-20261014.mbo.dbn.zst"
         );
+    }
+
+    fn noted(refusals: &[u8]) -> Refusals<u8> {
+        let mut noted = Refusals::default();
+        refusals.iter().for_each(|refusal| noted.note(*refusal));
+        noted
+    }
+
+    proptest::proptest! {
+        /// Noting two runs of refusals one after the other is noting the first, then the second.
+        #[test]
+        fn test_refusals_noted_in_two_runs_are_the_refusals_noted_in_one(
+            earlier in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4),
+            later in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4),
+        ) {
+            let together = noted(&[earlier.as_slice(), later.as_slice()].concat());
+            proptest::prop_assert_eq!(noted(&earlier).then(noted(&later)), together);
+        }
     }
 }

@@ -12,8 +12,11 @@ pub mod reference;
 pub mod scratch;
 pub mod trade_bars;
 
+use std::ops::Range;
+
 use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
+use bytes::Bytes;
 
 use crate::common::storage::{EntityTag, ObjectKey, SeriesPrefix, StorageClass};
 use crate::ingest::VariableRefusal;
@@ -266,23 +269,94 @@ impl Bucket {
     /// The tag of the version under `key` now, without reading it; `None` when the object is gone.
     pub async fn tag(&self, key: &impl ObjectKey) -> Result<Option<EntityTag>, BucketError> {
         let path = key.path();
+        let Some(response) = self.head(&path).await? else {
+            return Ok(None);
+        };
+        let tag = response.e_tag().ok_or_else(|| BucketError::Get {
+            path,
+            reason: "no entity tag".to_string(),
+        })?;
+        Ok(Some(EntityTag::new(tag)))
+    }
+
+    /// The byte length and tag of the version under `key` now, without reading it; `None` when nothing is there.
+    pub async fn extent(
+        &self,
+        key: &impl ObjectKey,
+    ) -> Result<Option<(u64, EntityTag)>, BucketError> {
+        let path = key.path();
+        let Some(response) = self.head(&path).await? else {
+            return Ok(None);
+        };
         let failed = |reason: String| BucketError::Get {
             path: path.clone(),
             reason,
         };
+        let length = response
+            .content_length()
+            .ok_or_else(|| failed("no content length".to_string()))?;
+        let length =
+            u64::try_from(length).map_err(|_| failed(format!("a content length of {length}")))?;
+        let tag = response
+            .e_tag()
+            .ok_or_else(|| failed("no entity tag".to_string()))?;
+        Ok(Some((length, EntityTag::new(tag))))
+    }
+
+    /// The bytes in `range` of the version under `key` tagged `tag`, refused unless that version is still there and
+    /// the whole range is; not checksummed, since S3 checksums cover only a whole object.
+    pub async fn get_range(
+        &self,
+        key: &impl ObjectKey,
+        tag: &EntityTag,
+        range: Range<u64>,
+    ) -> Result<Bytes, BucketError> {
+        let path = key.path();
+        let failed = |reason: String| BucketError::Get {
+            path: path.clone(),
+            reason,
+        };
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let response = self
+            .s3_client
+            .get_object()
+            .bucket(&self.bucket_name)
+            .key(&path)
+            .if_match(tag.as_str())
+            .range(format!("bytes={}-{}", range.start, range.end - 1))
+            .send()
+            .await
+            .map_err(|error| failed(aws_sdk_s3::error::DisplayErrorContext(error).to_string()))?;
+        let body = response
+            .body
+            .collect()
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .into_bytes();
+        match body.len() as u64 == range.end - range.start {
+            true => Ok(body),
+            false => Err(failed(format!(
+                "{} bytes where {range:?} was asked for",
+                body.len()
+            ))),
+        }
+    }
+
+    async fn head(
+        &self,
+        path: &str,
+    ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>, BucketError> {
         match self
             .s3_client
             .head_object()
             .bucket(&self.bucket_name)
-            .key(&path)
+            .key(path)
             .send()
             .await
         {
-            Ok(response) => Ok(Some(EntityTag::new(
-                response
-                    .e_tag()
-                    .ok_or_else(|| failed("no entity tag".to_string()))?,
-            ))),
+            Ok(response) => Ok(Some(response)),
             Err(error)
                 if error
                     .as_service_error()
@@ -290,9 +364,10 @@ impl Bucket {
             {
                 Ok(None)
             }
-            Err(error) => Err(failed(
-                aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
-            )),
+            Err(error) => Err(BucketError::Get {
+                path: path.to_string(),
+                reason: aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
+            }),
         }
     }
 
