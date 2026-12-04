@@ -1889,6 +1889,34 @@ pub(crate) mod tests {
         );
     }
 
+    /// A later batch's unstamped print is tallied before an earlier batch's refused one, so a trades file read in
+    /// row groups and one read whole name the same first refusal.
+    #[test]
+    fn test_the_trades_unstamped_rows_are_tallied_before_their_other_refusals() {
+        let prints: [PrintRow; 2] = [
+            ("BBB", Some(2_000), None, None, Some(100), None, "11", "1"),
+            ("AAA", None, None, Some(1000), Some(100), None, "11", "1"),
+        ];
+        for group_rows in [1, 2] {
+            let tape = merged_tape(
+                file(TickProvider::Massive, &[], 6),
+                grouped_trades_file(TickProvider::Massive, &prints, group_rows),
+                TickProvider::Massive,
+                &session(),
+                &members(),
+                &conditions(),
+            )
+            .unwrap();
+            assert_eq!(tape.refused().count(), 2);
+            assert_eq!(
+                tape.refused().first(),
+                Some(&RowRefusal::NoSipStamp {
+                    symbol: symbol("AAA")
+                })
+            );
+        }
+    }
+
     #[test]
     fn test_each_unreadable_print_is_refused_by_its_cause() {
         let refusal = |provider, row: PrintRow| {

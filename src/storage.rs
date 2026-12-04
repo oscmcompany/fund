@@ -304,7 +304,8 @@ impl Bucket {
     }
 
     /// The bytes in `range` of the version under `key` tagged `tag`, refused unless that version is still there and
-    /// the whole range is; not checksummed, since S3 checksums cover only a whole object.
+    /// the whole range is; an empty range reads and checks nothing, and no range is checksummed, since S3 checksums
+    /// cover only a whole object.
     pub async fn get_range(
         &self,
         key: &impl ObjectKey,
@@ -335,13 +336,7 @@ impl Bucket {
             .await
             .map_err(|error| failed(error.to_string()))?
             .into_bytes();
-        match body.len() as u64 == range.end - range.start {
-            true => Ok(body),
-            false => Err(failed(format!(
-                "{} bytes where {range:?} was asked for",
-                body.len()
-            ))),
-        }
+        whole_range(path, body, range)
     }
 
     async fn head(
@@ -464,6 +459,17 @@ fn read_back(path: String, written: &[u8], read: Option<Vec<u8>>) -> Result<(), 
     }
 }
 
+/// `body` when it is exactly as long as `range`, refused otherwise.
+fn whole_range(path: String, body: Bytes, range: Range<u64>) -> Result<Bytes, BucketError> {
+    match body.len() as u64 == range.end - range.start {
+        true => Ok(body),
+        false => Err(BucketError::Get {
+            reason: format!("{} bytes where {range:?} was asked for", body.len()),
+            path,
+        }),
+    }
+}
+
 #[derive(Clone, Copy, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 enum Condition<'a> {
@@ -499,6 +505,27 @@ mod tests {
             Err(BucketError::Unverifiable {
                 path: "data/equity/stage=raw/quotes/provider=massive/year=2021/month=08/day=23/data.csv.gz"
                     .to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn test_a_range_read_is_refused_unless_its_body_is_the_whole_range() {
+        let path = || "data/a.parquet".to_string();
+        let body = |length: usize| Bytes::from(vec![7; length]);
+        assert_eq!(whole_range(path(), body(4), 10..14), Ok(body(4)));
+        assert_eq!(
+            whole_range(path(), body(3), 10..14),
+            Err(BucketError::Get {
+                path: path(),
+                reason: "3 bytes where 10..14 was asked for".to_string()
+            })
+        );
+        assert_eq!(
+            whole_range(path(), body(5), 10..14),
+            Err(BucketError::Get {
+                path: path(),
+                reason: "5 bytes where 10..14 was asked for".to_string()
             })
         );
     }
