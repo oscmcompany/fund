@@ -110,6 +110,33 @@ impl std::fmt::Display for Symbol {
     }
 }
 
+/// The index funds every fold holds beside its traded names, read for the cross-name features.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "UPPERCASE")]
+pub enum IndexName {
+    Spy,
+    Qqq,
+}
+
+impl IndexName {
+    pub fn symbol(self) -> Symbol {
+        Symbol::new(self.into()).expect("an index name is a symbol")
+    }
+}
+
 /// A positive price held as a whole number of ticks, `PRICE_SCALE` ticks to the dollar.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,

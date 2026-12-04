@@ -8,14 +8,13 @@ use std::num::NonZeroU16;
 use chrono::{Datelike, Months};
 use strum::IntoEnumIterator;
 
-use crate::common::fold::read::IndexName;
 use crate::common::market::industry::Industry;
 use crate::common::market::record::BarInterval;
 use crate::common::market::security_details::{
     CentralIndexKey, DetailsSnapshot, IndustryCode, SecurityDetails, SecurityType,
 };
 use crate::common::market::trade_bars::TradeBar;
-use crate::common::market::{DollarVolume, Symbol};
+use crate::common::market::{DollarVolume, IndexName, Symbol};
 use crate::common::storage::TickProvider;
 use crate::common::time::SessionDate;
 
