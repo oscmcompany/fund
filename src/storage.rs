@@ -519,6 +519,8 @@ mod tests {
     #[ignore = "writes a scratch object to the bucket AWS_S3_PROFILE_BUCKET_NAME names, which must be a development \
                 bucket"]
     async fn live_a_range_reads_only_the_tagged_version_and_the_whole_range() {
+        use futures_util::FutureExt;
+
         let bucket = std::env::var("AWS_S3_PROFILE_BUCKET_NAME").unwrap();
         assert!(
             bucket.contains("development"),
@@ -531,40 +533,49 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let path = key.path();
-        profile
-            .put(&key, b"0123456789abcdef".to_vec())
-            .await
-            .unwrap();
-        let (length, tag) = profile.extent(&key).await.unwrap().unwrap();
-        assert_eq!(length, 16);
-        assert_eq!(profile.tag(&key).await.unwrap(), Some(tag.clone()));
-        let read = profile.get_range(&key, &tag, 3..9).await;
-        let past_end = profile.get_range(&key, &tag, 14..19).await;
-        profile
-            .put(&key, b"fedcba9876543210".to_vec())
-            .await
-            .unwrap();
-        let stale = profile.get_range(&key, &tag, 3..9).await;
-        profile.delete(&key).await.unwrap();
-        assert_eq!(profile.extent(&key).await.unwrap(), None);
-        assert_eq!(read, Ok(Bytes::from_static(b"345678")));
-        assert_eq!(
-            past_end,
-            Err(BucketError::Get {
-                path: path.clone(),
-                reason: "2 bytes where 14..19 was asked for".to_string()
-            })
-        );
-        match stale {
-            Err(BucketError::Get {
-                path: refused,
-                reason,
-            }) => {
-                assert_eq!(refused, path);
-                assert!(reason.contains("PreconditionFailed"), "{reason}");
+        let exercised = std::panic::AssertUnwindSafe(async {
+            profile
+                .put(&key, b"0123456789abcdef".to_vec())
+                .await
+                .unwrap();
+            let (length, tag) = profile.extent(&key).await.unwrap().unwrap();
+            assert_eq!(length, 16);
+            assert_eq!(profile.tag(&key).await.unwrap(), Some(tag.clone()));
+            assert_eq!(
+                profile.get_range(&key, &tag, 3..9).await,
+                Ok(Bytes::from_static(b"345678"))
+            );
+            assert_eq!(
+                profile.get_range(&key, &tag, 14..19).await,
+                Err(BucketError::Get {
+                    path: path.clone(),
+                    reason: "2 bytes where 14..19 was asked for".to_string()
+                })
+            );
+            profile
+                .put(&key, b"fedcba9876543210".to_vec())
+                .await
+                .unwrap();
+            match profile.get_range(&key, &tag, 3..9).await {
+                Err(BucketError::Get {
+                    path: refused,
+                    reason,
+                }) => {
+                    assert_eq!(refused, path);
+                    assert!(reason.contains("PreconditionFailed"), "{reason}");
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
+        })
+        .catch_unwind()
+        .await;
+        let deleted = profile.delete(&key).await;
+        match exercised {
+            Ok(()) => {}
+            Err(panic) => std::panic::resume_unwind(panic),
         }
+        deleted.unwrap();
+        assert_eq!(profile.extent(&key).await.unwrap(), None);
     }
 
     #[test]
