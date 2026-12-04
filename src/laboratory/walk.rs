@@ -4,6 +4,7 @@
 pub mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
@@ -23,8 +24,8 @@ use crate::common::laboratory::entry::{
 };
 use crate::common::laboratory::experiment::Name;
 use crate::common::laboratory::forward::{
-    AtHorizon, EventRowRefusal, Forward, ForwardHorizons, Labeled, Labeler, RestingWindow,
-    TrackRefusal, event_row_from_parts,
+    AtHorizon, CloseMismatch, EventRowRefusal, Forward, ForwardHorizons, IndexAtRead, Labeled,
+    Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
 };
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
 use crate::common::laboratory::trades::{Trade, TradeShape};
@@ -376,6 +377,7 @@ pub enum WalkDecisionRefusal {
 /// Why walking a session failed whole.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WalkRefusal {
+    /// Declared at open, or found at finish when no event walked was a print.
     #[error("the tape holds quotes only, so resting fills and print features cannot be measured")]
     QuotesOnlyTape,
     #[error(transparent)]
@@ -406,6 +408,8 @@ pub enum WalkRefusal {
     Fold(#[from] FoldRefusal),
     #[error("the labeler refused a read: {0}")]
     Track(#[from] TrackRefusal),
+    #[error("a read awaiting the close met another close quote: {0}")]
+    Close(#[from] CloseMismatch),
     #[error("the sample or label writer failed: {0}")]
     Write(#[from] WriteRefusal),
 }
@@ -511,8 +515,17 @@ struct PendingRead {
     quote: EventNumber,
     at: DateTime<Utc>,
     touch: StandingQuote,
+    /// The read as the labeler tracked it, against whose touch its close label is measured.
+    awaiting: Forward<IndexAtRead>,
     trailing_spread: Spread,
     decisions: Vec<PendingDecision>,
+}
+
+/// A label that may complete a pending read's decisions.
+#[derive(Clone, Copy)]
+enum Resolved<'l> {
+    Horizon(&'l Forward<AtHorizon>),
+    Resting(&'l Forward<Result<RestingLabels, UnknownCause>>),
 }
 
 fn forecast_per_share(basis_points: f64, touch: &StandingQuote) -> Option<PerShare> {
@@ -534,9 +547,9 @@ struct Buffers {
     labels: Vec<Labeled>,
 }
 
-struct Sinks<'a> {
-    sample: &'a mut SampleWriter,
-    labels: &'a mut LabelWriter,
+struct Sinks<'a, S: Write + Send, L: Write + Send> {
+    sample: &'a mut SampleWriter<S>,
+    labels: &'a mut LabelWriter<L>,
 }
 
 /// Mutable state threaded through one session walk's fold steps.
@@ -553,6 +566,8 @@ struct WalkState<'a> {
     score_buffer: Vec<f64>,
     order_row_buffer: Vec<f64>,
     order_buffer: Vec<f64>,
+    /// Whether any event walked so far was a print.
+    printed: bool,
 }
 
 impl<'a> WalkState<'a> {
@@ -560,18 +575,22 @@ impl<'a> WalkState<'a> {
         self.refused.add((arm.clone(), cause));
     }
 
-    fn step(
+    fn step<S: Write + Send, L: Write + Send>(
         &mut self,
         event: &FoldEvent,
         fold: &mut EventFold,
         labeler: &mut Labeler,
-        sinks: &mut Sinks<'_>,
+        sinks: &mut Sinks<'_, S, L>,
         buffers: &mut Buffers,
     ) -> Result<(), WalkRefusal> {
+        match event {
+            FoldEvent::Print(_) => self.printed = true,
+            FoldEvent::Quote(_) | FoldEvent::Clock(_) => {}
+        }
         buffers.reads.clear();
         fold.apply(event, |read| buffers.reads.push(read))?;
         for read in buffers.reads.drain(..) {
-            self.on_read(read, labeler, sinks.sample)?;
+            self.on_read(read, labeler, sinks)?;
         }
         buffers.labels.clear();
         labeler.observe(event, |labeled| buffers.labels.push(labeled));
@@ -581,17 +600,17 @@ impl<'a> WalkState<'a> {
         Ok(())
     }
 
-    fn finish(
+    fn finish<S: Write + Send, L: Write + Send>(
         &mut self,
         fold: EventFold,
         mut labeler: Labeler,
-        sinks: &mut Sinks<'_>,
+        sinks: &mut Sinks<'_, S, L>,
         buffers: &mut Buffers,
     ) -> Result<(), WalkRefusal> {
         buffers.reads.clear();
         fold.close(|read| buffers.reads.push(read));
         for read in buffers.reads.drain(..) {
-            self.on_read(read, &mut labeler, sinks.sample)?;
+            self.on_read(read, &mut labeler, sinks)?;
         }
         buffers.labels.clear();
         labeler.close(|labeled| buffers.labels.push(labeled));
@@ -612,11 +631,11 @@ impl<'a> WalkState<'a> {
         }
     }
 
-    fn on_read(
+    fn on_read<S: Write + Send, L: Write + Send>(
         &mut self,
         read: Read,
         labeler: &mut Labeler,
-        sample: &mut SampleWriter,
+        sinks: &mut Sinks<'_, S, L>,
     ) -> Result<(), WalkRefusal> {
         self.reads += 1;
         for (feature, value) in read.features().iter() {
@@ -628,7 +647,7 @@ impl<'a> WalkState<'a> {
         let is_sampled = match included(self.design, self.date, &read) {
             Some(inclusion) => {
                 self.strata.add(inclusion.stratum());
-                sample.push(self.date, &read, inclusion)?;
+                sinks.sample.push(self.date, &read, inclusion)?;
                 true
             }
             None => false,
@@ -713,9 +732,13 @@ impl<'a> WalkState<'a> {
                 resolved: false,
             });
         }
-        if is_sampled || !decisions.is_empty() {
-            labeler.track(&read)?;
+        if !is_sampled && decisions.is_empty() {
+            return Ok(());
         }
+        let awaiting = labeler.track(&read)?;
+        sinks
+            .labels
+            .push(self.date, &Labeled::AwaitingClose(awaiting.clone()))?;
         if !decisions.is_empty() {
             let symbol = read.symbol().clone();
             let quote = read.quote();
@@ -728,6 +751,7 @@ impl<'a> WalkState<'a> {
                     quote,
                     at,
                     touch: touch.expect("decisions require a standing touch"),
+                    awaiting,
                     trailing_spread: trailing.expect("decisions require a trailing spread"),
                     decisions,
                 },
@@ -736,15 +760,43 @@ impl<'a> WalkState<'a> {
         Ok(())
     }
 
-    fn on_labeled(
+    fn on_labeled<L: Write + Send>(
         &mut self,
         labeled: Labeled,
-        labels: &mut LabelWriter,
+        labels: &mut LabelWriter<L>,
     ) -> Result<(), WalkRefusal> {
         labels.push(self.date, &labeled)?;
-        let key: ReadKey = match &labeled {
-            Labeled::Horizon(forward) => (forward.symbol().clone(), forward.quote(), forward.at()),
-            Labeled::Resting(forward) => (forward.symbol().clone(), forward.quote(), forward.at()),
+        match &labeled {
+            Labeled::Horizon(forward) => self.resolve(Resolved::Horizon(forward)),
+            Labeled::Resting(forward) => self.resolve(Resolved::Resting(forward)),
+            Labeled::AwaitingClose(_) => Ok(()),
+            Labeled::Close(close) => {
+                let keys: Vec<ReadKey> = self
+                    .pending
+                    .range(
+                        (
+                            close.symbol().clone(),
+                            EventNumber::FIRST,
+                            DateTime::<Utc>::MIN_UTC,
+                        )..,
+                    )
+                    .map(|(key, _)| key.clone())
+                    .take_while(|(symbol, _, _)| symbol == close.symbol())
+                    .collect();
+                for key in keys {
+                    let label = close_label(&self.pending[&key].awaiting, close)?;
+                    self.resolve(Resolved::Horizon(&label))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Completes each of a pending read's decisions that `label` leaves holding both of its labels.
+    fn resolve(&mut self, label: Resolved<'_>) -> Result<(), WalkRefusal> {
+        let key: ReadKey = match label {
+            Resolved::Horizon(forward) => (forward.symbol().clone(), forward.quote(), forward.at()),
+            Resolved::Resting(forward) => (forward.symbol().clone(), forward.quote(), forward.at()),
         };
         let mut pending_entry = match self.pending.remove(&key) {
             Some(entry) => entry,
@@ -755,14 +807,14 @@ impl<'a> WalkState<'a> {
                 continue;
             }
             let arm = &self.arms[decision.arm_index];
-            match &labeled {
-                Labeled::Horizon(forward) if forward.label().horizon() == arm.horizon => {
+            match label {
+                Resolved::Horizon(forward) if forward.label().horizon() == arm.horizon => {
                     decision.horizon_label = Some(forward.clone());
                 }
-                Labeled::Resting(forward) => {
+                Resolved::Resting(forward) => {
                     decision.resting_label = Some(forward.clone());
                 }
-                Labeled::Horizon(_) => {}
+                Resolved::Horizon(_) => {}
             }
             let (Some(horizon_forward), Some(resting_forward)) = (
                 decision.horizon_label.as_ref(),
@@ -866,7 +918,7 @@ impl<'a> WalkState<'a> {
     clippy::too_many_arguments,
     reason = "each is one distinct input or sink of a single session walk"
 )]
-pub fn walk(
+pub fn walk<S: Write + Send, L: Write + Send>(
     session: &TradingSession,
     tape: &SessionTape,
     point_in_time: PointInTime,
@@ -875,108 +927,170 @@ pub fn walk(
     resting: RestingWindow,
     arms: &[WalkArm],
     design: &SampleDesign,
-    sample: &mut SampleWriter,
-    labels: &mut LabelWriter,
+    sample: &mut SampleWriter<S>,
+    labels: &mut LabelWriter<L>,
 ) -> Result<Walked, WalkRefusal> {
-    let fold = EventFold::open(session, point_in_time, members)?;
-    let labeler = Labeler::new(horizons, resting, session);
-    walk_folded(
-        session.date(),
-        tape,
-        fold,
-        labeler,
+    let mut walk = Walk::open(
+        session,
+        tape.contents(),
+        point_in_time,
+        members,
+        horizons,
+        resting,
         arms,
         design,
-        sample,
-        labels,
-    )
+    )?;
+    walk.step(tape.events(), sample, labels)?;
+    walk.finish(sample, labels)
 }
 
-/// `walk` over a fold and labeler already built, which a test may seed apart to break their seam.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is one distinct input or sink of a single session walk"
-)]
-fn walk_folded(
-    date: SessionDate,
-    tape: &SessionTape,
-    mut fold: EventFold,
-    mut labeler: Labeler,
-    arms: &[WalkArm],
-    design: &SampleDesign,
-    sample: &mut SampleWriter,
-    labels: &mut LabelWriter,
-) -> Result<Walked, WalkRefusal> {
-    let point_in_time = fold.point_in_time();
-    let longest = point_in_time.longest_horizon();
-    let flatten_before_close = point_in_time.entry_window().flatten_before_close();
-    if longest == Horizon::Close && flatten_before_close > 0 && !arms.is_empty() {
-        return Err(WalkRefusal::CloseHorizonUnderFlatten {
-            flatten_before_close,
-        });
-    }
-    let mut seen_arms = BTreeSet::new();
-    let mut trades: BTreeMap<(Name, Threshold), Vec<Trade>> = BTreeMap::new();
-    for arm in arms {
-        if !seen_arms.insert(arm.name.clone()) {
-            return Err(WalkRefusal::DuplicateArm {
-                name: arm.name.clone(),
-            });
-        }
-        if arm.horizon > longest {
-            return Err(WalkRefusal::HorizonPastDeclared {
-                arm: arm.name.clone(),
-                horizon: arm.horizon,
-                longest,
-            });
-        }
-        if !labeler.tracks(arm.horizon) {
-            return Err(WalkRefusal::UntrackedHorizon {
-                arm: arm.name.clone(),
-                horizon: arm.horizon,
-            });
-        }
-        for &threshold in arm.thresholds.thresholds() {
-            trades.insert((arm.name.clone(), threshold), Vec::new());
-        }
-    }
-    match tape.contents() {
-        TapeContents::QuotesOnly => return Err(WalkRefusal::QuotesOnlyTape),
-        TapeContents::Complete => {}
+/// One session's `walk` taken a run of events at a time, so a tape too large to hold is walked as it streams.
+pub struct Walk<'a> {
+    state: WalkState<'a>,
+    fold: EventFold,
+    labeler: Labeler,
+    buffers: Buffers,
+}
+
+impl<'a> Walk<'a> {
+    /// A walk as `walk` makes one, over a tape declared to hold `contents`, which `finish` refuses unless a print
+    /// was walked.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one distinct input of a single session walk"
+    )]
+    pub fn open(
+        session: &TradingSession,
+        contents: TapeContents,
+        point_in_time: PointInTime,
+        members: Members,
+        horizons: &ForwardHorizons,
+        resting: RestingWindow,
+        arms: &'a [WalkArm],
+        design: &'a SampleDesign,
+    ) -> Result<Self, WalkRefusal> {
+        let fold = EventFold::open(session, point_in_time, members)?;
+        let labeler = Labeler::new(horizons, resting, session);
+        Self::folded(session.date(), contents, fold, labeler, arms, design)
     }
 
-    let mut state = WalkState {
-        date,
-        arms,
-        design,
-        trades,
-        reads: 0,
-        strata: Tally::empty(),
-        unmeasured: Tally::empty(),
-        refused: Tally::empty(),
-        pending: BTreeMap::new(),
-        score_buffer: Vec::new(),
-        order_row_buffer: Vec::new(),
-        order_buffer: Vec::new(),
-    };
-    let mut sinks = Sinks { sample, labels };
-    let mut buffers = Buffers {
-        reads: Vec::new(),
-        labels: Vec::new(),
-    };
-    for event in tape.events() {
-        state.step(event, &mut fold, &mut labeler, &mut sinks, &mut buffers)?;
+    /// `open` over a fold and labeler already built, which a test may seed apart to break their seam.
+    fn folded(
+        date: SessionDate,
+        contents: TapeContents,
+        fold: EventFold,
+        labeler: Labeler,
+        arms: &'a [WalkArm],
+        design: &'a SampleDesign,
+    ) -> Result<Self, WalkRefusal> {
+        let point_in_time = fold.point_in_time();
+        let longest = point_in_time.longest_horizon();
+        let flatten_before_close = point_in_time.entry_window().flatten_before_close();
+        if longest == Horizon::Close && flatten_before_close > 0 && !arms.is_empty() {
+            return Err(WalkRefusal::CloseHorizonUnderFlatten {
+                flatten_before_close,
+            });
+        }
+        let mut seen_arms = BTreeSet::new();
+        let mut trades: BTreeMap<(Name, Threshold), Vec<Trade>> = BTreeMap::new();
+        for arm in arms {
+            if !seen_arms.insert(arm.name.clone()) {
+                return Err(WalkRefusal::DuplicateArm {
+                    name: arm.name.clone(),
+                });
+            }
+            if arm.horizon > longest {
+                return Err(WalkRefusal::HorizonPastDeclared {
+                    arm: arm.name.clone(),
+                    horizon: arm.horizon,
+                    longest,
+                });
+            }
+            if !labeler.tracks(arm.horizon) {
+                return Err(WalkRefusal::UntrackedHorizon {
+                    arm: arm.name.clone(),
+                    horizon: arm.horizon,
+                });
+            }
+            for &threshold in arm.thresholds.thresholds() {
+                trades.insert((arm.name.clone(), threshold), Vec::new());
+            }
+        }
+        match contents {
+            TapeContents::QuotesOnly => return Err(WalkRefusal::QuotesOnlyTape),
+            TapeContents::Complete => {}
+        }
+        Ok(Self {
+            state: WalkState {
+                date,
+                arms,
+                design,
+                trades,
+                reads: 0,
+                strata: Tally::empty(),
+                unmeasured: Tally::empty(),
+                refused: Tally::empty(),
+                pending: BTreeMap::new(),
+                score_buffer: Vec::new(),
+                order_row_buffer: Vec::new(),
+                order_buffer: Vec::new(),
+                printed: false,
+            },
+            fold,
+            labeler,
+            buffers: Buffers {
+                reads: Vec::new(),
+                labels: Vec::new(),
+            },
+        })
     }
-    state.finish(fold, labeler, &mut sinks, &mut buffers)?;
 
-    Ok(Walked {
-        point_in_time,
-        trades: state.trades,
-        reads: state.reads,
-        strata: state.strata,
-        unmeasured: state.unmeasured,
-        refused: state.refused,
-    })
+    /// Walks `events`, which continue the tape from the last event stepped.
+    pub fn step<S: Write + Send, L: Write + Send>(
+        &mut self,
+        events: &[FoldEvent],
+        sample: &mut SampleWriter<S>,
+        labels: &mut LabelWriter<L>,
+    ) -> Result<(), WalkRefusal> {
+        let mut sinks = Sinks { sample, labels };
+        for event in events {
+            self.state.step(
+                event,
+                &mut self.fold,
+                &mut self.labeler,
+                &mut sinks,
+                &mut self.buffers,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Closes the fold and labeler and returns the session's trades and tallies.
+    pub fn finish<S: Write + Send, L: Write + Send>(
+        self,
+        sample: &mut SampleWriter<S>,
+        labels: &mut LabelWriter<L>,
+    ) -> Result<Walked, WalkRefusal> {
+        let Self {
+            mut state,
+            fold,
+            labeler,
+            mut buffers,
+        } = self;
+        if !state.printed {
+            return Err(WalkRefusal::QuotesOnlyTape);
+        }
+        let point_in_time = fold.point_in_time();
+        state.finish(fold, labeler, &mut Sinks { sample, labels }, &mut buffers)?;
+        Ok(Walked {
+            point_in_time,
+            trades: state.trades,
+            reads: state.reads,
+            strata: state.strata,
+            unmeasured: state.unmeasured,
+            refused: state.refused,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -993,6 +1107,7 @@ mod tests {
     use crate::common::fold::event::{PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate};
     use crate::common::fold::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use crate::common::fold::market::{MarketSet, market_set};
+    use crate::common::fold::read::Features;
     use crate::common::fold::read::IndexName;
     use crate::common::fold::timing::{EntryWindow, KnownAtSource, ReadDelay};
     use crate::common::fold::{FoldEvent, Members};
@@ -1007,8 +1122,10 @@ mod tests {
     use crate::common::learning::registry::Inputs;
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
+    use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::monoid::Sequential;
+    use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
 
     fn session() -> TradingSession {
@@ -1087,6 +1204,10 @@ mod tests {
             ridge,
         )
         .unwrap()
+    }
+
+    fn new_label_writer() -> LabelWriter<Vec<u8>> {
+        LabelWriter::new(Vec::new(), Vec::new(), write::tests::spill_file()).unwrap()
     }
 
     fn ridge_model() -> ForecastModel {
@@ -1508,9 +1629,12 @@ mod tests {
             SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
             InclusionRate::ALL,
         );
-        let mut sample_writer =
-            SampleWriter::new(&[Feature::QuoteImbalance, Feature::ScreenTrailingSpread]).unwrap();
-        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sample_writer = SampleWriter::new(
+            &[Feature::QuoteImbalance, Feature::ScreenTrailingSpread],
+            Vec::new(),
+        )
+        .unwrap();
+        let mut label_writer = new_label_writer();
 
         let walked = walk(
             &trading,
@@ -1744,8 +1868,8 @@ mod tests {
             SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
             InclusionRate::per_million(NonZeroU32::MIN).unwrap(),
         );
-        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
-        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut label_writer = new_label_writer();
         let walked = walk(
             &trading,
             &tape,
@@ -1820,8 +1944,8 @@ mod tests {
             EntryRule::Rest(FillBound::Optimistic),
             sizing,
         );
-        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
-        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut label_writer = new_label_writer();
         let walked = walk(
             &trading,
             &tape,
@@ -1879,8 +2003,8 @@ mod tests {
             EntryRule::Cross,
             sizing,
         );
-        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
-        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut label_writer = new_label_writer();
         let walked = walk(
             &trading,
             &tape,
@@ -1945,8 +2069,8 @@ mod tests {
             FoldEvent::Clock(trading.hours().1),
         ])
         .unwrap();
-        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
-        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut label_writer = new_label_writer();
 
         // Duplicate arm name.
         let close_point_in_time = PointInTime::new(
@@ -2107,16 +2231,19 @@ mod tests {
             FoldEvent::Clock(trading.hours().1),
         ])
         .unwrap();
-        let seam_result = walk_folded(
+        let seam_arms = [arm_with("seam_arm", thirty)];
+        let mut seam_walk = Walk::folded(
             trading.date(),
-            &tape,
+            tape.contents(),
             fold,
             stale_labeler,
-            &[arm_with("seam_arm", thirty)],
+            &seam_arms,
             &design,
-            &mut sample_writer,
-            &mut label_writer,
-        );
+        )
+        .unwrap();
+        let seam_result = seam_walk
+            .step(tape.events(), &mut sample_writer, &mut label_writer)
+            .and_then(|()| seam_walk.finish(&mut sample_writer, &mut label_writer));
         assert!(
             matches!(
                 seam_result,
@@ -2177,6 +2304,7 @@ mod tests {
             score_buffer: Vec::new(),
             order_row_buffer: Vec::new(),
             order_buffer: Vec::new(),
+            printed: true,
         };
         let touch = StandingQuote::new(
             instant(0),
@@ -2202,13 +2330,36 @@ mod tests {
                 symbol: symbol("AAA"),
                 quote: EventNumber::FIRST,
                 at: instant(1),
-                touch,
+                touch: touch.clone(),
+                awaiting: Forward::awaiting(
+                    symbol("AAA"),
+                    EventNumber::FIRST,
+                    instant(1),
+                    touch.clone(),
+                    IndexAtRead::new(None),
+                ),
                 trailing_spread: trailing_spread(20.0, 20_020_000).unwrap(),
                 decisions: vec![decision(true), decision(false), decision(false)],
             },
         );
-        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance]).unwrap();
-        let mut label_writer = LabelWriter::new().unwrap();
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut label_writer = new_label_writer();
+        // The close quote of A, which sorts before AAA, leaves AAA's read waiting.
+        let mut other = Labeler::new(&horizons, RestingWindow::default(), &trading);
+        other.observe(&quote("A", 0, 1_000, 1_002, 100), |_| {});
+        let other_read = Read::new(
+            symbol("A"),
+            EventNumber::FIRST,
+            instant(1),
+            DecisionQuote::Quoted(LastQuote::of_standing(&touch)),
+            Features::measure(|_| Err(Unmeasured::NoDailyHistory)),
+        );
+        other.track(&other_read).unwrap();
+        let mut closes = Vec::new();
+        other.close(|labeled| closes.push(labeled));
+        for labeled in closes {
+            state.on_labeled(labeled, &mut label_writer).unwrap();
+        }
         let mut sinks = Sinks {
             sample: &mut sample_writer,
             labels: &mut label_writer,
@@ -2224,5 +2375,206 @@ mod tests {
                 decisions: 2
             })
         );
+    }
+
+    /// Buys, a sell and a flat read of AAA through the session, with SPY quoted and printed, the close declared.
+    fn chunked_events() -> Vec<FoldEvent> {
+        vec![
+            quote("SPY", 0, 50_000, 50_002, 100),
+            sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
+            print("AAA", 5, 1_000, 100),
+            sided_quote("AAA", 31, 1_010, 1_012, 20, 180),
+            quote("SPY", 40, 50_010, 50_012, 100),
+            print("AAA", 45, 1_011, 100),
+            quote("AAA", 62, 1_004, 1_006, 100),
+            print("SPY", 70, 50_011, 100),
+            sided_quote("AAA", 90, 1_003, 1_005, 800, 200),
+            print("AAA", 95, 1_004, 100),
+            quote("AAA", 23_390, 1_020, 1_022, 100),
+            FoldEvent::Clock(session().hours().1),
+        ]
+    }
+
+    fn chunked_arms() -> Vec<WalkArm> {
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let thresholds = Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap();
+        let sizing = Sizing::new(
+            DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+            DepthCap::Uncapped,
+        )
+        .unwrap();
+        [
+            ("cross_thirty", thirty, EntryRule::Cross),
+            ("cross_close", Horizon::Close, EntryRule::Cross),
+            (
+                "rest_close",
+                Horizon::Close,
+                EntryRule::Rest(FillBound::Optimistic),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, horizon, entry)| {
+            WalkArm::new(
+                Name::new(name).unwrap(),
+                ridge_model(),
+                cost_model(),
+                thresholds.clone(),
+                horizon,
+                entry,
+                sizing,
+            )
+        })
+        .collect()
+    }
+
+    /// The walk of `chunks` in turn, with its sample and both label files.
+    fn walk_chunks(chunks: &[&[FoldEvent]]) -> (Walked, Vec<u8>, write::WrittenLabels<Vec<u8>>) {
+        let trading = session();
+        let arms = chunked_arms();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let mut sample = SampleWriter::with_batch_rows(
+            &[Feature::QuoteImbalance],
+            Vec::new(),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let mut labels = LabelWriter::with_batch_rows(
+            Vec::new(),
+            Vec::new(),
+            write::tests::spill_file(),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let mut walk = Walk::open(
+            &trading,
+            TapeContents::Complete,
+            PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(0, 0),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            ),
+            members(&trading, market_set(&["AAA"])),
+            &ForwardHorizons::from_seconds(BTreeSet::from([
+                NonZeroU32::new(10).unwrap(),
+                NonZeroU32::new(30).unwrap(),
+            ])),
+            RestingWindow::from_seconds(NonZeroU32::new(15).unwrap()),
+            &arms,
+            &design,
+        )
+        .unwrap();
+        for chunk in chunks {
+            walk.step(chunk, &mut sample, &mut labels).unwrap();
+        }
+        let walked = walk.finish(&mut sample, &mut labels).unwrap();
+        (walked, sample.finish().unwrap().0, labels.finish().unwrap())
+    }
+
+    #[test]
+    fn test_a_close_arm_completes_from_its_names_close_quote() {
+        let events = chunked_events();
+        let (walked, _, labels) = walk_chunks(&[&events]);
+        let close_trades = walked
+            .trades_for(
+                &Name::new("cross_close").unwrap(),
+                Threshold::from_hundredths(1_000),
+            )
+            .unwrap();
+        // The buys at 1 s and 91 s cross the ask and exit at the last quote's bid, $10.20, and the sell at 32 s crosses
+        // the bid and exits at its ask, $10.22, all at the last read.
+        assert_eq!(
+            close_trades
+                .iter()
+                .map(|trade| (
+                    trade.entered_at(),
+                    trade.entered().price(),
+                    trade.exit(),
+                    trade.exited_at()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (instant(1), price(1_002), price(1_020), instant(23_399)),
+                (instant(32), price(1_010), price(1_022), instant(23_399)),
+                (instant(91), price(1_005), price(1_020), instant(23_399)),
+            ]
+        );
+        // Five reads, the last at 23,391 s, each label 10 s, 30 s and the close.
+        assert_eq!(
+            (walked.reads(), labels.horizons.1, labels.resting.1),
+            (5, 15, 5)
+        );
+    }
+
+    #[test]
+    fn test_a_walk_declared_complete_is_refused_at_finish_when_no_print_was_walked() {
+        let trading = session();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let mut walk = Walk::open(
+            &trading,
+            TapeContents::Complete,
+            PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(0, 0),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            ),
+            members(&trading, market_set(&["AAA"])),
+            &ForwardHorizons::default(),
+            RestingWindow::default(),
+            &[],
+            &design,
+        )
+        .unwrap();
+        let mut sample = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut labels = new_label_writer();
+        walk.step(
+            &[
+                quote("AAA", 0, 1_000, 1_002, 100),
+                FoldEvent::Clock(trading.hours().1),
+            ],
+            &mut sample,
+            &mut labels,
+        )
+        .unwrap();
+        assert_eq!(
+            walk.finish(&mut sample, &mut labels),
+            Err(WalkRefusal::QuotesOnlyTape)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// Walking the tape in chunks cut between any events, two at one instant included, gives the walk, sample
+        /// and labels of one pass.
+        #[test]
+        fn property_a_walk_in_chunks_equals_one_pass(
+            cuts in proptest::collection::vec(proptest::prelude::any::<bool>(), chunked_events().len() - 1)
+        ) {
+            let events = chunked_events();
+            let mut chunks: Vec<&[FoldEvent]> = Vec::new();
+            let mut start = 0;
+            for (boundary, cut) in (1..events.len()).zip(cuts) {
+                if cut {
+                    chunks.push(&events[start..boundary]);
+                    start = boundary;
+                }
+            }
+            chunks.push(&events[start..]);
+            let (walked, sample, labels) = walk_chunks(&chunks);
+            let (whole_walked, whole_sample, whole_labels) = walk_chunks(&[&events]);
+            proptest::prop_assert_eq!(walked, whole_walked);
+            proptest::prop_assert_eq!(sample, whole_sample);
+            proptest::prop_assert_eq!(labels, whole_labels);
+        }
     }
 }
