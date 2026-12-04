@@ -1019,7 +1019,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use super::*;
-    use crate::common::laboratory::universe::{UniverseSize, universe};
+    use crate::common::laboratory::universe::{Admission, UniverseSize, universe};
     use crate::common::market::aggregate::TradeTotals;
     use crate::common::market::industry::Industry;
     use crate::common::market::security_details::{
@@ -1117,6 +1117,7 @@ mod tests {
             &DetailsSnapshot::new(day.plus_calendar_days(-1), details),
             |_, _| true,
             UniverseSize::new(NonZeroU16::new(10).unwrap()),
+            Admission::CommonStocks,
         )
         .unwrap()
     }

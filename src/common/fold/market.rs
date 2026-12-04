@@ -179,7 +179,7 @@ fn size_of(names: u16) -> UniverseSize {
 fn universe_of(session: SessionDate, names: &[&str], size: UniverseSize) -> Universe {
     use chrono::NaiveDate;
 
-    use crate::common::laboratory::universe::universe;
+    use crate::common::laboratory::universe::{Admission, universe};
     use crate::common::market::aggregate::TradeTotals;
     use crate::common::market::record::BarInterval;
     use crate::common::market::security_details::{DetailsSnapshot, SecurityDetails, SecurityType};
@@ -231,6 +231,7 @@ fn universe_of(session: SessionDate, names: &[&str], size: UniverseSize) -> Univ
         &DetailsSnapshot::new(day(3, 1), details),
         |_, _| true,
         size,
+        Admission::CommonStocks,
     )
     .unwrap()
 }

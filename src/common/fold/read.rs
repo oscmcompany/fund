@@ -9,6 +9,7 @@ use strum::IntoEnumIterator;
 use super::decay::HalfLife;
 use super::event::EventNumber;
 use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
+pub use crate::common::market::IndexName;
 use crate::common::market::Symbol;
 use crate::common::order::DecisionQuote;
 
@@ -34,33 +35,6 @@ pub enum Unmeasured {
     PastDailyReturnLimit,
     /// The name is SPY, the index its daily features are read against.
     TheIndexItself,
-}
-
-/// The index names every fold holds beside its traded names, read for the cross-name features.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    strum::Display,
-    strum::EnumString,
-    strum::IntoStaticStr,
-    strum::EnumIter,
-)]
-#[strum(serialize_all = "UPPERCASE")]
-pub enum IndexName {
-    Spy,
-    Qqq,
-}
-
-impl IndexName {
-    pub fn symbol(self) -> Symbol {
-        Symbol::new(self.into()).expect("an index name is a symbol")
-    }
 }
 
 /// One input to a decision; `FeatureValue` rather than a measurement, which in this repository is a study's reading.
