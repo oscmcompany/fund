@@ -475,10 +475,11 @@ struct OpenEntry {
 }
 
 /// Books `trades` through one ledger under `terms`, closing every session of `sessions` in order, eventless ones
-/// included, so two arms booked over the same sessions read on the same series. An entry against the name's net
-/// holding is refused rather than allowed to reduce other trades' exposure, so every exit only reduces and the book
-/// is flat at each close. A trade on a day the calendar does not trade, or exiting after its session's close,
-/// refuses the whole booking before anything is booked.
+/// included, so two arms booked over the same sessions read on the same series, with legs at one instant booked
+/// exits first and then entries by name, so the order the trades were collected in decides only between two
+/// entries of one name. An entry against the name's net holding is refused rather than allowed to reduce other
+/// trades' exposure, so every exit only reduces and the book is flat at each close. A trade on a day the calendar
+/// does not trade, or exiting after its session's close, refuses the whole booking before anything is booked.
 pub fn book(
     terms: &Terms,
     calendar: &TradingCalendar,
@@ -512,11 +513,12 @@ pub fn book(
         }
     }
     let mut ledger = Ledger::open(terms.opening, terms.limits, terms.leverage)?;
-    let mut events: Vec<(DateTime<Utc>, Leg, usize)> = (0..trades.len())
+    let mut events: Vec<(DateTime<Utc>, Leg, Symbol, usize)> = (0..trades.len())
         .flat_map(|index| {
+            let symbol = &trades[index].symbol;
             [
-                (trades[index].entered_at, Leg::Entry, index),
-                (trades[index].exited_at, Leg::Exit, index),
+                (trades[index].entered_at, Leg::Entry, symbol.clone(), index),
+                (trades[index].exited_at, Leg::Exit, symbol.clone(), index),
             ]
         })
         .collect();
@@ -526,7 +528,7 @@ pub fn book(
     let mut open: BTreeMap<usize, OpenEntry> = BTreeMap::new();
     let mut outcomes: BTreeMap<usize, Outcome> = BTreeMap::new();
     for session in sessions {
-        while let Some((at, leg, index)) =
+        while let Some((at, leg, _, index)) =
             events.next_if(|(at, ..)| SessionDate::at(*at) <= *session)
         {
             let trade = &trades[index];
@@ -1344,6 +1346,44 @@ mod tests {
             }
             Outcome::Refused { cause } => panic!("{cause}"),
         }
+    }
+
+    /// Two entries at one instant are funded by name, not by the order the walk collected them.
+    #[test]
+    fn test_entries_at_one_instant_are_funded_by_name_whatever_their_order() {
+        // $20,000 of buying power against two $15,003 buys: the first funded is whole, the second trimmed to the room.
+        let booked = book(
+            &wide_terms(1, free()),
+            &calendar(),
+            &borrows(&[]),
+            &sessions(&[2]),
+            vec![
+                trade("BBB", Side::Buy, 300.0, 50.0, 50.01, 2, 0),
+                trade("AAA", Side::Buy, 300.0, 50.0, 50.01, 2, 0),
+            ],
+        )
+        .unwrap();
+        let funded: Vec<(&str, u64, Option<Trimmed>)> = booked
+            .bookings()
+            .iter()
+            .map(|booking| match booking.outcome() {
+                Outcome::Taken {
+                    shares, trimmed, ..
+                } => (booking.trade().symbol().as_str(), shares.units(), *trimmed),
+                Outcome::Refused { cause } => panic!("{cause}"),
+            })
+            .collect();
+        assert_eq!(
+            funded,
+            [
+                (
+                    "BBB",
+                    99_920_015,
+                    Some(Trimmed::Room(Binding::Bound(Bound::BuyingPower)))
+                ),
+                ("AAA", 300_000_000, None),
+            ]
+        );
     }
 
     /// A refused entry's and a skipped exit's prices are still observations of the tape, so they update the marks
