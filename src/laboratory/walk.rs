@@ -24,8 +24,8 @@ use crate::common::laboratory::entry::{
 };
 use crate::common::laboratory::experiment::Name;
 use crate::common::laboratory::forward::{
-    AtHorizon, CloseMismatch, EventRowRefusal, Forward, ForwardHorizons, IndexAtRead, Labeled,
-    Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
+    AtHorizon, CloseMismatch, CloseQuote, EventRowRefusal, Forward, ForwardHorizons, IndexAtRead,
+    Labeled, Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
 };
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
 use crate::common::laboratory::trades::{Trade, TradeShape};
@@ -510,10 +510,10 @@ struct PendingDecision {
     resolved: bool,
 }
 
+/// A read with decisions still awaiting a label; its key is `awaiting`'s symbol, quote and instant.
 struct PendingRead {
-    symbol: Symbol,
-    quote: EventNumber,
-    at: DateTime<Utc>,
+    /// Which read of the walk this was, so decisions the close completes resolve in the order their reads were tracked.
+    ordinal: u64,
     touch: StandingQuote,
     /// The read as the labeler tracked it, against whose touch its close label is measured.
     awaiting: Forward<IndexAtRead>,
@@ -563,6 +563,8 @@ struct WalkState<'a> {
     unmeasured: Tally<(Feature, Unmeasured)>,
     refused: Tally<(Name, WalkDecisionRefusal)>,
     pending: BTreeMap<ReadKey, PendingRead>,
+    /// Close quotes labeled since the last step, held so their reads resolve in tracked order rather than by name.
+    closes: BTreeMap<Symbol, CloseQuote>,
     score_buffer: Vec<f64>,
     order_row_buffer: Vec<f64>,
     order_buffer: Vec<f64>,
@@ -597,7 +599,7 @@ impl<'a> WalkState<'a> {
         for labeled in buffers.labels.drain(..) {
             self.on_labeled(labeled, sinks.labels)?;
         }
-        Ok(())
+        self.resolve_closed()
     }
 
     fn finish<S: Write + Send, L: Write + Send>(
@@ -617,6 +619,7 @@ impl<'a> WalkState<'a> {
         for labeled in buffers.labels.drain(..) {
             self.on_labeled(labeled, sinks.labels)?;
         }
+        self.resolve_closed()?;
         match self.pending.is_empty() {
             true => Ok(()),
             false => Err(WalkRefusal::Unresolved {
@@ -740,16 +743,11 @@ impl<'a> WalkState<'a> {
             .labels
             .push(self.date, &Labeled::AwaitingClose(awaiting.clone()))?;
         if !decisions.is_empty() {
-            let symbol = read.symbol().clone();
-            let quote = read.quote();
-            let at = read.at();
-            let key: ReadKey = (symbol.clone(), quote, at);
+            let key: ReadKey = (awaiting.symbol().clone(), awaiting.quote(), awaiting.at());
             self.pending.insert(
                 key,
                 PendingRead {
-                    symbol,
-                    quote,
-                    at,
+                    ordinal: self.reads,
                     touch: touch.expect("decisions require a standing touch"),
                     awaiting,
                     trailing_spread: trailing.expect("decisions require a trailing spread"),
@@ -771,25 +769,32 @@ impl<'a> WalkState<'a> {
             Labeled::Resting(forward) => self.resolve(Resolved::Resting(forward)),
             Labeled::AwaitingClose(_) => Ok(()),
             Labeled::Close(close) => {
-                let keys: Vec<ReadKey> = self
-                    .pending
-                    .range(
-                        (
-                            close.symbol().clone(),
-                            EventNumber::FIRST,
-                            DateTime::<Utc>::MIN_UTC,
-                        )..,
-                    )
-                    .map(|(key, _)| key.clone())
-                    .take_while(|(symbol, _, _)| symbol == close.symbol())
-                    .collect();
-                for key in keys {
-                    let label = close_label(&self.pending[&key].awaiting, close)?;
-                    self.resolve(Resolved::Horizon(&label))?;
-                }
+                self.closes.insert(close.symbol().clone(), close.clone());
                 Ok(())
             }
         }
+    }
+
+    /// Completes the decisions of every read whose name has closed, in the order the reads were tracked, so two
+    /// trades entered at one instant keep that order into the book, which breaks their tie by it.
+    fn resolve_closed(&mut self) -> Result<(), WalkRefusal> {
+        let closes = std::mem::take(&mut self.closes);
+        if closes.is_empty() {
+            return Ok(());
+        }
+        let mut closed: Vec<(u64, ReadKey)> = self
+            .pending
+            .iter()
+            .filter(|((symbol, _, _), _)| closes.contains_key(symbol))
+            .map(|(key, read)| (read.ordinal, key.clone()))
+            .collect();
+        closed.sort_unstable();
+        for (_, key) in closed {
+            let (symbol, _, _) = &key;
+            let label = close_label(&self.pending[&key].awaiting, &closes[symbol])?;
+            self.resolve(Resolved::Horizon(&label))?;
+        }
+        Ok(())
     }
 
     /// Completes each of a pending read's decisions that `label` leaves holding both of its labels.
@@ -824,9 +829,9 @@ impl<'a> WalkState<'a> {
             };
             decision.resolved = true;
             let row = match event_row_from_parts(
-                &pending_entry.symbol,
-                pending_entry.quote,
-                pending_entry.at,
+                pending_entry.awaiting.symbol(),
+                pending_entry.awaiting.quote(),
+                pending_entry.awaiting.at(),
                 &pending_entry.touch,
                 pending_entry.trailing_spread,
                 horizon_forward,
@@ -875,7 +880,7 @@ impl<'a> WalkState<'a> {
                 Side::Sell => exit_quote.ask(),
             };
             let trade = match Trade::new(
-                pending_entry.symbol.clone(),
+                pending_entry.awaiting.symbol().clone(),
                 decision.side,
                 shares,
                 entered.at(),
@@ -1031,6 +1036,7 @@ impl<'a> Walk<'a> {
                 unmeasured: Tally::empty(),
                 refused: Tally::empty(),
                 pending: BTreeMap::new(),
+                closes: BTreeMap::new(),
                 score_buffer: Vec::new(),
                 order_row_buffer: Vec::new(),
                 order_buffer: Vec::new(),
@@ -1370,22 +1376,32 @@ mod tests {
             regulatory: RegulatoryFees::new(Dollars::from_millionths(0), PerShare::ZERO).unwrap(),
         };
         CostModel::new(
-            CostBasis::ByName(BTreeMap::from([(symbol("AAA"), estimate)])),
+            CostBasis::ByName(BTreeMap::from([
+                (symbol("AAA"), estimate),
+                (symbol("BBB"), estimate),
+            ])),
             fees,
         )
     }
 
     fn members(trading: &TradingSession, market: MarketSet) -> Members {
-        let context = SessionContext::new(
-            &weekdays_before(trading.date()),
-            &symbol("AAA"),
-            NonZeroU16::MIN,
-            Industry::Other,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        Members::new([context], market)
+        members_of(trading, &["AAA"], market)
+    }
+
+    /// A context for each of `traded`, all of them in `market`.
+    fn members_of(trading: &TradingSession, traded: &[&str], market: MarketSet) -> Members {
+        let contexts = traded.iter().map(|raw| {
+            SessionContext::new(
+                &weekdays_before(trading.date()),
+                &symbol(raw),
+                NonZeroU16::MIN,
+                Industry::Other,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        Members::new(contexts, market)
     }
 
     fn side_signed_features() -> Vec<Feature> {
@@ -2301,6 +2317,7 @@ mod tests {
             unmeasured: Tally::empty(),
             refused: Tally::empty(),
             pending: BTreeMap::new(),
+            closes: BTreeMap::new(),
             score_buffer: Vec::new(),
             order_row_buffer: Vec::new(),
             order_buffer: Vec::new(),
@@ -2327,9 +2344,7 @@ mod tests {
         state.pending.insert(
             (symbol("AAA"), EventNumber::FIRST, instant(1)),
             PendingRead {
-                symbol: symbol("AAA"),
-                quote: EventNumber::FIRST,
-                at: instant(1),
+                ordinal: 1,
                 touch: touch.clone(),
                 awaiting: Forward::awaiting(
                     symbol("AAA"),
@@ -2427,8 +2442,16 @@ mod tests {
         .collect()
     }
 
-    /// The walk of `chunks` in turn, with its sample and both label files.
+    /// The walk of `chunks` in turn over AAA, with its sample and both label files.
     fn walk_chunks(chunks: &[&[FoldEvent]]) -> (Walked, Vec<u8>, write::WrittenLabels<Vec<u8>>) {
+        walk_chunks_of(&["AAA"], chunks)
+    }
+
+    /// The walk of `chunks` in turn over `traded`, with its sample and both label files.
+    fn walk_chunks_of(
+        traded: &[&str],
+        chunks: &[&[FoldEvent]],
+    ) -> (Walked, Vec<u8>, write::WrittenLabels<Vec<u8>>) {
         let trading = session();
         let arms = chunked_arms();
         let design = SampleDesign::new(
@@ -2458,7 +2481,7 @@ mod tests {
                 Horizon::Close,
                 KnownAtSource::SipStamp,
             ),
-            members(&trading, market_set(&["AAA"])),
+            members_of(&trading, traded, market_set(traded)),
             &ForwardHorizons::from_seconds(BTreeSet::from([
                 NonZeroU32::new(10).unwrap(),
                 NonZeroU32::new(30).unwrap(),
@@ -2507,6 +2530,36 @@ mod tests {
         assert_eq!(
             (walked.reads(), labels.horizons.1, labels.resting.1),
             (5, 15, 5)
+        );
+    }
+
+    #[test]
+    fn test_close_trades_keep_the_order_their_reads_were_tracked_across_names() {
+        // BBB is quoted, so read and tracked, before AAA at the same instant; both buys exit at the close.
+        let events = [
+            quote("SPY", 0, 50_000, 50_002, 100),
+            sided_quote("BBB", 0, 1_000, 1_002, 900, 100),
+            sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
+            print("BBB", 5, 1_000, 100),
+            print("AAA", 5, 1_000, 100),
+            quote("BBB", 23_390, 1_020, 1_022, 100),
+            quote("AAA", 23_390, 1_020, 1_022, 100),
+            FoldEvent::Clock(session().hours().1),
+        ];
+        let (walked, _, _) = walk_chunks_of(&["AAA", "BBB"], &[&events]);
+        let close_trades = walked
+            .trades_for(
+                &Name::new("cross_close").unwrap(),
+                Threshold::from_hundredths(1_000),
+            )
+            .unwrap();
+        // Both enter at 1 s, so the book breaks their tie by this order: the read tracked first is funded first.
+        assert_eq!(
+            close_trades
+                .iter()
+                .map(|trade| (trade.symbol().as_str(), trade.entered_at()))
+                .collect::<Vec<_>>(),
+            [("BBB", instant(1)), ("AAA", instant(1))]
         );
     }
 
