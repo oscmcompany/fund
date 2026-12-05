@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Renders lines of a public file, the first rows of a public CSV, or a commit on origin/master as a branded PNG under
-# .scratchpad/snapshots/, printing its path. Exits 0 when rendered, 3 when the target is not public (naming the reason
+# .scratchpad/images/, printing its path. Exits 0 when rendered, 3 when the target is not public (naming the reason
 # and writing nothing), and 1 when the render could not be made.
 set -euo pipefail
 
@@ -44,7 +44,7 @@ require_public_file() {
 render() {
   local source="$1" name="$2"
   shift 2
-  local output="${repository}/.scratchpad/snapshots/${name}.png"
+  local output="${repository}/.scratchpad/images/${name}.png"
   mkdir -p "$(dirname "${output}")"
   # freeze's own PNG export hangs on a hard shadow, so it writes an SVG and resvg rasterizes it with the pinned font.
   freeze -c "${theme}" "$@" -o "${work}/snapshot.svg" "${source}" </dev/null >/dev/null ||

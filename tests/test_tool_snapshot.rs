@@ -99,7 +99,7 @@ impl Scratch {
         assert_eq!(code, 3, "{arguments:?}: {stderr}");
         assert!(stderr.contains(reason), "{arguments:?}: {stderr}");
         assert!(
-            !self.repository.join(".scratchpad/snapshots").exists(),
+            !self.repository.join(".scratchpad/images").exists(),
             "{arguments:?} wrote a snapshot"
         );
     }
@@ -224,7 +224,7 @@ fn renders_the_published_bytes_of_each_public_target() {
         .repository
         .canonicalize()
         .unwrap()
-        .join(".scratchpad/snapshots");
+        .join(".scratchpad/images");
     let render = |arguments: &[&str], name: &str| -> String {
         let output = isolated(script())
             .current_dir(&scratch.repository)
