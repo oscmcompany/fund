@@ -196,11 +196,114 @@ impl<L: Copy> Forward<L> {
     }
 }
 
-/// A label the labeler emits as its probe resolves: one per read and horizon, and one for the resting window.
+impl Forward<IndexAtRead> {
+    /// A read awaiting its close label, as `Labeler::track` returns it and a spill of such reads holds it.
+    pub fn awaiting(
+        symbol: Symbol,
+        quote: EventNumber,
+        at: DateTime<Utc>,
+        touch: StandingQuote,
+        index: IndexAtRead,
+    ) -> Self {
+        Self {
+            symbol,
+            quote,
+            at,
+            touch,
+            label: index,
+        }
+    }
+}
+
+/// The index's doubled mid at a read, `None` when the index held no valid quote then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexAtRead(Option<i64>);
+
+impl IndexAtRead {
+    pub fn new(doubled_mid: Option<i64>) -> Self {
+        Self(doubled_mid)
+    }
+
+    pub fn doubled_mid(self) -> Option<i64> {
+        self.0
+    }
+}
+
+/// A tracked name's last valid quote and the index's doubled mid at the session's last read, against which every
+/// read of the name awaiting the close is labeled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloseQuote {
+    symbol: Symbol,
+    exit_at: DateTime<Utc>,
+    quote: StandingQuote,
+    index: Option<i64>,
+}
+
+impl CloseQuote {
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn exit_at(&self) -> DateTime<Utc> {
+        self.exit_at
+    }
+}
+
+/// Why a read awaiting the close was not labeled against a close quote.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CloseMismatch {
+    #[error("a read of {read} met the close quote of {close}")]
+    OtherSymbol { read: Symbol, close: Symbol },
+    #[error("a read at {at} follows its close quote at {exit_at}")]
+    ReadAfterClose {
+        at: DateTime<Utc>,
+        exit_at: DateTime<Utc>,
+    },
+}
+
+/// The close label of `awaiting`, measured from its touch and index mid to `close`'s quote and index mid.
+pub fn close_label(
+    awaiting: &Forward<IndexAtRead>,
+    close: &CloseQuote,
+) -> Result<Forward<AtHorizon>, CloseMismatch> {
+    if awaiting.symbol != close.symbol {
+        return Err(CloseMismatch::OtherSymbol {
+            read: awaiting.symbol.clone(),
+            close: close.symbol.clone(),
+        });
+    }
+    if awaiting.at > close.exit_at {
+        return Err(CloseMismatch::ReadAfterClose {
+            at: awaiting.at,
+            exit_at: close.exit_at,
+        });
+    }
+    let label = HorizonLabel::new(
+        &awaiting.touch,
+        &close.quote,
+        awaiting.label.0.zip(close.index),
+    );
+    Ok(Forward {
+        symbol: awaiting.symbol.clone(),
+        quote: awaiting.quote,
+        at: awaiting.at,
+        touch: awaiting.touch.clone(),
+        label: AtHorizon {
+            horizon: Horizon::Close,
+            exit_at: close.exit_at,
+            label: Ok(label),
+        },
+    })
+}
+
+/// A label resolved for a read, or one half of what `close_label` joins into its close label: the read awaiting it,
+/// which `Labeler::track` returns, or its name's quote at the last read, which the labeler emits once.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Labeled {
     Horizon(Forward<AtHorizon>),
     Resting(Forward<Result<RestingLabels, UnknownCause>>),
+    AwaitingClose(Forward<IndexAtRead>),
+    Close(CloseQuote),
 }
 
 /// A probe resolved before the close: a delay after the read, or the end of its resting window.
@@ -254,10 +357,12 @@ pub enum TrackRefusal {
         at: DateTime<Utc>,
         last_read: DateTime<Utc>,
     },
+    #[error("a read at {at} follows the close quotes already emitted")]
+    AfterClose { at: DateTime<Utc> },
 }
 
 /// Reads waiting for their probes, each resolved by the last valid quotes (a locked one included) at or before it and
-/// emitted as it resolves; only a read's key, touch and index mid wait for the close.
+/// emitted as it resolves; only the names tracked wait for the close, which emits one `CloseQuote` for each.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Labeler {
     resting: RestingWindow,
@@ -269,8 +374,10 @@ pub struct Labeler {
     pending: VecDeque<PendingLabel>,
     /// How many labels every probe before the close has resolved, the count before `pending`'s front.
     dropped: usize,
-    /// The reads waiting only for the close.
-    closing: Vec<Tracked>,
+    /// The names tracked, each owed a `CloseQuote` once the close is due.
+    closing: BTreeSet<Symbol>,
+    /// Whether the close quotes have been emitted, after which no read is tracked.
+    closed: bool,
     /// Per name, the tracked numbers of labels whose resting windows a print may still fall in.
     resting_open: BTreeMap<Symbol, VecDeque<usize>>,
     /// The latest instant tracked or observed, before which a read would see later quotes and miss prints.
@@ -300,7 +407,8 @@ impl Labeler {
             quotes: BTreeMap::new(),
             pending: VecDeque::new(),
             dropped: 0,
-            closing: Vec::new(),
+            closing: BTreeSet::new(),
+            closed: false,
             resting_open: BTreeMap::new(),
             through: None,
         }
@@ -317,10 +425,14 @@ impl Labeler {
         }
     }
 
-    /// Holds `read` for labeling against the quotes observed so far, refusing it when it precedes a read tracked or an
-    /// event observed, as it never does when each read the fold emits is tracked before its event is observed.
-    pub fn track(&mut self, read: &Read) -> Result<(), TrackRefusal> {
+    /// Holds `read` for labeling against the quotes observed so far and returns it awaiting its close label, refusing
+    /// it when it precedes a read tracked or an event observed or follows the close quotes, as it never does when each
+    /// read the fold emits is tracked before its event is observed.
+    pub fn track(&mut self, read: &Read) -> Result<Forward<IndexAtRead>, TrackRefusal> {
         let at = read.at();
+        if self.closed {
+            return Err(TrackRefusal::AfterClose { at });
+        }
         if let Some(through) = self.through.filter(|through| at < *through) {
             return Err(TrackRefusal::OutOfOrder { through, at });
         }
@@ -345,6 +457,7 @@ impl Labeler {
                 .or_default()
                 .push_back(self.dropped + self.pending.len());
         }
+        self.closing.insert(symbol.clone());
         let tracked = Tracked {
             symbol: symbol.clone(),
             quote: read.quote(),
@@ -352,12 +465,12 @@ impl Labeler {
             touch,
             index: self.quotes.get(&self.index).map(doubled_mid),
         };
-        self.closing.push(tracked.clone());
+        let awaiting = tracked.forward(IndexAtRead(tracked.index));
         self.pending.push_back(PendingLabel {
             read: tracked,
             fills: [[None; 2]; 2],
         });
-        Ok(())
+        Ok(awaiting)
     }
 
     /// Resolves every probe falling before the event's `known_at` (or, for a `Clock`, at or before its instant),
@@ -435,6 +548,7 @@ impl Labeler {
             pending,
             dropped,
             closing,
+            closed,
             resting_open,
             ..
         } = self;
@@ -492,17 +606,14 @@ impl Labeler {
             *dropped += 1;
         }
         if due(*last_read) {
-            for read in closing.drain(..) {
-                let label = HorizonLabel::new(
-                    &read.touch,
-                    &quotes[&read.symbol],
-                    read.index.zip(index_mid),
-                );
-                emit(Labeled::Horizon(read.forward(AtHorizon {
-                    horizon: Horizon::Close,
+            *closed = true;
+            for symbol in std::mem::take(closing) {
+                emit(Labeled::Close(CloseQuote {
+                    quote: quotes[&symbol].clone(),
+                    symbol,
                     exit_at: *last_read,
-                    label: Ok(label),
-                })));
+                    index: index_mid,
+                }));
             }
         }
     }
@@ -747,9 +858,38 @@ mod tests {
         print_under(raw, milliseconds, price, UpdateRules::EVERYTHING)
     }
 
-    /// Every label's key: symbol, quote number, read instant and the horizon, or `None` for the resting labels.
-    fn keys(labels: &[Labeled]) -> Vec<(String, u64, DateTime<Utc>, Option<Horizon>)> {
+    /// `labels` with each read awaiting the close dropped and each close quote replaced by the close labels of its
+    /// name's reads, in the order they were tracked.
+    fn joined(labels: &[Labeled]) -> Vec<Labeled> {
+        let awaiting: Vec<&Forward<IndexAtRead>> = labels
+            .iter()
+            .filter_map(|labeled| match labeled {
+                Labeled::AwaitingClose(forward) => Some(forward),
+                Labeled::Horizon(_) | Labeled::Resting(_) | Labeled::Close(_) => None,
+            })
+            .collect();
         labels
+            .iter()
+            .flat_map(|labeled| match labeled {
+                Labeled::Horizon(_) | Labeled::Resting(_) => vec![labeled.clone()],
+                Labeled::AwaitingClose(_) => Vec::new(),
+                Labeled::Close(close) => awaiting
+                    .iter()
+                    .filter(|forward| forward.symbol() == close.symbol())
+                    .map(|forward| Labeled::Horizon(close_label(forward, close).unwrap()))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Tracks `read`, keeping the read awaiting the close among `labels`.
+    fn track(labeler: &mut Labeler, read: &Read, labels: &mut Vec<Labeled>) {
+        labels.push(Labeled::AwaitingClose(labeler.track(read).unwrap()));
+    }
+
+    /// Every joined label's key: symbol, quote number, read instant and the horizon, or `None` for the resting labels.
+    fn keys(labels: &[Labeled]) -> Vec<(String, u64, DateTime<Utc>, Option<Horizon>)> {
+        joined(labels)
             .iter()
             .map(|labeled| match labeled {
                 Labeled::Horizon(forward) => (
@@ -764,23 +904,27 @@ mod tests {
                     forward.at(),
                     None,
                 ),
+                Labeled::AwaitingClose(_) | Labeled::Close(_) => unreachable!("joined"),
             })
             .collect()
     }
 
-    /// The label of `raw`'s read at `at` for `horizon`.
+    /// The joined label of `raw`'s read at `at` for `horizon`.
     fn at_horizon(labels: &[Labeled], raw: &str, at: i64, horizon: Horizon) -> Forward<AtHorizon> {
-        labels
-            .iter()
+        joined(labels)
+            .into_iter()
             .find_map(|labeled| match labeled {
                 Labeled::Horizon(forward)
                     if forward.symbol().as_str() == raw
                         && forward.at() == instant(at)
                         && forward.label().horizon() == horizon =>
                 {
-                    Some(forward.clone())
+                    Some(forward)
                 }
-                Labeled::Horizon(_) | Labeled::Resting(_) => None,
+                Labeled::Horizon(_)
+                | Labeled::Resting(_)
+                | Labeled::AwaitingClose(_)
+                | Labeled::Close(_) => None,
             })
             .unwrap()
     }
@@ -799,7 +943,10 @@ mod tests {
                 {
                     Some(forward.clone())
                 }
-                Labeled::Horizon(_) | Labeled::Resting(_) => None,
+                Labeled::Horizon(_)
+                | Labeled::Resting(_)
+                | Labeled::AwaitingClose(_)
+                | Labeled::Close(_) => None,
             })
             .unwrap()
     }
@@ -841,7 +988,11 @@ mod tests {
         ] {
             labeler.observe(&event, |labeled| labels.push(labeled));
         }
-        labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
         for event in [
             // At the one-second probe itself, so it is read there.
             quote("AAA", 1_500, two_sided(1001, 1003)),
@@ -917,7 +1068,11 @@ mod tests {
         let mut labeler = labeler(&[23_399], 60);
         let mut labels = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
         // A horizon past the last read is labeled at the next event, not held for the close.
         labeler.observe(&quote("SPY", 1_000, two_sided(50_000, 50_002)), |labeled| {
             labels.push(labeled)
@@ -1076,9 +1231,18 @@ mod tests {
     fn test_labels_are_emitted_as_each_probe_resolves_and_only_the_close_waits_for_the_last_read() {
         let mut labeler = labeler(&[1], 1);
         let mut emitted = Vec::new();
+        let mut awaiting = Vec::new();
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        labeler.track(&read("AAA", 2, 0, 0, 1000, 1002)).unwrap();
-        labeler.track(&read("AAA", 3, 100, 0, 1000, 1002)).unwrap();
+        track(
+            &mut labeler,
+            &read("AAA", 2, 0, 0, 1000, 1002),
+            &mut awaiting,
+        );
+        track(
+            &mut labeler,
+            &read("AAA", 3, 100, 0, 1000, 1002),
+            &mut awaiting,
+        );
         let mut counts = Vec::new();
         for event in [
             FoldEvent::Clock(instant(1_000)),
@@ -1090,22 +1254,86 @@ mod tests {
             counts.push(emitted.len());
         }
         // The first read's horizon and window end at one second, the second's a tenth later; the close's probe, at
-        // the last read, waits for a clock at it, and reads the quote stamped there.
-        assert_eq!(counts, vec![2, 4, 4, 6]);
+        // the last read, waits for a clock at it, and emits one quote for the name, stamped there.
+        assert_eq!(counts, vec![2, 4, 4, 5]);
+        let closing: Vec<Labeled> = awaiting.iter().chain(&emitted[4..]).cloned().collect();
         let close =
             |quote: u64, at: i64| ("AAA".to_string(), quote, instant(at), Some(Horizon::Close));
-        assert_eq!(keys(&emitted[4..]), [close(2, 0), close(3, 100)]);
+        assert_eq!(keys(&closing), [close(2, 0), close(3, 100)]);
         assert_eq!(
-            at_horizon(&emitted, "AAA", 0, Horizon::Close)
+            at_horizon(&closing, "AAA", 0, Horizon::Close)
                 .label()
                 .label()
                 .unwrap()
                 .exit(),
             ExitQuote::new(cents(1001), cents(1003)).unwrap()
         );
+        // A read at the last read itself, after its close quotes, would have no close quote.
+        assert_eq!(
+            labeler.track(&read("AAA", 4, 23_399_000, 23_399_000, 1001, 1003)),
+            Err(TrackRefusal::AfterClose {
+                at: instant(23_399_000)
+            })
+        );
         let mut late = Vec::new();
         labeler.close(|labeled| late.push(labeled));
         assert!(late.is_empty());
+    }
+
+    #[test]
+    fn test_a_close_label_is_refused_another_names_quote_or_one_before_the_read() {
+        let mut labeler = labeler(&[1], 1);
+        let mut labels = Vec::new();
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
+        labeler.observe(&quote("BBB", 0, two_sided(2000, 2002)), |_| {});
+        let awaiting = labeler.track(&read("AAA", 2, 500, 0, 1000, 1002)).unwrap();
+        labeler.track(&read("BBB", 3, 500, 0, 2000, 2002)).unwrap();
+        labeler.close(|labeled| labels.push(labeled));
+        let closes: Vec<CloseQuote> = labels
+            .into_iter()
+            .filter_map(|labeled| match labeled {
+                Labeled::Close(close) => Some(close),
+                Labeled::Horizon(_) | Labeled::Resting(_) | Labeled::AwaitingClose(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            closes
+                .iter()
+                .map(|close| (close.symbol().to_string(), close.exit_at()))
+                .collect::<Vec<_>>(),
+            [
+                ("AAA".to_string(), instant(23_399_000)),
+                ("BBB".to_string(), instant(23_399_000))
+            ]
+        );
+        assert_eq!(
+            close_label(&awaiting, &closes[1]),
+            Err(CloseMismatch::OtherSymbol {
+                read: symbol("AAA"),
+                close: symbol("BBB")
+            })
+        );
+        let late = Forward::awaiting(
+            symbol("AAA"),
+            number(2),
+            instant(23_399_001),
+            standing(0, 1000, 1002),
+            IndexAtRead::new(None),
+        );
+        assert_eq!(
+            close_label(&late, &closes[0]),
+            Err(CloseMismatch::ReadAfterClose {
+                at: instant(23_399_001),
+                exit_at: instant(23_399_000)
+            })
+        );
+        assert_eq!(
+            close_label(&awaiting, &closes[0])
+                .unwrap()
+                .label()
+                .exit_at(),
+            instant(23_399_000)
+        );
     }
 
     #[test]
@@ -1310,16 +1538,16 @@ mod tests {
             let mut pending_reads = reads.iter().copied().peekable();
             // Each tracked read as (number, milliseconds, bid, ask), numbered from 2 so no key is the first.
             let mut tracked: Vec<(u64, i64, i64, i64)> = Vec::new();
-            let track = |labeler: &mut Labeler, tracked: &mut Vec<(u64, i64, i64, i64)>, at: i64| {
+            let track = |labeler: &mut Labeler, tracked: &mut Vec<(u64, i64, i64, i64)>, labels: &mut Vec<Labeled>, at: i64| {
                 if let Some((bid, ask)) = scanned(&quotes, "AAA", at) {
                     let number = tracked.len() as u64 + 2;
-                    labeler.track(&read("AAA", number, at, 0, bid / 10_000, ask / 10_000)).unwrap();
+                    track(labeler, &read("AAA", number, at, 0, bid / 10_000, ask / 10_000), labels);
                     tracked.push((number, at, bid, ask));
                 }
             };
             for (milliseconds, _, step) in &steps {
                 while let Some(at) = pending_reads.next_if(|at| at < milliseconds) {
-                    track(&mut labeler, &mut tracked, at);
+                    track(&mut labeler, &mut tracked, &mut labels, at);
                 }
                 match step {
                     Step::Quote(event) => labeler.observe(event, |labeled| labels.push(labeled)),
@@ -1328,7 +1556,7 @@ mod tests {
                 }
             }
             for at in pending_reads {
-                track(&mut labeler, &mut tracked, at);
+                track(&mut labeler, &mut tracked, &mut labels, at);
             }
             labeler.close(|labeled| labels.push(labeled));
             let mut expected: Vec<_> = tracked

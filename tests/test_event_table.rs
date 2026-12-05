@@ -24,7 +24,7 @@ use fund::common::laboratory::event_table::{
     DRAW_ORDER_MACROS, Draws, EntryWindow, EventClock, EventTable, EventTableRefusal,
     ForwardHorizons, Horizon, ReadDelay, RestingWindow, draw_order, draw_seed,
 };
-use fund::common::laboratory::forward::{Labeled, Labeler, event_row};
+use fund::common::laboratory::forward::{Labeled, Labeler, close_label, event_row};
 use fund::common::laboratory::universe::{Admission, Universe, UniverseSize, universe};
 use fund::common::market::aggregate::TradeTotals;
 use fund::common::market::record::{BarInterval, Partition};
@@ -1552,7 +1552,7 @@ fn labeled(
     let window = RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap());
     let mut labeler = Labeler::new(&horizons, window, &session);
     let (open, _) = session.hours();
-    let (mut reads, mut forwards) = (Vec::new(), Vec::new());
+    let (mut reads, mut forwards, mut awaiting) = (Vec::new(), Vec::new(), Vec::new());
     let mut prints = prints.iter().peekable();
     for event in tape.events() {
         let known_at = match event {
@@ -1579,24 +1579,41 @@ fn labeled(
                 .unwrap(),
             );
             fold.apply(&print, |read| {
-                labeler.track(&read).unwrap();
+                awaiting.push(labeler.track(&read).unwrap());
                 reads.push(read);
             })
             .unwrap();
             labeler.observe(&print, |forward| forwards.push(forward));
         }
         fold.apply(event, |read| {
-            labeler.track(&read).unwrap();
+            awaiting.push(labeler.track(&read).unwrap());
             reads.push(read);
         })
         .unwrap();
         labeler.observe(event, |forward| forwards.push(forward));
     }
     fold.close(|read| {
-        labeler.track(&read).unwrap();
+        awaiting.push(labeler.track(&read).unwrap());
         reads.push(read);
     });
     labeler.close(|forward| forwards.push(forward));
+    // Each read's close label, joined from its name's close quote.
+    let mut closes = BTreeMap::new();
+    for labeled in &forwards {
+        match labeled {
+            Labeled::Close(close) => assert!(
+                closes
+                    .insert(close.symbol().clone(), close.clone())
+                    .is_none()
+            ),
+            Labeled::Horizon(_) | Labeled::Resting(_) | Labeled::AwaitingClose(_) => {}
+        }
+    }
+    forwards.extend(
+        awaiting.iter().map(|forward| {
+            Labeled::Horizon(close_label(forward, &closes[forward.symbol()]).unwrap())
+        }),
+    );
     // Each read's labels by key: one per horizon, and its resting labels.
     let mut by_read = BTreeMap::new();
     for labeled in forwards {
@@ -1609,6 +1626,7 @@ fn labeled(
                 (forward.symbol().clone(), forward.quote(), forward.at()),
                 None,
             ),
+            Labeled::AwaitingClose(_) | Labeled::Close(_) => continue,
         };
         let replaced = by_read
             .entry(key)
@@ -1630,11 +1648,15 @@ fn labeled(
             assert_eq!(found, expected);
             let at_horizon = |horizon| match &labels[&Some(horizon)] {
                 Labeled::Horizon(forward) => forward.clone(),
-                Labeled::Resting(_) => unreachable!("a horizon's key holds its label"),
+                Labeled::Resting(_) | Labeled::AwaitingClose(_) | Labeled::Close(_) => {
+                    unreachable!("a horizon's key holds its label")
+                }
             };
             let resting = match &labels[&None] {
                 Labeled::Resting(forward) => forward.clone(),
-                Labeled::Horizon(_) => unreachable!("the resting key holds the resting labels"),
+                Labeled::Horizon(_) | Labeled::AwaitingClose(_) | Labeled::Close(_) => {
+                    unreachable!("the resting key holds the resting labels")
+                }
             };
             let mut values = Vec::new();
             for horizon in horizons.horizons() {
