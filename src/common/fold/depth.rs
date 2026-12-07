@@ -507,6 +507,21 @@ mod tests {
         );
     }
 
+    /// `back[back as usize]` reads a window's own count only while each table lists its variants at their discriminants.
+    #[test]
+    fn test_each_window_and_band_sits_at_its_own_discriminant() {
+        for window in [
+            DepthWindow::Five,
+            DepthWindow::Thirty,
+            DepthWindow::OneHundredTwenty,
+        ] {
+            assert_eq!(WINDOWS[window as usize], window);
+        }
+        for band in [DepthBand::Ten, DepthBand::Fifty] {
+            assert_eq!(BANDS[band as usize], band);
+        }
+    }
+
     #[test]
     fn test_venues_sum_into_one_touch_and_their_flow_is_read_back_and_since_the_open() {
         let book = book(&[
