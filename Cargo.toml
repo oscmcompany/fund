@@ -36,7 +36,7 @@ chrono = { version = "0.4.44", default-features = false, features = [
 ] }
 chrono-tz = "0.10"
 # Decodes Databento's order-book files as delivered, zstd included, streamed from S3.
-dbn = { version = "0.75.0", features = ["async"] }
+dbn = { version = "0.76.0", features = ["async"] }
 # Gzips the raw response pages the archive keeps as served, and reads them back.
 flate2 = "1.1"
 # Sends the stream's subscription and reads its frames, traits `tokio-tungstenite` does not re-export.
