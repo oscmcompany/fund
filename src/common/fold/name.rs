@@ -5,7 +5,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use super::context::{SessionContext, industry_number};
 use super::decay::{Decayed, DecayedMean, HalfLife};
-use super::event::{CrossedSides, EventNumber, PrintUpdate, QuoteSides, QuoteUpdate};
+use super::depth::DepthBook;
+use super::event::{CrossedSides, DepthUpdate, EventNumber, PrintUpdate, QuoteSides, QuoteUpdate};
 use super::lookback::{
     LargestStep, Mid, PrintWindow, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail, UpdatesBack,
 };
@@ -143,6 +144,7 @@ pub struct NameState {
     history: Option<QuoteHistory>,
     outdated: Option<(DateTime<Utc>, InvalidQuote)>,
     prints: Option<PrintHistory>,
+    depth: DepthBook,
 }
 
 /// What a read takes from beyond its own name: the session's hours, the index names' states and market flow.
@@ -179,14 +181,14 @@ fn flow(before: &StandingQuote, quote: &StandingQuote) -> i128 {
         + when(quote.ask() >= before.ask(), units(before.ask_size()))
 }
 
-fn seconds(elapsed: TimeDelta) -> f64 {
+pub(super) fn seconds(elapsed: TimeDelta) -> f64 {
     elapsed
         .num_nanoseconds()
         .expect("a session spans under 292 years") as f64
         / 1e9
 }
 
-fn ratio(numerator: f64, denominator: f64) -> FeatureValue {
+pub(super) fn ratio(numerator: f64, denominator: f64) -> FeatureValue {
     match denominator == 0.0 {
         true => Err(Unmeasured::ZeroDenominator),
         false => Ok(numerator / denominator),
@@ -297,6 +299,11 @@ impl NameState {
         print_side(against_mid)
     }
 
+    /// Folds one venue's sampled book, `open` being the session's.
+    pub fn apply_depth(&mut self, update: &DepthUpdate, open: DateTime<Utc>) {
+        self.depth.apply(update, open);
+    }
+
     /// The number of the latest valid update, or `None` before the first.
     pub fn latest(&self) -> Option<EventNumber> {
         self.history.as_ref().map(|history| history.latest.number)
@@ -353,6 +360,7 @@ impl NameState {
             let total = prints.total();
             total.all().volume() as f64 / total.prints() as f64
         };
+        let depth = self.depth.read(at, open);
         let index_now = |index: IndexName| {
             surroundings
                 .index_at(index, at)
@@ -523,6 +531,10 @@ impl NameState {
             Feature::PreviousReturn => context.previous_return(),
             Feature::BetaDays => context.beta_days(),
             Feature::Industry => Ok(industry_number(context.industry()) as f64),
+            Feature::Depth(feature) => depth
+                .as_ref()
+                .map_err(|cause| *cause)
+                .and_then(|depth| depth.measure(feature, prints().map(mean_print_size))),
         }))
     }
 }

@@ -21,6 +21,7 @@ use crate::common::fold::{FoldEvent, Members};
 use crate::common::laboratory::event_table::{
     ALPACA_OFF_EXCHANGE, ALPACA_SWEEP, MASSIVE_OFF_EXCHANGE, MASSIVE_SWEEP,
 };
+use crate::common::market::order_book::DepthStateRefusal;
 use crate::common::market::trade_bars::{
     ConditionCode, ConditionLetter, Eligibility, Tape, TradeConditions,
 };
@@ -29,6 +30,7 @@ use crate::common::storage::{ObjectKey, TickKey, TickKind, TickProvider};
 use crate::common::time::calendar::TradingSession;
 use crate::storage::{Bucket, BucketError};
 
+pub mod depth;
 pub mod stream;
 
 /// The scale of the cleaned ticks' decimals: millionths, which a `Price`'s ticks and a `Shares`' units also count.
@@ -109,6 +111,27 @@ pub enum RowRefusal {
         symbol: Symbol,
         known_at: DateTime<Utc>,
         spelled: Option<String>,
+    },
+    #[error("a book of {symbol} known at {known_at} holds a level at {ticks} ticks")]
+    DepthPrice {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        ticks: i64,
+    },
+    #[error(
+        "a book of {symbol} known at {known_at} holds {prices} prices against {shares} share counts"
+    )]
+    DepthLevels {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        prices: usize,
+        shares: usize,
+    },
+    #[error("a book of {symbol} known at {known_at} is not one a book reads: {refusal}")]
+    DepthState {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        refusal: DepthStateRefusal,
     },
 }
 
@@ -213,6 +236,7 @@ fn instant(event: &FoldEvent) -> DateTime<Utc> {
     match event {
         FoldEvent::Quote(update) => update.known_at(),
         FoldEvent::Print(print) => print.known_at(),
+        FoldEvent::Depth(update) => update.known_at(),
         FoldEvent::Clock(at) => *at,
     }
 }
@@ -241,7 +265,7 @@ impl SessionTape {
                 refused: Refusals::default(),
                 repaired: StampRepairs::default(),
             }),
-            Some(FoldEvent::Quote(_) | FoldEvent::Print(_)) | None => {
+            Some(FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Depth(_)) | None => {
                 Err(EventsRefusal::Unclosed {
                     events: events.len(),
                 })
@@ -253,7 +277,7 @@ impl SessionTape {
     pub fn contents(&self) -> TapeContents {
         let printed = self.events.iter().any(|event| match event {
             FoldEvent::Print(_) => true,
-            FoldEvent::Quote(_) | FoldEvent::Clock(_) => false,
+            FoldEvent::Quote(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_) => false,
         });
         match printed {
             true => TapeContents::Complete,

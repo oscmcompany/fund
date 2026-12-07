@@ -4,9 +4,11 @@ use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
 
+use crate::common::market::order_book::DepthState;
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::trade_bars::Eligibility;
 use crate::common::market::{Price, Shares, Symbol};
+use crate::common::storage::Dataset;
 
 /// Our own count of a name's events of one kind in the session, from 1, in tape order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -262,6 +264,41 @@ impl PrintUpdate {
             Eligibility::Resolved(rules) => rules.high_low,
             Eligibility::Unresolved(_) => false,
         }
+    }
+}
+
+/// One venue's sampled book for a name, known when its state was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepthUpdate {
+    symbol: Symbol,
+    venue: Dataset,
+    state: DepthState,
+}
+
+impl DepthUpdate {
+    pub fn new(symbol: Symbol, venue: Dataset, state: DepthState) -> Self {
+        Self {
+            symbol,
+            venue,
+            state,
+        }
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn venue(&self) -> &Dataset {
+        &self.venue
+    }
+
+    pub fn state(&self) -> &DepthState {
+        &self.state
+    }
+
+    /// The instant the venue's book was received, the first a decision may read it.
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.state.known_at()
     }
 }
 

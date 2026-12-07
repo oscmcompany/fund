@@ -259,9 +259,9 @@ pub async fn sample(
             writer.push(symbol.clone(), state)?;
         }
     }
-    for state in books.finish() {
+    for (instrument, state) in books.finish() {
         let symbol = named
-            .get(&state.instrument())
+            .get(&instrument)
             .expect("only named instruments reach the books")
             .clone();
         writer.push(symbol, state)?;
