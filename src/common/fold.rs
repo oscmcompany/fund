@@ -1,8 +1,9 @@
-//! The event fold: one session's members' quote updates and prints folded in `known_at` order, emitting each scheduled
-//! read with the state as it stood at the read's instant, whichever clocks arrived between the events.
+//! The event fold: one session's members' quote updates, prints and venue books folded in `known_at` order, emitting
+//! each scheduled read with the state as it stood at the read's instant, whichever clocks arrived between the events.
 
 pub mod context;
 pub mod decay;
+pub mod depth;
 pub mod event;
 pub mod lookback;
 pub mod market;
@@ -16,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use chrono::{DateTime, Utc};
 
 use self::context::SessionContext;
-use self::event::{EventNumber, PrintUpdate, QuoteUpdate};
+use self::event::{DepthUpdate, EventNumber, PrintUpdate, QuoteUpdate};
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
@@ -30,6 +31,7 @@ use crate::common::time::calendar::TradingSession;
 pub enum FoldEvent {
     Quote(QuoteUpdate),
     Print(PrintUpdate),
+    Depth(DepthUpdate),
     Clock(DateTime<Utc>),
 }
 
@@ -68,6 +70,14 @@ impl Members {
             || self.market.contains(symbol)
             || self.indexes.contains(symbol)
     }
+}
+
+/// Whether an event known before the open is folded: a venue's book then is what its flow since the open is read
+/// against, while a quote or print then is outside the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Refused,
+    Kept,
 }
 
 /// A read waiting for its instant.
@@ -121,6 +131,8 @@ pub enum Applied {
     Clock,
     /// A print, folded into its name's state; a print never schedules a read.
     Print,
+    /// A traded name's venue book, folded into its name's depth; depth never schedules a read.
+    Depth,
     /// A traded name's valid update whose read falls due at `at`, taking over any read of the name at that instant.
     Scheduled {
         at: DateTime<Utc>,
@@ -242,11 +254,32 @@ impl EventFold {
                 Ok(Applied::Clock)
             }
             FoldEvent::Quote(update) => {
-                self.admit(update.known_at(), update.symbol(), &mut emit)?;
+                self.admit(
+                    update.known_at(),
+                    update.symbol(),
+                    Opening::Refused,
+                    &mut emit,
+                )?;
                 Ok(self.fold_quote(update))
             }
+            FoldEvent::Depth(update) => {
+                self.admit(update.known_at(), update.symbol(), Opening::Kept, &mut emit)?;
+                if !self.members.traded.contains_key(update.symbol()) {
+                    return Ok(Applied::Unread(Unread::NotTraded));
+                }
+                self.names
+                    .entry(update.symbol().clone())
+                    .or_default()
+                    .apply_depth(update, self.hours.0);
+                Ok(Applied::Depth)
+            }
             FoldEvent::Print(print) => {
-                self.admit(print.known_at(), print.symbol(), &mut emit)?;
+                self.admit(
+                    print.known_at(),
+                    print.symbol(),
+                    Opening::Refused,
+                    &mut emit,
+                )?;
                 let side = self
                     .names
                     .entry(print.symbol().clone())
@@ -266,6 +299,7 @@ impl EventFold {
         &mut self,
         known_at: DateTime<Utc>,
         symbol: &Symbol,
+        opening: Opening,
         emit: &mut impl FnMut(Read),
     ) -> Result<(), FoldRefusal> {
         let (open, close) = self.hours;
@@ -280,7 +314,11 @@ impl EventFold {
                 symbol: symbol.clone(),
             });
         }
-        if known_at < open || known_at >= close {
+        let before_open = match opening {
+            Opening::Refused => known_at < open,
+            Opening::Kept => false,
+        };
+        if before_open || known_at >= close {
             return Err(FoldRefusal::OutsideSession {
                 known_at,
                 open,
@@ -440,13 +478,15 @@ mod tests {
 
     use super::context::{SessionContext, weekdays_before};
     use super::decay::HalfLife;
+    use super::depth::{DepthFeature, DepthFlow, DepthWindow};
     use super::event::{PrintVenue, QuoteSides};
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use super::market::{market_set, market_set_for};
-    use super::read::{Feature, Unmeasured};
+    use super::read::{Feature, FeatureSet, Unmeasured};
     use super::timing::{EntryWindow, Horizon, KnownAtSource, ReadDelay};
     use super::*;
     use crate::common::market::industry::Industry;
+    use crate::common::market::order_book::{DepthState, Level, OrderFlow, Sided};
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{
@@ -454,6 +494,7 @@ mod tests {
     };
     use crate::common::market::{Price, Shares};
     use crate::common::order::DecisionQuote;
+    use crate::common::storage::Dataset;
     use crate::common::time::SessionDate;
 
     /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
@@ -1388,39 +1429,277 @@ mod tests {
             1..500u64,
             1..500u64,
         );
+        let update = (update, 0..12u8);
         prop::collection::vec(update, 1..120).prop_map(|updates| {
             let mut at = 0;
             updates
                 .into_iter()
-                .map(|(name, gap, kind, bid, spread, bid_shares, ask_shares)| {
-                    at += gap;
-                    let sides = match kind {
-                        0 => QuoteSides::OneSided,
-                        1 => crossed(bid + 1, bid),
-                        2..=4 => {
-                            // A price at the cent, or ending in a retail sell's or a retail buy's hundredths of a cent.
-                            let ticks = (bid + spread) * 10_000
-                                + [0, 3_700, 6_100][(ask_shares % 3) as usize];
-                            let venue = match ask_shares % 4 {
-                                0 => PrintVenue::Exchange,
-                                _ => PrintVenue::OffExchange,
+                .map(
+                    |((name, gap, kind, bid, spread, bid_shares, ask_shares), book)| {
+                        at += gap;
+                        // One update in six is a venue's book, keeping the quotes' and prints' own mix as it was.
+                        if book >= 10 {
+                            let venue = ["XNAS.ITCH", "XBOS.ITCH"][(ask_shares % 2) as usize];
+                            let asks: &[(i64, u64)] = match bid_shares % 3 {
+                                0 => &[],
+                                _ => &[
+                                    (bid + spread - 1, ask_shares),
+                                    (bid + spread + 2, bid_shares),
+                                ],
                             };
-                            return print(
+                            return depth(
                                 names[name],
-                                at,
-                                ticks,
-                                bid_shares * 50,
-                                ask_shares % 2 == 0,
                                 venue,
-                                ask_shares % 5 > 0,
+                                at,
+                                &[(bid, bid_shares), (bid - 1, ask_shares)],
+                                asks,
+                                [bid_shares * 7, ask_shares * 5, bid_shares, ask_shares],
                             );
                         }
-                        _ => two_sided(bid, bid + spread, bid_shares, ask_shares),
-                    };
-                    quote(names[name], at, sides)
-                })
+                        let sides = match kind {
+                            0 => QuoteSides::OneSided,
+                            1 => crossed(bid + 1, bid),
+                            2..=4 => {
+                                // A price at the cent, or ending in a retail sell's or a retail buy's hundredths of a cent.
+                                let ticks = (bid + spread) * 10_000
+                                    + [0, 3_700, 6_100][(ask_shares % 3) as usize];
+                                let venue = match ask_shares % 4 {
+                                    0 => PrintVenue::Exchange,
+                                    _ => PrintVenue::OffExchange,
+                                };
+                                return print(
+                                    names[name],
+                                    at,
+                                    ticks,
+                                    bid_shares * 50,
+                                    ask_shares % 2 == 0,
+                                    venue,
+                                    ask_shares % 5 > 0,
+                                );
+                            }
+                            _ => two_sided(bid, bid + spread, bid_shares, ask_shares),
+                        };
+                        quote(names[name], at, sides)
+                    },
+                )
                 .collect()
         })
+    }
+
+    /// `raw`'s book at `venue`, levels as (cents, shares) best first, and its flow as added bid and ask then cancelled
+    /// bid and ask, in shares.
+    fn depth(
+        raw: &str,
+        venue: &str,
+        milliseconds: i64,
+        bids: &[(i64, u64)],
+        asks: &[(i64, u64)],
+        flow: [u64; 4],
+    ) -> FoldEvent {
+        let at = instant(milliseconds);
+        let levels = |levels: &[(i64, u64)]| {
+            levels
+                .iter()
+                .map(|(cents, shares)| {
+                    Level::new(
+                        Price::from_ticks(cents * 10_000).unwrap(),
+                        Shares::whole(*shares).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let whole = |shares: u64| Shares::whole(shares).unwrap();
+        let flow = OrderFlow::new(
+            Sided::new(whole(flow[0]), whole(flow[1])),
+            Sided::new(whole(flow[2]), whole(flow[3])),
+            Sided::default(),
+            Sided::default(),
+            Sided::default(),
+        );
+        let state = DepthState::new(at, at, levels(bids), levels(asks), flow).unwrap();
+        FoldEvent::Depth(DepthUpdate::new(
+            symbol(raw),
+            Dataset::new(venue).unwrap(),
+            state,
+        ))
+    }
+
+    fn shifted_depth(update: &DepthUpdate, shift: TimeDelta) -> DepthUpdate {
+        let state = update.state();
+        let shifted = DepthState::new(
+            state.venue_time() + shift,
+            state.known_at() + shift,
+            state.bids().to_vec(),
+            state.asks().to_vec(),
+            state.flow(),
+        )
+        .unwrap();
+        DepthUpdate::new(update.symbol().clone(), update.venue().clone(), shifted)
+    }
+
+    fn is_depth(feature: Feature) -> bool {
+        match feature {
+            Feature::Depth(_) => true,
+            Feature::QuoteImbalance
+            | Feature::MicropriceOffset
+            | Feature::SpreadBasisPoints
+            | Feature::SpreadRelative
+            | Feature::OneTickSpread
+            | Feature::SecondsSinceMidChange
+            | Feature::ScreenQuoteAge
+            | Feature::ScreenTrailingSpread
+            | Feature::QuoteRate
+            | Feature::QuoteUpdatesAtRead
+            | Feature::Return(_)
+            | Feature::ReturnSinceOpen
+            | Feature::LogMid
+            | Feature::OrderFlow(_)
+            | Feature::Volatility(_)
+            | Feature::VolatilityPerMinute
+            | Feature::LargestMidStepSecondsFive
+            | Feature::DecayedMeanDistance(_)
+            | Feature::DecayedOrderFlow(_)
+            | Feature::DecayedVolatility(_)
+            | Feature::MinutesSinceOpen
+            | Feature::MinutesToClose
+            | Feature::TouchDepth
+            | Feature::TradeSign(_)
+            | Feature::Sweep(_)
+            | Feature::SecondsSinceSweep
+            | Feature::LastSweepSide
+            | Feature::BlockSecondsOneHundredTwenty
+            | Feature::OddLotPrintsFifty
+            | Feature::RetailPrintsFifty
+            | Feature::RetailShare
+            | Feature::OffExchangeShare
+            | Feature::MidpointShare
+            | Feature::PrintSizeRelative
+            | Feature::IntensitySeconds(_)
+            | Feature::VolumeWeightedAveragePriceDistance
+            | Feature::RangePosition
+            | Feature::IndexLead { .. }
+            | Feature::IndexOrderFlowSecondsThirty
+            | Feature::MarketTradeSignSecondsThirty
+            | Feature::ResidualReturnEighteenHundred
+            | Feature::DollarVolumeRank
+            | Feature::OvernightGap
+            | Feature::Beta
+            | Feature::DailyVolatilityTwenty
+            | Feature::PreviousReturn
+            | Feature::BetaDays
+            | Feature::Industry => false,
+        }
+    }
+
+    #[test]
+    fn test_a_venues_book_folds_from_before_the_open_and_is_refused_at_the_close() {
+        let mut fold = fold(0);
+        let (open, close) = session().hours();
+        let before_open = -60_000;
+        let applied = fold.apply(
+            &depth(
+                "AAA",
+                "XNAS.ITCH",
+                before_open,
+                &[(1000, 1)],
+                &[(1001, 1)],
+                [10, 0, 0, 0],
+            ),
+            |_| {},
+        );
+        assert_eq!(applied, Ok(Applied::Depth));
+        assert_eq!(fold.folded_through(), Some(open - TimeDelta::minutes(1)));
+        // A quote before the open is still outside the session.
+        assert_eq!(
+            fold.apply(
+                &quote("AAA", before_open, two_sided(1000, 1001, 1, 1)),
+                |_| {}
+            ),
+            Err(FoldRefusal::OutsideSession {
+                known_at: instant(before_open),
+                open,
+                close
+            })
+        );
+        let at_close = (close - open).num_milliseconds();
+        assert_eq!(
+            fold.apply(
+                &depth("AAA", "XNAS.ITCH", at_close, &[], &[], [0; 4]),
+                |_| {}
+            ),
+            Err(FoldRefusal::OutsideSession {
+                known_at: close,
+                open,
+                close
+            })
+        );
+        assert_eq!(
+            fold.apply(&depth("ZZZ", "XNAS.ITCH", 0, &[], &[], [0; 4]), |_| {}),
+            Err(FoldRefusal::NotAMember {
+                symbol: symbol("ZZZ")
+            })
+        );
+        let reads = closed(
+            fold,
+            &[
+                depth(
+                    "AAA",
+                    "XNAS.ITCH",
+                    10_000,
+                    &[(1000, 3)],
+                    &[(1001, 1)],
+                    [70, 0, 0, 0],
+                ),
+                quote("AAA", 30_000, two_sided(1000, 1001, 1, 1)),
+            ],
+        );
+        // Sixty bid shares added since the open's ten, over thirty seconds; 120 s back reaches before every book.
+        let intensity = Feature::Depth(DepthFeature::Intensity {
+            flow: DepthFlow::Added,
+            back: DepthWindow::OneHundredTwenty,
+        });
+        assert_eq!(reads.len(), 1);
+        assert_near(&reads[0], intensity, (70.0 / 120.0) / (60.0 / 30.0));
+        assert_near(&reads[0], Feature::Depth(DepthFeature::ImbalanceTouch), 0.5);
+    }
+
+    /// As the event table's as-of join takes a state known at the arrival, a read takes a book of its own instant
+    /// folded after the quote it reads.
+    #[test]
+    fn test_a_read_takes_a_book_known_at_its_instant() {
+        let reads = closed(
+            fold(0),
+            &[
+                quote("AAA", 30_000, two_sided(1000, 1001, 1, 1)),
+                depth(
+                    "AAA",
+                    "XNAS.ITCH",
+                    30_000,
+                    &[(1000, 1)],
+                    &[(1001, 3)],
+                    [0; 4],
+                ),
+                quote("AAA", 30_001, two_sided(1000, 1001, 1, 1)),
+            ],
+        );
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0].at(), instant(30_000));
+        assert_near(
+            &reads[0],
+            Feature::Depth(DepthFeature::ImbalanceTouch),
+            -0.5,
+        );
+    }
+
+    #[test]
+    fn test_an_index_names_book_is_not_kept() {
+        let mut fold = fold(0);
+        let index_book = depth("SPY", "XNAS.ITCH", 0, &[(1000, 1)], &[(1001, 1)], [0; 4]);
+        assert_eq!(
+            fold.apply(&index_book, |_| {}),
+            Ok(Applied::Unread(Unread::NotTraded))
+        );
+        assert_eq!(fold.names.get(&symbol("SPY")), None);
     }
 
     fn any_tape() -> impl Strategy<Value = Vec<FoldEvent>> {
@@ -1431,6 +1710,7 @@ mod tests {
         match event {
             FoldEvent::Quote(update) => update.known_at(),
             FoldEvent::Print(print) => print.known_at(),
+            FoldEvent::Depth(update) => update.known_at(),
             FoldEvent::Clock(now) => *now,
         }
     }
@@ -1473,10 +1753,17 @@ mod tests {
                     (FoldEvent::Quote(update), Applied::Scheduled { at }) => {
                         scheduled.insert((update.symbol().clone(), at));
                     }
-                    (FoldEvent::Quote(_), Applied::Unread(_) | Applied::Clock | Applied::Print)
+                    (
+                        FoldEvent::Quote(_),
+                        Applied::Unread(_) | Applied::Clock | Applied::Print | Applied::Depth,
+                    )
                     | (
-                        FoldEvent::Print(_) | FoldEvent::Clock(_),
-                        Applied::Clock | Applied::Print | Applied::Scheduled { .. } | Applied::Unread(_),
+                        FoldEvent::Print(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_),
+                        Applied::Clock
+                        | Applied::Print
+                        | Applied::Depth
+                        | Applied::Scheduled { .. }
+                        | Applied::Unread(_),
                     ) => {}
                 }
             }
@@ -1511,6 +1798,7 @@ mod tests {
                             print.eligibility(),
                         ).unwrap())
                     }
+                    FoldEvent::Depth(update) => FoldEvent::Depth(shifted_depth(&update, shift)),
                     FoldEvent::Clock(now) => FoldEvent::Clock(now + shift),
                 })
                 .collect();
@@ -1559,6 +1847,7 @@ mod tests {
                 .filter(|event| match event {
                     FoldEvent::Quote(update) => update.symbol().as_str() != "CCC",
                     FoldEvent::Print(print) => print.symbol().as_str() != "CCC",
+                    FoldEvent::Depth(update) => update.symbol().as_str() != "CCC",
                     FoldEvent::Clock(_) => true,
                 })
                 .cloned()
@@ -1570,6 +1859,34 @@ mod tests {
             let apart = closed(fold_of(&["AAA"]), &without_ccc);
             prop_assert!(apart.iter().all(|read| read.symbol().as_str() == "AAA"));
             prop_assert_eq!(together, apart);
+        }
+
+        /// A walk without depth reads as before: dropping every book, one from before the open among them, leaves each
+        /// read's key, touch and every other feature as it was, and reads its depth features as `NoDepthYet`.
+        #[test]
+        fn property_books_change_no_other_feature(tape in any_tape(), delay in 0..2_000u32) {
+            let before_open = depth("AAA", "XNAS.ITCH", -60_000, &[(1000, 5)], &[(1001, 7)], [40, 30, 20, 10]);
+            let tape: Vec<FoldEvent> = std::iter::once(before_open).chain(tape).collect();
+            let without: Vec<FoldEvent> = tape
+                .iter()
+                .filter(|event| !matches!(event, FoldEvent::Depth(_)))
+                .cloned()
+                .collect();
+            let with_books = closed(wide_fold(delay), &tape);
+            let without_books = closed(wide_fold(delay), &without);
+            let key = |read: &Read| (read.symbol().clone(), read.quote(), read.at(), read.touch());
+            prop_assert_eq!(
+                with_books.iter().map(key).collect::<Vec<_>>(),
+                without_books.iter().map(key).collect::<Vec<_>>()
+            );
+            for (with, without) in with_books.iter().zip(&without_books) {
+                for (feature, value) in without.features().iter(FeatureSet::WithDepth) {
+                    match is_depth(feature) {
+                        true => prop_assert_eq!(value, Err(Unmeasured::NoDepthYet)),
+                        false => prop_assert_eq!(with.features().get(feature), value),
+                    }
+                }
+            }
         }
 
         /// Law 5: clocks strictly before the next event emit the same reads and leave `folded_through` alone.

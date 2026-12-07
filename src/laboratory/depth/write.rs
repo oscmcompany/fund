@@ -54,6 +54,11 @@ fn flow_columns(flow: &OrderFlow) -> [(&'static str, u64); FLOW_COLUMNS] {
     ]
 }
 
+/// The flow columns' names in the order `flow_columns` writes them, which a reader of the table takes them in.
+pub(crate) fn flow_column_names() -> [&'static str; FLOW_COLUMNS] {
+    flow_columns(&OrderFlow::default()).map(|(name, _)| name)
+}
+
 /// Encodes states as they arrive, a batch at a time, into one Parquet file held in memory.
 pub struct DepthWriter {
     schema: Arc<Schema>,

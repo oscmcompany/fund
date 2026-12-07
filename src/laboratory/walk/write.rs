@@ -306,6 +306,11 @@ impl<W: Write + Send> SampleWriter<W> {
         })
     }
 
+    /// The features written, in column order.
+    pub fn features(&self) -> &[Feature] {
+        &self.features
+    }
+
     /// The sink holding the whole file and how many sampled rows it holds.
     pub fn finish(self) -> Result<(W, u64), WriteRefusal> {
         self.batched.finish()

@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use strum::IntoEnumIterator;
 
 use super::decay::HalfLife;
+use super::depth::DepthFeature;
 use super::event::EventNumber;
 use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
 pub use crate::common::market::IndexName;
@@ -35,6 +36,12 @@ pub enum Unmeasured {
     PastDailyReturnLimit,
     /// The name is SPY, the index its daily features are read against.
     TheIndexItself,
+    /// No venue's book of the name has been folded.
+    NoDepthYet,
+    /// The venues' summed book holds no bid or no ask.
+    DepthOneSided,
+    /// The venues' best bid is above their best ask, as books sampled apart can be.
+    DepthCrossed,
 }
 
 /// One input to a decision; `FeatureValue` rather than a measurement, which in this repository is a study's reading.
@@ -102,6 +109,7 @@ pub enum Feature {
     PreviousReturn,
     BetaDays,
     Industry,
+    Depth(DepthFeature),
 }
 
 static ALL: LazyLock<Vec<Feature>> =
@@ -173,6 +181,7 @@ static ALL: LazyLock<Vec<Feature>> =
             Feature::BetaDays,
             Feature::Industry,
         ])
+        .chain(DepthFeature::all().map(Feature::Depth))
         .collect()
     });
 
@@ -183,13 +192,34 @@ static POSITIONS: LazyLock<BTreeMap<Feature, usize>> = LazyLock::new(|| {
         .collect()
 });
 
-impl Feature {
-    /// Every feature in a fixed order, which a read's values and a sample's columns follow.
-    pub fn all() -> &'static [Feature] {
-        &ALL
+/// Which features a walk reads and tallies: a walk with a depth stream adds the depth features after every other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureSet {
+    WithoutDepth,
+    WithDepth,
+}
+
+impl FeatureSet {
+    /// The set's features in a fixed order; the set without depth is a prefix of the one with it.
+    pub fn features(self) -> &'static [Feature] {
+        match self {
+            Self::WithoutDepth => &ALL[..ALL.len() - DepthFeature::all().count()],
+            Self::WithDepth => &ALL,
+        }
     }
 
-    /// The feature's position in `Feature::all()`.
+    pub fn holds(self, feature: Feature) -> bool {
+        feature.index() < self.features().len()
+    }
+}
+
+impl Feature {
+    /// Every feature a read carries without a depth stream, which a sample's columns follow.
+    pub fn all() -> &'static [Feature] {
+        FeatureSet::WithoutDepth.features()
+    }
+
+    /// The feature's position in `FeatureSet::WithDepth`'s features.
     pub fn index(self) -> usize {
         POSITIONS[&self]
     }
@@ -273,27 +303,35 @@ impl Feature {
             Self::PreviousReturn => "previous_return".into(),
             Self::BetaDays => "beta_days".into(),
             Self::Industry => "industry".into(),
+            Self::Depth(feature) => feature.column(),
         }
     }
 }
 
-/// Every feature's value at one read, in `Feature::all()` order.
+/// Every feature's value at one read, depth included, in `FeatureSet::WithDepth`'s order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Features(Box<[FeatureValue]>);
 
 impl Features {
-    /// Each feature's value from `measure`, taken in `Feature::all()` order.
+    /// Each feature's value from `measure`, taken in `FeatureSet::WithDepth`'s order.
     pub fn measure(measure: impl FnMut(Feature) -> FeatureValue) -> Self {
-        Self(Feature::all().iter().copied().map(measure).collect())
+        Self(
+            FeatureSet::WithDepth
+                .features()
+                .iter()
+                .copied()
+                .map(measure)
+                .collect(),
+        )
     }
 
     pub fn get(&self, feature: Feature) -> FeatureValue {
         self.0[feature.index()]
     }
 
-    /// Each feature with its value, in `Feature::all()` order.
-    pub fn iter(&self) -> impl Iterator<Item = (Feature, FeatureValue)> + '_ {
-        Feature::all().iter().copied().zip(self.0.iter().copied())
+    /// Each of `set`'s features with its value, in the set's order.
+    pub fn iter(&self, set: FeatureSet) -> impl Iterator<Item = (Feature, FeatureValue)> + '_ {
+        set.features().iter().copied().zip(self.0.iter().copied())
     }
 }
 
@@ -365,12 +403,21 @@ mod tests {
             features.get(Feature::LogMid),
             Err(Unmeasured::ZeroDenominator)
         );
-        let iterated: Vec<(Feature, FeatureValue)> = features.iter().collect();
-        assert_eq!(iterated.len(), 127);
+        let iterated: Vec<(Feature, FeatureValue)> = features.iter(FeatureSet::WithDepth).collect();
+        assert_eq!(iterated.len(), 150);
         assert_eq!(iterated[0], (Feature::QuoteImbalance, Ok(15.0)));
         assert_eq!(iterated[63], (Feature::MinutesToClose, Ok(16.0)));
         assert_eq!(iterated[102], (Feature::RangePosition, Ok(14.0)));
         assert_eq!(iterated[126], (Feature::Industry, Ok(8.0)));
+        assert_eq!(
+            iterated[149],
+            (
+                Feature::Depth(DepthFeature::CancelToAdd(
+                    super::super::depth::DepthWindow::OneHundredTwenty
+                )),
+                Ok(25.0)
+            )
+        );
         for (feature, value) in iterated {
             assert_eq!(features.get(feature), value);
         }
@@ -378,12 +425,13 @@ mod tests {
 
     #[test]
     fn test_every_feature_has_one_column_and_the_event_tables_spelling() {
-        let columns: Vec<String> = Feature::all()
+        let columns: Vec<String> = FeatureSet::WithDepth
+            .features()
             .iter()
             .map(|feature| feature.column())
             .collect();
         assert_eq!(columns.iter().collect::<BTreeSet<_>>().len(), columns.len());
-        assert_eq!(columns.len(), 127);
+        assert_eq!(columns.len(), 150);
         for shared in [
             "quote_imbalance",
             "microprice_offset",
@@ -458,11 +506,16 @@ mod tests {
             "previous_return",
             "beta_days",
             "industry",
+            "depth_imbalance_touch",
+            "depth_touch_relative",
+            "depth_venues_at_touch",
+            "order_arrival_seconds_120",
+            "cancel_to_add_seconds_5",
         ] {
             assert!(columns.iter().any(|column| column == shared), "{shared}");
         }
         assert!(columns.iter().any(|column| column == "return_events_250"));
-        for (index, feature) in Feature::all().iter().enumerate() {
+        for (index, feature) in FeatureSet::WithDepth.features().iter().enumerate() {
             assert_eq!(feature.index(), index, "{feature:?}");
         }
         assert!(
@@ -470,5 +523,148 @@ mod tests {
                 .iter()
                 .any(|column| column == "decayed_order_flow_1800")
         );
+    }
+
+    #[test]
+    fn test_a_walk_without_depth_reads_the_columns_it_read_before_depth() {
+        let columns: Vec<String> = Feature::all()
+            .iter()
+            .map(|feature| feature.column())
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                "quote_imbalance",
+                "microprice_offset",
+                "spread_basis_points",
+                "spread_relative",
+                "one_tick_spread",
+                "seconds_since_mid_change",
+                "screen_quote_age",
+                "screen_trailing_spread",
+                "quote_rate",
+                "quote_updates_at_read",
+                "return_5",
+                "return_30",
+                "return_60",
+                "return_120",
+                "return_300",
+                "return_900",
+                "return_1800",
+                "return_events_10",
+                "return_events_50",
+                "return_events_250",
+                "return_since_open",
+                "log_mid",
+                "order_flow_seconds_5",
+                "order_flow_seconds_30",
+                "order_flow_seconds_60",
+                "order_flow_seconds_120",
+                "order_flow_seconds_300",
+                "order_flow_seconds_900",
+                "order_flow_seconds_1800",
+                "order_flow_events_10",
+                "order_flow_events_50",
+                "order_flow_events_250",
+                "volatility_5",
+                "volatility_30",
+                "volatility_60",
+                "volatility_120",
+                "volatility_300",
+                "volatility_900",
+                "volatility_1800",
+                "volatility_per_minute",
+                "largest_mid_step_seconds_5",
+                "decayed_mean_distance_5",
+                "decayed_mean_distance_30",
+                "decayed_mean_distance_60",
+                "decayed_mean_distance_120",
+                "decayed_mean_distance_300",
+                "decayed_mean_distance_900",
+                "decayed_mean_distance_1800",
+                "decayed_order_flow_5",
+                "decayed_order_flow_30",
+                "decayed_order_flow_60",
+                "decayed_order_flow_120",
+                "decayed_order_flow_300",
+                "decayed_order_flow_900",
+                "decayed_order_flow_1800",
+                "decayed_volatility_5",
+                "decayed_volatility_30",
+                "decayed_volatility_60",
+                "decayed_volatility_120",
+                "decayed_volatility_300",
+                "decayed_volatility_900",
+                "decayed_volatility_1800",
+                "minutes_since_open",
+                "minutes_to_close",
+                "touch_depth",
+                "trade_sign_seconds_5",
+                "trade_sign_seconds_30",
+                "trade_sign_seconds_60",
+                "trade_sign_seconds_120",
+                "trade_sign_seconds_300",
+                "trade_sign_seconds_900",
+                "trade_sign_seconds_1800",
+                "trade_sign_events_10",
+                "trade_sign_events_50",
+                "trade_sign_events_250",
+                "sweep_seconds_5",
+                "sweep_seconds_30",
+                "sweep_seconds_60",
+                "sweep_seconds_120",
+                "sweep_seconds_300",
+                "sweep_seconds_900",
+                "sweep_seconds_1800",
+                "sweep_events_10",
+                "sweep_events_50",
+                "sweep_events_250",
+                "seconds_since_sweep",
+                "last_sweep_side",
+                "block_seconds_120",
+                "odd_lot_events_50",
+                "retail_events_50",
+                "retail_share_events_250",
+                "off_exchange_share_events_250",
+                "midpoint_share_events_250",
+                "print_size_relative",
+                "intensity_seconds_5",
+                "intensity_seconds_30",
+                "intensity_seconds_60",
+                "intensity_seconds_120",
+                "intensity_seconds_300",
+                "intensity_seconds_900",
+                "intensity_seconds_1800",
+                "vwap_distance",
+                "range_position",
+                "spy_lead_seconds_5",
+                "spy_lead_seconds_30",
+                "spy_lead_seconds_60",
+                "spy_lead_seconds_120",
+                "spy_lead_seconds_300",
+                "spy_lead_seconds_900",
+                "spy_lead_seconds_1800",
+                "qqq_lead_seconds_5",
+                "qqq_lead_seconds_30",
+                "qqq_lead_seconds_60",
+                "qqq_lead_seconds_120",
+                "qqq_lead_seconds_300",
+                "qqq_lead_seconds_900",
+                "qqq_lead_seconds_1800",
+                "spy_order_flow_seconds_30",
+                "market_trade_sign_seconds_30",
+                "residual_return_1800",
+                "dollar_volume_rank",
+                "overnight_gap",
+                "beta",
+                "daily_volatility_20",
+                "previous_return",
+                "beta_days",
+                "industry",
+            ]
+        );
+        assert!(FeatureSet::WithDepth.features().starts_with(Feature::all()));
+        assert!(!FeatureSet::WithoutDepth.holds(Feature::Depth(DepthFeature::ImbalanceTouch)));
+        assert!(FeatureSet::WithDepth.holds(Feature::Depth(DepthFeature::ImbalanceTouch)));
     }
 }

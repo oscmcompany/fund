@@ -14,7 +14,7 @@ use crate::common::book::Side;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::cost::{FillBound, PerShare};
 use crate::common::fold::event::EventNumber;
-use crate::common::fold::read::{Feature, Read, Unmeasured};
+use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
 use crate::common::fold::timing::{Horizon, PointInTime};
 use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, Members, OpenRefusal};
 use crate::common::laboratory::admission::{ExpectRefusal, Threshold, Thresholds, expect};
@@ -45,6 +45,7 @@ use crate::common::monoid::{Monoid, Tally};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::compare::TradeSet;
+use crate::laboratory::tape::depth::DepthTape;
 use crate::laboratory::tape::{SessionTape, TapeContents};
 
 /// A fitted model read inline on one read's feature vector, dispatched statically over the closed model set.
@@ -412,6 +413,29 @@ pub enum WalkRefusal {
     Close(#[from] CloseMismatch),
     #[error("the sample or label writer failed: {0}")]
     Write(#[from] WriteRefusal),
+    #[error("a book known at {known_at} reached a walk without a depth stream")]
+    BookWithoutDepth { known_at: DateTime<Utc> },
+    #[error("the sample writes `{column}`, which a walk without a depth stream does not read")]
+    DepthColumnWithoutDepth { column: String },
+}
+
+/// Where a walk's venue books come from, which decides whether it reads and tallies the depth features.
+#[derive(Debug, Clone, PartialEq)]
+enum DepthStream {
+    Absent,
+    /// Merged into the tape's events already.
+    InTape,
+    /// Merged into each run of events as it is stepped.
+    Merged(DepthTape),
+}
+
+impl DepthStream {
+    fn features(&self) -> FeatureSet {
+        match self {
+            Self::Absent => FeatureSet::WithoutDepth,
+            Self::InTape | Self::Merged(_) => FeatureSet::WithDepth,
+        }
+    }
 }
 
 /// Why two session walks could not be combined.
@@ -557,6 +581,7 @@ struct WalkState<'a> {
     date: SessionDate,
     arms: &'a [WalkArm],
     design: &'a SampleDesign,
+    features: FeatureSet,
     trades: BTreeMap<(Name, Threshold), Vec<Trade>>,
     reads: u64,
     strata: Tally<Stratum>,
@@ -585,9 +610,15 @@ impl<'a> WalkState<'a> {
         sinks: &mut Sinks<'_, S, L>,
         buffers: &mut Buffers,
     ) -> Result<(), WalkRefusal> {
-        match event {
-            FoldEvent::Print(_) => self.printed = true,
-            FoldEvent::Quote(_) | FoldEvent::Clock(_) => {}
+        match (event, self.features) {
+            (FoldEvent::Print(_), _) => self.printed = true,
+            (FoldEvent::Depth(update), FeatureSet::WithoutDepth) => {
+                return Err(WalkRefusal::BookWithoutDepth {
+                    known_at: update.known_at(),
+                });
+            }
+            (FoldEvent::Depth(_), FeatureSet::WithDepth)
+            | (FoldEvent::Quote(_) | FoldEvent::Clock(_), _) => {}
         }
         buffers.reads.clear();
         fold.apply(event, |read| buffers.reads.push(read))?;
@@ -641,7 +672,7 @@ impl<'a> WalkState<'a> {
         sinks: &mut Sinks<'_, S, L>,
     ) -> Result<(), WalkRefusal> {
         self.reads += 1;
-        for (feature, value) in read.features().iter() {
+        for (feature, value) in read.features().iter(self.features) {
             match value {
                 Ok(_) => {}
                 Err(cause) => self.unmeasured.add((feature, cause)),
@@ -935,15 +966,20 @@ pub fn walk<S: Write + Send, L: Write + Send>(
     sample: &mut SampleWriter<S>,
     labels: &mut LabelWriter<L>,
 ) -> Result<Walked, WalkRefusal> {
-    let mut walk = Walk::open(
-        session,
+    let depth = match tape.features() {
+        FeatureSet::WithDepth => DepthStream::InTape,
+        FeatureSet::WithoutDepth => DepthStream::Absent,
+    };
+    let fold = EventFold::open(session, point_in_time, members)?;
+    let labeler = Labeler::new(horizons, resting, session);
+    let mut walk = Walk::folded(
+        session.date(),
         tape.contents(),
-        point_in_time,
-        members,
-        horizons,
-        resting,
+        fold,
+        labeler,
         arms,
         design,
+        depth,
     )?;
     walk.step(tape.events(), sample, labels)?;
     walk.finish(sample, labels)
@@ -955,6 +991,7 @@ pub struct Walk<'a> {
     fold: EventFold,
     labeler: Labeler,
     buffers: Buffers,
+    depth: DepthStream,
 }
 
 impl<'a> Walk<'a> {
@@ -976,7 +1013,44 @@ impl<'a> Walk<'a> {
     ) -> Result<Self, WalkRefusal> {
         let fold = EventFold::open(session, point_in_time, members)?;
         let labeler = Labeler::new(horizons, resting, session);
-        Self::folded(session.date(), contents, fold, labeler, arms, design)
+        Self::folded(
+            session.date(),
+            contents,
+            fold,
+            labeler,
+            arms,
+            design,
+            DepthStream::Absent,
+        )
+    }
+
+    /// `open` with `depth`'s books merged into each run of events stepped, so the walk reads the depth features.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one distinct input of a single session walk"
+    )]
+    pub fn open_with_depth(
+        session: &TradingSession,
+        contents: TapeContents,
+        point_in_time: PointInTime,
+        members: Members,
+        horizons: &ForwardHorizons,
+        resting: RestingWindow,
+        arms: &'a [WalkArm],
+        design: &'a SampleDesign,
+        depth: DepthTape,
+    ) -> Result<Self, WalkRefusal> {
+        let fold = EventFold::open(session, point_in_time, members)?;
+        let labeler = Labeler::new(horizons, resting, session);
+        Self::folded(
+            session.date(),
+            contents,
+            fold,
+            labeler,
+            arms,
+            design,
+            DepthStream::Merged(depth),
+        )
     }
 
     /// `open` over a fold and labeler already built, which a test may seed apart to break their seam.
@@ -987,6 +1061,7 @@ impl<'a> Walk<'a> {
         labeler: Labeler,
         arms: &'a [WalkArm],
         design: &'a SampleDesign,
+        depth: DepthStream,
     ) -> Result<Self, WalkRefusal> {
         let point_in_time = fold.point_in_time();
         let longest = point_in_time.longest_horizon();
@@ -1030,6 +1105,7 @@ impl<'a> Walk<'a> {
                 date,
                 arms,
                 design,
+                features: depth.features(),
                 trades,
                 reads: 0,
                 strata: Tally::empty(),
@@ -1048,6 +1124,7 @@ impl<'a> Walk<'a> {
                 reads: Vec::new(),
                 labels: Vec::new(),
             },
+            depth,
         })
     }
 
@@ -1058,6 +1135,24 @@ impl<'a> Walk<'a> {
         sample: &mut SampleWriter<S>,
         labels: &mut LabelWriter<L>,
     ) -> Result<(), WalkRefusal> {
+        let features = self.state.features;
+        if let Some(column) = sample
+            .features()
+            .iter()
+            .find(|feature| !features.holds(**feature))
+        {
+            return Err(WalkRefusal::DepthColumnWithoutDepth {
+                column: column.column(),
+            });
+        }
+        let merged = match &mut self.depth {
+            DepthStream::Merged(depth) => depth.merge(events.to_vec()),
+            DepthStream::Absent | DepthStream::InTape => Vec::new(),
+        };
+        let events = match &self.depth {
+            DepthStream::Merged(_) => &merged[..],
+            DepthStream::Absent | DepthStream::InTape => events,
+        };
         let mut sinks = Sinks { sample, labels };
         for event in events {
             self.state.step(
@@ -1071,17 +1166,35 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Closes the fold and labeler and returns the session's trades and tallies.
+    /// Folds the books still pending, then closes the fold and labeler and returns the session's trades and tallies.
     pub fn finish<S: Write + Send, L: Write + Send>(
-        self,
+        mut self,
         sample: &mut SampleWriter<S>,
         labels: &mut LabelWriter<L>,
     ) -> Result<Walked, WalkRefusal> {
+        let rest = match &mut self.depth {
+            DepthStream::Merged(depth) => depth.rest(),
+            DepthStream::Absent | DepthStream::InTape => Vec::new(),
+        };
+        let mut sinks = Sinks {
+            sample: &mut *sample,
+            labels: &mut *labels,
+        };
+        for event in &rest {
+            self.state.step(
+                event,
+                &mut self.fold,
+                &mut self.labeler,
+                &mut sinks,
+                &mut self.buffers,
+            )?;
+        }
         let Self {
             mut state,
             fold,
             labeler,
             mut buffers,
+            depth: _,
         } = self;
         if !state.printed {
             return Err(WalkRefusal::QuotesOnlyTape);
@@ -1110,7 +1223,10 @@ mod tests {
     use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
     use crate::common::cost::model::{CostBasis, CostEstimate, CostModel};
     use crate::common::fold::context::{SessionContext, weekdays_before};
-    use crate::common::fold::event::{PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate};
+    use crate::common::fold::depth::DepthFeature;
+    use crate::common::fold::event::{
+        DepthUpdate, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate,
+    };
     use crate::common::fold::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use crate::common::fold::market::{MarketSet, market_set};
     use crate::common::fold::read::Features;
@@ -1128,10 +1244,12 @@ mod tests {
     use crate::common::learning::registry::Inputs;
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
+    use crate::common::market::order_book::{DepthState, Level, OrderFlow};
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::monoid::Sequential;
     use crate::common::order::DecisionQuote;
+    use crate::common::storage::Dataset;
     use crate::common::time::SessionDate;
 
     fn session() -> TradingSession {
@@ -2255,6 +2373,7 @@ mod tests {
             stale_labeler,
             &seam_arms,
             &design,
+            DepthStream::Absent,
         )
         .unwrap();
         let seam_result = seam_walk
@@ -2311,6 +2430,7 @@ mod tests {
             date: trading.date(),
             arms: &arms,
             design: &design,
+            features: FeatureSet::WithoutDepth,
             trades: BTreeMap::new(),
             reads: 0,
             strata: Tally::empty(),
@@ -2560,6 +2680,276 @@ mod tests {
                 .map(|trade| (trade.symbol().as_str(), trade.entered_at()))
                 .collect::<Vec<_>>(),
             [("BBB", instant(1)), ("AAA", instant(1))]
+        );
+    }
+
+    /// A one-sided book of AAA at the open with no flow counted, so every depth feature reads unmeasured.
+    fn one_sided_book() -> FoldEvent {
+        let level = Level::new(price(1_000), Shares::whole(100).unwrap());
+        let state = DepthState::new(
+            instant(0),
+            instant(0),
+            vec![level],
+            vec![],
+            OrderFlow::default(),
+        )
+        .unwrap();
+        FoldEvent::Depth(DepthUpdate::new(
+            symbol("AAA"),
+            Dataset::new("XNAS.ITCH").unwrap(),
+            state,
+        ))
+    }
+
+    /// `walk` over `events` with no arm, writing `columns`.
+    fn walked_writing(events: Vec<FoldEvent>, columns: &[Feature]) -> Result<Walked, WalkRefusal> {
+        walk_tape_writing(&SessionTape::from_events(events).unwrap(), columns)
+    }
+
+    /// `walk` over `tape` with no arm, writing `columns`.
+    fn walk_tape_writing(tape: &SessionTape, columns: &[Feature]) -> Result<Walked, WalkRefusal> {
+        let trading = session();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        walk(
+            &trading,
+            tape,
+            PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(0, 0),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            ),
+            members(&trading, market_set(&["AAA"])),
+            &ForwardHorizons::default(),
+            RestingWindow::default(),
+            &[],
+            &design,
+            &mut SampleWriter::new(columns, Vec::new()).unwrap(),
+            &mut new_label_writer(),
+        )
+    }
+
+    /// The depth features a walk tallied unmeasured.
+    fn tallied_depth(walked: &Walked) -> BTreeSet<Feature> {
+        walked
+            .unmeasured()
+            .counts()
+            .keys()
+            .map(|(feature, _)| *feature)
+            .filter(|feature| !FeatureSet::WithoutDepth.holds(*feature))
+            .collect()
+    }
+
+    #[test]
+    fn test_only_a_walk_with_a_depth_stream_reads_and_writes_the_depth_features() {
+        let without = walked_writing(chunked_events(), Feature::all()).unwrap();
+        assert_eq!(without.reads(), 5);
+        assert_eq!(tallied_depth(&without), BTreeSet::new());
+        let depth_column = Feature::Depth(DepthFeature::ImbalanceTouch);
+        assert_eq!(
+            walked_writing(chunked_events(), &[Feature::QuoteImbalance, depth_column]),
+            Err(WalkRefusal::DepthColumnWithoutDepth {
+                column: "depth_imbalance_touch".into()
+            })
+        );
+        let mut events = chunked_events();
+        events.insert(2, one_sided_book());
+        let with = walked_writing(events, FeatureSet::WithDepth.features()).unwrap();
+        assert_eq!(with.reads(), 5);
+        let every_depth: BTreeSet<Feature> = DepthFeature::all().map(Feature::Depth).collect();
+        assert_eq!(every_depth.len(), 23);
+        assert_eq!(tallied_depth(&with), every_depth);
+        assert_eq!(
+            with.unmeasured()
+                .counts()
+                .get(&(depth_column, Unmeasured::DepthOneSided)),
+            Some(&NonZeroU64::new(5).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_a_tape_given_a_depth_stream_with_no_books_reads_the_depth_features_unmeasured() {
+        let trading = session();
+        let no_books =
+            DepthTape::of([], &trading, &members(&trading, market_set(&["AAA"]))).unwrap();
+        let tape = SessionTape::from_events(chunked_events())
+            .unwrap()
+            .with_depth(no_books);
+        assert_eq!(tape.features(), FeatureSet::WithDepth);
+        let walked = walk_tape_writing(&tape, FeatureSet::WithDepth.features()).unwrap();
+        let every_depth: BTreeSet<Feature> = DepthFeature::all().map(Feature::Depth).collect();
+        assert_eq!(tallied_depth(&walked), every_depth);
+        for feature in every_depth {
+            assert_eq!(
+                walked
+                    .unmeasured()
+                    .counts()
+                    .get(&(feature, Unmeasured::NoDepthYet)),
+                Some(&NonZeroU64::new(5).unwrap()),
+                "{feature:?}"
+            );
+        }
+        // A tape holding a book carries the stream it came from, so no tape holds one without it.
+        let mut events = chunked_events();
+        events.insert(2, one_sided_book());
+        assert_eq!(
+            SessionTape::from_events(events).unwrap().features(),
+            FeatureSet::WithDepth
+        );
+        assert_eq!(
+            SessionTape::from_events(chunked_events())
+                .unwrap()
+                .features(),
+            FeatureSet::WithoutDepth
+        );
+    }
+
+    #[test]
+    fn test_a_book_still_pending_at_finish_reaches_the_reads_the_close_releases() {
+        let trading = session();
+        let members_one = || members(&trading, market_set(&["AAA"]));
+        let level =
+            |cents: i64, shares: u64| Level::new(price(cents), Shares::whole(shares).unwrap());
+        // Known half a second after the quote, before the read it schedules one second after.
+        let known_at = instant(0) + TimeDelta::milliseconds(500);
+        let book = DepthState::new(
+            known_at,
+            known_at,
+            vec![level(1_000, 3)],
+            vec![level(1_002, 1)],
+            OrderFlow::default(),
+        )
+        .unwrap();
+        let mut writer = crate::laboratory::depth::write::DepthWriter::new().unwrap();
+        writer.push(symbol("AAA"), book).unwrap();
+        let file = bytes::Bytes::from(writer.finish().unwrap().0);
+        let depth = DepthTape::of(
+            [(Dataset::new("XNAS.ITCH").unwrap(), file)],
+            &trading,
+            &members_one(),
+        )
+        .unwrap();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let mut walk = Walk::open_with_depth(
+            &trading,
+            TapeContents::Complete,
+            PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(0, 0),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            ),
+            members_one(),
+            &ForwardHorizons::default(),
+            RestingWindow::default(),
+            &[],
+            &design,
+            depth,
+        )
+        .unwrap();
+        let mut sample = SampleWriter::new(FeatureSet::WithDepth.features(), Vec::new()).unwrap();
+        let mut labels = new_label_writer();
+        walk.step(
+            &[
+                sided_quote("AAA", 0, 1_000, 1_002, 100, 100),
+                print("AAA", 0, 1_001, 100),
+            ],
+            &mut sample,
+            &mut labels,
+        )
+        .unwrap();
+        let walked = walk.finish(&mut sample, &mut labels).unwrap();
+        assert_eq!(walked.reads(), 1);
+        let touch = Feature::Depth(DepthFeature::ImbalanceTouch);
+        assert_eq!(
+            walked
+                .unmeasured()
+                .counts()
+                .get(&(touch, Unmeasured::NoDepthYet)),
+            None
+        );
+        // Nothing rests behind the touch, so this reads unmeasured only because the book arrived.
+        assert_eq!(
+            walked.unmeasured().counts().get(&(
+                Feature::Depth(DepthFeature::ImbalanceBehindBandTen),
+                Unmeasured::ZeroDenominator
+            )),
+            Some(&NonZeroU64::new(1).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_a_book_reaching_a_walk_without_a_depth_stream_is_refused() {
+        let trading = session();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let open = |depth: Option<DepthTape>| {
+            let point_in_time = PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(0, 0),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            );
+            let members = members(&trading, market_set(&["AAA"]));
+            let (horizons, resting) = (ForwardHorizons::default(), RestingWindow::default());
+            match depth {
+                Some(depth) => Walk::open_with_depth(
+                    &trading,
+                    TapeContents::Complete,
+                    point_in_time,
+                    members,
+                    &horizons,
+                    resting,
+                    &[],
+                    &design,
+                    depth,
+                ),
+                None => Walk::open(
+                    &trading,
+                    TapeContents::Complete,
+                    point_in_time,
+                    members,
+                    &horizons,
+                    resting,
+                    &[],
+                    &design,
+                ),
+            }
+            .unwrap()
+        };
+        let mut sample = SampleWriter::new(Feature::all(), Vec::new()).unwrap();
+        let mut labels = new_label_writer();
+        assert_eq!(
+            open(None).step(&[one_sided_book()], &mut sample, &mut labels),
+            Err(WalkRefusal::BookWithoutDepth {
+                known_at: instant(0)
+            })
+        );
+        // A depth stream holding no book still reads the depth features, as unmeasured until a book arrives.
+        let no_books =
+            DepthTape::of([], &trading, &members(&trading, market_set(&["AAA"]))).unwrap();
+        let mut walk = open(Some(no_books));
+        let mut sample = SampleWriter::new(FeatureSet::WithDepth.features(), Vec::new()).unwrap();
+        walk.step(&chunked_events(), &mut sample, &mut labels)
+            .unwrap();
+        let walked = walk.finish(&mut sample, &mut labels).unwrap();
+        assert_eq!(
+            walked.unmeasured().counts().get(&(
+                Feature::Depth(DepthFeature::ImbalanceTouch),
+                Unmeasured::NoDepthYet
+            )),
+            Some(&NonZeroU64::new(5).unwrap())
         );
     }
 

@@ -1558,6 +1558,7 @@ fn labeled(
         let known_at = match event {
             FoldEvent::Quote(update) => update.known_at(),
             FoldEvent::Print(print) => print.known_at(),
+            FoldEvent::Depth(update) => update.known_at(),
             FoldEvent::Clock(now) => *now,
         };
         // Each print stamped at or before the next quote is folded first, as the table's prints are regular sales.

@@ -173,6 +173,10 @@ pub enum BookRefusal {
 pub struct OrderCount(u64);
 
 impl OrderCount {
+    pub fn new(count: u64) -> Self {
+        Self(count)
+    }
+
     pub fn count(self) -> u64 {
         self.0
     }
@@ -190,6 +194,10 @@ pub struct Sided<T> {
 }
 
 impl<T: Copy> Sided<T> {
+    pub fn new(bid: T, ask: T) -> Self {
+        Self { bid, ask }
+    }
+
     pub fn side(&self, side: Side) -> T {
         match side {
             Side::Buy => self.bid,
@@ -218,6 +226,23 @@ pub struct OrderFlow {
 }
 
 impl OrderFlow {
+    /// The flow from its counts, as a stored state spells them.
+    pub fn new(
+        added: Sided<Shares>,
+        cancelled: Sided<Shares>,
+        executed: Sided<Shares>,
+        added_orders: Sided<OrderCount>,
+        cancelled_orders: Sided<OrderCount>,
+    ) -> Self {
+        Self {
+            added,
+            cancelled,
+            executed,
+            added_orders,
+            cancelled_orders,
+        }
+    }
+
     pub fn added(&self) -> Sided<Shares> {
         self.added
     }
@@ -308,6 +333,10 @@ pub struct Level {
 }
 
 impl Level {
+    pub fn new(price: Price, shares: Shares) -> Self {
+        Self { price, shares }
+    }
+
     pub fn price(&self) -> Price {
         self.price
     }
@@ -613,7 +642,6 @@ impl OrderBook {
 /// A book read whole at the end of a venue event: its best levels and the flow counted so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepthState {
-    instrument: InstrumentId,
     venue_time: DateTime<Utc>,
     known_at: DateTime<Utc>,
     bids: Vec<Level>,
@@ -621,9 +649,66 @@ pub struct DepthState {
     flow: OrderFlow,
 }
 
+/// Why a stored state is not one a book reads, with the values at fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DepthStateRefusal {
+    #[error(transparent)]
+    ReceivedBeforeVenue(#[from] ReceivedBeforeVenue),
+    #[error("a {side:?} level at {price} rests no shares")]
+    EmptyLevel { side: Side, price: Price },
+    #[error("a {side:?} level at {price} follows one at {previous}, not best first")]
+    LevelsOutOfOrder {
+        side: Side,
+        previous: Price,
+        price: Price,
+    },
+}
+
 impl DepthState {
-    pub fn instrument(&self) -> InstrumentId {
-        self.instrument
+    /// A state as a book reads one: `bids` highest first, `asks` lowest first, every level resting shares.
+    pub fn new(
+        venue_time: DateTime<Utc>,
+        known_at: DateTime<Utc>,
+        bids: Vec<Level>,
+        asks: Vec<Level>,
+        flow: OrderFlow,
+    ) -> Result<Self, DepthStateRefusal> {
+        if known_at < venue_time {
+            return Err(ReceivedBeforeVenue {
+                venue_time,
+                known_at,
+            }
+            .into());
+        }
+        for (side, levels) in [(Side::Buy, &bids), (Side::Sell, &asks)] {
+            if let Some(empty) = levels.iter().find(|level| level.shares.is_zero()) {
+                return Err(DepthStateRefusal::EmptyLevel {
+                    side,
+                    price: empty.price,
+                });
+            }
+            let not_worse = |previous: Price, price: Price| match side {
+                Side::Buy => price >= previous,
+                Side::Sell => price <= previous,
+            };
+            if let Some(pair) = levels
+                .windows(2)
+                .find(|pair| not_worse(pair[0].price, pair[1].price))
+            {
+                return Err(DepthStateRefusal::LevelsOutOfOrder {
+                    side,
+                    previous: pair[0].price,
+                    price: pair[1].price,
+                });
+            }
+        }
+        Ok(Self {
+            venue_time,
+            known_at,
+            bids,
+            asks,
+            flow,
+        })
     }
 
     pub fn venue_time(&self) -> DateTime<Utc> {
@@ -699,7 +784,6 @@ impl VenueBooks {
             return Ok(None);
         }
         let state = DepthState {
-            instrument: event.instrument,
             venue_time: event.venue_time,
             known_at: event.known_at,
             bids: tracked.book.levels(Side::Buy, self.levels),
@@ -714,10 +798,10 @@ impl VenueBooks {
     }
 
     /// The states still pending, one per instrument, ordered by instrument.
-    pub fn finish(self) -> Vec<DepthState> {
+    pub fn finish(self) -> Vec<(InstrumentId, DepthState)> {
         self.books
-            .into_values()
-            .filter_map(|tracked| tracked.pending)
+            .into_iter()
+            .filter_map(|(instrument, tracked)| tracked.pending.map(|state| (instrument, state)))
             .collect()
     }
 }
@@ -1123,7 +1207,7 @@ mod tests {
                 offered.push(instant(at));
                 kept.extend(books.apply(&print).unwrap());
             }
-            kept.extend(books.finish());
+            kept.extend(books.finish().into_iter().map(|(_, state)| state));
             let intervals: Vec<i64> = kept.iter().map(|state| grid.interval(state.known_at())).collect();
             prop_assert!(intervals.windows(2).all(|pair| pair[0] < pair[1]));
             for state in &kept {
@@ -1379,11 +1463,65 @@ mod tests {
             }]
         );
         assert_eq!(closed.flow().cancelled().side(Side::Buy), Shares::default());
-        let finished = books.finish();
+        let finished: Vec<DepthState> =
+            books.finish().into_iter().map(|(_, state)| state).collect();
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].bids()[0].shares(), shares(50));
         assert_eq!(finished[0].flow().cancelled().side(Side::Buy), shares(50));
         assert_eq!(finished[0].known_at(), instant(150));
+    }
+
+    #[test]
+    fn test_a_stored_state_is_refused_unless_a_book_could_have_read_it() {
+        let level = |ticks: i64, count: u64| Level::new(price(ticks), Shares::from_units(count));
+        let state = |known_at: i64, bids: Vec<Level>, asks: Vec<Level>| {
+            DepthState::new(
+                instant(5),
+                instant(known_at),
+                bids,
+                asks,
+                OrderFlow::default(),
+            )
+        };
+        assert_eq!(
+            state(4, vec![], vec![]),
+            Err(DepthStateRefusal::ReceivedBeforeVenue(
+                ReceivedBeforeVenue {
+                    venue_time: instant(5),
+                    known_at: instant(4),
+                }
+            ))
+        );
+        assert_eq!(
+            state(5, vec![level(10_000, 1), level(10_000, 1)], vec![]),
+            Err(DepthStateRefusal::LevelsOutOfOrder {
+                side: Side::Buy,
+                previous: price(10_000),
+                price: price(10_000),
+            })
+        );
+        assert_eq!(
+            state(5, vec![], vec![level(10_001, 1), level(10_000, 1)]),
+            Err(DepthStateRefusal::LevelsOutOfOrder {
+                side: Side::Sell,
+                previous: price(10_001),
+                price: price(10_000),
+            })
+        );
+        assert_eq!(
+            state(5, vec![], vec![level(10_001, 0)]),
+            Err(DepthStateRefusal::EmptyLevel {
+                side: Side::Sell,
+                price: price(10_001),
+            })
+        );
+        let read = state(
+            5,
+            vec![level(10_000, 2), level(9_999, 1)],
+            vec![level(10_001, 1)],
+        )
+        .unwrap();
+        assert_eq!(read.bids()[1], level(9_999, 1));
     }
 
     #[test]

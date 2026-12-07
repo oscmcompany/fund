@@ -548,7 +548,7 @@ impl TapeStream {
     fn chunk(&mut self, events: Vec<FoldEvent>) -> TapeChunk {
         let printed = events.iter().any(|event| match event {
             FoldEvent::Print(_) => true,
-            FoldEvent::Quote(_) | FoldEvent::Clock(_) => false,
+            FoldEvent::Quote(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_) => false,
         });
         if printed {
             self.contents = TapeContents::Complete;

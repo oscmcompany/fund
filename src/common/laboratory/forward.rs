@@ -497,6 +497,11 @@ impl Labeler {
                     self.fill(print.symbol(), known_at, print.price());
                 }
             }
+            FoldEvent::Depth(update) => {
+                let known_at = update.known_at();
+                self.resolve(|instant| instant < known_at, &mut emit);
+                self.advance(known_at);
+            }
             FoldEvent::Clock(now) => {
                 self.resolve(|instant| instant <= *now, &mut emit);
                 self.advance(*now);
