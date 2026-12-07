@@ -1475,7 +1475,7 @@ fn test_a_conditioned_grant_leaves_the_operation_ungranted() {
 fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
     use fund::common::storage::{
         JournalKey, Key, LogsKey, Provider, QuotesKey, ReferenceKey, ReferenceTable, Service,
-        StorageClass, TradesKey,
+        StorageClass, TickKind, TickProvider, TradesKey,
     };
     use fund::common::{market::record::BarInterval, time::SessionDate};
 
@@ -1550,6 +1550,15 @@ fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
             keys.push(Key::Reference(ReferenceKey::new(provider, table, session)));
         }
     }
+    for kind in TickKind::iter() {
+        for provider in TickProvider::iter() {
+            keys.push(Key::Ticks {
+                kind,
+                provider,
+                session,
+            });
+        }
+    }
     // No wildcard, so a new variant fails to compile here; the set proves every variant above was built.
     let variants: std::collections::BTreeSet<&str> = keys
         .iter()
@@ -1560,6 +1569,7 @@ fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
             Key::RawQuotes { .. } => "raw_quotes",
             Key::RawTrades { .. } => "raw_trades",
             Key::RawReference(..) => "raw_reference",
+            Key::Ticks { .. } => "ticks",
             Key::Journal(..) => "journal",
             Key::Logs(..) => "logs",
         })
@@ -1574,6 +1584,7 @@ fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
             "raw_reference",
             "raw_trades",
             "reference",
+            "ticks",
             "trades"
         ]
     );

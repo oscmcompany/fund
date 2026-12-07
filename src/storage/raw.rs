@@ -423,6 +423,7 @@ fn fetched_at(metadata: Option<&HashMap<String, String>>) -> Result<Option<DateT
 fn storage_class(key: &Key) -> aws_sdk_s3::types::StorageClass {
     match key.storage_class() {
         StorageClass::Standard => aws_sdk_s3::types::StorageClass::Standard,
+        StorageClass::GlacierInstantRetrieval => aws_sdk_s3::types::StorageClass::GlacierIr,
         StorageClass::DeepArchive => aws_sdk_s3::types::StorageClass::DeepArchive,
     }
 }
