@@ -17,6 +17,7 @@ use parquet::file::statistics::Statistics;
 
 use super::depth::Refusals;
 use crate::common::fold::event::{EventRefusal, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate};
+use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::laboratory::event_table::{
     ALPACA_OFF_EXCHANGE, ALPACA_SWEEP, MASSIVE_OFF_EXCHANGE, MASSIVE_SWEEP,
@@ -247,6 +248,8 @@ pub struct SessionTape {
     events: Vec<FoldEvent>,
     refused: Refusals<RowRefusal>,
     repaired: StampRepairs,
+    /// With depth once a depth stream is merged in or a book is among the events, so no tape holds a book without it.
+    features: FeatureSet,
 }
 
 impl SessionTape {
@@ -259,11 +262,20 @@ impl SessionTape {
         {
             return Err(EventsRefusal::OutOfOrder { after, at });
         }
+        let booked = events.iter().any(|event| match event {
+            FoldEvent::Depth(_) => true,
+            FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Clock(_) => false,
+        });
+        let features = match booked {
+            true => FeatureSet::WithDepth,
+            false => FeatureSet::WithoutDepth,
+        };
         match events.last() {
             Some(FoldEvent::Clock(_)) => Ok(Self {
                 events,
                 refused: Refusals::default(),
                 repaired: StampRepairs::default(),
+                features,
             }),
             Some(FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Depth(_)) | None => {
                 Err(EventsRefusal::Unclosed {
@@ -289,6 +301,11 @@ impl SessionTape {
         &self.events
     }
 
+    /// The features a walk of the tape reads, with depth where a depth stream was merged in or a book is an event.
+    pub fn features(&self) -> FeatureSet {
+        self.features
+    }
+
     pub fn refused(&self) -> &Refusals<RowRefusal> {
         &self.refused
     }
@@ -303,6 +320,7 @@ impl SessionTape {
             events,
             refused,
             repaired,
+            features: FeatureSet::WithoutDepth,
         }
     }
 }

@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 
 use super::{RowRefusal, SessionTape, TapeRefusal, batches, instant, parquet, spelled, typed};
 use crate::common::fold::event::DepthUpdate;
+use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::order_book::{DepthState, Level, OrderCount, OrderFlow, Sided};
 use crate::common::market::{Price, Shares, Symbol};
@@ -37,6 +38,11 @@ pub struct DepthTape {
 }
 
 impl DepthTape {
+    /// The books not yet merged, each a depth event in order, which a walk folds before it closes.
+    pub fn rest(&mut self) -> Vec<FoldEvent> {
+        self.pending.drain(..).map(FoldEvent::Depth).collect()
+    }
+
     /// Each of `venues`' sampled books of `session` in scratch.
     pub async fn read(
         scratch: &Bucket,
@@ -135,21 +141,15 @@ impl DepthTape {
 }
 
 impl SessionTape {
-    /// Whether any of the tape's events is a venue's book.
-    pub fn carries_depth(&self) -> bool {
-        self.events.iter().any(|event| match event {
-            FoldEvent::Depth(_) => true,
-            FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Clock(_) => false,
-        })
-    }
-
-    /// This tape with `depth`'s events merged in, its refused rows noted after this tape's.
+    /// This tape with `depth`'s events merged in and read with depth, even where `depth` holds no book of the
+    /// members; its refused rows are noted after this tape's.
     pub fn with_depth(self, mut depth: DepthTape) -> Self {
         let events = depth.merge(self.events);
         Self {
             events,
             refused: self.refused.then(depth.refused),
             repaired: self.repaired,
+            features: FeatureSet::WithDepth,
         }
     }
 }
