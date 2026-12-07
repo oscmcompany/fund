@@ -1,41 +1,50 @@
-//! Derivative sums and row counts per input and bin, held as exact integers so they combine in any grouping and a
-//! sibling's histogram is its parent's minus the child's.
+//! Weighted derivative sums and row counts per input and bin, held as exact integers so they combine in any grouping
+//! and a sibling's histogram is its parent's minus the child's.
+
+use std::num::NonZeroUsize;
 
 use crate::common::learning::boosting::bins::{BINS, Code, Codes};
 use crate::common::learning::loss::Derivatives;
-use crate::common::learning::matrix::Input;
+use crate::common::learning::matrix::{Input, Weight};
 use crate::common::monoid::Monoid;
 
 /// Fixed-point scale for derivatives: 2^32, so a row's gradient is rounded to within 2^-33.
 const SCALE: f64 = 4_294_967_296.0;
-/// The largest derivative a row may carry, 2^52, so a row's fixed-point value is at most 2^84 and sums of fewer than
-/// 2^43 rows stay inside an `i128`.
+/// The largest derivative a row may carry, before and after its weight, 2^52, so a row's fixed-point value is at most
+/// 2^84 and sums of fewer than 2^43 rows stay inside an `i128`.
 const LIMIT: f64 = 4_503_599_627_370_496.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("a derivative of {value} lies outside the ±2^52 a histogram holds")]
+#[error("a derivative of {value} at weight {} lies outside the ±2^52 a histogram holds", weight.get())]
 pub struct DerivativeError {
     pub value: f64,
+    pub weight: Weight,
 }
 
-/// The summed derivatives and the count of a set of rows.
+/// The summed weighted derivatives, the summed weight and the number of a set of rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Statistics {
     gradient: i128,
     hessian: i128,
-    count: u64,
+    weight: u128,
+    rows: u64,
 }
 
 impl Statistics {
-    pub fn of(derivatives: Derivatives) -> Result<Self, DerivativeError> {
-        let fixed = |value: f64| match value.abs() <= LIMIT {
-            true => Ok((value * SCALE).round() as i128),
-            false => Err(DerivativeError { value }),
+    /// One row's derivatives scaled by its weight; the derivative is rounded to fixed point before it is scaled, so
+    /// a row at an integer weight holds exactly that many copies of the row at weight one.
+    pub fn of(derivatives: Derivatives, weight: Weight) -> Result<Self, DerivativeError> {
+        let (units, one) = (weight.units() as i128, Weight::ONE.units() as i128);
+        let fixed = |value: f64| match value.abs() <= LIMIT && (value * weight.get()).abs() <= LIMIT
+        {
+            true => Ok(((value * SCALE).round() as i128 * units + one / 2).div_euclid(one)),
+            false => Err(DerivativeError { value, weight }),
         };
         Ok(Self {
             gradient: fixed(derivatives.gradient)?,
             hessian: fixed(derivatives.hessian)?,
-            count: 1,
+            weight: weight.units(),
+            rows: 1,
         })
     }
 
@@ -47,8 +56,16 @@ impl Statistics {
         self.hessian as f64 / SCALE
     }
 
-    pub fn count(&self) -> u64 {
-        self.count
+    /// The rows' summed weight, which is their number when every weight is one.
+    pub fn weight(&self) -> f64 {
+        self.weight as f64 / Weight::ONE.units() as f64
+    }
+
+    /// Whether these rows reach `minimum` both counted at their weights and counted one apiece, so no few heavy rows
+    /// stand in for many; compared in integer units, so the check is exact.
+    pub fn reaches(&self, minimum: NonZeroUsize) -> bool {
+        let minimum = minimum.get() as u128;
+        u128::from(self.rows) >= minimum && self.weight >= minimum * Weight::ONE.units()
     }
 
     /// What remains once `part`, a subset of these rows, is taken out.
@@ -56,14 +73,16 @@ impl Statistics {
         Self {
             gradient: self.gradient - part.gradient,
             hessian: self.hessian - part.hessian,
-            count: self.count - part.count,
+            weight: self.weight - part.weight,
+            rows: self.rows - part.rows,
         }
     }
 
     fn add(&mut self, other: Self) {
         self.gradient += other.gradient;
         self.hessian += other.hessian;
-        self.count += other.count;
+        self.weight += other.weight;
+        self.rows += other.rows;
     }
 }
 
@@ -165,17 +184,51 @@ mod tests {
     use crate::common::monoid::{concatenate, laws};
 
     fn statistics(gradient: f64, hessian: f64) -> Statistics {
-        Statistics::of(Derivatives { gradient, hessian }).unwrap()
+        Statistics::of(Derivatives { gradient, hessian }, Weight::ONE).unwrap()
     }
 
     fn any_statistics() -> impl Strategy<Value = Statistics> {
-        (-1_000_000_i128..1_000_000, 0_i128..1_000_000, 0_u64..1_000).prop_map(
-            |(gradient, hessian, count)| Statistics {
+        (
+            -1_000_000_i128..1_000_000,
+            0_i128..1_000_000,
+            0_u128..1_000,
+            0_u64..1_000,
+        )
+            .prop_map(|(gradient, hessian, weight, rows)| Statistics {
                 gradient,
                 hessian,
-                count,
-            },
-        )
+                weight,
+                rows,
+            })
+    }
+
+    /// One row at weight 200 is refused at a minimum of 20 although it outweighs it, 20 rows at weight one are
+    /// admitted, and 20 rows at weight 0.5 are refused on their weight.
+    #[test]
+    fn test_a_leaf_minimum_needs_both_the_weight_and_the_rows() {
+        let at = |weight: f64, rows: usize| {
+            let one = Statistics::of(
+                Derivatives {
+                    gradient: 1.0,
+                    hessian: 1.0,
+                },
+                Weight::new(weight).unwrap(),
+            )
+            .unwrap();
+            concatenate(std::iter::repeat_n(one, rows))
+        };
+        let twenty = NonZeroUsize::new(20).unwrap();
+        assert_eq!(
+            [
+                at(200.0, 1),
+                at(1.0, 20),
+                at(1.0, 19),
+                at(0.5, 20),
+                at(0.5, 40)
+            ]
+            .map(|statistics| statistics.reaches(twenty)),
+            [false, true, false, false, true]
+        );
     }
 
     /// Rows of two inputs over a few distinct values, with each row's derivatives.
@@ -206,13 +259,25 @@ mod tests {
     fn test_statistics_hold_derivatives_in_fixed_point() {
         let sum = statistics(-0.75, 0.25).combine(statistics(0.5, 0.25));
         assert_eq!(
-            (sum.gradient(), sum.hessian(), sum.count()),
-            (-0.25, 0.5, 2)
+            (sum.gradient(), sum.hessian(), sum.weight()),
+            (-0.25, 0.5, 2.0)
+        );
+        let weighted = Statistics::of(
+            Derivatives {
+                gradient: -0.75,
+                hessian: 0.25,
+            },
+            Weight::new(0.5).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (weighted.gradient(), weighted.hessian(), weighted.weight()),
+            (-0.375, 0.125, 0.5)
         );
     }
 
-    /// A derivative at the limit holds exactly and sums without overflow; one beyond it, or not finite, is refused
-    /// rather than clipped.
+    /// A derivative at the limit holds exactly and sums without overflow; one beyond it, before or after its
+    /// weight, or not finite, is refused rather than clipped.
     #[test]
     fn test_statistics_refuse_a_derivative_beyond_their_exact_range() {
         let limit = 2.0_f64.powi(52);
@@ -221,23 +286,53 @@ mod tests {
         assert_eq!(concatenate([edge; 4]).gradient(), -4.0 * limit);
         for value in [1e30, -2.0 * limit, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                Statistics::of(Derivatives {
-                    gradient: value,
-                    hessian: 1.0
-                })
+                Statistics::of(
+                    Derivatives {
+                        gradient: value,
+                        hessian: 1.0
+                    },
+                    Weight::ONE
+                )
                 .map_err(|error| error.value.to_bits()),
                 Err(value.to_bits()),
                 "{value}"
             );
             assert!(
-                Statistics::of(Derivatives {
-                    gradient: 0.0,
-                    hessian: value
-                })
+                Statistics::of(
+                    Derivatives {
+                        gradient: 0.0,
+                        hessian: value
+                    },
+                    Weight::ONE
+                )
                 .is_err(),
                 "{value}"
             );
         }
+        let two = Weight::new(2.0).unwrap();
+        assert_eq!(
+            Statistics::of(
+                Derivatives {
+                    gradient: limit,
+                    hessian: 1.0
+                },
+                two
+            ),
+            Err(DerivativeError {
+                value: limit,
+                weight: two
+            })
+        );
+        let heavy = Weight::new(limit).unwrap();
+        let held = Statistics::of(
+            Derivatives {
+                gradient: -1.0,
+                hessian: 1.0,
+            },
+            heavy,
+        )
+        .unwrap();
+        assert_eq!((held.gradient(), held.weight()), (-limit, limit));
     }
 
     #[test]
@@ -247,7 +342,7 @@ mod tests {
         let two = [1.0, 2.0];
         let histogram = |values: &[f64], width: usize| {
             let matrix = Matrix::new(values, NonZeroUsize::new(width).unwrap()).unwrap();
-            let codes = Bins::fit(&matrix).quantize(&matrix);
+            let codes = Bins::fit(&matrix, &vec![Weight::ONE; matrix.rows()]).quantize(&matrix);
             Histogram::of(&codes, &[statistics(1.0, 1.0)], &[0], &[Input::new(0)])
         };
         let _ = histogram(&two, 2).without(histogram(&one, 1));
@@ -257,7 +352,7 @@ mod tests {
     fn test_a_histogram_bins_each_row_under_each_listed_input_only() {
         let values = [1.0, 10.0, 2.0, f64::NAN];
         let matrix = Matrix::new(&values, NonZeroUsize::new(2).unwrap()).unwrap();
-        let bins = Bins::fit(&matrix);
+        let bins = Bins::fit(&matrix, &vec![Weight::ONE; matrix.rows()]);
         let codes = bins.quantize(&matrix);
         let rows = [statistics(1.0, 1.0), statistics(-3.0, 1.0)];
         let [first, second] = [0, 1].map(Input::new);
@@ -286,12 +381,31 @@ mod tests {
             prop_assert_eq!(first.combine(second).without(second), first);
         }
 
+        /// A row at an integer weight sums exactly what that many copies of it at weight one sum to, while it still
+        /// counts as one row.
+        #[test]
+        fn property_an_integer_weight_is_that_many_copies(
+            gradient in -1e6..1e6_f64,
+            hessian in 0.0..1e3_f64,
+            copies in 1_u32..20,
+        ) {
+            let derivatives = Derivatives { gradient, hessian };
+            let weighted = Statistics::of(derivatives, Weight::new(f64::from(copies)).unwrap()).unwrap();
+            let one = Statistics::of(derivatives, Weight::ONE).unwrap();
+            let copied = concatenate(std::iter::repeat_n(one, copies as usize));
+            prop_assert_eq!(
+                (weighted.gradient, weighted.hessian, weighted.weight, weighted.rows),
+                (copied.gradient, copied.hessian, copied.weight, 1)
+            );
+            prop_assert_eq!(copied.rows, u64::from(copies));
+        }
+
         /// A histogram of a row set is the combination of histograms of any split of it, and taking one part out
         /// of the whole leaves exactly the other: the subtraction a tree uses for a sibling.
         #[test]
         fn property_a_histogram_is_a_homomorphism_from_row_sets((values, statistics) in any_rows(), cut in 0.0..1.0_f64) {
             let matrix = Matrix::new(&values, NonZeroUsize::new(2).unwrap()).unwrap();
-            let bins = Bins::fit(&matrix);
+            let bins = Bins::fit(&matrix, &vec![Weight::ONE; matrix.rows()]);
             let codes = bins.quantize(&matrix);
             let rows: Vec<usize> = (0..statistics.len()).collect();
             let boundary = (cut * rows.len() as f64) as usize;

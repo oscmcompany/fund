@@ -193,6 +193,7 @@ pub struct Grower<'a> {
     pub codes: &'a Codes,
     pub statistics: &'a [Statistics],
     pub leaves: NonZeroUsize,
+    /// The fewest rows a leaf may hold, counted both at their weights and one apiece.
     pub minimum_rows_per_leaf: NonZeroUsize,
     pub penalty: Penalty,
 }
@@ -306,7 +307,6 @@ impl Grower<'_> {
         parent: Statistics,
         inputs: &[Input],
     ) -> Option<Split> {
-        let minimum = self.minimum_rows_per_leaf.get() as u64;
         let parent_score = self.score(parent);
         let mut best: Option<Split> = None;
         for &input in inputs {
@@ -321,7 +321,9 @@ impl Grower<'_> {
                         values_left
                     };
                     let right = parent.without(left);
-                    if left.count() < minimum || right.count() < minimum {
+                    if !(left.reaches(self.minimum_rows_per_leaf)
+                        && right.reaches(self.minimum_rows_per_leaf))
+                    {
                         continue;
                     }
                     let gain = self.score(left) + self.score(right) - parent_score;
@@ -348,7 +350,7 @@ mod tests {
 
     use super::*;
     use crate::common::learning::loss::Derivatives;
-    use crate::common::learning::matrix::Matrix;
+    use crate::common::learning::matrix::{Matrix, Weight};
     use crate::common::monoid::Sequential;
 
     /// Grows one tree on a single input whose leaves take the Newton step, -G / (H + λ).
@@ -358,16 +360,32 @@ mod tests {
         leaves: usize,
         minimum_rows_per_leaf: usize,
     ) -> Tree {
+        let weights = vec![Weight::ONE; values.len()];
+        grow_weighted(values, gradients, &weights, leaves, minimum_rows_per_leaf)
+    }
+
+    /// As `grow`, each row at its weight in `weights`.
+    fn grow_weighted(
+        values: &[f64],
+        gradients: &[f64],
+        weights: &[Weight],
+        leaves: usize,
+        minimum_rows_per_leaf: usize,
+    ) -> Tree {
         let matrix = Matrix::new(values, NonZeroUsize::MIN).unwrap();
-        let bins = Bins::fit(&matrix);
+        let bins = Bins::fit(&matrix, weights);
         let codes = bins.quantize(&matrix);
         let statistics: Vec<Statistics> = gradients
             .iter()
-            .map(|&gradient| {
-                Statistics::of(Derivatives {
-                    gradient,
-                    hessian: 1.0,
-                })
+            .zip(weights)
+            .map(|(&gradient, &weight)| {
+                Statistics::of(
+                    Derivatives {
+                        gradient,
+                        hessian: 1.0,
+                    },
+                    weight,
+                )
                 .unwrap()
             })
             .collect();
@@ -442,6 +460,28 @@ mod tests {
         );
         assert_eq!(grow(&values, &gradients, 3, 1).nodes.len(), 5);
         assert_eq!(grow(&values, &[0.0; 8], 8, 1).nodes.len(), 1);
+    }
+
+    /// One row at weight 200 against 20 rows at weight one cannot be split off at a minimum of 20, though it
+    /// outweighs it; 20 rows at weight one on either side can.
+    #[test]
+    fn test_one_heavy_row_never_forms_a_leaf_alone() {
+        let values: Vec<f64> = (0..21).map(f64::from).collect();
+        let mut gradients = vec![-5.0; 21];
+        gradients[0] = 5.0;
+        let mut weights = vec![Weight::ONE; 21];
+        weights[0] = Weight::new(200.0).unwrap();
+        assert_eq!(
+            grow_weighted(&values, &gradients, &weights, 2, 20)
+                .nodes
+                .len(),
+            1
+        );
+        let values: Vec<f64> = (0..40).map(f64::from).collect();
+        let gradients: Vec<f64> = (0..40)
+            .map(|row| if row < 20 { 5.0 } else { -5.0 })
+            .collect();
+        assert_eq!(grow(&values, &gradients, 2, 20).nodes.len(), 3);
     }
 
     #[test]

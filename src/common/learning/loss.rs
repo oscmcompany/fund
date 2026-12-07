@@ -1,5 +1,7 @@
 //! Losses as functions of a score and a label, with the derivatives every learner descends along.
 
+use crate::common::learning::matrix::Weight;
+
 /// Keeps the logistic base finite when every label agrees.
 const LOGISTIC_CLAMP: f64 = 1e-15;
 
@@ -153,18 +155,24 @@ impl Loss {
         }
     }
 
-    /// The constant score that minimizes the loss over `labels`, or zero when there are none.
-    pub fn base(self, labels: &[Label]) -> Score {
-        if labels.is_empty() {
+    /// The constant score that minimizes the weighted loss over `rows`, or zero when there are none.
+    pub fn base(self, rows: impl IntoIterator<Item = (Label, Weight)>) -> Score {
+        let mut rows: Vec<(f64, Weight)> = rows
+            .into_iter()
+            .map(|(Label(label), weight)| (label, weight))
+            .collect();
+        if rows.is_empty() {
             return Score(0.0);
         }
-        let mean = labels.iter().map(|label| label.0).sum::<f64>() / labels.len() as f64;
+        let total = rows.iter().map(|(_, weight)| weight.get()).sum::<f64>();
+        let mean = rows
+            .iter()
+            .map(|(label, weight)| label * weight.get())
+            .sum::<f64>()
+            / total;
         match self {
             Loss::SquaredError => Score(mean),
-            Loss::Quantile(level) => Score(quantile(
-                &mut labels.iter().map(|label| label.0).collect::<Vec<_>>(),
-                level,
-            )),
+            Loss::Quantile(level) => Score(quantile(&mut rows, level)),
             Loss::Logistic => {
                 let clamped = mean.clamp(LOGISTIC_CLAMP, 1.0 - LOGISTIC_CLAMP);
                 Score((clamped / (1.0 - clamped)).ln())
@@ -172,15 +180,15 @@ impl Loss {
         }
     }
 
-    /// The score increment that minimizes the loss over `rows`, for a loss whose Newton step says nothing, or `None`
-    /// when the Newton step stands or there are no rows.
-    pub fn renewed(self, rows: impl IntoIterator<Item = (Score, Label)>) -> Option<Score> {
+    /// The score increment that minimizes the weighted loss over `rows`, for a loss whose Newton step says nothing,
+    /// or `None` when the Newton step stands or there are no rows.
+    pub fn renewed(self, rows: impl IntoIterator<Item = (Score, Label, Weight)>) -> Option<Score> {
         match self {
             Loss::SquaredError | Loss::Logistic => None,
             Loss::Quantile(level) => {
-                let mut residuals: Vec<f64> = rows
+                let mut residuals: Vec<(f64, Weight)> = rows
                     .into_iter()
-                    .map(|(Score(score), Label(label))| label - score)
+                    .map(|(Score(score), Label(label), weight)| (label - score, weight))
                     .collect();
                 (!residuals.is_empty()).then(|| Score(quantile(&mut residuals, level)))
             }
@@ -192,11 +200,21 @@ fn sigmoid(value: f64) -> f64 {
     1.0 / (1.0 + (-value).exp())
 }
 
-/// The smallest value with at least `level` of `values` at or below it, an order statistic that minimizes the
-/// pinball loss; `values` must not be empty and its order is not kept.
-fn quantile(values: &mut [f64], Level(level): Level) -> f64 {
-    let rank = ((level * values.len() as f64).ceil() as usize).clamp(1, values.len());
-    *values.select_nth_unstable_by(rank - 1, f64::total_cmp).1
+/// The smallest value with at least `level` of the total weight at or below it, an order statistic that minimizes
+/// the weighted pinball loss; `values` must not be empty and its order is not kept.
+fn quantile(values: &mut [(f64, Weight)], Level(level): Level) -> f64 {
+    values.sort_unstable_by(|first, second| first.0.total_cmp(&second.0));
+    let total = values
+        .iter()
+        .map(|(_, weight)| weight.units())
+        .sum::<u128>();
+    let threshold = level * total as f64;
+    let mut seen = 0_u128;
+    let reached = values.iter().find(|(_, weight)| {
+        seen += weight.units();
+        seen as f64 >= threshold
+    });
+    reached.unwrap_or(&values[values.len() - 1]).0
 }
 
 #[cfg(test)]
@@ -217,7 +235,16 @@ mod tests {
     }
 
     fn base(loss: Loss, values: &[f64]) -> f64 {
-        loss.base(&labels(loss, values)).get()
+        loss.base(
+            labels(loss, values)
+                .into_iter()
+                .map(|label| (label, Weight::ONE)),
+        )
+        .get()
+    }
+
+    fn weight(value: f64) -> Weight {
+        Weight::new(value).unwrap()
     }
 
     #[test]
@@ -258,12 +285,35 @@ mod tests {
     fn test_only_the_quantile_loss_renews_its_leaves() {
         let median = Loss::Quantile(level(0.5));
         let rows = [(2.0, 5.0), (1.0, 0.0), (0.0, 1.0)]
-            .map(|(score, label)| (Score::new(score), median.label(label).unwrap()));
+            .map(|(score, label)| (Score::new(score), median.label(label).unwrap(), Weight::ONE));
         assert_eq!(median.renewed(rows), Some(Score::new(1.0)));
         assert_eq!(median.renewed([]), None);
-        let row = [(Score::new(0.0), Loss::Logistic.label(1.0).unwrap())];
+        let row = [(
+            Score::new(0.0),
+            Loss::Logistic.label(1.0).unwrap(),
+            Weight::ONE,
+        )];
         assert_eq!(Loss::SquaredError.renewed(row), None);
         assert_eq!(Loss::Logistic.renewed(row), None);
+    }
+
+    /// Residuals -1, 3 and 1 at weights 3, 1 and 1: half the weight of 5 is 2.5, reached at residual -1 where the
+    /// unweighted median is 1.
+    #[test]
+    fn test_a_weighted_quantile_counts_each_row_at_its_weight() {
+        let median = Loss::Quantile(level(0.5));
+        let rows =
+            [(1.0, 0.0, 3.0), (0.0, 3.0, 1.0), (0.0, 1.0, 1.0)].map(|(score, label, value)| {
+                (
+                    Score::new(score),
+                    median.label(label).unwrap(),
+                    weight(value),
+                )
+            });
+        assert_eq!(median.renewed(rows), Some(Score::new(-1.0)));
+        let labels = [(0.0, 1.0), (1.0, 3.0)]
+            .map(|(label, value)| (Loss::SquaredError.label(label).unwrap(), weight(value)));
+        assert_eq!(Loss::SquaredError.base(labels), Score::new(0.75));
     }
 
     #[test]
@@ -338,7 +388,7 @@ mod tests {
             let values: Vec<f64> = integers.into_iter().map(f64::from).collect();
             let labels = labels(loss, &values);
             let total = |score: Score| labels.iter().map(|&label| loss.value(score, label)).sum::<f64>();
-            let best = total(loss.base(&labels));
+            let best = total(loss.base(labels.iter().map(|&label| (label, Weight::ONE))));
             for &candidate in &values {
                 prop_assert!(best <= total(Score::new(candidate)) + 1e-9, "{best} at {candidate}");
             }

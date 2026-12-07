@@ -1,4 +1,4 @@
-//! A dense row-major matrix of inputs, and the labels a fit reads beside it under one loss.
+//! A dense row-major matrix of inputs, and the labels and weights a fit reads beside it under one loss.
 
 use std::num::NonZeroUsize;
 
@@ -10,6 +10,8 @@ pub enum ShapeError {
     Ragged { values: usize, width: usize },
     #[error("{labels} labels for {rows} rows")]
     LabelCount { labels: usize, rows: usize },
+    #[error("{weights} weights for {rows} rows")]
+    WeightCount { weights: usize, rows: usize },
     #[error("the label at row {row} is unreadable")]
     Label {
         row: usize,
@@ -70,19 +72,72 @@ impl<'a> Matrix<'a> {
     }
 }
 
-/// A matrix with one label per row, each read under `loss`.
+/// Units of a weight per unit of weight: 2^32.
+const WEIGHT_UNITS: f64 = 4_294_967_296.0;
+/// The largest weight, 2^52, so a weight's units stay at or below 2^84.
+const MAXIMUM_WEIGHT: f64 = 4_503_599_627_370_496.0;
+
+/// How much a row counts in a fit's sums; it lies in [2^-32, 2^52], so its count in units of 2^-32 is a nonzero
+/// integer no larger than 2^84.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct Weight(f64);
+
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("a weight lies between 2^-32 and 2^52, and {value} does not")]
+pub struct WeightRefusal {
+    pub value: f64,
+}
+
+impl Weight {
+    pub const ONE: Self = Self(1.0);
+
+    pub fn new(value: f64) -> Result<Self, WeightRefusal> {
+        match (1.0 / WEIGHT_UNITS..=MAXIMUM_WEIGHT).contains(&value) {
+            true => Ok(Self(value)),
+            false => Err(WeightRefusal { value }),
+        }
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+
+    /// The weight in units of 2^-32, rounded, so an integer weight counts and sums exactly.
+    pub fn units(self) -> u128 {
+        (self.0 * WEIGHT_UNITS).round() as u128
+    }
+}
+
+/// A matrix with one label and one weight per row, each label read under `loss`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample<'a> {
     matrix: Matrix<'a>,
     labels: Vec<Label>,
+    weights: Vec<Weight>,
     loss: Loss,
 }
 
 impl<'a> Sample<'a> {
+    /// Every row at weight one.
     pub fn new(matrix: Matrix<'a>, labels: &[f64], loss: Loss) -> Result<Self, ShapeError> {
+        Self::weighted(matrix, labels, &vec![Weight::ONE; matrix.rows()], loss)
+    }
+
+    pub fn weighted(
+        matrix: Matrix<'a>,
+        labels: &[f64],
+        weights: &[Weight],
+        loss: Loss,
+    ) -> Result<Self, ShapeError> {
         if labels.len() != matrix.rows() {
             return Err(ShapeError::LabelCount {
                 labels: labels.len(),
+                rows: matrix.rows(),
+            });
+        }
+        if weights.len() != matrix.rows() {
+            return Err(ShapeError::WeightCount {
+                weights: weights.len(),
                 rows: matrix.rows(),
             });
         }
@@ -97,6 +152,7 @@ impl<'a> Sample<'a> {
         Ok(Self {
             matrix,
             labels,
+            weights: weights.to_vec(),
             loss,
         })
     }
@@ -107,6 +163,10 @@ impl<'a> Sample<'a> {
 
     pub fn labels(&self) -> &[Label] {
         &self.labels
+    }
+
+    pub fn weights(&self) -> &[Weight] {
+        &self.weights
     }
 
     pub fn loss(&self) -> Loss {
@@ -178,5 +238,41 @@ mod tests {
             [1.0, 0.0]
         );
         assert_eq!(sample.loss(), Loss::Logistic);
+        assert_eq!(sample.weights(), [Weight::ONE, Weight::ONE]);
+    }
+
+    #[test]
+    fn test_a_weight_is_positive_and_bounded_and_a_sample_holds_one_per_row() {
+        for value in [
+            0.0,
+            -1.0,
+            2.0_f64.powi(-33),
+            2.0_f64.powi(53),
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert_eq!(
+                Weight::new(value).map_err(|refusal| refusal.value.to_bits()),
+                Err(value.to_bits()),
+                "{value}"
+            );
+        }
+        assert_eq!(Weight::new(2.0_f64.powi(-32)).unwrap().units(), 1);
+        assert_eq!(Weight::ONE.units(), 4_294_967_296);
+        assert_eq!(Weight::new(2.0).unwrap().units(), 8_589_934_592);
+        assert_eq!(Weight::new(2.0_f64.powi(52)).unwrap().units(), 1 << 84);
+        let values = [1.0, 2.0];
+        let matrix = Matrix::new(&values, NonZeroUsize::MIN).unwrap();
+        let two = Weight::new(2.0).unwrap();
+        assert_eq!(
+            Sample::weighted(matrix, &[1.0, 2.0], &[two], Loss::SquaredError),
+            Err(ShapeError::WeightCount {
+                weights: 1,
+                rows: 2
+            })
+        );
+        let sample =
+            Sample::weighted(matrix, &[1.0, 2.0], &[two, Weight::ONE], Loss::SquaredError).unwrap();
+        assert_eq!(sample.weights(), [two, Weight::ONE]);
     }
 }

@@ -79,8 +79,8 @@ pub enum RidgeRefusal {
 }
 
 impl Ridge {
-    /// Minimizes the squared error plus `penalty` times the squared coefficients; the intercept goes unpenalized, so
-    /// shifting the labels by a constant moves only the intercept.
+    /// Minimizes the weighted squared error plus `penalty` times the squared coefficients; the intercept goes
+    /// unpenalized, so shifting the labels by a constant moves only the intercept.
     pub fn fit(sample: &Sample, penalty: Penalty) -> Result<Self, RidgeRefusal> {
         let (matrix, labels) = (sample.matrix(), sample.labels());
         match sample.loss() {
@@ -100,19 +100,24 @@ impl Ridge {
                 }
             }
         }
-        let count = rows as f64;
+        let weights = sample.weights();
+        let total = weights.iter().map(|weight| weight.get()).sum::<f64>();
         let means: Vec<f64> = (0..width)
             .map(|input| {
                 (0..rows)
-                    .map(|row| matrix.row(row)[input] / count)
+                    .map(|row| matrix.row(row)[input] / total * weights[row].get())
                     .sum::<f64>()
             })
             .collect();
         // Dividing before summing keeps a mean of finite values finite where their sum would overflow.
-        let label_mean = labels.iter().map(|label| label.get() / count).sum::<f64>();
+        let label_mean = labels
+            .iter()
+            .zip(weights)
+            .map(|(label, weight)| label.get() / total * weight.get())
+            .sum::<f64>();
         let mut gram = vec![0.0; width * width];
         let mut moments = vec![0.0; width];
-        for (row, label) in labels.iter().enumerate() {
+        for (row, (label, weight)) in labels.iter().zip(weights).enumerate() {
             let centered: Vec<f64> = matrix
                 .row(row)
                 .iter()
@@ -120,9 +125,9 @@ impl Ridge {
                 .map(|(value, mean)| value - mean)
                 .collect();
             for (left, left_value) in centered.iter().enumerate() {
-                moments[left] += left_value * (label.get() - label_mean);
+                moments[left] += left_value * (label.get() - label_mean) * weight.get();
                 for (right, right_value) in centered.iter().enumerate() {
-                    gram[left * width + right] += left_value * right_value;
+                    gram[left * width + right] += left_value * right_value * weight.get();
                 }
             }
         }
@@ -232,6 +237,7 @@ mod tests {
 
     use super::*;
     use crate::common::learning::loss::Level;
+    use crate::common::learning::matrix::Weight;
 
     fn sample<'a>(values: &'a [f64], width: usize, labels: &[f64]) -> Sample<'a> {
         let matrix = Matrix::new(values, NonZeroUsize::new(width).unwrap()).unwrap();
@@ -387,6 +393,36 @@ mod tests {
     }
 
     proptest! {
+        /// A row at an integer weight fits as that many copies of it, to within 1e-9 relative: floating addition is
+        /// not associative, so adding a copy's term twice into a running sum can round apart from adding it doubled.
+        #[test]
+        fn property_an_integer_weight_fits_as_that_many_copies(
+            rows in prop::collection::vec((-10.0..10.0f64, -10.0..10.0f64, -10.0..10.0f64, 1_u32..4), 3..30),
+            penalty in 0.01..10.0f64,
+        ) {
+            let values: Vec<f64> = rows.iter().flat_map(|(first, second, _, _)| [*first, *second]).collect();
+            let labels: Vec<f64> = rows.iter().map(|(_, _, label, _)| *label).collect();
+            let weights: Vec<Weight> =
+                rows.iter().map(|(_, _, _, copies)| Weight::new(f64::from(*copies)).unwrap()).collect();
+            let copied: Vec<_> = rows.iter().flat_map(|row| std::iter::repeat_n(row, row.3 as usize)).collect();
+            let copied_values: Vec<f64> = copied.iter().flat_map(|(first, second, _, _)| [*first, *second]).collect();
+            let copied_labels: Vec<f64> = copied.iter().map(|(_, _, label, _)| *label).collect();
+            let matrix = Matrix::new(&values, NonZeroUsize::new(2).unwrap()).unwrap();
+            let penalty = Penalty::new(penalty).unwrap();
+            let weighted = Ridge::fit(
+                &Sample::weighted(matrix, &labels, &weights, Loss::SquaredError).unwrap(),
+                penalty,
+            )
+            .unwrap();
+            let repeated = Ridge::fit(&sample(&copied_values, 2, &copied_labels), penalty).unwrap();
+            let close = |left: f64, right: f64| (left - right).abs() <= 1e-9 * (1.0 + left.abs().max(right.abs()));
+            prop_assert_eq!(weighted.coefficients().len(), 2);
+            prop_assert!(close(weighted.intercept(), repeated.intercept()), "{weighted:?} against {repeated:?}");
+            for (left, right) in weighted.coefficients().iter().zip(repeated.coefficients()) {
+                prop_assert!(close(*left, *right), "{weighted:?} against {repeated:?}");
+            }
+        }
+
         #[test]
         fn test_shifting_the_labels_moves_only_the_intercept(
             values in prop::collection::vec(-10.0..10.0f64, 6..30),

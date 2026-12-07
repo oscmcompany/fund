@@ -1,6 +1,6 @@
 //! Each input quantized once into at most 255 ordered bins, with one more bin for a missing value.
 
-use crate::common::learning::matrix::{Input, Matrix};
+use crate::common::learning::matrix::{Input, Matrix, Weight};
 
 /// Value bins and the missing bin, the length of one input's slice of a histogram.
 pub const BINS: usize = 256;
@@ -26,17 +26,19 @@ pub struct Bins {
 }
 
 impl Bins {
-    /// Places cuts between distinct values so each bin holds about an equal share of the rows the bins below it
-    /// left, so a strictly increasing transform of an input leaves every code unchanged.
-    pub fn fit(matrix: &Matrix) -> Self {
+    /// Places cuts between distinct values so each bin holds about an equal share of the weight the bins below it
+    /// left, each row counted at its weight in `weights`, one per row, so a strictly increasing transform of an
+    /// input leaves every code unchanged.
+    pub fn fit(matrix: &Matrix, weights: &[Weight]) -> Self {
+        assert_eq!(weights.len(), matrix.rows(), "one weight per row");
         let cuts = matrix
             .inputs()
             .map(|input| {
-                let mut values: Vec<f64> = (0..matrix.rows())
-                    .map(|row| matrix.row(row)[input.index()])
-                    .filter(|value| !value.is_nan())
+                let mut values: Vec<(f64, u128)> = (0..matrix.rows())
+                    .map(|row| (matrix.row(row)[input.index()], weights[row].units()))
+                    .filter(|(value, _)| !value.is_nan())
                     .collect();
-                values.sort_unstable_by(f64::total_cmp);
+                values.sort_unstable_by(|first, second| first.0.total_cmp(&second.0));
                 cuts(&values)
             })
             .collect();
@@ -93,14 +95,16 @@ impl Codes {
     }
 }
 
-fn cuts(sorted: &[f64]) -> Vec<f64> {
-    let mut distinct: Vec<(f64, usize)> = Vec::new();
-    for &value in sorted {
+/// Cuts over `sorted` values, each paired with its weight in units.
+fn cuts(sorted: &[(f64, u128)]) -> Vec<f64> {
+    let mut distinct: Vec<(f64, u128)> = Vec::new();
+    for &(value, units) in sorted {
         match distinct.last_mut() {
-            Some((last, count)) if *last == value => *count += 1,
-            Some(_) | None => distinct.push((value, 1)),
+            Some((last, weight)) if *last == value => *weight += units,
+            Some(_) | None => distinct.push((value, units)),
         }
     }
+    let total = distinct.iter().map(|(_, weight)| weight).sum::<u128>();
     // Halving each side first cannot overflow, but between adjacent doubles the midpoint can round onto the upper.
     let midpoint = |index: usize| {
         let (lower, upper) = (distinct[index].0, distinct[index + 1].0);
@@ -115,9 +119,10 @@ fn cuts(sorted: &[f64]) -> Vec<f64> {
     }
     let mut cuts = Vec::with_capacity(VALUE_BINS - 1);
     let (mut seen, mut start) = (0, 0);
-    for (index, (_, count)) in distinct.iter().enumerate().take(distinct.len() - 1) {
-        seen += count;
-        if (seen - start) * (VALUE_BINS - cuts.len()) >= sorted.len() - start {
+    for (index, (_, weight)) in distinct.iter().enumerate().take(distinct.len() - 1) {
+        seen += weight;
+        // a × r ≥ b exactly when a ≥ ⌈b / r⌉, which no product can overflow.
+        if seen - start >= (total - start).div_ceil((VALUE_BINS - cuts.len()) as u128) {
             cuts.push(midpoint(index));
             start = seen;
             if cuts.len() == VALUE_BINS - 1 {
@@ -142,6 +147,10 @@ mod tests {
         Matrix::new(values, NonZeroUsize::MIN).unwrap()
     }
 
+    fn fit(values: &[f64]) -> Bins {
+        Bins::fit(&column(values), &vec![Weight::ONE; values.len()])
+    }
+
     fn codes(bins: &Bins, values: &[f64]) -> Vec<u8> {
         bins.quantize(&column(values))
             .codes
@@ -153,7 +162,7 @@ mod tests {
     #[test]
     fn test_few_distinct_values_each_take_a_bin_and_missing_takes_its_own() {
         let values = [3.0, 1.0, f64::NAN, 2.0, 4.0, 2.0];
-        let bins = Bins::fit(&column(&values));
+        let bins = fit(&values);
         assert_eq!(bins.cuts, [vec![1.5, 2.5, 3.5]]);
         assert_eq!(
             bins.codes(FIRST).collect::<Vec<_>>(),
@@ -176,7 +185,7 @@ mod tests {
 
     #[test]
     fn test_an_input_never_observed_has_one_value_bin() {
-        let bins = Bins::fit(&column(&[f64::NAN, f64::NAN]));
+        let bins = fit(&[f64::NAN, f64::NAN]);
         assert_eq!(
             (
                 bins.codes(FIRST).count(),
@@ -190,7 +199,7 @@ mod tests {
     #[test]
     fn test_many_distinct_values_fill_every_bin_evenly() {
         let values: Vec<f64> = (0..2_550).map(f64::from).collect();
-        let bins = Bins::fit(&column(&values));
+        let bins = fit(&values);
         assert_eq!(bins.codes(FIRST).count(), 255);
         let mut sizes = [0_usize; 255];
         for code in codes(&bins, &values) {
@@ -206,7 +215,7 @@ mod tests {
     #[test]
     fn test_adjacent_values_take_separate_bins() {
         let values = [1.000_000_000_000_000_2, 1.000_000_000_000_000_4];
-        let bins = Bins::fit(&column(&values));
+        let bins = fit(&values);
         assert_eq!(codes(&bins, &values), [0, 1]);
     }
 
@@ -216,7 +225,7 @@ mod tests {
         let values: Vec<f64> = std::iter::repeat_n(0.0, 1_000)
             .chain((1..=1_000).map(f64::from))
             .collect();
-        let bins = Bins::fit(&column(&values));
+        let bins = fit(&values);
         let mut sizes = vec![0_usize; bins.codes(FIRST).count()];
         for code in codes(&bins, &values) {
             sizes[usize::from(code)] += 1;
@@ -233,6 +242,21 @@ mod tests {
     }
 
     proptest! {
+        /// Fitting a value at an integer weight places the cuts that fitting that many copies of it places.
+        #[test]
+        fn property_an_integer_weight_bins_as_that_many_copies(
+            rows in prop::collection::vec((0_i32..600, 1_u32..4), 1..400),
+        ) {
+            let values: Vec<f64> = rows.iter().map(|(value, _)| f64::from(*value)).collect();
+            let weights: Vec<Weight> =
+                rows.iter().map(|(_, copies)| Weight::new(f64::from(*copies)).unwrap()).collect();
+            let copied: Vec<f64> = rows
+                .iter()
+                .flat_map(|(value, copies)| std::iter::repeat_n(f64::from(*value), *copies as usize))
+                .collect();
+            prop_assert_eq!(Bins::fit(&column(&values), &weights), fit(&copied));
+        }
+
         /// Codes depend only on the order of values, so an exact strictly increasing map changes none of them.
         #[test]
         fn property_an_increasing_transform_keeps_every_code(
@@ -240,9 +264,9 @@ mod tests {
         ) {
             let values: Vec<f64> = integers.iter().map(|value| value.map_or(f64::NAN, f64::from)).collect();
             let transformed: Vec<f64> = values.iter().map(|value| 3.0 * value + 1.0).collect();
-            let bins = Bins::fit(&column(&values));
+            let bins = fit(&values);
             let codes = codes(&bins, &values);
-            prop_assert_eq!(&codes, &super::tests::codes(&Bins::fit(&column(&transformed)), &transformed));
+            prop_assert_eq!(&codes, &super::tests::codes(&fit(&transformed), &transformed));
             prop_assert!(bins.cuts[0].windows(2).all(|pair| pair[0] < pair[1]));
             let count = bins.codes(FIRST).count();
             prop_assert!(codes.iter().all(|&code| code == 255 || usize::from(code) < count));
