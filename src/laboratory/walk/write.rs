@@ -1002,6 +1002,31 @@ pub(crate) mod tests {
             12.0
         );
         assert!(batch.column_by_name("beta").unwrap().is_null(0));
+        // The reads at 14:31:00 and 14:31:01 UTC, each touch quoted a second earlier, in nanoseconds since the epoch.
+        let instants = |name: &str| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let array = batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .unwrap();
+                    (0..array.len())
+                        .map(|index| array.value(index))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            instants("at"),
+            [1_772_461_860_000_000_000, 1_772_461_861_000_000_000]
+        );
+        assert_eq!(
+            instants("screen_quoted_at"),
+            [1_772_461_859_000_000_000, 1_772_461_860_000_000_000]
+        );
     }
 
     #[test]

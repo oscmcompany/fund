@@ -1307,6 +1307,30 @@ mod tests {
         assert!(!study.contains("raw_15"));
     }
 
+    /// The entries are drawn from the window's own start and end minutes after the open, and the table reports the
+    /// resting window it was given for its reader to label with.
+    #[test]
+    fn test_the_entry_window_and_resting_window_are_the_tables_own() {
+        let day = date(2025, 6, 16);
+        let calendar = calendar(date(2025, 11, 28));
+        let bars = held(&calendar, Provider::Massive, date(2025, 1, 1), day);
+        let statements = table(TickProvider::Massive, 360)
+            .statements(&calendar, &named(day), &bars, date(2025, 6, 13))
+            .unwrap();
+        assert!(statements.contains(
+            "WHERE timestamp >= TIMESTAMP '2025-06-16 13:30:00' + INTERVAL 15 MINUTE \
+             AND timestamp < TIMESTAMP '2025-06-16 13:30:00' + INTERVAL 360 MINUTE"
+        ));
+        let fifteen = RestingWindow::from_seconds(NonZeroU32::new(15).unwrap());
+        assert_eq!(
+            table(TickProvider::Massive, 360)
+                .with_resting_window(fifteen)
+                .resting_window()
+                .seconds(),
+            15
+        );
+    }
+
     /// A sampled draw caps each name's rows by its count in draw order, while drawing every event spells no cap and
     /// no draw order at all, so no count can wrap.
     #[test]

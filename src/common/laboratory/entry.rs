@@ -597,6 +597,17 @@ mod tests {
         assert_eq!(basis_points_millionths(1e20, 20_000_000.0), None);
     }
 
+    /// A locked book's trailing spread of exactly zero is a measurement, kept as a zero spread; only below zero is
+    /// refused.
+    #[test]
+    fn test_a_trailing_spread_of_zero_is_kept_and_below_zero_refused() {
+        assert_eq!(
+            trailing_spread(0.0, 200_020_000),
+            Some(Spread::from_ticks(0))
+        );
+        assert_eq!(trailing_spread(-0.5, 200_020_000), None);
+    }
+
     #[test]
     fn test_labels_refuse_what_the_table_cannot_write() {
         let window =

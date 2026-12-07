@@ -1229,8 +1229,8 @@ mod tests {
     };
     use crate::common::fold::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use crate::common::fold::market::{MarketSet, market_set};
-    use crate::common::fold::read::Features;
     use crate::common::fold::read::IndexName;
+    use crate::common::fold::read::{FeatureValue, Features};
     use crate::common::fold::timing::{EntryWindow, KnownAtSource, ReadDelay};
     use crate::common::fold::{FoldEvent, Members};
     use crate::common::laboratory::entry::How;
@@ -1619,6 +1619,72 @@ mod tests {
                 fitted: Loss::Logistic,
             }))
         );
+    }
+
+    /// A scorer is as wide as its model's inputs, and an empty row is refused at that width.
+    #[test]
+    fn test_a_scorer_reports_its_models_width_and_refuses_an_empty_row_at_it() {
+        let scorer = Scorer::from(constant_booster(
+            3,
+            &[1.0, 1.0, 1.0, 0.0],
+            Loss::SquaredError,
+        ));
+        assert_eq!(scorer.width(), 3);
+        assert_eq!(
+            scorer.score_row(&[]),
+            Err(WidthError {
+                expected: 3,
+                actual: 0
+            })
+        );
+        assert_eq!(Scorer::from(ridge_weights().fitted().clone()).width(), 1);
+    }
+
+    /// A read's trailing spread in basis points is priced at its touch's mid, and an unmeasured one has no spread.
+    #[test]
+    fn test_a_reads_trailing_spread_is_priced_at_its_touchs_mid() {
+        let touch = StandingQuote::new(
+            instant(0),
+            price(1_000),
+            price(1_002),
+            Shares::whole(25).unwrap(),
+            Shares::whole(40).unwrap(),
+        )
+        .unwrap();
+        let read_spreading = |spread: FeatureValue| {
+            Read::new(
+                symbol("AAA"),
+                EventNumber::new(NonZeroU64::new(1).unwrap()),
+                instant(1),
+                DecisionQuote::Quoted(LastQuote::of_standing(&touch)),
+                Features::measure(|feature| match feature == Feature::ScreenTrailingSpread {
+                    true => spread,
+                    false => Err(Unmeasured::BeforeFirstLookback),
+                }),
+            )
+        };
+        // Twenty basis points of a 10.01 mid is 20,020 millionths.
+        assert_eq!(
+            read_trailing_spread(&read_spreading(Ok(20.0)), &touch),
+            Some(Spread::from_ticks(20_020))
+        );
+        assert_eq!(
+            read_trailing_spread(
+                &read_spreading(Err(Unmeasured::BeforeFirstLookback)),
+                &touch
+            ),
+            None
+        );
+    }
+
+    /// A sizing rule keeps the notional it was given.
+    #[test]
+    fn test_a_sizing_rule_keeps_its_notional() {
+        let notional = DollarVolume::of(price(1_000), Shares::whole(100).unwrap());
+        let sizing = Sizing::new(notional, DepthCap::Displayed).unwrap();
+        // 100 shares at 10.00, in ticks times share units.
+        assert_eq!(sizing.notional().units(), 1_000_000_000_000_000);
+        assert_eq!(sizing.cap(), DepthCap::Displayed);
     }
 
     #[test]

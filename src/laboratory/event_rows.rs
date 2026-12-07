@@ -524,6 +524,81 @@ mod tests {
         ));
     }
 
+    /// One row's Parquet file, quoted 100.00 by 100.02 at 13:40:30 UTC and read at the close, whose four resting
+    /// labels are unfilled and cross at the window's 100.01 by 100.03.
+    fn unfilled_row_file() -> bytes::Bytes {
+        use arrow_array::ArrayRef;
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+        let float = |value: Option<f64>| Arc::new(Float64Array::from(vec![value])) as ArrayRef;
+        let arrival = "2025-06-16T13:40:30Z".parse::<DateTime<Utc>>().unwrap();
+        let mut columns: Vec<(String, ArrayRef)> = vec![
+            (
+                "session".into(),
+                Arc::new(StringArray::from(vec!["2025-06-16"])) as ArrayRef,
+            ),
+            (
+                "ticker".into(),
+                Arc::new(StringArray::from(vec!["AAA"])) as ArrayRef,
+            ),
+            (
+                "arrival".into(),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![arrival.timestamp_nanos_opt().unwrap()])
+                        .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+        ];
+        for (name, value) in [
+            ("screen_bid", 100.00),
+            ("screen_ask", 100.02),
+            ("screen_bid_size", 200.0),
+            ("screen_ask_size", 300.0),
+            ("screen_quote_age", 1.0),
+            ("screen_trailing_spread", 2.0),
+            ("forward_bid_at_window", 100.01),
+            ("forward_ask_at_window", 100.03),
+            ("raw_close", 10_000.0 * (100.11 / 100.01 - 1.0)),
+            ("forward_spread_close", 10_000.0 * 0.02 / 100.11),
+        ] {
+            columns.push((name.into(), float(Some(value))));
+        }
+        for (side, bound) in sides_and_bounds() {
+            let cross = match side {
+                Side::Buy => 100.03,
+                Side::Sell => 100.01,
+            };
+            columns.push((label_name(side, "fill_seconds", bound), float(None)));
+            columns.push((label_name(side, "entry_price", bound), float(Some(cross))));
+            columns.push((
+                label_name(side, "filled", bound),
+                Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+            ));
+        }
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        bytes::Bytes::from(writer.into_inner().unwrap())
+    }
+
+    /// A file's row is read back, and an order left unfilled crosses when the table's resting window ends after
+    /// arrival.
+    #[test]
+    fn test_an_unfilled_row_crosses_when_the_resting_window_ends() {
+        let fifteen = RestingWindow::from_seconds(std::num::NonZeroU32::new(15).unwrap());
+        let rows = event_rows(unfilled_row_file(), Horizon::Close, fifteen).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].as_ref().unwrap();
+        assert_eq!(row.symbol().as_str(), "AAA");
+        let entered =
+            entry::enter(row, Side::Buy, entry::Entry::Rest(FillBound::Optimistic)).unwrap();
+        assert_eq!(
+            entered.at(),
+            "2025-06-16T13:40:45Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(entered.price().ticks(), 100_030_000);
+    }
+
     #[test]
     fn test_the_exit_is_rebuilt_from_its_return_and_spread() {
         // A 100.00 by 100.02 arrival, a mid up ten basis points to 100.11 and a two-cent spread on it.
