@@ -1,6 +1,6 @@
 //! The fund's S3 buckets: the shared market-data archive and each profile's own bucket. A Standard-class object is
 //! written under its `Key`, checked by S3 against a SHA-256 on upload and read back byte for byte before the write
-//! counts as done; a Deep Archive object is written through `raw`.
+//! counts as done; an object in a class billed or delayed on read is refused here, and Deep Archive goes through `raw`.
 
 pub mod journal;
 pub mod logs;
@@ -45,8 +45,8 @@ pub enum BucketError {
     /// A create found the key already written, or a replace found it changed since it was read.
     #[error("{path} was written by someone else first; read it again")]
     Contended { path: String },
-    /// The key's storage class cannot be read back, so this path cannot verify it; Deep Archive keys go through `raw`.
-    #[error("{path} lands in Deep Archive, which cannot be read back")]
+    /// The key's storage class is delayed or billed on read, so this path does not verify it by reading it back.
+    #[error("{path} lands in a class this path does not read back")]
     Unverifiable { path: String },
     #[error("{path} read back {read} bytes where {written} were written")]
     ReadBackMismatch {
@@ -181,7 +181,9 @@ impl Bucket {
         let path = key.path();
         match key.storage_class() {
             StorageClass::Standard => {}
-            StorageClass::DeepArchive => return Err(BucketError::Unverifiable { path }),
+            StorageClass::GlacierInstantRetrieval | StorageClass::DeepArchive => {
+                return Err(BucketError::Unverifiable { path });
+            }
         }
         let request = self
             .s3_client
@@ -475,7 +477,7 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::*;
-    use crate::common::storage::{Key, Provider};
+    use crate::common::storage::{Key, Provider, TickKind, TickProvider};
     use crate::common::time::SessionDate;
 
     #[tokio::test]
@@ -496,6 +498,30 @@ mod tests {
             archive.put(&key, vec![1]).await,
             Err(BucketError::Unverifiable {
                 path: "data/equity/stage=raw/quotes/provider=massive/year=2021/month=08/day=23/data.csv.gz"
+                    .to_string()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_instant_retrieval_key_is_refused_before_any_request() {
+        let configuration = aws_sdk_s3::Config::builder()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .build();
+        let archive = Bucket {
+            s3_client: aws_sdk_s3::Client::from_conf(configuration),
+            bucket_name: "unused".to_string(),
+        };
+        let key = Key::Ticks {
+            kind: TickKind::Quotes,
+            provider: TickProvider::Alpaca,
+            session: SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 16).unwrap()),
+        };
+        assert_eq!(
+            archive.put(&key, vec![1]).await,
+            Err(BucketError::Unverifiable {
+                path: "data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/year=2026/month=10/day=16/data.parquet"
                     .to_string()
             })
         );

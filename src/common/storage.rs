@@ -134,6 +134,8 @@ impl ReferenceTable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
     Standard,
+    /// Read in milliseconds like Standard, billed per gigabyte read and for at least 90 days.
+    GlacierInstantRetrieval,
     DeepArchive,
 }
 
@@ -591,6 +593,7 @@ impl TryFrom<Key> for ReferenceKey {
             | Key::RawQuotes { .. }
             | Key::RawTrades { .. }
             | Key::RawReference(..)
+            | Key::Ticks { .. }
             | Key::Journal(..)
             | Key::Logs(..) => Err(key),
         }
@@ -701,6 +704,12 @@ pub enum Key {
     },
     /// The vendor's responses fetched for a reference snapshot, one per line.
     RawReference(ReferenceKey),
+    /// A vendor's tick session with every row and column kept, cast to our types.
+    Ticks {
+        kind: TickKind,
+        provider: TickProvider,
+        session: SessionDate,
+    },
     Journal(JournalKey),
     Logs(LogsKey),
 }
@@ -801,7 +810,11 @@ impl Key {
         match self {
             Self::Reference(key) => format!("{series}as_of={}/data.parquet", key.as_of),
             Self::RawReference(key) => format!("{series}as_of={}/data.jsonl.gz", key.as_of),
-            Self::Quotes(..) | Self::Trades(..) | Self::Journal(..) | Self::Logs(..) => {
+            Self::Quotes(..)
+            | Self::Trades(..)
+            | Self::Ticks { .. }
+            | Self::Journal(..)
+            | Self::Logs(..) => {
                 format!("{series}{}/data.parquet", date_partition(self.session()))
             }
             Self::RawQuotes { provider, .. } | Self::RawTrades { provider, .. } => format!(
@@ -824,6 +837,9 @@ impl Key {
             Self::RawTrades { provider, .. } => {
                 format!("{DATA_ROOT}/stage=raw/trades/provider={provider}/")
             }
+            Self::Ticks { kind, provider, .. } => {
+                format!("{DATA_ROOT}/stage=parsed/ticks/kind={kind}/provider={provider}/")
+            }
             Self::Journal(key) => format!("{RECORDS_ROOT}/journal/producer={}/", key.producer),
             Self::Logs(key) => format!(
                 "{RECORDS_ROOT}/logs/producer={}/service={}/",
@@ -841,17 +857,20 @@ impl Key {
             Self::Reference(key) | Self::RawReference(key) => key.as_of,
             Self::Journal(key) => key.session,
             Self::Logs(key) => key.session,
-            Self::RawQuotes { session, .. } | Self::RawTrades { session, .. } => *session,
+            Self::RawQuotes { session, .. }
+            | Self::RawTrades { session, .. }
+            | Self::Ticks { session, .. } => *session,
         }
     }
 
-    /// The class this key is written in: Deep Archive for raw quotes, trades and reference responses, Standard for
-    /// everything else.
+    /// The class this key is written in: Deep Archive for raw quotes, trades and reference responses, Glacier Instant
+    /// Retrieval for parsed ticks, Standard for everything else.
     pub fn storage_class(&self) -> StorageClass {
         match self {
             Self::RawQuotes { .. } | Self::RawTrades { .. } | Self::RawReference(..) => {
                 StorageClass::DeepArchive
             }
+            Self::Ticks { .. } => StorageClass::GlacierInstantRetrieval,
             Self::Quotes(..)
             | Self::Trades(..)
             | Self::Reference(..)
@@ -900,6 +919,23 @@ fn raw_ticks_file(provider: Provider) -> &'static str {
 
 fn parse_segments(segments: &[&str]) -> Option<Key> {
     match segments {
+        // Ahead of the parsed bars, whose arm has the same length and refuses `ticks` as a kind.
+        [
+            "data",
+            "equity",
+            "stage=parsed",
+            "ticks",
+            kind,
+            provider,
+            year,
+            month,
+            day,
+            "data.parquet",
+        ] => Some(Key::Ticks {
+            kind: hive(kind, "kind")?,
+            provider: hive(provider, "provider")?,
+            session: session(year, month, day)?,
+        }),
         [
             "data",
             "equity",
@@ -1102,7 +1138,8 @@ pub(crate) mod tests {
             | Key::Reference(..)
             | Key::RawQuotes { .. }
             | Key::RawTrades { .. }
-            | Key::RawReference(..) => Producer::Host(Host::Archiver),
+            | Key::RawReference(..)
+            | Key::Ticks { .. } => Producer::Host(Host::Archiver),
             Key::Journal(key) => key.producer,
             Key::Logs(key) => Producer::Host(key.host),
         }
@@ -1247,6 +1284,22 @@ pub(crate) mod tests {
                 "data/equity/stage=raw/reference/provider=massive/table=splits/as_of=2026-08-03/data.jsonl.gz",
             ),
             (
+                Key::Ticks {
+                    kind: TickKind::Quotes,
+                    provider: TickProvider::Massive,
+                    session: session(),
+                },
+                "data/equity/stage=parsed/ticks/kind=quotes/provider=massive/year=2026/month=08/day=03/data.parquet",
+            ),
+            (
+                Key::Ticks {
+                    kind: TickKind::Trades,
+                    provider: TickProvider::Alpaca,
+                    session: session(),
+                },
+                "data/equity/stage=parsed/ticks/kind=trades/provider=alpaca/year=2026/month=08/day=03/data.parquet",
+            ),
+            (
                 JournalKey::new(Host::Trader, session()).into(),
                 "records/journal/producer=trader/year=2026/month=08/day=03/data.parquet",
             ),
@@ -1293,6 +1346,10 @@ pub(crate) mod tests {
             "data/equity/stage=parsed/reference/provider=massive/table=conditions/as_of=2026-8-3/data.parquet",
             "records/logs/producer=archiver/service=Archiver/year=2026/month=08/day=03/data.parquet",
             "records/journal/producer=archiver/year=2026/month=08/day=03/data.parquet.metadata",
+            "data/equity/stage=parsed/ticks/kind=depth/provider=massive/year=2026/month=08/day=03/data.parquet",
+            "data/equity/stage=parsed/ticks/kind=quotes/provider=sec/year=2026/month=08/day=03/data.parquet",
+            "data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/year=2026/month=08/day=03/data.jsonl.gz",
+            "data/equity/stage=parsed/ticks/provider=alpaca/kind=quotes/year=2026/month=08/day=03/data.parquet",
         ] {
             assert_eq!(
                 path.parse::<Key>(),
@@ -1424,6 +1481,11 @@ pub(crate) mod tests {
             }),
             Key::RawQuotes { provider, .. } => Key::RawQuotes { provider, session },
             Key::RawTrades { provider, .. } => Key::RawTrades { provider, session },
+            Key::Ticks { kind, provider, .. } => Key::Ticks {
+                kind,
+                provider,
+                session,
+            },
             Key::Journal(key) => Key::Journal(JournalKey { session, ..key }),
             Key::Logs(key) => Key::Logs(LogsKey { session, ..key }),
         }
@@ -1441,6 +1503,8 @@ pub(crate) mod tests {
         });
         let service = "[a-z][a-z0-9_-]{0,15}".prop_map(|raw| Service::new(&raw).unwrap());
         let kind = prop::sample::select(ParsedKind::iter().collect::<Vec<_>>());
+        let tick_kind = prop::sample::select(TickKind::iter().collect::<Vec<_>>());
+        let tick_provider = prop::sample::select(TickProvider::iter().collect::<Vec<_>>());
         prop_oneof![
             (kind, provider.clone(), interval.clone(), session.clone()).prop_map(
                 |(kind, provider, interval, session)| match kind {
@@ -1462,6 +1526,13 @@ pub(crate) mod tests {
                 .prop_map(|(provider, session)| Key::RawQuotes { provider, session }),
             (provider, session.clone())
                 .prop_map(|(provider, session)| Key::RawTrades { provider, session }),
+            (tick_kind, tick_provider, session.clone()).prop_map(|(kind, provider, session)| {
+                Key::Ticks {
+                    kind,
+                    provider,
+                    session,
+                }
+            }),
             (host.clone(), session.clone())
                 .prop_map(|(host, session)| JournalKey::new(host, session).into()),
             session
@@ -1488,12 +1559,17 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn property_only_raw_ticks_and_responses_go_to_deep_archive(key in any_key()) {
+        fn property_each_key_is_written_in_its_class(key in any_key()) {
             let path = key.path();
             let deep = path.starts_with("data/equity/stage=raw/quotes/")
                 || path.starts_with("data/equity/stage=raw/trades/")
                 || path.starts_with("data/equity/stage=raw/reference/");
-            let expected = if deep { StorageClass::DeepArchive } else { StorageClass::Standard };
+            let instant = path.starts_with("data/equity/stage=parsed/ticks/");
+            let expected = match (deep, instant) {
+                (true, _) => StorageClass::DeepArchive,
+                (false, true) => StorageClass::GlacierInstantRetrieval,
+                (false, false) => StorageClass::Standard,
+            };
             prop_assert_eq!(key.storage_class(), expected, "{}", path);
         }
 

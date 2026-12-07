@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::market::record::BarInterval;
 use crate::common::storage::{
-    Key, KeyRefusal, Provider, QuotesKey, ReferenceKey, ReferenceTable, TradesKey,
+    Key, KeyRefusal, Provider, QuotesKey, ReferenceKey, ReferenceTable, TickKind, TradesKey,
 };
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::time::{SessionDate, SessionRange};
@@ -467,6 +467,22 @@ impl SeriesListing {
                     provider: parsed.provider(),
                     session: parsed.session(),
                 }),
+                Key::Ticks {
+                    kind: TickKind::Quotes,
+                    provider,
+                    session,
+                } => Some(Key::RawQuotes {
+                    provider: provider.provider(),
+                    session: *session,
+                }),
+                Key::Ticks {
+                    kind: TickKind::Trades,
+                    provider,
+                    session,
+                } => Some(Key::RawTrades {
+                    provider: provider.provider(),
+                    session: *session,
+                }),
                 Key::RawQuotes { .. } | Key::RawTrades { .. } | Key::Journal(_) | Key::Logs(_) => {
                     None
                 }
@@ -493,8 +509,8 @@ impl SeriesListing {
         &self.series
     }
 
-    /// Each raw series' missing sessions that a parsed series of its family and provider holds, at any interval;
-    /// a raw series missing none is left out.
+    /// Each raw series' missing sessions that a parsed series of its family and provider holds, at any interval or as
+    /// ticks; a raw series missing none is left out.
     pub fn raw_uncovered(&self) -> BTreeMap<String, Vec<SessionDate>> {
         self.parsed_by_raw
             .iter()
@@ -622,6 +638,7 @@ mod tests {
                 Key::RawQuotes { provider, .. } | Key::RawTrades { provider, .. } => {
                     Some((leg, provider))
                 }
+                Key::Ticks { provider, .. } => Some((leg, provider.provider())),
                 Key::Reference(..) | Key::RawReference(..) | Key::Journal(..) | Key::Logs(..) => {
                     None
                 }
@@ -705,9 +722,9 @@ mod tests {
         assert_eq!(SeriesListing::of([]).reach(date("2026-10-09")), None);
     }
 
-    /// A raw series lacks the sessions its parsed counterpart holds at any interval and no others: Alpaca trades are
-    /// missing 10-06 (one-minute only) and 10-07 (five-minute only), Alpaca quotes are whole, and Massive trades
-    /// hold no raw series at all, so every parsed session of theirs is missing.
+    /// A raw series lacks the sessions its parsed counterpart holds at any interval or as ticks and no others: Alpaca
+    /// trades are missing 10-06 (one-minute only) and 10-07 (five-minute only), Alpaca quotes 10-09 (ticks only), and
+    /// Massive trades hold no raw series at all, so every parsed session of theirs is missing.
     #[test]
     fn test_a_listing_names_the_parsed_sessions_its_raw_series_lacks() {
         let parsed = "data/equity/stage=parsed";
@@ -756,6 +773,16 @@ mod tests {
                 "02",
                 "data.parquet",
             ),
+            day(
+                &format!("{parsed}/ticks/kind=quotes/provider=alpaca/"),
+                "09",
+                "data.parquet",
+            ),
+            day(
+                &format!("{parsed}/ticks/kind=trades/provider=massive/"),
+                "03",
+                "data.parquet",
+            ),
         ];
         let listing = SeriesListing::of(paths.iter().map(String::as_str));
         assert_eq!(
@@ -766,8 +793,12 @@ mod tests {
                     vec![date("2026-10-06"), date("2026-10-07")]
                 ),
                 (
+                    "data/equity/stage=raw/quotes/provider=alpaca/".to_string(),
+                    vec![date("2026-10-09")]
+                ),
+                (
                     "data/equity/stage=raw/trades/provider=massive/".to_string(),
-                    vec![date("2026-10-02")]
+                    vec![date("2026-10-02"), date("2026-10-03")]
                 ),
             ])
         );
