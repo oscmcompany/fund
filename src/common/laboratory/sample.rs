@@ -422,6 +422,38 @@ mod tests {
         );
     }
 
+    /// A quote number past 32 bits hashes to the value an independent FNV-1a and MurmurHash3 computation gives, so
+    /// its high word is folded in by exclusive or.
+    #[test]
+    fn test_quiet_hash_of_a_wide_quote_number_matches_an_independent_computation() {
+        assert_eq!(
+            quiet_hash(
+                SampleSeed::new(1),
+                &symbol("AAA"),
+                session(2),
+                event_number((1_u64 << 32) + 5)
+            ),
+            1_500_509_925
+        );
+    }
+
+    /// A hash landing exactly on the rate's share of the range is not kept, since a rate keeps hashes strictly under
+    /// it: half a million per million keeps `[0, 2^31)` and one in 64 keeps `[0, 2^26)`.
+    #[test]
+    fn test_a_hash_exactly_at_the_quiet_rate_is_not_kept() {
+        let rate = |per_million| {
+            InclusionRate::per_million(NonZeroU32::new(per_million).unwrap()).unwrap()
+        };
+        for (hash, per_million, kept) in [
+            (2_147_483_647, 500_000, true),
+            (2_147_483_648, 500_000, false),
+            (67_108_863, 15_625, true),
+            (67_108_864, 15_625, false),
+        ] {
+            assert_eq!(keeps_quiet(hash, rate(per_million)), kept, "{hash}");
+        }
+    }
+
     #[test]
     fn test_law_9_weights_land_within_four_standard_errors_of_population() {
         // 20,000 quiet keys across 4 names and 2 sessions, fixed seed for determinism.
