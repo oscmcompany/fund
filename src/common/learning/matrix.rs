@@ -118,12 +118,13 @@ impl Weight {
     /// The mean of `rows` at their weights, summing before dividing as the unweighted fits did, and falling back to
     /// `mean` only when that sum overflows.
     pub fn summed_mean(rows: impl Iterator<Item = (f64, Weight)> + Clone) -> f64 {
-        let total = rows.clone().map(|(_, weight)| weight.get()).sum::<f64>();
-        let mean = rows
-            .clone()
-            .map(|(value, weight)| value * weight.get())
-            .sum::<f64>()
-            / total;
+        // One pass for both sums, starting each at -0.0 as `Sum` does, so unit weights stay bit-identical.
+        let (total, weighted) =
+            rows.clone()
+                .fold((-0.0, -0.0), |(total, weighted), (value, weight)| {
+                    (total + weight.get(), weighted + value * weight.get())
+                });
+        let mean = weighted / total;
         match mean.is_finite() {
             true => mean,
             false => Self::mean(rows),
