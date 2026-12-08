@@ -3,7 +3,7 @@
 use crate::common::learning::boosting::Penalty;
 use crate::common::learning::boosting::ensemble::WidthError;
 use crate::common::learning::loss::{Loss, Prediction, Score};
-use crate::common::learning::matrix::{Matrix, Sample};
+use crate::common::learning::matrix::{Matrix, Sample, Weight};
 use crate::common::learning::registry::stored::{Sealed, Stored};
 
 /// A fitted ridge regression: the intercept and one coefficient per input, read under squared error.
@@ -101,20 +101,15 @@ impl Ridge {
             }
         }
         let weights = sample.weights();
-        let total = weights.iter().map(|weight| weight.get()).sum::<f64>();
         let means: Vec<f64> = (0..width)
-            .map(|input| {
-                (0..rows)
-                    .map(|row| matrix.row(row)[input] / total * weights[row].get())
-                    .sum::<f64>()
-            })
+            .map(|input| Weight::mean((0..rows).map(|row| (matrix.row(row)[input], weights[row]))))
             .collect();
-        // Dividing before summing keeps a mean of finite values finite where their sum would overflow.
-        let label_mean = labels
-            .iter()
-            .zip(weights)
-            .map(|(label, weight)| label.get() / total * weight.get())
-            .sum::<f64>();
+        let label_mean = Weight::mean(
+            labels
+                .iter()
+                .map(|label| label.get())
+                .zip(weights.iter().copied()),
+        );
         let mut gram = vec![0.0; width * width];
         let mut moments = vec![0.0; width];
         for (row, (label, weight)) in labels.iter().zip(weights).enumerate() {
@@ -237,7 +232,6 @@ mod tests {
 
     use super::*;
     use crate::common::learning::loss::Level;
-    use crate::common::learning::matrix::Weight;
 
     fn sample<'a>(values: &'a [f64], width: usize, labels: &[f64]) -> Sample<'a> {
         let matrix = Matrix::new(values, NonZeroUsize::new(width).unwrap()).unwrap();
@@ -356,6 +350,22 @@ mod tests {
             Penalty::new(0.5).unwrap(),
         )
         .unwrap();
+        assert_eq!(ridge.coefficients(), &[0.0]);
+        assert_eq!(ridge.intercept(), 1e308);
+    }
+
+    #[test]
+    fn test_weights_totalling_under_one_still_fit_a_large_label() {
+        // One row at weight 0.5: dividing 1e308 by the total 0.5 overflows, yet the mean is 1e308.
+        let matrix = Matrix::new(&[0.0], NonZeroUsize::MIN).unwrap();
+        let sample = Sample::weighted(
+            matrix,
+            &[1e308],
+            &[Weight::new(0.5).unwrap()],
+            Loss::SquaredError,
+        )
+        .unwrap();
+        let ridge = Ridge::fit(&sample, Penalty::new(0.5).unwrap()).unwrap();
         assert_eq!(ridge.coefficients(), &[0.0]);
         assert_eq!(ridge.intercept(), 1e308);
     }

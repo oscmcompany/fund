@@ -164,12 +164,7 @@ impl Loss {
         if rows.is_empty() {
             return Score(0.0);
         }
-        let total = rows.iter().map(|(_, weight)| weight.get()).sum::<f64>();
-        let mean = rows
-            .iter()
-            .map(|(label, weight)| label * weight.get())
-            .sum::<f64>()
-            / total;
+        let mean = Weight::summed_mean(rows.iter().copied());
         match self {
             Loss::SquaredError => Score(mean),
             Loss::Quantile(level) => Score(quantile(&mut rows, level)),
@@ -314,6 +309,26 @@ mod tests {
         let labels = [(0.0, 1.0), (1.0, 3.0)]
             .map(|(label, value)| (Loss::SquaredError.label(label).unwrap(), weight(value)));
         assert_eq!(Loss::SquaredError.base(labels), Score::new(0.75));
+    }
+
+    /// Weights of 1.1 and 1.4 units both round to one unit, so the mean and the median read the same two equal rows.
+    #[test]
+    fn test_the_mean_and_the_quantile_read_the_same_rounded_weights() {
+        let rows = [(0.0, 1.1), (10.0, 1.4)].map(|(label, units)| {
+            (
+                Loss::SquaredError.label(label).unwrap(),
+                weight(units * 2.0_f64.powi(-32)),
+            )
+        });
+        assert_eq!(Loss::SquaredError.base(rows), Score::new(5.0));
+        assert_eq!(Loss::Quantile(level(0.5)).base(rows), Score::new(0.0));
+    }
+
+    /// Label 1e308 at weight 2 overflows its weighted sum, yet the mean is 1e308.
+    #[test]
+    fn test_a_base_whose_weighted_sum_overflows_is_still_its_mean() {
+        let rows = [(Loss::SquaredError.label(1e308).unwrap(), weight(2.0))];
+        assert_eq!(Loss::SquaredError.base(rows), Score::new(1e308));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::common::learning::boosting::histogram::{DerivativeError, Statistics};
 use crate::common::learning::boosting::tree::{Grower, Node, Tree};
 use crate::common::learning::boosting::{Fraction, Penalty};
 use crate::common::learning::loss::{Loss, Prediction, Score};
-use crate::common::learning::matrix::{Input, Matrix, Sample};
+use crate::common::learning::matrix::{Input, Matrix, Sample, Weight};
 use crate::common::learning::registry::stored::{Sealed, Stored};
 use crate::common::monoid::{Fold, Monoid, Sequence};
 
@@ -355,17 +355,13 @@ fn add_scores(scores: &mut [Score], tree: &Tree, matrix: &Matrix, fold: &impl Fo
 
 /// The loss over `sample` at `scores`, averaged by the rows' weights.
 fn mean_loss(loss: Loss, scores: &[Score], sample: &Sample) -> f64 {
-    scores
-        .iter()
-        .zip(sample.labels())
-        .zip(sample.weights())
-        .map(|((&score, &label), weight)| loss.value(score, label) * weight.get())
-        .sum::<f64>()
-        / sample
-            .weights()
+    Weight::summed_mean(
+        scores
             .iter()
-            .map(|weight| weight.get())
-            .sum::<f64>()
+            .zip(sample.labels())
+            .map(|(&score, &label)| loss.value(score, label))
+            .zip(sample.weights().iter().copied()),
+    )
 }
 
 /// Early stopping's running state: the validation scores and the best loss with the round that reached it.
@@ -406,7 +402,6 @@ mod tests {
 
     use super::*;
     use crate::common::learning::loss::Level;
-    use crate::common::learning::matrix::Weight;
     use crate::common::learning::ridge::Ridge;
     use crate::common::monoid::{Sequential, laws};
 
@@ -980,6 +975,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A median residual of 1e300 at weight 1e12 overflows the weighted sum, yet the mean loss is the row's own.
+    #[test]
+    fn test_a_validation_loss_whose_weighted_sum_overflows_is_still_its_mean() {
+        let median = Loss::Quantile(Level::try_from(0.5).unwrap());
+        let matrix = Matrix::new(&[0.0], NonZeroUsize::MIN).unwrap();
+        let validation =
+            Sample::weighted(matrix, &[1e300], &[Weight::new(1e12).unwrap()], median).unwrap();
+        let score = Score::new(0.0);
+        assert_eq!(
+            mean_loss(median, &[score], &validation),
+            median.value(score, validation.labels()[0])
+        );
     }
 
     /// Every row at weight one reproduces, bit for bit, the fits serialized from the code before weights existed.

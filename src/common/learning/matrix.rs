@@ -77,8 +77,8 @@ const WEIGHT_UNITS: f64 = 4_294_967_296.0;
 /// The largest weight, 2^52, so a weight's units stay at or below 2^84.
 const MAXIMUM_WEIGHT: f64 = 4_503_599_627_370_496.0;
 
-/// How much a row counts in a fit's sums; it lies in [2^-32, 2^52], so its count in units of 2^-32 is a nonzero
-/// integer no larger than 2^84.
+/// How much a row counts in a fit's sums: a whole number of units of 2^-32 between one and 2^84, so a rounded weight
+/// reads the same in every fit.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Weight(f64);
 
@@ -93,7 +93,7 @@ impl Weight {
 
     pub fn new(value: f64) -> Result<Self, WeightRefusal> {
         match (1.0 / WEIGHT_UNITS..=MAXIMUM_WEIGHT).contains(&value) {
-            true => Ok(Self(value)),
+            true => Ok(Self((value * WEIGHT_UNITS).round() / WEIGHT_UNITS)),
             false => Err(WeightRefusal { value }),
         }
     }
@@ -102,9 +102,32 @@ impl Weight {
         self.0
     }
 
-    /// The weight in units of 2^-32, rounded, so an integer weight counts and sums exactly.
+    /// The weight in units of 2^-32, so a weight counts and sums exactly.
     pub fn units(self) -> u128 {
-        (self.0 * WEIGHT_UNITS).round() as u128
+        (self.0 * WEIGHT_UNITS) as u128
+    }
+
+    /// The mean of `rows` at their weights, dividing each value by its share of the total before summing, so a mean
+    /// of finite values stays finite where their weighted sum would overflow.
+    pub fn mean(rows: impl Iterator<Item = (f64, Weight)> + Clone) -> f64 {
+        let total = rows.clone().map(|(_, weight)| weight.get()).sum::<f64>();
+        rows.map(|(value, weight)| value / (total / weight.get()))
+            .sum()
+    }
+
+    /// The mean of `rows` at their weights, summing before dividing as the unweighted fits did, and falling back to
+    /// `mean` only when that sum overflows.
+    pub fn summed_mean(rows: impl Iterator<Item = (f64, Weight)> + Clone) -> f64 {
+        let total = rows.clone().map(|(_, weight)| weight.get()).sum::<f64>();
+        let mean = rows
+            .clone()
+            .map(|(value, weight)| value * weight.get())
+            .sum::<f64>()
+            / total;
+        match mean.is_finite() {
+            true => mean,
+            false => Self::mean(rows),
+        }
     }
 }
 
@@ -261,6 +284,9 @@ mod tests {
         assert_eq!(Weight::ONE.units(), 4_294_967_296);
         assert_eq!(Weight::new(2.0).unwrap().units(), 8_589_934_592);
         assert_eq!(Weight::new(2.0_f64.powi(52)).unwrap().units(), 1 << 84);
+        // 1.4 units rounds to one, and the weight every fit reads is that one unit, not the 1.4 it was given.
+        let rounded = Weight::new(1.4 * 2.0_f64.powi(-32)).unwrap();
+        assert_eq!((rounded.units(), rounded.get()), (1, 2.0_f64.powi(-32)));
         let values = [1.0, 2.0];
         let matrix = Matrix::new(&values, NonZeroUsize::MIN).unwrap();
         let two = Weight::new(2.0).unwrap();
