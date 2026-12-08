@@ -3,7 +3,7 @@
 use crate::common::learning::boosting::Penalty;
 use crate::common::learning::boosting::ensemble::WidthError;
 use crate::common::learning::loss::{Loss, Prediction, Score};
-use crate::common::learning::matrix::{Matrix, Sample};
+use crate::common::learning::matrix::{Matrix, Sample, Weight};
 use crate::common::learning::registry::stored::{Sealed, Stored};
 
 /// A fitted ridge regression: the intercept and one coefficient per input, read under squared error.
@@ -79,8 +79,8 @@ pub enum RidgeRefusal {
 }
 
 impl Ridge {
-    /// Minimizes the squared error plus `penalty` times the squared coefficients; the intercept goes unpenalized, so
-    /// shifting the labels by a constant moves only the intercept.
+    /// Minimizes the weighted squared error plus `penalty` times the squared coefficients; the intercept goes
+    /// unpenalized, so shifting the labels by a constant moves only the intercept.
     pub fn fit(sample: &Sample, penalty: Penalty) -> Result<Self, RidgeRefusal> {
         let (matrix, labels) = (sample.matrix(), sample.labels());
         match sample.loss() {
@@ -100,19 +100,19 @@ impl Ridge {
                 }
             }
         }
-        let count = rows as f64;
+        let weights = sample.weights();
         let means: Vec<f64> = (0..width)
-            .map(|input| {
-                (0..rows)
-                    .map(|row| matrix.row(row)[input] / count)
-                    .sum::<f64>()
-            })
+            .map(|input| Weight::mean((0..rows).map(|row| (matrix.row(row)[input], weights[row]))))
             .collect();
-        // Dividing before summing keeps a mean of finite values finite where their sum would overflow.
-        let label_mean = labels.iter().map(|label| label.get() / count).sum::<f64>();
+        let label_mean = Weight::mean(
+            labels
+                .iter()
+                .map(|label| label.get())
+                .zip(weights.iter().copied()),
+        );
         let mut gram = vec![0.0; width * width];
         let mut moments = vec![0.0; width];
-        for (row, label) in labels.iter().enumerate() {
+        for (row, (label, weight)) in labels.iter().zip(weights).enumerate() {
             let centered: Vec<f64> = matrix
                 .row(row)
                 .iter()
@@ -120,9 +120,9 @@ impl Ridge {
                 .map(|(value, mean)| value - mean)
                 .collect();
             for (left, left_value) in centered.iter().enumerate() {
-                moments[left] += left_value * (label.get() - label_mean);
+                moments[left] += left_value * (label.get() - label_mean) * weight.get();
                 for (right, right_value) in centered.iter().enumerate() {
-                    gram[left * width + right] += left_value * right_value;
+                    gram[left * width + right] += left_value * right_value * weight.get();
                 }
             }
         }
@@ -355,6 +355,22 @@ mod tests {
     }
 
     #[test]
+    fn test_weights_totalling_under_one_still_fit_a_large_label() {
+        // One row at weight 0.5: dividing 1e308 by the total 0.5 overflows, yet the mean is 1e308.
+        let matrix = Matrix::new(&[0.0], NonZeroUsize::MIN).unwrap();
+        let sample = Sample::weighted(
+            matrix,
+            &[1e308],
+            &[Weight::new(0.5).unwrap()],
+            Loss::SquaredError,
+        )
+        .unwrap();
+        let ridge = Ridge::fit(&sample, Penalty::new(0.5).unwrap()).unwrap();
+        assert_eq!(ridge.coefficients(), &[0.0]);
+        assert_eq!(ridge.intercept(), 1e308);
+    }
+
+    #[test]
     fn test_a_fit_whose_coefficient_overflows_is_refused() {
         // Centered rows -5 and 5 against labels -1e308 and 1e308: each moment term is 5e308, past f64::MAX.
         assert_eq!(
@@ -387,6 +403,36 @@ mod tests {
     }
 
     proptest! {
+        /// A row at an integer weight fits as that many copies of it, to within 1e-9 relative: floating addition is
+        /// not associative, so adding a copy's term twice into a running sum can round apart from adding it doubled.
+        #[test]
+        fn property_an_integer_weight_fits_as_that_many_copies(
+            rows in prop::collection::vec((-10.0..10.0f64, -10.0..10.0f64, -10.0..10.0f64, 1_u32..4), 3..30),
+            penalty in 0.01..10.0f64,
+        ) {
+            let values: Vec<f64> = rows.iter().flat_map(|(first, second, _, _)| [*first, *second]).collect();
+            let labels: Vec<f64> = rows.iter().map(|(_, _, label, _)| *label).collect();
+            let weights: Vec<Weight> =
+                rows.iter().map(|(_, _, _, copies)| Weight::new(f64::from(*copies)).unwrap()).collect();
+            let copied: Vec<_> = rows.iter().flat_map(|row| std::iter::repeat_n(row, row.3 as usize)).collect();
+            let copied_values: Vec<f64> = copied.iter().flat_map(|(first, second, _, _)| [*first, *second]).collect();
+            let copied_labels: Vec<f64> = copied.iter().map(|(_, _, label, _)| *label).collect();
+            let matrix = Matrix::new(&values, NonZeroUsize::new(2).unwrap()).unwrap();
+            let penalty = Penalty::new(penalty).unwrap();
+            let weighted = Ridge::fit(
+                &Sample::weighted(matrix, &labels, &weights, Loss::SquaredError).unwrap(),
+                penalty,
+            )
+            .unwrap();
+            let repeated = Ridge::fit(&sample(&copied_values, 2, &copied_labels), penalty).unwrap();
+            let close = |left: f64, right: f64| (left - right).abs() <= 1e-9 * (1.0 + left.abs().max(right.abs()));
+            prop_assert_eq!(weighted.coefficients().len(), 2);
+            prop_assert!(close(weighted.intercept(), repeated.intercept()), "{weighted:?} against {repeated:?}");
+            for (left, right) in weighted.coefficients().iter().zip(repeated.coefficients()) {
+                prop_assert!(close(*left, *right), "{weighted:?} against {repeated:?}");
+            }
+        }
+
         #[test]
         fn test_shifting_the_labels_moves_only_the_intercept(
             values in prop::collection::vec(-10.0..10.0f64, 6..30),

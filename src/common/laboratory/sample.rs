@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, Read};
+use crate::common::learning::matrix::Weight;
 use crate::common::market::Symbol;
 use crate::common::time::SessionDate;
 
@@ -89,8 +90,9 @@ impl InclusionRate {
     }
 
     /// The inverse-probability weight of one kept read in a stratum kept at this rate.
-    pub fn weight(self) -> f64 {
-        f64::from(MILLION) / f64::from(self.0.get())
+    pub fn weight(self) -> Weight {
+        Weight::new(f64::from(MILLION) / f64::from(self.0.get()))
+            .expect("a rate of one to a million per million weighs one to a million")
     }
 }
 
@@ -180,7 +182,7 @@ impl Inclusion {
     }
 
     /// The Horvitz-Thompson inverse-probability weight: `1_000_000 / rate`.
-    pub fn weight(self) -> f64 {
+    pub fn weight(self) -> Weight {
         self.rate.weight()
     }
 }
@@ -289,15 +291,18 @@ mod tests {
         let million = NonZeroU32::new(1_000_000).unwrap();
         let past = NonZeroU32::new(1_000_001).unwrap();
         assert_eq!(
-            InclusionRate::per_million(one).unwrap().weight(),
+            InclusionRate::per_million(one).unwrap().weight().get(),
             1_000_000.0
         );
         assert_eq!(
-            InclusionRate::per_million(ten_thousand).unwrap().weight(),
+            InclusionRate::per_million(ten_thousand)
+                .unwrap()
+                .weight()
+                .get(),
             100.0
         );
         assert_eq!(InclusionRate::per_million(million), Ok(InclusionRate::ALL));
-        assert_eq!(InclusionRate::ALL.weight(), 1.0);
+        assert_eq!(InclusionRate::ALL.weight().get(), 1.0);
         assert_eq!(
             InclusionRate::per_million(past),
             Err(InclusionRateRefusal { rate: past })
@@ -338,7 +343,7 @@ mod tests {
             let kept = included(&design, session(2), &read).unwrap();
             assert_eq!(kept.stratum(), Stratum::Spike);
             assert_eq!(kept.rate(), InclusionRate::ALL);
-            assert_eq!(kept.weight(), 1.0);
+            assert_eq!(kept.weight().get(), 1.0);
         }
         // Below the boundary, zero or negative spread, non-finite values, or unmeasured inputs are never spikes.
         for (step, spread) in [
@@ -364,7 +369,7 @@ mod tests {
         let quiet = read_with("AAA", 42, Ok(1.0), Ok(4.0));
         let kept = included(&keep_all, session(2), &quiet).unwrap();
         assert_eq!(kept.stratum(), Stratum::Quiet);
-        assert_eq!(kept.weight(), 1.0);
+        assert_eq!(kept.weight().get(), 1.0);
     }
 
     #[test]
@@ -472,7 +477,7 @@ mod tests {
                 let read = read_with(name, quote, Ok(0.5), Ok(4.0));
                 if let Some(kept) = included(&design, day, &read) {
                     assert_eq!(kept.stratum(), Stratum::Quiet);
-                    weight_sum += kept.weight();
+                    weight_sum += kept.weight().get();
                 }
             }
             let probability = f64::from(rate_raw) / f64::from(MILLION);

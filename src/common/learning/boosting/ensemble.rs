@@ -7,8 +7,8 @@ use crate::common::learning::boosting::bins::Bins;
 use crate::common::learning::boosting::histogram::{DerivativeError, Statistics};
 use crate::common::learning::boosting::tree::{Grower, Node, Tree};
 use crate::common::learning::boosting::{Fraction, Penalty};
-use crate::common::learning::loss::{Label, Loss, Prediction, Score};
-use crate::common::learning::matrix::{Input, Matrix, Sample};
+use crate::common::learning::loss::{Loss, Prediction, Score};
+use crate::common::learning::matrix::{Input, Matrix, Sample, Weight};
 use crate::common::learning::registry::stored::{Sealed, Stored};
 use crate::common::monoid::{Fold, Monoid, Sequence};
 
@@ -51,10 +51,11 @@ pub struct Settings {
     pub leaves: NonZeroUsize,
     /// Shrinks every leaf, so each tree corrects only part of what remains.
     pub learning_rate: Fraction,
+    /// The fewest rows a leaf may hold, counted both at their weights and one apiece.
     pub minimum_rows_per_leaf: NonZeroUsize,
     /// The share of inputs each tree may split on, drawn afresh per tree.
     pub input_fraction: Fraction,
-    /// The share of rows each tree is grown from, drawn afresh per tree.
+    /// The share of rows each tree is grown from, drawn afresh per tree and uniformly, whatever their weights.
     pub row_fraction: Fraction,
     pub penalty: Penalty,
     pub seed: u64,
@@ -116,11 +117,16 @@ impl Booster {
         settings: &Settings,
         fold: &impl Fold,
     ) -> Result<Self, FitError> {
-        let (matrix, labels, loss) = (train.matrix(), train.labels(), train.loss());
+        let (matrix, labels, weights, loss) = (
+            train.matrix(),
+            train.labels(),
+            train.weights(),
+            train.loss(),
+        );
         if matrix.rows() == 0 {
             return Err(FitError::NoTrainingRows);
         }
-        let base = loss.base(labels);
+        let base = loss.base(labels.iter().copied().zip(weights.iter().copied()));
         let (rounds, mut watch) = match stopping {
             Stopping::Early {
                 validation,
@@ -143,7 +149,7 @@ impl Booster {
                     });
                 }
                 let scores = vec![base; validation.matrix().rows()];
-                let best = (mean_loss(loss, &scores, validation.labels()), 0);
+                let best = (mean_loss(loss, &scores, validation), 0);
                 (
                     rounds,
                     Some(Watch {
@@ -156,7 +162,7 @@ impl Booster {
             }
             Stopping::Fixed { rounds } => (rounds, None),
         };
-        let bins = Bins::fit(&matrix);
+        let bins = Bins::fit(&matrix, weights);
         let codes = bins.quantize(&matrix);
         let mut scores = vec![base; matrix.rows()];
         let mut generator = Generator::new(settings.seed);
@@ -165,9 +171,10 @@ impl Booster {
             let statistics: Vec<Statistics> = scores
                 .iter()
                 .zip(labels)
+                .zip(weights)
                 .enumerate()
-                .map(|(row, (&score, &label))| {
-                    Statistics::of(loss.derivatives(score, label))
+                .map(|(row, ((&score, &label), &weight))| {
+                    Statistics::of(loss.derivatives(score, label), weight)
                         .map_err(|error| FitError::Derivative { row, error })
                 })
                 .collect::<Result<_, _>>()?;
@@ -186,7 +193,10 @@ impl Booster {
             };
             let tree = grower.grow(rows, &inputs, fold, |rows, statistics| {
                 let step = loss
-                    .renewed(rows.iter().map(|&row| (scores[row], labels[row])))
+                    .renewed(
+                        rows.iter()
+                            .map(|&row| (scores[row], labels[row], weights[row])),
+                    )
                     .unwrap_or_else(|| {
                         Score::new(
                             -statistics.gradient()
@@ -343,13 +353,15 @@ fn add_scores(scores: &mut [Score], tree: &Tree, matrix: &Matrix, fold: &impl Fo
     }
 }
 
-fn mean_loss(loss: Loss, scores: &[Score], labels: &[Label]) -> f64 {
-    scores
-        .iter()
-        .zip(labels)
-        .map(|(&score, &label)| loss.value(score, label))
-        .sum::<f64>()
-        / labels.len() as f64
+/// The loss over `sample` at `scores`, averaged by the rows' weights.
+fn mean_loss(loss: Loss, scores: &[Score], sample: &Sample) -> f64 {
+    Weight::summed_mean(
+        scores
+            .iter()
+            .zip(sample.labels())
+            .map(|(&score, &label)| loss.value(score, label))
+            .zip(sample.weights().iter().copied()),
+    )
 }
 
 /// Early stopping's running state: the validation scores and the best loss with the round that reached it.
@@ -364,7 +376,7 @@ impl Watch<'_> {
     /// Adds `tree` to the validation scores and says whether `patience` rounds have now passed without a better loss.
     fn stops_after(&mut self, tree: &Tree, round: usize, loss: Loss, fold: &impl Fold) -> bool {
         add_scores(&mut self.scores, tree, &self.validation.matrix(), fold);
-        let current = mean_loss(loss, &self.scores, self.validation.labels());
+        let current = mean_loss(loss, &self.scores, self.validation);
         if current < self.best.0 {
             self.best = (current, round);
         }
@@ -390,6 +402,7 @@ mod tests {
 
     use super::*;
     use crate::common::learning::loss::Level;
+    use crate::common::learning::ridge::Ridge;
     use crate::common::monoid::{Sequential, laws};
 
     fn settings() -> Settings {
@@ -659,7 +672,12 @@ mod tests {
         )
         .unwrap();
         let booster = Booster::fit(&train, early(&validation), &settings(), &Sequential).unwrap();
-        let base = mean_squared_error(&[loss.base(train.labels()).get(); 800], validation_labels);
+        let rows = train
+            .labels()
+            .iter()
+            .copied()
+            .zip(train.weights().iter().copied());
+        let base = mean_squared_error(&[loss.base(rows).get(); 800], validation_labels);
         let fitted = mean_squared_error(
             &predicted(&booster, &validation.matrix()),
             validation_labels,
@@ -745,7 +763,10 @@ mod tests {
             ),
             Err(FitError::Derivative {
                 row: 2,
-                error: DerivativeError { value: -8e15 }
+                error: DerivativeError {
+                    value: -8e15,
+                    weight: Weight::ONE
+                }
             })
         );
         assert_eq!(
@@ -904,5 +925,131 @@ mod tests {
                 mapped.predict(&Matrix::new(&transformed, width).unwrap()).unwrap()
             );
         }
+
+        /// A row at an integer weight fits as that many copies of it, tree for tree and bit for bit, under every
+        /// loss; integer labels keep the base's floating sums exact, every row is grown from, since a draw over a
+        /// longer list of copies picks other rows, and a leaf needs one row, since its row floor counts a weighted row
+        /// once.
+        #[test]
+        fn property_an_integer_weight_fits_as_that_many_copies(
+            rows in prop::collection::vec(
+                (prop::collection::vec(prop::option::weighted(0.9, -6_i32..6), 3), -20_i32..20, 1_u32..4),
+                1..60,
+            ),
+            seed in 0_u64..1_000,
+        ) {
+            let settings = Settings {
+                leaves: NonZeroUsize::new(4).unwrap(),
+                learning_rate: Fraction::new(0.25).unwrap(),
+                minimum_rows_per_leaf: NonZeroUsize::MIN,
+                input_fraction: Fraction::new(0.6).unwrap(),
+                row_fraction: Fraction::new(1.0).unwrap(),
+                penalty: Penalty::new(1.0).unwrap(),
+                seed,
+            };
+            let value = |input: &Option<i32>| input.map_or(f64::NAN, f64::from);
+            let values: Vec<f64> = rows.iter().flat_map(|(inputs, _, _)| inputs.iter().map(value)).collect();
+            let weights: Vec<Weight> =
+                rows.iter().map(|(_, _, copies)| Weight::new(f64::from(*copies)).unwrap()).collect();
+            let copied: Vec<&(Vec<Option<i32>>, i32, u32)> =
+                rows.iter().flat_map(|row| std::iter::repeat_n(row, row.2 as usize)).collect();
+            let copied_values: Vec<f64> =
+                copied.iter().flat_map(|(inputs, _, _)| inputs.iter().map(value)).collect();
+            let width = NonZeroUsize::new(3).unwrap();
+            for loss in [Loss::SquaredError, Loss::Quantile(Level::try_from(0.3).unwrap()), Loss::Logistic] {
+                let label = |label: i32| match loss {
+                    Loss::SquaredError | Loss::Quantile(_) => f64::from(label),
+                    Loss::Logistic => f64::from(u8::from(label > 0)),
+                };
+                let labels: Vec<f64> = rows.iter().map(|(_, value, _)| label(*value)).collect();
+                let copied_labels: Vec<f64> = copied.iter().map(|(_, value, _)| label(*value)).collect();
+                let weighted =
+                    Sample::weighted(Matrix::new(&values, width).unwrap(), &labels, &weights, loss).unwrap();
+                let repeated = Sample::new(Matrix::new(&copied_values, width).unwrap(), &copied_labels, loss).unwrap();
+                let stopping = Stopping::Fixed { rounds: 4 };
+                prop_assert_eq!(
+                    Booster::fit(&weighted, stopping, &settings, &Sequential).unwrap(),
+                    Booster::fit(&repeated, stopping, &settings, &Sequential).unwrap(),
+                    "{:?}",
+                    loss
+                );
+            }
+        }
+    }
+
+    /// A median residual of 1e300 at weight 1e12 overflows the weighted sum, yet the mean loss is the row's own.
+    #[test]
+    fn test_a_validation_loss_whose_weighted_sum_overflows_is_still_its_mean() {
+        let median = Loss::Quantile(Level::try_from(0.5).unwrap());
+        let matrix = Matrix::new(&[0.0], NonZeroUsize::MIN).unwrap();
+        let validation =
+            Sample::weighted(matrix, &[1e300], &[Weight::new(1e12).unwrap()], median).unwrap();
+        let score = Score::new(0.0);
+        assert_eq!(
+            mean_loss(median, &[score], &validation),
+            median.value(score, validation.labels()[0])
+        );
+    }
+
+    /// Every row at weight one reproduces, bit for bit, the fits serialized from the code before weights existed.
+    #[test]
+    fn test_unit_weights_reproduce_the_unweighted_fits() {
+        let mut generator = Generator::new(11);
+        let mut uniform = || (generator.next_u64() >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
+        let (mut values, mut labels) = (Vec::new(), Vec::new());
+        for _ in 0..60 {
+            let (signal, noise) = (uniform(), uniform());
+            values.extend([signal, noise]);
+            labels.push(if signal > 0.0 { 1.0 } else { -1.0 } + 0.2 * uniform());
+        }
+        let binary: Vec<f64> = labels
+            .iter()
+            .map(|label| f64::from(u8::from(*label > 0.0)))
+            .collect();
+        let matrix = Matrix::new(&values, NonZeroUsize::new(2).unwrap()).unwrap();
+        let settings = Settings {
+            leaves: NonZeroUsize::new(3).unwrap(),
+            learning_rate: Fraction::new(0.5).unwrap(),
+            minimum_rows_per_leaf: NonZeroUsize::new(5).unwrap(),
+            input_fraction: Fraction::new(1.0).unwrap(),
+            row_fraction: Fraction::new(0.8).unwrap(),
+            penalty: Penalty::new(1.0).unwrap(),
+            seed: 7,
+        };
+        let pinned = [
+            (
+                Loss::SquaredError,
+                &labels,
+                r#"{"loss":"SquaredError","width":2,"base":-0.2212346462592651,"ensemble":[[{"Split":{"input":0,"threshold":-0.015520444448185566,"missing_left":false,"gain":44.13247952147091,"left":1,"right":2}},{"Leaf":{"value":-0.371879953382692}},{"Leaf":{"value":0.5869934669521172}}],[{"Split":{"input":0,"threshold":-0.0018523520199122956,"missing_left":false,"gain":13.14397801278265,"left":1,"right":2}},{"Leaf":{"value":-0.20852896234357793}},{"Leaf":{"value":0.3108878712103303}}]]}"#,
+            ),
+            (
+                Loss::Quantile(Level::try_from(0.3).unwrap()),
+                &labels,
+                r#"{"loss":{"Quantile":0.3},"width":2,"base":-0.993221825944315,"ensemble":[[{"Split":{"input":0,"threshold":-0.07049891186100088,"missing_left":false,"gain":3.1721513605453664,"left":1,"right":2}},{"Split":{"input":1,"threshold":0.34247108593574843,"missing_left":false,"gain":1.1860119047632904,"left":3,"right":4}},{"Leaf":{"value":0.9720334851285009}},{"Leaf":{"value":-0.02765246082036582}},{"Leaf":{"value":0.004097742798714221}}],[{"Split":{"input":0,"threshold":-0.0018523520199122956,"missing_left":false,"gain":3.6537649542523223,"left":1,"right":2}},{"Split":{"input":0,"threshold":-0.0793294144413948,"missing_left":false,"gain":1.6831964970320121,"left":3,"right":4}},{"Leaf":{"value":0.5081275955212803}},{"Leaf":{"value":-0.005515661483187606}},{"Leaf":{"value":-0.4850636027073313}}]]}"#,
+            ),
+            (
+                Loss::Logistic,
+                &binary,
+                r#"{"loss":"Logistic","width":2,"base":-0.4754236967150748,"ensemble":[[{"Split":{"input":0,"threshold":-0.015520444448185566,"missing_left":false,"gain":40.702166366825594,"left":1,"right":2}},{"Leaf":{"value":-0.7075922061221073}},{"Leaf":{"value":1.0668217916751992}}],[{"Split":{"input":0,"threshold":-0.0018523520199122956,"missing_left":false,"gain":17.095113572008533,"left":1,"right":2}},{"Leaf":{"value":-0.5739927642375661}},{"Leaf":{"value":0.637745758986008}}]]}"#,
+            ),
+        ];
+        let ones = vec![Weight::ONE; 60];
+        for (loss, labels, text) in pinned {
+            let sample = Sample::weighted(matrix, labels, &ones, loss).unwrap();
+            let booster = Booster::fit(
+                &sample,
+                Stopping::Fixed { rounds: 2 },
+                &settings,
+                &Sequential,
+            )
+            .unwrap();
+            assert_eq!(serde_json::to_string(&booster).unwrap(), text, "{loss:?}");
+        }
+        let sample = Sample::weighted(matrix, &labels, &ones, Loss::SquaredError).unwrap();
+        let ridge = Ridge::fit(&sample, Penalty::new(0.5).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&ridge).unwrap(),
+            r#"{"intercept":-0.14573020106992512,"coefficients":[2.7873860494374707,0.17662147243528187]}"#
+        );
     }
 }

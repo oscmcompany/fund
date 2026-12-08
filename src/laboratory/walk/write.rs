@@ -784,8 +784,12 @@ pub(crate) mod tests {
     use crate::common::fold::read::{Features, Unmeasured};
     use crate::common::laboratory::forward::{ForwardHorizons, Labeler, RestingWindow};
     use crate::common::laboratory::sample::{
-        InclusionRate, SampleDesign, SampleSeed, SpikeFloor, included,
+        InclusionRate, SampleDesign, SampleSeed, SpikeFloor, Stratum, included,
     };
+    use crate::common::learning::boosting::Penalty;
+    use crate::common::learning::loss::Loss;
+    use crate::common::learning::matrix::{Matrix, Sample, Weight};
+    use crate::common::learning::ridge::Ridge;
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
@@ -835,6 +839,11 @@ pub(crate) mod tests {
     }
 
     fn sample_read(number: u64, seconds: i64) -> Read {
+        stepped_read(number, seconds, 12.0)
+    }
+
+    /// A read whose 5 s mid step is `step` against a trailing spread of 4.
+    fn stepped_read(number: u64, seconds: i64, step: f64) -> Read {
         let touch = DecisionQuote::Quoted(LastQuote::of_standing(
             &StandingQuote::new(
                 instant(seconds - 1),
@@ -847,7 +856,7 @@ pub(crate) mod tests {
         ));
         let features = Features::measure(|feature| {
             if feature == Feature::LargestMidStepSecondsFive {
-                Ok(12.0)
+                Ok(step)
             } else if feature == Feature::ScreenTrailingSpread {
                 Ok(4.0)
             } else {
@@ -1026,6 +1035,134 @@ pub(crate) mod tests {
         assert_eq!(
             instants("screen_quoted_at"),
             [1_772_461_859_000_000_000, 1_772_461_860_000_000_000]
+        );
+    }
+
+    /// The weight a fit reads back from a written sample is its stratum's inverse-probability weight, so a quiet read
+    /// kept at half the rate fits as that read appearing twice beside the spikes kept whole.
+    #[test]
+    fn test_a_written_sample_fits_at_its_inclusion_weights() {
+        let date = session().date();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::per_million(NonZeroU32::new(500_000).unwrap()).unwrap(),
+        );
+        let mut writer =
+            SampleWriter::new(&[Feature::LargestMidStepSecondsFive], Vec::new()).unwrap();
+        let (mut spikes, mut quiet) = (0, 0);
+        for number in 1..200_u64 {
+            let read = stepped_read(number, 60 + number as i64, (number % 13) as f64);
+            let kept = match included(&design, date, &read) {
+                Some(inclusion) => match (inclusion.stratum(), spikes < 4, quiet < 4) {
+                    (Stratum::Spike, true, _) => {
+                        spikes += 1;
+                        Some(inclusion)
+                    }
+                    (Stratum::Quiet, _, true) => {
+                        quiet += 1;
+                        Some(inclusion)
+                    }
+                    (Stratum::Spike, false, _) | (Stratum::Quiet, _, false) => None,
+                },
+                None => None,
+            };
+            if let Some(inclusion) = kept {
+                writer.push(date, &read, inclusion).unwrap();
+            }
+        }
+        assert_eq!((spikes, quiet), (4, 4));
+        let (bytes, _) = writer.finish().unwrap();
+        let batches = read_batches(bytes);
+        let column = |name: &str| -> Vec<ArrayRef> {
+            batches
+                .iter()
+                .map(|batch| batch.column_by_name(name).unwrap().clone())
+                .collect()
+        };
+        let steps: Vec<f64> = column("largest_mid_step_seconds_5")
+            .iter()
+            .flat_map(|array| {
+                let array = array.as_any().downcast_ref::<Float64Array>().unwrap();
+                array.values().to_vec()
+            })
+            .collect();
+        let weights: Vec<Weight> = column("inclusion_rate")
+            .iter()
+            .flat_map(|array| {
+                let array = array.as_any().downcast_ref::<UInt32Array>().unwrap();
+                array.values().to_vec()
+            })
+            .map(|rate| {
+                InclusionRate::per_million(NonZeroU32::new(rate).unwrap())
+                    .unwrap()
+                    .weight()
+            })
+            .collect();
+        // A spike's step reaches twice the trailing spread of 4.
+        let strata: Vec<(bool, f64)> = steps
+            .iter()
+            .zip(&weights)
+            .map(|(step, weight)| (*step >= 8.0, weight.get()))
+            .collect();
+        assert_eq!(
+            (
+                strata.len(),
+                strata.iter().filter(|(spike, _)| *spike).count()
+            ),
+            (8, 4)
+        );
+        for (spike, weight) in strata {
+            assert_eq!(weight, if spike { 1.0 } else { 2.0 });
+        }
+        let labels: Vec<f64> = steps
+            .iter()
+            .enumerate()
+            .map(|(row, step)| 0.5 * step + [0.3, -0.2, 0.1, -0.4][row % 4] * (row as f64))
+            .collect();
+        let width = NonZeroUsize::MIN;
+        let penalty = Penalty::new(1.0).unwrap();
+        let weighted = Ridge::fit(
+            &Sample::weighted(
+                Matrix::new(&steps, width).unwrap(),
+                &labels,
+                &weights,
+                Loss::SquaredError,
+            )
+            .unwrap(),
+            penalty,
+        )
+        .unwrap();
+        let copies = |values: &[f64]| -> Vec<f64> {
+            values
+                .iter()
+                .zip(&weights)
+                .flat_map(|(value, weight)| std::iter::repeat_n(*value, weight.get() as usize))
+                .collect()
+        };
+        let (copied_steps, copied_labels) = (copies(&steps), copies(&labels));
+        assert_eq!(copied_steps.len(), 12);
+        let fit = |values: &[f64], labels: &[f64]| {
+            let matrix = Matrix::new(values, width).unwrap();
+            Ridge::fit(
+                &Sample::new(matrix, labels, Loss::SquaredError).unwrap(),
+                penalty,
+            )
+            .unwrap()
+        };
+        let repeated = fit(&copied_steps, &copied_labels);
+        let unweighted = fit(&steps, &labels);
+        let gap = |left: &Ridge, right: &Ridge| {
+            (left.intercept() - right.intercept()).abs()
+                + (left.coefficients()[0] - right.coefficients()[0]).abs()
+        };
+        assert!(
+            gap(&weighted, &repeated) < 1e-9,
+            "{weighted:?} against {repeated:?}"
+        );
+        assert!(
+            gap(&weighted, &unweighted) > 1e-3,
+            "{weighted:?} against {unweighted:?}"
         );
     }
 
