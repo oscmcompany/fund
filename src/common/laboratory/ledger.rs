@@ -1001,6 +1001,56 @@ mod tests {
         )
     }
 
+    /// A swarm of trades: each case first enables some names, some sides, costed or free fills and cheap or dear
+    /// prices, then draws every trade from what it enabled, so a case of one name's shorts alone, which uniform draws
+    /// almost never reach, is as likely as a mixed one.
+    fn swarm_trades(
+        count: std::ops::Range<usize>,
+    ) -> impl Strategy<Value = Vec<(usize, bool, u64, i64, u128)>> {
+        (
+            prop::sample::subsequence(vec![0_usize, 1, 2], 1..=3),
+            prop::sample::subsequence(vec![true, false], 1..=2),
+            any::<bool>(),
+            prop::sample::select(vec![1_i64..5, 1_i64..200]),
+        )
+            .prop_flat_map(move |(names, sides, costed, dollars)| {
+                let cents = match costed {
+                    true => 0_u128..100,
+                    false => 0_u128..1,
+                };
+                prop::collection::vec(
+                    (
+                        prop::sample::select(names),
+                        prop::sample::select(sides),
+                        1_u64..300,
+                        dollars,
+                        cents,
+                    ),
+                    count.clone(),
+                )
+            })
+    }
+
+    /// The phase each of a swarm's trades meets: a case enables some phases, the open, the flat window, before the
+    /// open and after the close, and draws from those.
+    fn swarm_phases(count: usize) -> impl Strategy<Value = Vec<SessionPhase>> {
+        prop::sample::subsequence(
+            vec![
+                open(),
+                // Inside the flat window before the close, which refuses new exposure.
+                SessionPhase::Open {
+                    until_close: TimeDelta::minutes(5),
+                },
+                SessionPhase::BeforeOpen {
+                    until_open: TimeDelta::hours(1),
+                },
+                SessionPhase::AfterClose,
+            ],
+            1..=4,
+        )
+        .prop_flat_map(move |phases| prop::collection::vec(prop::sample::select(phases), count))
+    }
+
     fn build(index: usize, buying: bool, whole: u64, dollars_each: i64, cents: u128) -> Fill {
         let side = match buying {
             true => Side::Buy,
@@ -1020,13 +1070,17 @@ mod tests {
         /// refusing a fill is exactly leaving it out.
         #[test]
         fn test_the_book_is_the_opening_combined_with_every_accepted_fill(
-            trades in prop::collection::vec(any_trade(), 0..40),
+            (trades, phases) in swarm_trades(0..40).prop_flat_map(|trades| {
+                let count = trades.len();
+                (Just(trades), swarm_phases(count))
+            }),
+            borrow in prop::sample::select(vec![Borrow::Available, Borrow::Unavailable]),
         ) {
             let mut ledger = ledger(40_000, 5_000, 2);
             let mut accepted = vec![Book::funded(dollars(20_000))];
-            for (index, buying, whole, dollars_each, cents) in trades {
+            for ((index, buying, whole, dollars_each, cents), phase) in trades.into_iter().zip(phases) {
                 let fill = build(index, buying, whole, dollars_each, cents);
-                if let Ok(next) = ledger.trade(&fill, open(), Borrow::Available, |_| Some(price(dollars_each))) {
+                if let Ok(next) = ledger.trade(&fill, phase, borrow, |_| Some(price(dollars_each))) {
                     accepted.push(Book::of(&fill));
                     ledger = next;
                 }

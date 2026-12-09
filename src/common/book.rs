@@ -461,14 +461,45 @@ mod tests {
             })
     }
 
-    fn arbitrary_book() -> impl Strategy<Value = Book> {
+    /// A swarm of fills: each case first enables some names, some sides, costed or free fills and a price range,
+    /// then draws every fill from what it enabled, so a case of one name's sells alone, which uniform draws almost
+    /// never reach, is as likely as a mixed one.
+    fn swarm_fills(count: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Fill>> {
         (
-            0..1_000_000_000_000_000i128,
-            prop::collection::vec(arbitrary_fill(), 0..6),
+            prop::sample::subsequence(vec!["AAPL", "MSFT", "SPY"], 1..=3),
+            prop::sample::subsequence(vec![Side::Buy, Side::Sell], 1..=2),
+            any::<bool>(),
+            prop::sample::select(vec![1..10_000i64, 1..1_000_000_000i64]),
         )
-            .prop_map(|(cash, fills)| {
-                Book::funded(Cash(cash)).combine(concatenate(fills.iter().map(Book::of)))
+            .prop_flat_map(move |(names, sides, costed, ticks)| {
+                let costs = match costed {
+                    true => 0..=100u128,
+                    false => 0..=0u128,
+                };
+                prop::collection::vec(
+                    (
+                        prop::sample::select(names),
+                        prop::sample::select(sides),
+                        1..10_000u64,
+                        ticks,
+                        costs,
+                    )
+                        .prop_map(|(raw, side, shares, ticks, percent)| {
+                            let notional = DollarVolume::of(
+                                Price::from_ticks(ticks).unwrap(),
+                                Shares::whole(shares).unwrap(),
+                            );
+                            fill(raw, side, shares, ticks, notional.units() * percent / 100)
+                        }),
+                    count.clone(),
+                )
             })
+    }
+
+    fn arbitrary_book() -> impl Strategy<Value = Book> {
+        (0..1_000_000_000_000_000i128, swarm_fills(0..6)).prop_map(|(cash, fills)| {
+            Book::funded(Cash(cash)).combine(concatenate(fills.iter().map(Book::of)))
+        })
     }
 
     /// A buy spends its notional and cost and a sell receives its notional less its cost, in exact units.
