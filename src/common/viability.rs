@@ -159,8 +159,8 @@ impl ModeledFees {
         }
     }
 
-    /// Every fill of `fills` priced under `regime` as removing liquidity, true while every live order crosses; task
-    /// 11c's resting orders must price their own.
+    /// Every fill of `fills` priced under `regime` as removing liquidity, which holds only while every live order
+    /// crosses.
     pub fn of_fills(regime: &FeeRegime, fills: &[Fill]) -> Self {
         fills
             .iter()
@@ -706,7 +706,7 @@ mod tests {
     }
 
     /// A reading's net and reach are written for a reader but derived on reading back, so a written net that disagrees
-    /// with its gross and fees cannot load.
+    /// with its gross and fees is ignored.
     #[test]
     fn test_a_reading_derives_its_net_and_reach_from_what_it_stores() {
         let line = IsoLine::new(cash(20), DollarVolume::from_units(100)).unwrap();

@@ -12,7 +12,7 @@ use crate::common::decision::{Declined, ForecastModel, Sizing, assess};
 use crate::common::fold::timing::Horizon;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Tally;
-use crate::common::strategy::{Decide, Decided, Decision, Trigger};
+use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger};
 
 /// Until when an open position is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,24 +188,28 @@ impl Decide for Forecasting {
         self.open.retain(|_, opened| !opened.until.passed(now));
         // Each open name the book holds on its side wants the size it entered, so a roll into it never shrinks it; a name
         // no longer open, or never opened, goes flat.
-        let kept =
-            self.open
-                .iter()
-                .fold(Decided::flat(), |decided, (symbol, opened)| match holds_on(
-                    decision.book.position(symbol),
-                    opened.admitted.side(),
-                ) {
-                    true => decided
-                        .clone()
-                        .hold(
-                            decision.book,
-                            symbol.clone(),
-                            opened.shares,
-                            opened.admitted,
-                        )
-                        .unwrap_or(decided),
+        let kept = self
+            .open
+            .iter()
+            .fold(Decided::flat(), |decided, (symbol, opened)| {
+                let held = decision.book.position(symbol);
+                match holds_on(held, opened.admitted.side()) {
+                    true => match decided.clone().hold(
+                        decision.book,
+                        symbol.clone(),
+                        opened.shares,
+                        opened.admitted,
+                    ) {
+                        Ok(holding) => holding,
+                        // Unreachable while the side is checked and shorts are whole, but never exit on a refusal.
+                        Err(_) => match Holding::try_from(held) {
+                            Ok(holding) => decided.keep(decision.book, symbol.clone(), holding),
+                            Err(_) => decided,
+                        },
+                    },
                     false => decided,
-                });
+                }
+            });
         let decided = self.on_read(decision, cost, kept);
         // A position the book no longer holds was exited by risk or the broker, so it is no longer open.
         self.open.retain(|symbol, _| {
@@ -229,7 +233,7 @@ mod tests {
     use crate::common::decision::fixtures::{cost, model, read, symbol};
     use crate::common::market::state::MarketState;
     use crate::common::market::{DollarVolume, Shares};
-    use crate::common::strategy::{Holding, Want};
+    use crate::common::strategy::Want;
 
     /// $1,000 a trade, uncapped.
     fn sizing() -> Sizing {

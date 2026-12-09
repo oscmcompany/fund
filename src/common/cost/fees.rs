@@ -532,6 +532,25 @@ mod tests {
         assert_eq!(Liquidity::Removing.to_string(), "removing");
     }
 
+    #[test]
+    fn test_charge_refusal_kind_names_agree_between_strum_and_serde() {
+        for kind in ChargeRefusalKind::iter() {
+            let serialized = serde_json::to_string(&kind).unwrap();
+            assert_eq!(serialized, format!("\"{kind}\""));
+            assert_eq!(ChargeRefusalKind::from_str(&kind.to_string()), Ok(kind));
+            assert_eq!(
+                serde_json::from_str::<ChargeRefusalKind>(&serialized).unwrap(),
+                kind
+            );
+        }
+        assert_eq!(
+            ChargeRefusalKind::iter()
+                .map(|kind| kind.to_string())
+                .collect::<Vec<_>>(),
+            ["out_of_range", "cap_below_dollar"]
+        );
+    }
+
     proptest! {
         /// At a dollar or more, the cap only lowers a removing fill's fee, never touches an adding one, and binds only
         /// above itself.
