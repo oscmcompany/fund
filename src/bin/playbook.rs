@@ -1,23 +1,79 @@
-//! Uploads a playbook to the profile bucket, where the trader reads it at startup, and journals the upload under
-//! `producer=operator`: `playbook upload <path>`.
+//! Uploads a playbook, or a model or cost model version it pins, to the profile bucket, where the trader reads them at
+//! startup, and journals the upload under `producer=operator`: `playbook upload <path>`,
+//! `playbook upload-model <ridge|booster> <directory>` or `playbook upload-cost <name> <version> <path>`.
 
-use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chrono::{DateTime, Utc};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+use fund::common::cost::model::{CostKey, CostModel, CostPin};
 use fund::common::journal::{Observation, Record, RunId};
-use fund::common::playbook::{Playbook, PlaybookUploaded};
-use fund::common::storage::{ConfigurationKey, EntityTag, JournalKey, Key, ObjectKey};
+use fund::common::learning::boosting::ensemble::Booster;
+use fund::common::learning::registry::{
+    Digest, MANIFEST_FILE, Model, ModelName, ModelPin, WEIGHTS_FILE,
+};
+use fund::common::learning::ridge::Ridge;
+use fund::common::playbook::{Playbook, PlaybookUploaded, ScorerKind, VersionUploaded};
+use fund::common::storage::{ConfigurationKey, EntityTag, JournalKey, Key, ModelFile, ObjectKey};
 use fund::common::time::SessionDate;
 use fund::journal::built_commit;
 use fund::records::{RefusedToStart, merge_into};
 use fund::storage::Bucket;
 
-const USAGE: &str = "playbook upload <path>";
+const USAGE: &str = "playbook upload <path> | upload-model <ridge|booster> <directory> | upload-cost <name> <version> <path>";
+
+/// What the operator asked to upload.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Playbook(PathBuf),
+    Model {
+        scorer: ScorerKind,
+        directory: PathBuf,
+    },
+    Cost {
+        name: ModelName,
+        version: NonZeroU32,
+        path: PathBuf,
+    },
+}
+
+/// The command `arguments` name, or `None` when they name none.
+fn command(arguments: &[String]) -> Option<Command> {
+    match arguments {
+        [command, path] if command == "upload" => Some(Command::Playbook(PathBuf::from(path))),
+        [command, scorer, directory] if command == "upload-model" => Some(Command::Model {
+            scorer: scorer.parse().ok()?,
+            directory: PathBuf::from(directory),
+        }),
+        [command, name, version, path] if command == "upload-cost" => Some(Command::Cost {
+            name: ModelName::new(name).ok()?,
+            version: version.parse().ok()?,
+            path: PathBuf::from(path),
+        }),
+        _ => None,
+    }
+}
+
+/// What uploading a pinned version does: a version is written once, so only the same bytes may already be there.
+#[derive(Debug, PartialEq, Eq)]
+enum Versioned {
+    Create,
+    Unchanged,
+    /// Other bytes hold the version, which a refit must take a new version for.
+    Taken,
+}
+
+fn versioned(held: Option<&[u8]>, contents: &[u8]) -> Versioned {
+    match held {
+        None => Versioned::Create,
+        Some(bytes) if bytes == contents => Versioned::Unchanged,
+        Some(_) => Versioned::Taken,
+    }
+}
 
 /// What uploading a playbook does to the one held now.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,19 +95,8 @@ fn upload<'a>(held: Option<&'a (Vec<u8>, EntityTag)>, contents: &[u8]) -> Upload
 }
 
 /// The upload's record, the first and only of its own run, and the operator journal of the session it happened in.
-fn uploaded(
-    contents: String,
-    replaced: Option<EntityTag>,
-    run: RunId,
-    at: DateTime<Utc>,
-) -> (JournalKey, Record) {
-    let record = Record::new(
-        run,
-        NonZeroU64::MIN,
-        at,
-        built_commit(),
-        Observation::PlaybookUploaded(PlaybookUploaded::new(contents, replaced)),
-    );
+fn uploaded(observation: Observation, run: RunId, at: DateTime<Utc>) -> (JournalKey, Record) {
+    let record = Record::new(run, NonZeroU64::MIN, at, built_commit(), observation);
     (JournalKey::operator(SessionDate::at(at)), record)
 }
 
@@ -65,14 +110,31 @@ async fn main() -> ExitCode {
         )
         .init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let path = match arguments.as_slice() {
-        [command, path] if command == "upload" => PathBuf::from(path),
-        _ => {
-            tracing::error!(?arguments, usage = USAGE, "Usage refused");
+    let Some(command) = command(&arguments) else {
+        tracing::error!(?arguments, usage = USAGE, "Usage refused");
+        return RefusedToStart.into();
+    };
+    let profile = match Bucket::profile(&aws_config::load_from_env().await) {
+        Ok(profile) => profile,
+        Err(refusal) => {
+            tracing::error!(%refusal, "Records configuration refused");
             return RefusedToStart.into();
         }
     };
-    let contents = match std::fs::read_to_string(&path) {
+    match command {
+        Command::Playbook(path) => upload_playbook(&profile, &path).await,
+        Command::Model { scorer, directory } => upload_model(&profile, scorer, &directory).await,
+        Command::Cost {
+            name,
+            version,
+            path,
+        } => upload_cost(&profile, CostKey::new(name, version), &path).await,
+    }
+}
+
+/// Uploads the playbook at `path`, refused unless it parses as the trader would read it.
+async fn upload_playbook(profile: &Bucket, path: &Path) -> ExitCode {
+    let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) => {
             tracing::error!(path = %path.display(), %error, "Playbook not read");
@@ -84,13 +146,6 @@ async fn main() -> ExitCode {
         tracing::error!(path = %path.display(), %refusal, "Playbook refused");
         return RefusedToStart.into();
     }
-    let profile = match Bucket::profile(&aws_config::load_from_env().await) {
-        Ok(profile) => profile,
-        Err(refusal) => {
-            tracing::error!(%refusal, "Records configuration refused");
-            return RefusedToStart.into();
-        }
-    };
     let key = ConfigurationKey::Playbook;
     let held = match profile.get_tagged(&key).await {
         Ok(held) => held,
@@ -121,14 +176,137 @@ async fn main() -> ExitCode {
         replaced = replaced.is_some(),
         "Playbook uploaded"
     );
-    let (journal, record) = uploaded(contents, replaced, RunId::new(Uuid::new_v4()), Utc::now());
+    journal_upload(
+        profile,
+        Observation::PlaybookUploaded(PlaybookUploaded::new(contents, replaced)),
+    )
+    .await
+}
+
+/// Writes each of `files` under its key once, in order, refusing a version other bytes already hold.
+async fn write_once(profile: &Bucket, files: &[(ConfigurationKey, &[u8])]) -> Result<(), ExitCode> {
+    for (key, bytes) in files {
+        let held = profile.get(key).await.map_err(|error| {
+            tracing::error!(path = key.path(), %error, "Held version not read");
+            ExitCode::FAILURE
+        })?;
+        match versioned(held.as_deref(), bytes) {
+            Versioned::Unchanged => tracing::info!(path = key.path(), "Version unchanged"),
+            Versioned::Taken => {
+                tracing::error!(path = key.path(), "Version already holds other bytes");
+                return Err(ExitCode::FAILURE);
+            }
+            Versioned::Create => profile.create(key, bytes.to_vec()).await.map_err(|error| {
+                tracing::error!(path = key.path(), %error, "Version not uploaded");
+                ExitCode::FAILURE
+            })?,
+        }
+    }
+    Ok(())
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
+    std::fs::read(path).map_err(|error| {
+        tracing::error!(path = %path.display(), %error, "File not read");
+        ExitCode::from(RefusedToStart)
+    })
+}
+
+/// Uploads the model version in `directory`, weights before manifest, refused unless it opens as `scorer`'s family
+/// from its own pin.
+async fn upload_model(profile: &Bucket, scorer: ScorerKind, directory: &Path) -> ExitCode {
+    let (manifest, weights) = match (
+        read_bytes(&directory.join(MANIFEST_FILE)),
+        read_bytes(&directory.join(WEIGHTS_FILE)),
+    ) {
+        (Ok(manifest), Ok(weights)) => (manifest, weights),
+        (Err(code), _) | (_, Err(code)) => return code,
+    };
+    let pin = match ModelPin::of(&manifest) {
+        Ok(pin) => pin,
+        Err(refusal) => {
+            tracing::error!(%refusal, "Manifest refused");
+            return RefusedToStart.into();
+        }
+    };
+    let opened = match scorer {
+        ScorerKind::Ridge => Model::<Ridge>::open_as_stored(&pin, &manifest, &weights).map(|_| ()),
+        ScorerKind::Booster => {
+            Model::<Booster>::open_as_stored(&pin, &manifest, &weights).map(|_| ())
+        }
+    };
+    if let Err(refusal) = opened {
+        tracing::error!(%refusal, "Model refused");
+        return RefusedToStart.into();
+    }
+    let key = |file| ConfigurationKey::Model {
+        key: pin.key().clone(),
+        file,
+    };
+    let manifest_key = key(ModelFile::Manifest);
+    if let Err(code) = write_once(
+        profile,
+        &[
+            (key(ModelFile::Weights), weights.as_slice()),
+            (manifest_key.clone(), manifest.as_slice()),
+        ],
+    )
+    .await
+    {
+        return code;
+    }
+    tracing::info!(
+        path = manifest_key.path(),
+        manifest_sha256 = pin.manifest().as_str(),
+        "Model uploaded"
+    );
+    journal_upload(
+        profile,
+        Observation::ModelUploaded(VersionUploaded::new(
+            manifest_key.path(),
+            pin.manifest().clone(),
+        )),
+    )
+    .await
+}
+
+/// Uploads the cost model at `path` as `key`, refused unless it opens from its own bytes.
+async fn upload_cost(profile: &Bucket, key: CostKey, path: &Path) -> ExitCode {
+    let bytes = match read_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let pin = CostPin::of(key.clone(), &bytes);
+    if let Err(refusal) = CostModel::open(&pin, &bytes) {
+        tracing::error!(%refusal, "Cost model refused");
+        return RefusedToStart.into();
+    }
+    let stored = ConfigurationKey::CostModel(key);
+    if let Err(code) = write_once(profile, &[(stored.clone(), bytes.as_slice())]).await {
+        return code;
+    }
+    tracing::info!(
+        path = stored.path(),
+        sha256 = pin.digest().as_str(),
+        "Cost model uploaded"
+    );
+    journal_upload(
+        profile,
+        Observation::CostModelUploaded(VersionUploaded::new(stored.path(), Digest::of(&bytes))),
+    )
+    .await
+}
+
+/// Journals `observation` as its own run's only record under the operator's session.
+async fn journal_upload(profile: &Bucket, observation: Observation) -> ExitCode {
+    let (journal, record) = uploaded(observation, RunId::new(Uuid::new_v4()), Utc::now());
     let journal_path = Key::from(journal).path();
-    match merge_into(&profile, journal, &record.encode()).await {
+    match merge_into(profile, journal, &record.encode()).await {
         Ok(()) => {
             tracing::info!(path = journal_path, "Upload journaled");
             ExitCode::SUCCESS
         }
-        // The playbook is already uploaded, so this fails only the record of it.
+        // The upload is already written, so this fails only the record of it.
         Err(failure) => {
             tracing::error!(path = journal_path, %failure, "Upload not journaled");
             ExitCode::FAILURE
@@ -139,6 +317,50 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_version_is_created_kept_or_refused_but_never_replaced() {
+        assert_eq!(versioned(None, b"new"), Versioned::Create);
+        assert_eq!(versioned(Some(b"old"), b"old"), Versioned::Unchanged);
+        assert_eq!(versioned(Some(b"old"), b"new"), Versioned::Taken);
+    }
+
+    #[test]
+    fn test_each_upload_command_reads_its_arguments() {
+        let arguments = |raw: &[&str]| raw.iter().map(|text| text.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command(&arguments(&["upload", "playbook.toml"])),
+            Some(Command::Playbook(PathBuf::from("playbook.toml")))
+        );
+        assert_eq!(
+            command(&arguments(&["upload-model", "booster", "models/fill/2"])),
+            Some(Command::Model {
+                scorer: ScorerKind::Booster,
+                directory: PathBuf::from("models/fill/2"),
+            })
+        );
+        assert_eq!(
+            command(&arguments(&[
+                "upload-cost",
+                "spread_deciles",
+                "3",
+                "cost.json"
+            ])),
+            Some(Command::Cost {
+                name: ModelName::new("spread_deciles").unwrap(),
+                version: NonZeroU32::new(3).unwrap(),
+                path: PathBuf::from("cost.json"),
+            })
+        );
+        for refused in [
+            &["upload-model", "forest", "models"][..],
+            &["upload-cost", "Spread", "3", "cost.json"],
+            &["upload-cost", "spread_deciles", "0", "cost.json"],
+            &["upload"],
+        ] {
+            assert_eq!(command(&arguments(refused)), None, "{refused:?}");
+        }
+    }
 
     #[test]
     fn test_an_upload_creates_keeps_or_replaces_what_is_held() {
@@ -158,8 +380,10 @@ mod tests {
         let at = "2026-10-15T03:30:00Z".parse().unwrap();
         let tag = EntityTag::new("\"abc\"");
         let (journal, record) = uploaded(
-            "roll_off_minutes = 5\n".to_string(),
-            Some(tag.clone()),
+            Observation::PlaybookUploaded(PlaybookUploaded::new(
+                "roll_off_minutes = 5\n".to_string(),
+                Some(tag.clone()),
+            )),
             run,
             at,
         );

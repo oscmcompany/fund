@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::common::book::{Fill, Side};
 use crate::common::journal::RunId;
 use crate::common::market::quote_bars::StandingQuote;
-use crate::common::market::state::LastQuote;
+use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
 use crate::common::strategy::Order;
 
@@ -419,6 +419,44 @@ impl DecisionQuote {
         match self {
             Self::Quoted(last) => Some(last.standing()),
             Self::OneSided { .. } | Self::Crossed { .. } | Self::Unquoted { .. } => None,
+        }
+    }
+}
+
+/// Where a decision's orders read the quote they decided on.
+pub trait DecisionQuotes {
+    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote;
+}
+
+impl DecisionQuotes for MarketState {
+    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
+        MarketState::decision_quote(self, symbol)
+    }
+}
+
+/// The triggering read's touch for its own name, and the market state's quote for every other name.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadQuotes<'a> {
+    state: &'a MarketState,
+    symbol: &'a Symbol,
+    touch: DecisionQuote,
+}
+
+impl<'a> ReadQuotes<'a> {
+    pub fn new(state: &'a MarketState, symbol: &'a Symbol, touch: DecisionQuote) -> Self {
+        Self {
+            state,
+            symbol,
+            touch,
+        }
+    }
+}
+
+impl DecisionQuotes for ReadQuotes<'_> {
+    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
+        match symbol == self.symbol {
+            true => self.touch,
+            false => MarketState::decision_quote(self.state, symbol),
         }
     }
 }

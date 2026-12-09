@@ -431,9 +431,8 @@ mod tests {
     fn test_an_entry_against_the_holding_is_refused_naming_it() {
         let long = Position::from_units(2_000_000);
         let short = Position::from_units(-1);
-        let entries = [long, Position::default(), short].map(|held| {
-            [Side::Buy, Side::Sell].map(|side| super::admits_entry(held, side))
-        });
+        let entries = [long, Position::default(), short]
+            .map(|held| [Side::Buy, Side::Sell].map(|side| super::admits_entry(held, side)));
         assert_eq!(
             entries,
             [

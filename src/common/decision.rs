@@ -165,7 +165,8 @@ impl PriceBand {
 }
 
 /// Whether each trade's share ask is capped at the touch's displayed depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DepthCap {
     Uncapped,
     Displayed,
@@ -342,8 +343,7 @@ pub fn assess(
     buffer: &mut Vec<f64>,
 ) -> Result<Admitted, Declined> {
     let touch = read.touch().standing().ok_or(Declined::Untouched)?;
-    let trailing =
-        read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
+    let trailing = read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
     let basis_points = model.score(read, buffer).ok_or(Declined::Unscored)?;
     let forecast = forecast_per_share(basis_points, &touch)
         .ok_or(Declined::ForecastOutOfRange { basis_points })?;
@@ -409,7 +409,10 @@ pub(crate) mod fixtures {
             })
             .fold(CostEstimate::empty(), CostEstimate::combine);
         CostModel::new(
-            CostBasis::ByName(BTreeMap::from([(symbol("AAA"), estimate), (symbol("BBB"), estimate)])),
+            CostBasis::ByName(BTreeMap::from([
+                (symbol("AAA"), estimate),
+                (symbol("BBB"), estimate),
+            ])),
             FeeRegime::CommissionFree {
                 regulatory: RegulatoryFees::new(Dollars::from_millionths(0), PerShare::ZERO)
                     .unwrap(),
@@ -432,19 +435,34 @@ pub(crate) mod fixtures {
 
     /// `raw`'s read at `seconds` holding `imbalance` and a trailing spread of 20 basis points at `touch()`.
     pub fn read(raw: &str, seconds: i64, imbalance: f64) -> Read {
-        read_at(raw, seconds, imbalance, DecisionQuote::Quoted(LastQuote::of_standing(&touch())))
+        read_at(
+            raw,
+            seconds,
+            imbalance,
+            DecisionQuote::Quoted(LastQuote::of_standing(&touch())),
+        )
     }
 
     pub fn read_at(raw: &str, seconds: i64, imbalance: f64, quote: DecisionQuote) -> Read {
+        read_when(raw, instant(seconds), imbalance, quote)
+    }
+
+    /// `raw`'s read at `at` holding `imbalance`, quoted at `quote`, with a trailing spread of 20 basis points.
+    pub fn read_when(raw: &str, at: DateTime<Utc>, imbalance: f64, quote: DecisionQuote) -> Read {
         Read::new(
             symbol(raw),
             EventNumber::FIRST,
-            instant(seconds),
+            at,
             quote,
-            Features::measure(|feature| match feature {
-                Feature::QuoteImbalance => Ok(imbalance),
-                Feature::ScreenTrailingSpread => Ok(20.0),
-                _ => Err(Unmeasured::BeforeFirstLookback),
+            Features::measure(|feature| {
+                [
+                    (Feature::QuoteImbalance, imbalance),
+                    (Feature::ScreenTrailingSpread, 20.0),
+                ]
+                .into_iter()
+                .find(|(measured, _)| *measured == feature)
+                .map(|(_, value)| value)
+                .ok_or(Unmeasured::BeforeFirstLookback)
             }),
         )
     }
@@ -464,14 +482,22 @@ mod tests {
     fn test_a_read_is_scored_priced_and_admitted_as_its_parts_compose() {
         let assessed = assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap();
         let forecast = forecast_per_share(
-            model().score(&read("AAA", 1, 1.0), &mut Vec::new()).unwrap(),
+            model()
+                .score(&read("AAA", 1, 1.0), &mut Vec::new())
+                .unwrap(),
             &touch(),
         )
         .unwrap();
-        let by_hand = expect(&cost(), &symbol("AAA"), &touch(), Spread::from_ticks(20_000), forecast)
-            .unwrap()
-            .admit()
-            .unwrap();
+        let by_hand = expect(
+            &cost(),
+            &symbol("AAA"),
+            &touch(),
+            Spread::from_ticks(20_000),
+            forecast,
+        )
+        .unwrap()
+        .admit()
+        .unwrap();
         assert_eq!(assessed, by_hand);
         assert_eq!(assessed.side(), Side::Buy);
         assert!((179_990..=180_010).contains(&assessed.net().millionths()));
@@ -483,7 +509,10 @@ mod tests {
         let unquoted = DecisionQuote::Unquoted {
             cause: QuoteAbsence::NoneFolded,
         };
-        assert_eq!(declined(&read_at("AAA", 1, 1.0, unquoted)), Declined::Untouched);
+        assert_eq!(
+            declined(&read_at("AAA", 1, 1.0, unquoted)),
+            Declined::Untouched
+        );
         assert_eq!(declined(&read("AAA", 1, f64::NAN)), Declined::Unscored);
         assert_eq!(
             declined(&read("CCC", 1, 1.0)),

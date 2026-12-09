@@ -14,12 +14,13 @@ use tracing::Instrument;
 
 use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Fill, ValuationRefusal};
+use fund::common::cost::model::{CostModel, CostOpenRefusal};
 use fund::common::journal::{Observation, SessionOpened};
 use fund::common::market::record::BarInterval;
 use fund::common::market::state::{MarketEvent, MarketState};
 use fund::common::market::{Price, Symbol};
 use fund::common::monoid::Monoid;
-use fund::common::playbook::{Playbook, PlaybookRead, PlaybookRefusal, Played};
+use fund::common::playbook::{PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played};
 use fund::common::standing::{HaltCause, SessionClosed, SessionEnding};
 use fund::common::storage::{ConfigurationKey, Host, Key, ObjectKey, Provider, Service, TradesKey};
 use fund::common::time::calendar::TradingCalendar;
@@ -170,6 +171,17 @@ enum StartRefusal {
     PlaybookNotText(std::string::FromUtf8Error),
     #[error("the playbook was refused: {0}")]
     Playbook(PlaybookRefusal),
+    /// A forecast reads the live fold, which the trader does not yet run.
+    #[error("the playbook trades a forecast, and the trader runs no live fold")]
+    NoLiveFold,
+    #[error("the playbook could not be played: {0}")]
+    Play(PlayRefusal),
+    #[error("the cost model was not read: {0}")]
+    CostUnread(BucketError),
+    #[error("no cost model is uploaded at {}", .key.path())]
+    CostAbsent { key: ConfigurationKey },
+    #[error("the cost model was refused: {0}")]
+    Cost(CostOpenRefusal),
     #[error("the paper account refused: {0}")]
     NotPaper(BrokerError),
     #[error("the calendar was not read: {0}")]
@@ -231,12 +243,12 @@ fn ending(traded: &Result<Ran, Stopped>) -> SessionEnding {
     }
 }
 
-/// Reads the profile's uploaded playbook and journals it, so the session's records name the playbook it traded under.
+/// Reads the profile's uploaded playbook and the cost model it pins, and journals the playbook, so the session's records
+/// name the playbook it traded under.
 async fn read_playbook(
-    parameters: &Parameters,
     profile: &Bucket,
     journal: &mut Journal,
-) -> Result<Played, StartRefusal> {
+) -> Result<(Playbook, CostModel), StartRefusal> {
     let key = ConfigurationKey::Playbook;
     let bytes = match profile.get(&key).await {
         Ok(Some(bytes)) => bytes,
@@ -245,13 +257,23 @@ async fn read_playbook(
     };
     let contents = String::from_utf8(bytes).map_err(StartRefusal::PlaybookNotText)?;
     let playbook = Playbook::parse(&contents).map_err(StartRefusal::Playbook)?;
+    if playbook.forecasts() {
+        return Err(StartRefusal::NoLiveFold);
+    }
+    let key = ConfigurationKey::CostModel(playbook.cost().key().clone());
+    let bytes = match profile.get(&key).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(StartRefusal::CostAbsent { key }),
+        Err(error) => return Err(StartRefusal::CostUnread(error)),
+    };
+    let cost = CostModel::open(playbook.cost(), &bytes).map_err(StartRefusal::Cost)?;
     journal
         .append(
             Utc::now(),
             Observation::PlaybookRead(PlaybookRead::new(contents)),
         )
         .map_err(StartRefusal::Journal)?;
-    Ok(playbook.play(parameters.universe().symbols()))
+    Ok((playbook, cost))
 }
 
 async fn trade(
@@ -262,9 +284,7 @@ async fn trade(
     today: SessionDate,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
-    let strategy = read_playbook(parameters, profile, journal)
-        .await
-        .map_err(refused)?;
+    let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
     let (tape, account, streaming) = match (
         Alpaca::from_environment(http_client.clone()),
@@ -278,6 +298,13 @@ async fn trade(
     };
     let broker =
         PaperAccount::new(account).map_err(|error| refused(StartRefusal::NotPaper(error)))?;
+    let strategy: Played = playbook
+        .play(
+            parameters.universe().symbols(),
+            &BTreeMap::new(),
+            Some(broker.paper()),
+        )
+        .map_err(|refusal| refused(StartRefusal::Play(refusal)))?;
     let calendar = tape
         .calendar(
             SessionRange::single(today)
@@ -355,6 +382,7 @@ async fn trade(
     ));
     let mut session = Session::new(
         strategy,
+        cost,
         parameters.settings(),
         calendar,
         today,
@@ -408,6 +436,16 @@ async fn trade(
             if session.built_through_close() {
                 break;
             }
+        }
+        match session.viability(Utc::now(), playbook.trade_size()) {
+            Ok(reading) => {
+                if let Err(error) =
+                    journal.append(Utc::now(), Observation::ViabilityRead(Box::new(reading)))
+                {
+                    tracing::error!(%error, "Viability reading was not journaled");
+                }
+            }
+            Err(cause) => tracing::warn!(%cause, "Viability not read"),
         }
         match broker.book().await {
             Ok(held) if held.positions().is_empty() => Ok(Ran::ToTheClose),

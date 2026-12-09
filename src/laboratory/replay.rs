@@ -529,9 +529,12 @@ pub(crate) mod tests {
                     | Observation::TradabilityRead(_)
                     | Observation::SessionHalted(_)
                     | Observation::BookFlattened(_)
+                    | Observation::ViabilityRead(_)
                     | Observation::SessionClosed(_)
                     | Observation::PlaybookRead(_)
-                    | Observation::PlaybookUploaded(_) => None,
+                    | Observation::PlaybookUploaded(_)
+                    | Observation::ModelUploaded(_)
+                    | Observation::CostModelUploaded(_) => None,
                 },
                 ReadLine::Unreadable { line, cause, .. } => panic!("line {line}: {cause:?}"),
             })

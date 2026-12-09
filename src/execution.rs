@@ -16,12 +16,12 @@ use crate::common::guard::{
     GuardCause, OrderGuarded, TradabilityRead, TradabilityUnread, Unclosed, guard,
 };
 use crate::common::journal::Observation;
-use crate::common::market::state::MarketState;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::order::{
-    BrokerFailure, ClientOrderId, OrderClosed, OrderExecution, OrderRefused, OrderRequest,
-    OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved, UnresolvedCause,
+    BrokerFailure, ClientOrderId, DecisionQuotes, OrderClosed, OrderExecution, OrderRefused,
+    OrderRequest, OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved,
+    UnresolvedCause,
 };
 use crate::common::reconcile::{Allowance, BookReconciled, reconcile};
 use crate::common::risk::DollarLimit;
@@ -165,7 +165,7 @@ pub async fn execute(
     book: &Book,
     target: &Target,
     prices: &BTreeMap<Symbol, Price>,
-    quotes: &MarketState,
+    quotes: &impl DecisionQuotes,
     per_name: DollarLimit,
     patience: Patience,
 ) -> Result<Vec<OrderOutcome>, JournalFailure> {
@@ -273,7 +273,7 @@ pub async fn reconcile_and_close(
     expected: &Book,
     allowance: Allowance,
     prices: &BTreeMap<Symbol, Price>,
-    quotes: &MarketState,
+    quotes: &impl DecisionQuotes,
     per_name: DollarLimit,
     patience: Patience,
 ) -> Result<Reconciliation, ReconcileFailure> {
@@ -583,7 +583,7 @@ mod tests {
     use crate::common::book::{Cash, Position, Side};
     use crate::common::guard::{OrderGuarded, Shortability, Tradability};
     use crate::common::journal::{ReadLine, Record, RunId, read};
-    use crate::common::market::state::MarketEvent;
+    use crate::common::market::state::{MarketEvent, MarketState};
     use crate::common::market::{DollarVolume, Price, Shares, Symbol};
     use crate::common::monoid::{Monoid, concatenate};
     use crate::common::order::{OrderEnding, OrderReport, OrderStatus};
@@ -1869,9 +1869,12 @@ mod tests {
                 | Observation::TradabilityRead(_)
                 | Observation::SessionHalted(_)
                 | Observation::BookFlattened(_)
+                | Observation::ViabilityRead(_)
                 | Observation::SessionClosed(_)
                 | Observation::PlaybookRead(_)
-                | Observation::PlaybookUploaded(_) => None,
+                | Observation::PlaybookUploaded(_)
+                | Observation::ModelUploaded(_)
+                | Observation::CostModelUploaded(_) => None,
             })
             .unwrap();
         assert_eq!(

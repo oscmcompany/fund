@@ -10,24 +10,30 @@ use tokio::time::Instant;
 
 use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
+use crate::common::cost::fees::Liquidity;
+use crate::common::cost::model::CostModel;
+use crate::common::fold::read::Read;
 use crate::common::journal::Observation;
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{BarBuilt, TradeBar, TradeConditions, TradeFold};
-use crate::common::market::{Price, StampedPrice, Symbol};
+use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
-use crate::common::order::{BrokerFailure, OrderSequence};
+use crate::common::order::{BrokerFailure, DecisionQuotes, OrderSequence, ReadQuotes};
 use crate::common::playbook::Played;
 use crate::common::problem::formulate;
 use crate::common::reconcile::rounding_allowance;
-use crate::common::risk::{Limits, NameLosses, TargetDecided};
+use crate::common::risk::{DecideLatency, DecisionTrigger, Limits, NameLosses, TargetDecided};
 use crate::common::solver::Solver;
 pub use crate::common::standing::Standing;
 use crate::common::standing::{BookFlattened, HaltCause, SessionHalted, backstop_at, backstop_due};
-use crate::common::strategy::Strategy;
+use crate::common::strategy::{Decide, Decision, Trigger};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
+use crate::common::viability::{
+    Fees, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
+};
 use crate::execution::{
     JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation, execute, flatten,
     reconcile_and_close,
@@ -45,6 +51,19 @@ const RECHECK_AFTER: TimeDelta = TimeDelta::minutes(2);
 const OPENING_WAIT: TimeDelta = RECHECK_AFTER;
 
 const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+/// Quote arrival to order acknowledgement as measured on 2026-11-18, the budget a decide step's share is read against.
+pub const DECISION_LATENCY_BUDGET: LatencyBudget = LatencyBudget {
+    median: Duration::from_millis(27),
+    ninety_ninth: Duration::from_millis(207),
+};
+
+/// A latency budget's median and 99th percentile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatencyBudget {
+    pub median: Duration,
+    pub ninety_ninth: Duration,
+}
 
 pub mod parameters;
 
@@ -207,6 +226,15 @@ fn first_print(trades: &[AlpacaTradeOutcome]) -> Option<DateTime<Utc>> {
         .min()
 }
 
+/// Why a session's viability could not be read, with the refusal beneath.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ViabilityUnread {
+    #[error("the book could not be valued: {0}")]
+    Unvalued(ValuationRefusal),
+    #[error("the iso-line was refused: {0}")]
+    IsoLine(IsoLineRefusal),
+}
+
 /// Why a session stopped: the journal refused a write, or the broker's book could not be reconciled.
 #[derive(Debug)]
 pub enum SessionError {
@@ -233,9 +261,12 @@ impl std::fmt::Display for SessionError {
     }
 }
 
-/// One session's trading state; `advance` builds every minute whose wait has passed and decides on the bars built.
-pub struct Session<S: Strategy> {
-    strategy: Played<S>,
+/// One session's trading state; `advance` builds every minute whose wait has passed and decides on the bars built, and
+/// `on_read` decides on each read the live fold releases.
+pub struct Session<D: Decide> {
+    strategy: Played<D>,
+    /// The cost every decision is priced under, so no decision is made without one.
+    cost: CostModel,
     settings: SessionSettings,
     calendar: TradingCalendar,
     fold: TradeFold,
@@ -263,6 +294,10 @@ pub struct Session<S: Strategy> {
     standing: Standing,
     /// The last attempt at closing every position through the broker, once it has run; the session decides nothing after.
     flattened: Option<BookFlattened>,
+    /// What the session's decisions priced and admitted.
+    viability: ViabilityTally,
+    /// The fees the session's fills would have paid under the cost model's regime.
+    fees: ModeledFees,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -297,16 +332,18 @@ pub fn resumed(
     Ok((opened, opening, losses))
 }
 
-impl<S: Strategy> Session<S> {
+impl<D: Decide> Session<D> {
     /// A session for `session`'s tape of `symbols` building from `open`, from a state warmed on earlier sessions and
-    /// `book`, the broker's book as the run starts. `opening` and `losses` are the open's worth and each name's gain
-    /// since the open, as `resumed` reads them; a session the calendar does not publish has its close at `open`.
+    /// `book`, the broker's book as the run starts, every decision priced under `cost`. `opening` and `losses` are the
+    /// open's worth and each name's gain since the open, as `resumed` reads them; a session the calendar does not
+    /// publish has its close at `open`.
     #[expect(
         clippy::too_many_arguments,
         reason = "each is one independent input a session starts from"
     )]
     pub fn new(
-        strategy: Played<S>,
+        strategy: Played<D>,
+        cost: CostModel,
         settings: SessionSettings,
         calendar: TradingCalendar,
         session: SessionDate,
@@ -328,6 +365,7 @@ impl<S: Strategy> Session<S> {
         Self {
             next_decision: decision_after(first, settings.decision),
             strategy,
+            cost,
             settings,
             calendar,
             fold: TradeFold::new(session, conditions),
@@ -345,7 +383,36 @@ impl<S: Strategy> Session<S> {
             sequence: OrderSequence::default(),
             standing: Standing::Trading,
             flattened: None,
+            viability: ViabilityTally::default(),
+            fees: ModeledFees::default(),
         }
+    }
+
+    /// The session's viability reading, its gross the book's worth at fresh prices less the open's, read against the
+    /// iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit when no entry sizes a
+    /// trade.
+    pub fn viability(
+        &self,
+        now: DateTime<Utc>,
+        trade_size: Option<DollarVolume>,
+    ) -> Result<ViabilityRead, ViabilityUnread> {
+        let worth = self
+            .book
+            .value(|symbol| self.fresh_price(symbol, now))
+            .map_err(ViabilityUnread::Unvalued)?;
+        let trade_size = trade_size.unwrap_or(DollarVolume::from_units(
+            self.settings.limits.per_name().units(),
+        ));
+        let iso_line =
+            IsoLine::of_capital(self.opening, trade_size).map_err(ViabilityUnread::IsoLine)?;
+        Ok(ViabilityRead::new(
+            SessionDate::at(self.open),
+            self.viability,
+            Cash::from_units(worth.units() - self.opening.units()),
+            Fees::Modeled(self.fees),
+            iso_line,
+            None,
+        ))
     }
 
     pub fn standing(&self) -> &Standing {
@@ -605,7 +672,49 @@ impl<S: Strategy> Session<S> {
             }
             (false, false) => {}
         }
-        let wanted = self.strategy.decide(&self.state, &self.book);
+        self.act(now, Trigger::Bar { end: bar }, broker, journal)
+            .await
+    }
+
+    /// Decides on `read`, released by the live fold, as a bar decides, with the clock at `now`, while the session trades
+    /// and before its close.
+    pub async fn on_read(
+        &mut self,
+        now: DateTime<Utc>,
+        read: &Read,
+        broker: &impl Broker,
+        journal: &mut Journal,
+    ) -> Result<(), SessionError> {
+        match (&self.standing, &self.flattened, now < self.close) {
+            (Standing::Trading, None, true) => {}
+            (Standing::Halted(_), _, _) | (Standing::Trading, Some(_), _) | (_, _, false) => {
+                return Ok(());
+            }
+        }
+        self.fold_in(MarketEvent::Clock(now));
+        self.act(now, Trigger::Read(read), broker, journal).await
+    }
+
+    /// Takes the strategy's decision at `trigger` through risk, the guard and the broker, then reconciles, journaling
+    /// the decision with its trigger and the decide step's latency.
+    async fn act(
+        &mut self,
+        now: DateTime<Utc>,
+        trigger: Trigger<'_>,
+        broker: &impl Broker,
+        journal: &mut Journal,
+    ) -> Result<(), SessionError> {
+        let started = Instant::now();
+        let decided = self.strategy.decide(
+            Decision {
+                state: &self.state,
+                book: &self.book,
+                trigger,
+            },
+            &self.cost,
+        );
+        self.viability = self.viability.combine(decided.tally());
+        let wanted = decided.target();
         let phase = self.calendar.phase_at(now);
         let mut losses = std::mem::take(&mut self.losses);
         let barred = losses.bar(&self.settings.limits, |symbol| {
@@ -627,7 +736,38 @@ impl<S: Strategy> Session<S> {
         )
         .map(|problem| solver.solve(&problem));
         let stretch = self.strategy.stretch_at(&self.state);
-        let decided = TargetDecided::new(bar, stretch, wanted, barred, solver, solution.clone());
+        let step = started.elapsed();
+        if step > DECISION_LATENCY_BUDGET.ninety_ninth {
+            tracing::warn!(?step, "Decide step past the latency budget");
+        }
+        let microseconds = |span: Duration| u64::try_from(span.as_micros()).unwrap_or(u64::MAX);
+        let (instant, journaled) = match trigger {
+            Trigger::Bar { end } => (end, DecisionTrigger::Bar { end }),
+            Trigger::Read(read) => (
+                read.at(),
+                DecisionTrigger::Read {
+                    symbol: read.symbol().clone(),
+                    quote: read.quote().get(),
+                    at: read.at(),
+                    touch: read.touch(),
+                },
+            ),
+        };
+        let lag = match trigger {
+            Trigger::Bar { .. } => None,
+            Trigger::Read(read) => Some((now - read.at()).to_std().map_or(0, microseconds)),
+        };
+        let latency = DecideLatency::new(microseconds(step), lag);
+        let decided = TargetDecided::new(
+            instant,
+            journaled,
+            latency,
+            stretch,
+            wanted,
+            barred,
+            solver,
+            solution.clone(),
+        );
         if let Err(error) = journal.append(now, Observation::TargetDecided(decided)) {
             self.halt(journal, journal_refused(&error));
             return Err(SessionError::Journal(JournalFailure::before_any_order(
@@ -653,7 +793,7 @@ impl<S: Strategy> Session<S> {
             &self.book,
             solution.target(),
             &prices,
-            &self.state,
+            &Quotes::of(&self.state, trigger),
             self.settings.limits.per_name(),
             self.settings.patience,
         )
@@ -675,7 +815,7 @@ impl<S: Strategy> Session<S> {
             &self.book,
             rounding_allowance(&self.fills),
             &prices,
-            &self.state,
+            &Quotes::of(&self.state, trigger),
             self.settings.limits.per_name(),
             self.settings.patience,
         )
@@ -710,6 +850,11 @@ impl<S: Strategy> Session<S> {
         for outcome in outcomes {
             match outcome {
                 OrderOutcome::Closed(Some(fill)) => {
+                    let fee =
+                        self.cost
+                            .fees()
+                            .per_share(Liquidity::Removing, fill.side(), fill.price());
+                    self.fees = self.fees.combine(ModeledFees::of(fee, fill.shares()));
                     self.book = std::mem::take(&mut self.book).combine(Book::of(fill));
                     self.losses.take(fill);
                     self.fills.push(fill.clone());
@@ -759,6 +904,30 @@ impl<S: Strategy> Session<S> {
             now,
             self.settings.stale_after,
         )
+    }
+}
+
+/// The quotes a decision's orders journal: the read's touch for its own name when a read triggered it.
+enum Quotes<'a> {
+    State(&'a MarketState),
+    Read(ReadQuotes<'a>),
+}
+
+impl<'a> Quotes<'a> {
+    fn of(state: &'a MarketState, trigger: Trigger<'a>) -> Self {
+        match trigger {
+            Trigger::Bar { .. } => Self::State(state),
+            Trigger::Read(read) => Self::Read(ReadQuotes::new(state, read.symbol(), read.touch())),
+        }
+    }
+}
+
+impl DecisionQuotes for Quotes<'_> {
+    fn decision_quote(&self, symbol: &Symbol) -> crate::common::order::DecisionQuote {
+        match self {
+            Self::State(state) => DecisionQuotes::decision_quote(*state, symbol),
+            Self::Read(read) => read.decision_quote(symbol),
+        }
     }
 }
 
@@ -879,6 +1048,7 @@ mod tests {
     use crate::broker::{BrokerError, BrokerOrder, BrokerOrderId};
     use crate::common::book::Position;
     use crate::common::cost::{BasisPoints, FillStyle};
+    use crate::common::decision::fixtures::cost;
     use crate::common::guard::{Shortability, Tradability, TradabilityRead};
     use crate::common::journal::{ReadLine, Record, RunId, read};
     use crate::common::market::aggregate::{TradeTotals, session_bars};
@@ -891,7 +1061,7 @@ mod tests {
         ClientOrderId, OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
-    use crate::common::strategy::Target;
+    use crate::common::strategy::{Exercised, Paper, Strategy, Target};
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
     use crate::ingest::alpaca::trade_page;
@@ -899,7 +1069,7 @@ mod tests {
 
     const DOLLAR: i128 = 1_000_000_000_000;
 
-    impl<S: Strategy> Session<S> {
+    impl<D: Decide> Session<D> {
         /// `advance` with nothing streamed.
         async fn advance_unstreamed(
             &mut self,
@@ -1051,12 +1221,16 @@ mod tests {
         }
     }
 
-    fn session(stale_after: TimeDelta, funded: Book) -> Session<OneShare> {
+    fn session(stale_after: TimeDelta, funded: Book) -> Session<Exercised<OneShare>> {
         session_capped(stale_after, funded, 5_000 * DOLLAR)
     }
 
     /// `session` with each name capped at `per_name` cash units.
-    fn session_capped(stale_after: TimeDelta, funded: Book, per_name: i128) -> Session<OneShare> {
+    fn session_capped(
+        stale_after: TimeDelta,
+        funded: Book,
+        per_name: i128,
+    ) -> Session<Exercised<OneShare>> {
         session_from(
             stale_after,
             funded,
@@ -1073,7 +1247,7 @@ mod tests {
         per_name: i128,
         open: DateTime<Utc>,
         decision: DecisionInterval,
-    ) -> Session<OneShare> {
+    ) -> Session<Exercised<OneShare>> {
         let dollars = |count: i128| Cash::from_units(count * DOLLAR);
         let limits = Limits::new(
             dollars(10_000),
@@ -1093,7 +1267,7 @@ mod tests {
         limits: Limits,
         open: DateTime<Utc>,
         decision: DecisionInterval,
-    ) -> Session<OneShare> {
+    ) -> Session<Exercised<OneShare>> {
         let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
         let opening = Cash::from_units(10_000 * DOLLAR);
         session_resumed(stale_after, funded, opening, losses, limits, open, decision)
@@ -1108,7 +1282,7 @@ mod tests {
         limits: Limits,
         open: DateTime<Utc>,
         decision: DecisionInterval,
-    ) -> Session<OneShare> {
+    ) -> Session<Exercised<OneShare>> {
         let patience = Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap();
         let settings = SessionSettings::new(
             decision,
@@ -1130,8 +1304,7 @@ mod tests {
         )
     }
 
-    /// A session of the 2026-10-07 calendar closing at `close` Eastern, playing `strategy` over `symbols` from an empty
-    /// state and building from `open`.
+    /// `session_deciding` exercising `strategy` on the paper account's licence.
     fn session_of<S: Strategy>(
         strategy: S,
         settings: SessionSettings,
@@ -1139,8 +1312,30 @@ mod tests {
         book: Book,
         opening: Cash,
         losses: NameLosses,
+        hours: (DateTime<Utc>, NaiveTime),
+    ) -> Session<Exercised<S>> {
+        session_deciding(
+            Exercised::new(strategy, Paper::attested()),
+            settings,
+            symbols,
+            book,
+            opening,
+            losses,
+            hours,
+        )
+    }
+
+    /// A session of the 2026-10-07 calendar closing at `close` Eastern, deciding with `decider` over `symbols` from an
+    /// empty state, priced under the decision fixtures' cost model and building from `open`.
+    fn session_deciding<D: Decide>(
+        decider: D,
+        settings: SessionSettings,
+        symbols: Vec<Symbol>,
+        book: Book,
+        opening: Cash,
+        losses: NameLosses,
         (open, close): (DateTime<Utc>, NaiveTime),
-    ) -> Session<S> {
+    ) -> Session<D> {
         let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 7).unwrap());
         let calendar = TradingCalendar::new(
             vec![
@@ -1151,7 +1346,8 @@ mod tests {
         )
         .unwrap();
         Session::new(
-            Played::throughout(strategy),
+            Played::throughout(decider),
+            cost(),
             settings,
             calendar,
             date,
@@ -1296,6 +1492,85 @@ mod tests {
             Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap(),
             directory,
         )
+    }
+
+    /// A read the forecast admits buys `AAA` through risk at its fresh price: the decision journals the read as its
+    /// trigger with the decide step's latency and the read's lag, the order carries the read's touch rather than the
+    /// state's, and the session's viability counts the admission.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_admitted_read_trades_and_journals_its_trigger_and_quote() {
+        use crate::common::decision::{DepthCap, Sizing, fixtures};
+        use crate::common::fold::timing::Horizon;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+        use crate::common::strategy::forecasting::Forecasting;
+
+        let aaa = Symbol::new("AAA").unwrap();
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(10_010_000, funded.clone());
+        let forecasting = Forecasting::new(
+            fixtures::model(),
+            Horizon::After(std::num::NonZeroU32::new(60).unwrap()),
+            Sizing::new(
+                crate::common::market::DollarVolume::from_units(1_000 * 1_000_000_000_000),
+                DepthCap::Uncapped,
+            )
+            .unwrap(),
+        );
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let settings = SessionSettings::new(
+            DecisionInterval::FiveMinute,
+            limits,
+            Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+            Staleness::new(TimeDelta::minutes(5)).unwrap(),
+            MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            OpeningSettle::new(TimeDelta::zero()).unwrap(),
+        );
+        let mut session = session_deciding(
+            forecasting,
+            settings,
+            vec![aaa.clone()],
+            funded,
+            dollars(10_000),
+            NameLosses::default(),
+            (at("13:30:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        session.fold_in(MarketEvent::Trades(closing("AAA", "14:09:00", 10_000_000)));
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let read = fixtures::read_when("AAA", at("14:10:00"), 1.0, touch);
+        let (mut journal, directory) = journal();
+        session
+            .on_read(at("14:10:01"), &read, &broker, &mut journal)
+            .await
+            .unwrap();
+        let records = payloads(&directory);
+        let events = journaled(&directory);
+        let decided = &records[events
+            .iter()
+            .position(|event| *event == "target_decided")
+            .unwrap()];
+        assert_eq!(decided["trigger"]["kind"], "read");
+        assert_eq!(decided["trigger"]["symbol"], "AAA");
+        assert_eq!(decided["latency"]["read_lag_microseconds"], 1_000_000);
+        let submitted = &records[events
+            .iter()
+            .position(|event| *event == "order_submitted")
+            .unwrap_or_else(|| panic!("{events:?} {decided}"))];
+        assert_eq!(submitted["symbol"], "AAA");
+        assert_eq!(submitted["quote"], serde_json::to_value(touch).unwrap());
+        assert_eq!(session.viability.admitted_count(), 1);
+        assert_eq!(
+            session.book.position(&aaa),
+            Position::from_units(99_900_099)
+        );
     }
 
     /// Prints fold into minute bars as each minute's wait passes; nothing is decided before the 14:05 bar is built, and
@@ -1941,7 +2216,12 @@ mod tests {
     async fn holding_one_share(
         close: NaiveTime,
         flat_before_close: TimeDelta,
-    ) -> (Session<OneShare>, Filling, Journal, std::path::PathBuf) {
+    ) -> (
+        Session<Exercised<OneShare>>,
+        Filling,
+        Journal,
+        std::path::PathBuf,
+    ) {
         let dollars = |count: i128| Cash::from_units(count * DOLLAR);
         let funded = Book::funded(dollars(10_000));
         let broker = Filling::new(701_000_000, funded.clone());
@@ -1988,7 +2268,7 @@ mod tests {
     /// The closes the backstop has asked for once the session advances at each of `instants`, building nothing past
     /// 14:05, as when the tape falls silent.
     async fn closes_by(
-        session: &mut Session<OneShare>,
+        session: &mut Session<Exercised<OneShare>>,
         broker: &Filling,
         journal: &mut Journal,
         instants: &[&str],

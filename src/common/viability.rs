@@ -248,7 +248,10 @@ impl IsoLine {
     /// What each of `trades` must net, in hundredths of a basis point of the trade size, rounded up and saturating.
     pub fn required(&self, trades: NonZeroU64) -> u64 {
         let target = u128::try_from(self.target.units()).expect("a target is positive");
-        let over = self.trade_size.units().saturating_mul(u128::from(trades.get()));
+        let over = self
+            .trade_size
+            .units()
+            .saturating_mul(u128::from(trades.get()));
         u64::try_from(target.saturating_mul(1_000_000).div_ceil(over)).unwrap_or(u64::MAX)
     }
 
@@ -327,10 +330,11 @@ impl ViabilityRead {
         capacity: Option<Capacity>,
     ) -> Self {
         let net = Cash::from_units(gross.units() - fees.total().units());
-        let reach = i128::try_from(tally.admitted)
-            .ok()
-            .filter(|admitted| *admitted > 0)
-            .map(|admitted| iso_line.reach(Cash::from_units(net.units().div_euclid(admitted))));
+        let reach = (tally.admitted > 0).then(|| {
+            iso_line.reach(Cash::from_units(
+                net.units().div_euclid(i128::from(tally.admitted)),
+            ))
+        });
         Self {
             session,
             tally,
@@ -444,7 +448,10 @@ mod tests {
             (per_share(300), per_share(500), 4)
         );
         assert_eq!(tally.threshold(), Some(Threshold::from_hundredths(20)));
-        assert_eq!((tally.admitted_count(), tally.expected()), (2, cash(4_000_000)));
+        assert_eq!(
+            (tally.admitted_count(), tally.expected()),
+            (2, cash(4_000_000))
+        );
     }
 
     /// Eight hundredths of a basis point of $20,000 is $16; at $500 a trade that is 320 basis points across the trades,
@@ -490,11 +497,24 @@ mod tests {
         };
         let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
         let reading = ViabilityRead::new(session, two, cash(30), fees, line, None);
-        assert_eq!((reading.net(), reading.reach()), (cash(24), Some(Reach::Trades(2))));
-        let none = ViabilityRead::new(session, ViabilityTally::default(), cash(30), fees, line, None);
+        assert_eq!(
+            (reading.net(), reading.reach()),
+            (cash(24), Some(Reach::Trades(2)))
+        );
+        let none = ViabilityRead::new(
+            session,
+            ViabilityTally::default(),
+            cash(30),
+            fees,
+            line,
+            None,
+        );
         assert_eq!(none.reach(), None);
         let written = serde_json::to_string(&reading).unwrap();
         assert!(written.contains("\"modeled\""), "{written}");
-        assert_eq!(serde_json::from_str::<ViabilityRead>(&written).unwrap(), reading);
+        assert_eq!(
+            serde_json::from_str::<ViabilityRead>(&written).unwrap(),
+            reading
+        );
     }
 }

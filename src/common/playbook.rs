@@ -1,31 +1,71 @@
 //! The playbook: which strategy trades each stretch of the Eastern regular session, read from a private TOML file, and
 //! the strategy that plays it, rolling from one stretch's target into the next over a declared window.
 
-use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU64};
 
 use chrono::{NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::Book;
+use crate::common::cost::model::{CostModel, CostPin};
+use crate::common::decision::{DepthCap, ForecastModel, ModelRefusal, Sizing};
+use crate::common::fold::timing::Horizon;
 use crate::common::journal::RunId;
-use crate::common::learning::registry::{ModelName, ModelPin};
+use crate::common::learning::boosting::ensemble::Booster;
+use crate::common::learning::registry::{Digest, Model, ModelName, ModelPin};
+use crate::common::learning::ridge::Ridge;
 use crate::common::market::state::MarketState;
-use crate::common::market::{Shares, Symbol};
+use crate::common::market::{DollarVolume, PRICE_SCALE, Shares, Symbol};
 use crate::common::storage::EntityTag;
+use crate::common::strategy::forecasting::Forecasting;
 use crate::common::strategy::noise::Noise;
-use crate::common::strategy::{Progress, Strategy, Target, roll};
+use crate::common::strategy::{
+    Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
+};
 use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, eastern_time};
 
 /// The strategy an entry names, with the settings it is built from; the universe comes from the trader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Choice {
     Flat,
-    /// Holds `shares` of each symbol its seeded coin draws.
+    /// Holds `shares` of each symbol its seeded coin draws, on the paper account only.
     Noise {
         shares: Shares,
         seed: u64,
     },
+    Forecast(ForecastChoice),
+}
+
+/// Which fitted model family a pinned model's weights hold.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ScorerKind {
+    Ridge,
+    Booster,
+}
+
+/// A forecast entry's settings, all from the private playbook since each carries edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForecastChoice {
+    model: ModelName,
+    scorer: ScorerKind,
+    calibration_slope: f64,
+    horizon: Horizon,
+    sizing: Sizing,
 }
 
 /// A `Choice` as written, before its shares are proven to fit a `Shares`.
@@ -33,11 +73,22 @@ pub enum Choice {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ChoiceFields {
     Flat,
-    Noise { shares: NonZeroU64, seed: u64 },
+    Noise {
+        shares: NonZeroU64,
+        seed: u64,
+    },
+    Forecast {
+        model: ModelName,
+        scorer: ScorerKind,
+        calibration_slope: f64,
+        horizon_seconds: NonZeroU32,
+        notional_dollars: NonZeroU64,
+        depth_cap: DepthCap,
+    },
 }
 
 /// One stretch of the session, from `from` until `until` Eastern, and the strategy that trades it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     from: NaiveTime,
     until: NaiveTime,
@@ -47,12 +98,14 @@ pub struct Entry {
 }
 
 /// Entries covering the regular session from the open to the 16:00 close exactly once, in order, how long a switch
-/// between two of them takes, and at most one pinned version of each model they read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// between two of them takes, at most one pinned version of each model they read, and the one cost model every
+/// decision is priced under.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Playbook {
     roll_off: TimeDelta,
     entries: Vec<Entry>,
     models: Vec<ModelPin>,
+    cost: CostPin,
 }
 
 /// Why a playbook was refused, with the times or values that refused it.
@@ -92,6 +145,69 @@ pub enum PlaybookRefusal {
     },
     #[error("the model {name} is pinned twice")]
     RepeatedModel { name: ModelName },
+    /// A forecast entry names a model no pin opens.
+    #[error("the entry from {from} reads the model {name}, which is not pinned")]
+    UnpinnedModel { from: NaiveTime, name: ModelName },
+    /// Two entries read one model as different families.
+    #[error("the model {name} is read as both {first} and {second}")]
+    ConflictingScorer {
+        name: ModelName,
+        first: ScorerKind,
+        second: ScorerKind,
+    },
+    #[error("the entry from {from} sizes {dollars} dollars, more than a trade can")]
+    TooLargeNotional {
+        from: NaiveTime,
+        dollars: NonZeroU64,
+    },
+    /// No cost model is pinned, so nothing the playbook decides could be priced.
+    #[error("the playbook pins no cost model")]
+    MissingCost,
+}
+
+/// Why a playbook could not be played, with the entry or model that refused it.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum PlayRefusal {
+    /// Noise holds names no cost priced, which only the paper account may do.
+    #[error("the entry from {from} exercises noise, which only the paper account may trade")]
+    ExerciseOffPaper { from: NaiveTime },
+    #[error("the model {name} was not opened")]
+    Unopened { name: ModelName },
+    /// An opened model of another family than its entry names.
+    #[error("the model {name} was opened as {opened} and is read as {read}")]
+    OtherScorer {
+        name: ModelName,
+        opened: ScorerKind,
+        read: ScorerKind,
+    },
+    #[error("the model {name} could not be read: {refusal}")]
+    Model {
+        name: ModelName,
+        refusal: ModelRefusal,
+    },
+}
+
+/// A pinned model opened from its bytes, by family.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenedModel {
+    Ridge(Model<Ridge>),
+    Booster(Model<Booster>),
+}
+
+impl OpenedModel {
+    fn kind(&self) -> ScorerKind {
+        match self {
+            Self::Ridge(_) => ScorerKind::Ridge,
+            Self::Booster(_) => ScorerKind::Booster,
+        }
+    }
+
+    fn forecast(&self, calibration_slope: f64) -> Result<ForecastModel, ModelRefusal> {
+        match self {
+            Self::Ridge(model) => ForecastModel::opened(model, calibration_slope),
+            Self::Booster(model) => ForecastModel::opened(model, calibration_slope),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,6 +217,7 @@ struct PlaybookFields {
     entries: Vec<EntryFields>,
     #[serde(default)]
     models: Vec<ModelPin>,
+    cost: Option<CostPin>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +252,32 @@ impl Playbook {
                 .any(|earlier| earlier.key().name() == name)
             {
                 return Err(PlaybookRefusal::RepeatedModel { name: name.clone() });
+            }
+        }
+        let mut scorers: BTreeMap<&ModelName, ScorerKind> = BTreeMap::new();
+        for entry in &entries {
+            let Choice::Forecast(forecast) = &entry.choice else {
+                continue;
+            };
+            if !fields
+                .models
+                .iter()
+                .any(|pin| pin.key().name() == &forecast.model)
+            {
+                return Err(PlaybookRefusal::UnpinnedModel {
+                    from: entry.from,
+                    name: forecast.model.clone(),
+                });
+            }
+            match scorers.insert(&forecast.model, forecast.scorer) {
+                Some(first) if first != forecast.scorer => {
+                    return Err(PlaybookRefusal::ConflictingScorer {
+                        name: forecast.model.clone(),
+                        first,
+                        second: forecast.scorer,
+                    });
+                }
+                Some(_) | None => {}
             }
         }
         if let Some(short) = entries
@@ -177,6 +320,7 @@ impl Playbook {
                 roll_off,
                 entries,
                 models: fields.models,
+                cost: fields.cost.ok_or(PlaybookRefusal::MissingCost)?,
             }),
         }
     }
@@ -186,24 +330,94 @@ impl Playbook {
         &self.models
     }
 
-    /// The strategy that trades this playbook over `universe`.
-    pub fn play(&self, universe: &BTreeSet<Symbol>) -> Played<Chosen> {
-        Played {
-            roll_off: self.roll_off,
-            stretches: self
-                .entries
+    /// The family each pinned model an entry reads is opened as.
+    pub fn scorers(&self) -> BTreeMap<ModelName, ScorerKind> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.choice {
+                Choice::Forecast(forecast) => Some((forecast.model.clone(), forecast.scorer)),
+                Choice::Flat | Choice::Noise { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The cost model every decision under this playbook is priced with.
+    pub fn cost(&self) -> &CostPin {
+        &self.cost
+    }
+
+    /// The notional the first forecast entry sizes a trade at, `None` when no entry sizes one.
+    pub fn trade_size(&self) -> Option<DollarVolume> {
+        self.entries.iter().find_map(|entry| match &entry.choice {
+            Choice::Forecast(forecast) => Some(forecast.sizing.notional()),
+            Choice::Flat | Choice::Noise { .. } => None,
+        })
+    }
+
+    /// Whether an entry trades a forecast, which reads the live fold.
+    pub fn forecasts(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.choice, Choice::Forecast(_)))
+    }
+
+    /// The strategy that trades this playbook over `universe`, its forecasts read from `opened`; noise is refused
+    /// unless `paper` attests the paper account.
+    pub fn play(
+        &self,
+        universe: &BTreeSet<Symbol>,
+        opened: &BTreeMap<ModelName, OpenedModel>,
+        paper: Option<Paper>,
+    ) -> Result<Played<Chosen>, PlayRefusal> {
+        let stretches =
+            self.entries
                 .iter()
                 .map(|entry| {
-                    let strategy = match entry.choice {
+                    let strategy = match &entry.choice {
                         Choice::Flat => Chosen::Flat,
-                        Choice::Noise { shares, seed } => {
-                            Chosen::Noise(Noise::new(universe.clone(), shares, seed))
+                        Choice::Noise { shares, seed } => match paper {
+                            Some(paper) => Chosen::Exercise(Exercised::new(
+                                Noise::new(universe.clone(), *shares, *seed),
+                                paper,
+                            )),
+                            None => {
+                                return Err(PlayRefusal::ExerciseOffPaper { from: entry.from });
+                            }
+                        },
+                        Choice::Forecast(forecast) => {
+                            let model = opened.get(&forecast.model).ok_or_else(|| {
+                                PlayRefusal::Unopened {
+                                    name: forecast.model.clone(),
+                                }
+                            })?;
+                            if model.kind() != forecast.scorer {
+                                return Err(PlayRefusal::OtherScorer {
+                                    name: forecast.model.clone(),
+                                    opened: model.kind(),
+                                    read: forecast.scorer,
+                                });
+                            }
+                            let model =
+                                model
+                                    .forecast(forecast.calibration_slope)
+                                    .map_err(|refusal| PlayRefusal::Model {
+                                        name: forecast.model.clone(),
+                                        refusal,
+                                    })?;
+                            Chosen::Forecast(Box::new(Forecasting::new(
+                                model,
+                                forecast.horizon,
+                                forecast.sizing,
+                            )))
                         }
                     };
-                    (entry.from, strategy)
+                    Ok((entry.from, strategy))
                 })
-                .collect(),
-        }
+                .collect::<Result<_, _>>()?;
+        Ok(Played {
+            roll_off: self.roll_off,
+            stretches,
+        })
     }
 }
 
@@ -225,6 +439,32 @@ impl TryFrom<EntryFields> for Entry {
                     .map_err(|_| PlaybookRefusal::TooManyShares { from, shares })?,
                 seed,
             },
+            ChoiceFields::Forecast {
+                model,
+                scorer,
+                calibration_slope,
+                horizon_seconds,
+                notional_dollars,
+                depth_cap,
+            } => {
+                let too_large = PlaybookRefusal::TooLargeNotional {
+                    from,
+                    dollars: notional_dollars,
+                };
+                // A dollar is `PRICE_SCALE` ticks over `SHARE_SCALE` share units.
+                let units = u128::from(notional_dollars.get())
+                    * u128::from(PRICE_SCALE.unsigned_abs())
+                    * u128::from(crate::common::market::SHARE_SCALE);
+                let sizing = Sizing::new(DollarVolume::from_units(units), depth_cap)
+                    .map_err(|_| too_large)?;
+                Choice::Forecast(ForecastChoice {
+                    model,
+                    scorer,
+                    calibration_slope,
+                    horizon: Horizon::After(horizon_seconds),
+                    sizing,
+                })
+            }
         };
         Ok(Self {
             from,
@@ -242,24 +482,26 @@ fn time(raw: &str) -> Result<NaiveTime, PlaybookRefusal> {
     })
 }
 
-/// An entry's strategy, built over the trader's universe.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An entry's strategy, built over the trader's universe; every variant but the paper exerciser prices what it adds.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Chosen {
     Flat,
-    Noise(Noise),
+    Exercise(Exercised<Noise>),
+    Forecast(Box<Forecasting>),
 }
 
-impl Strategy for Chosen {
-    fn decide(&self, state: &MarketState, book: &Book) -> Target {
+impl Decide for Chosen {
+    fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         match self {
-            Self::Flat => Target::default(),
-            Self::Noise(noise) => noise.decide(state, book),
+            Self::Flat => Decided::flat(),
+            Self::Exercise(exercised) => exercised.decide(decision, cost),
+            Self::Forecast(forecasting) => forecasting.decide(decision, cost),
         }
     }
 }
 
 /// A playbook's strategies by the Eastern time each starts trading.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Played<S = Chosen> {
     roll_off: TimeDelta,
     stretches: Vec<(NaiveTime, S)>,
@@ -305,19 +547,20 @@ impl<S> Played<S> {
     }
 }
 
-impl<S: Strategy> Strategy for Played<S> {
+impl<D: Decide> Decide for Played<D> {
     /// Decides with the stretch at the state's clock, rolled from the stretch before it by the stretch's progress, and
-    /// holds nothing before any clock.
-    fn decide(&self, state: &MarketState, book: &Book) -> Target {
-        let Some((index, stretch)) = self.indexed_stretch_at(state) else {
-            return Target::default();
+    /// wants every name flat before any clock.
+    fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
+        let Some((index, stretch)) = self.indexed_stretch_at(decision.state) else {
+            return Decided::flat();
         };
-        let target = self.stretches[index].1.decide(state, book);
+        let decided = self.stretches[index].1.decide(decision, cost);
         match index.checked_sub(1) {
-            None => target,
-            Some(previous) => roll(
-                &self.stretches[previous].1.decide(state, book),
-                &target,
+            None => decided,
+            Some(previous) => roll_decided(
+                &self.stretches[previous].1.decide(decision, cost),
+                &decided,
+                decision.book,
                 stretch.progress,
             ),
         }
@@ -333,6 +576,19 @@ pub struct PlaybookRead {
 impl PlaybookRead {
     pub fn new(contents: String) -> Self {
         Self { contents }
+    }
+}
+
+/// A pinned version an operator uploaded for the playbook to pin: where it was written and the digest the pin names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionUploaded {
+    path: String,
+    sha256: Digest,
+}
+
+impl VersionUploaded {
+    pub fn new(path: String, sha256: Digest) -> Self {
+        Self { path, sha256 }
     }
 }
 
@@ -356,8 +612,48 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::common::book::Book;
+    use crate::common::decision::fixtures::cost;
     use crate::common::market::state::MarketEvent;
-    use crate::common::strategy::Strategy;
+    use crate::common::strategy::{Strategy, Target, Trigger};
+
+    /// A cost pin every test playbook carries, since a playbook without one is refused.
+    const COST: &str = "\n[cost]\nname = \"spread_deciles\"\nversion = 1\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n";
+
+    fn cost_pin() -> CostPin {
+        #[derive(Deserialize)]
+        struct Table {
+            cost: CostPin,
+        }
+        toml::from_str::<Table>(COST).unwrap().cost
+    }
+
+    /// The playbook `text` with the test cost pin.
+    fn priced(text: &str) -> String {
+        format!("{text}{COST}")
+    }
+
+    /// `played`'s target on the bar ending at the state's clock.
+    fn decided(played: &mut Played, state: &MarketState, book: &Book) -> Target {
+        let end = state.clock().unwrap_or(chrono::DateTime::UNIX_EPOCH);
+        played
+            .decide(
+                Decision {
+                    state,
+                    book,
+                    trigger: Trigger::Bar { end },
+                },
+                &cost(),
+            )
+            .target()
+    }
+
+    /// `playbook` played on paper with no models opened.
+    fn on_paper(playbook: &Playbook) -> Played {
+        playbook
+            .play(&universe(), &BTreeMap::new(), Some(Paper::attested()))
+            .unwrap()
+    }
 
     const TWO_ENTRIES: &str = r#"
 roll_off_minutes = 10
@@ -374,6 +670,11 @@ from = "12:00"
 until = "16:00"
 strategy = { kind = "flat" }
 note = "Hold nothing in the afternoon"
+
+[cost]
+name = "spread_deciles"
+version = 1
+sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 "#;
 
     fn time(hour: u32, minute: u32) -> NaiveTime {
@@ -410,7 +711,7 @@ note = "Hold nothing in the afternoon"
                 format!("[[entries]]\nfrom = \"{from}\"\nuntil = \"{until}\"\nstrategy = {strategy}\nnote = \"n\"\n\n")
             })
             .collect();
-        format!("roll_off_minutes = 5\n\n{entries}")
+        format!("roll_off_minutes = 5\n\n{entries}{COST}")
     }
 
     #[test]
@@ -439,6 +740,7 @@ note = "Hold nothing in the afternoon"
                     },
                 ],
                 models: vec![],
+                cost: cost_pin(),
             }
         );
         let reversed = written(&[
@@ -597,12 +899,12 @@ note = "Hold nothing in the afternoon"
     /// less of each holding a minute, and none from ten minutes on.
     #[test]
     fn test_the_played_playbook_decides_with_the_entry_at_its_clock_and_rolls_between() {
-        let played = Playbook::parse(TWO_ENTRIES).unwrap().play(&universe());
+        let mut played = on_paper(&Playbook::parse(TWO_ENTRIES).unwrap());
         let noise = Noise::new(universe(), Shares::whole(2).unwrap(), 7);
         let book = Book::default();
         for morning in [time(9, 30), time(11, 59), time(8, 0)] {
             let state = at(morning);
-            let target = played.decide(&state, &book);
+            let target = decided(&mut played, &state, &book);
             assert_eq!(target, noise.decide(&state, &book), "{morning}");
             assert!(
                 !target.holdings().is_empty(),
@@ -622,8 +924,7 @@ note = "Hold nothing in the afternoon"
             (9, 200_000),
         ] {
             let state = at(time(12, minute));
-            let rolled: Vec<_> = played
-                .decide(&state, &book)
+            let rolled: Vec<_> = decided(&mut played, &state, &book)
                 .holdings()
                 .iter()
                 .map(|(symbol, holding)| (symbol.clone(), holding.shares().units()))
@@ -640,14 +941,14 @@ note = "Hold nothing in the afternoon"
         assert!(drew > 0, "the roll-off drew nothing, so it proves nothing");
         let winter = on(NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(), time(11, 30));
         assert_eq!(
-            played.decide(&winter, &book),
+            decided(&mut played, &winter, &book),
             noise.decide(&winter, &book),
             "11:30 Eastern in January is still the morning"
         );
-        assert!(!played.decide(&winter, &book).holdings().is_empty());
+        assert!(!decided(&mut played, &winter, &book).holdings().is_empty());
         for afternoon in [time(12, 10), time(15, 59), time(17, 0)] {
             assert_eq!(
-                played.decide(&at(afternoon), &book),
+                decided(&mut played, &at(afternoon), &book),
                 Target::default(),
                 "{afternoon}"
             );
@@ -658,7 +959,7 @@ note = "Hold nothing in the afternoon"
     /// from ten minutes on, and none before any clock.
     #[test]
     fn test_the_stretch_at_a_clock_names_its_start_and_its_roll() {
-        let played = Playbook::parse(TWO_ENTRIES).unwrap().play(&universe());
+        let played = on_paper(&Playbook::parse(TWO_ENTRIES).unwrap());
         let stretches: Vec<Stretch> = [
             time(8, 0),
             time(11, 59),
@@ -707,10 +1008,13 @@ until = "16:00"
 strategy = { kind = "noise", shares = 2, seed = 7 }
 note = "Exercise the afternoon on paper"
 "#;
-        let played = Playbook::parse(reversed).unwrap().play(&universe());
+        let mut played = on_paper(&Playbook::parse(&priced(reversed)).unwrap());
         let noise = Noise::new(universe(), Shares::whole(2).unwrap(), 7);
         let book = Book::default();
-        assert_eq!(played.decide(&at(time(11, 0)), &book), Target::default());
+        assert_eq!(
+            decided(&mut played, &at(time(11, 0)), &book),
+            Target::default()
+        );
         let mut drew = 0;
         for (minute, units) in [
             (0, 0),
@@ -721,8 +1025,7 @@ note = "Exercise the afternoon on paper"
             (30, 2_000_000),
         ] {
             let state = at(time(12, 0) + TimeDelta::minutes(minute));
-            let rolled: Vec<_> = played
-                .decide(&state, &book)
+            let rolled: Vec<_> = decided(&mut played, &state, &book)
                 .holdings()
                 .iter()
                 .map(|(symbol, holding)| (symbol.clone(), holding.shares().units()))
@@ -738,6 +1041,103 @@ note = "Exercise the afternoon on paper"
             assert_eq!(rolled, expected, "{minute} minutes in");
         }
         assert!(drew > 0, "the roll-up drew nothing, so it proves nothing");
+    }
+
+    const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, notional_dollars = 500, depth_cap = "displayed" }"#;
+
+    fn pin(name: &str) -> String {
+        format!(
+            "\n[[models]]\nname = \"{name}\"\nversion = 1\nmanifest_sha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n"
+        )
+    }
+
+    /// A forecast entry reads its pinned model as written, sizes $500 a trade, and plays only once that model opens.
+    #[test]
+    fn test_a_forecast_entry_reads_its_settings_and_needs_its_model_opened() {
+        let text = format!(
+            "{}{}",
+            written(&[("09:30", "16:00", FORECAST)]),
+            pin("short_ridge")
+        );
+        let playbook = Playbook::parse(&text).unwrap();
+        let name = ModelName::new("short_ridge").unwrap();
+        assert!(playbook.forecasts());
+        assert_eq!(
+            playbook.scorers(),
+            BTreeMap::from([(name.clone(), ScorerKind::Ridge)])
+        );
+        assert_eq!(
+            playbook.trade_size(),
+            Some(DollarVolume::from_units(500_000_000_000_000))
+        );
+        assert_eq!(
+            playbook.play(&universe(), &BTreeMap::new(), Some(Paper::attested())),
+            Err(PlayRefusal::Unopened { name })
+        );
+    }
+
+    /// A forecast reading an unpinned model, two entries reading one model as different families, and a playbook with
+    /// no cost model are each refused by name.
+    #[test]
+    fn test_a_playbook_refuses_an_unpinned_model_a_conflict_and_no_cost() {
+        let unpinned = written(&[("09:30", "16:00", FORECAST)]);
+        assert_eq!(
+            Playbook::parse(&unpinned),
+            Err(PlaybookRefusal::UnpinnedModel {
+                from: time(9, 30),
+                name: ModelName::new("short_ridge").unwrap()
+            })
+        );
+        let booster = FORECAST.replace("\"ridge\"", "\"booster\"");
+        let conflicting = format!(
+            "{}{}",
+            written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", &booster)]),
+            pin("short_ridge")
+        );
+        assert_eq!(
+            Playbook::parse(&conflicting),
+            Err(PlaybookRefusal::ConflictingScorer {
+                name: ModelName::new("short_ridge").unwrap(),
+                first: ScorerKind::Ridge,
+                second: ScorerKind::Booster,
+            })
+        );
+        let costless = TWO_ENTRIES.split("[cost]").next().unwrap();
+        assert_eq!(Playbook::parse(costless), Err(PlaybookRefusal::MissingCost));
+    }
+
+    /// Noise holds names no cost priced, so it plays only with the paper account's attestation.
+    #[test]
+    fn test_noise_plays_only_on_paper() {
+        let playbook = Playbook::parse(TWO_ENTRIES).unwrap();
+        assert_eq!(
+            playbook.play(&universe(), &BTreeMap::new(), None),
+            Err(PlayRefusal::ExerciseOffPaper { from: time(9, 30) })
+        );
+        assert!(
+            playbook
+                .play(&universe(), &BTreeMap::new(), Some(Paper::attested()))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_a_scorer_kind_reads_back_under_both_namings() {
+        use strum::IntoEnumIterator;
+        for kind in ScorerKind::iter() {
+            let named: &str = kind.into();
+            assert_eq!(named.parse::<ScorerKind>().unwrap(), kind);
+            #[derive(Deserialize)]
+            struct Wrapped {
+                scorer: ScorerKind,
+            }
+            let read: Wrapped = toml::from_str(&format!("scorer = \"{named}\"")).unwrap();
+            assert_eq!(read.scorer, kind);
+        }
+        assert_eq!(
+            ScorerKind::iter().map(<&str>::from).collect::<Vec<_>>(),
+            ["ridge", "booster"]
+        );
     }
 
     proptest! {

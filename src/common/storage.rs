@@ -2,6 +2,8 @@
 //! columns, each parses back to the parts that built it, and each has exactly one producer allowed to write it; a
 //! `ConfigurationKey` is a host's configuration, which an operator writes outside any session.
 
+use crate::common::cost::model::{COST_FILE, CostKey};
+use crate::common::learning::registry::{MANIFEST_FILE, ModelKey, WEIGHTS_FILE};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
@@ -281,22 +283,46 @@ impl ObjectKey for TickKey {
 }
 
 /// A host's configuration in the profile bucket, written by an operator rather than a host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigurationKey {
     /// The trader's playbook, as TOML.
     Playbook,
+    /// One file of a model version the playbook may pin.
+    Model { key: ModelKey, file: ModelFile },
+    /// A cost model version the playbook pins.
+    CostModel(CostKey),
+}
+
+/// The two files a stored model version holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFile {
+    Manifest,
+    Weights,
+}
+
+impl ModelFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Manifest => MANIFEST_FILE,
+            Self::Weights => WEIGHTS_FILE,
+        }
+    }
 }
 
 impl ObjectKey for ConfigurationKey {
     fn path(&self) -> String {
         match self {
             Self::Playbook => format!("{CONFIGURATION_ROOT}/playbook.toml"),
+            Self::Model { key, file } => {
+                format!("{CONFIGURATION_ROOT}/{}/{}", key.directory(), file.name())
+            }
+            Self::CostModel(key) => format!("{CONFIGURATION_ROOT}/{}/{COST_FILE}", key.directory()),
         }
     }
 
     fn storage_class(&self) -> StorageClass {
         match self {
-            Self::Playbook => StorageClass::Standard,
+            Self::Playbook | Self::Model { .. } | Self::CostModel(_) => StorageClass::Standard,
         }
     }
 }
@@ -1201,6 +1227,30 @@ pub(crate) mod tests {
         assert_eq!(
             ObjectKey::path(&ConfigurationKey::Playbook),
             "configuration/playbook.toml"
+        );
+    }
+
+    /// A pinned model's two files and a pinned cost model sit under the configuration, one directory per version.
+    #[test]
+    fn test_pinned_models_live_beside_the_playbook() {
+        let name = || crate::common::learning::registry::ModelName::new("short_ridge").unwrap();
+        let version = std::num::NonZeroU32::new(3).unwrap();
+        let model = |file| ConfigurationKey::Model {
+            key: ModelKey::new(name(), version),
+            file,
+        };
+        assert_eq!(
+            [
+                model(ModelFile::Manifest),
+                model(ModelFile::Weights),
+                ConfigurationKey::CostModel(CostKey::new(name(), version)),
+            ]
+            .map(|key| key.path()),
+            [
+                "configuration/models/short_ridge/3/manifest.json",
+                "configuration/models/short_ridge/3/model.weights.json",
+                "configuration/costs/short_ridge/3/cost.json",
+            ]
         );
     }
 

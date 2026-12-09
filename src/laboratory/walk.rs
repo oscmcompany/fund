@@ -11,17 +11,17 @@ use chrono::{DateTime, Utc};
 
 use self::write::{LabelWriter, SampleWriter, WriteRefusal};
 use crate::common::book::Side;
-use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::cost::FillBound;
-use crate::common::fold::event::EventNumber;
-use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
-use crate::common::fold::timing::{Horizon, PointInTime};
-use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, Members, OpenRefusal};
+use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::decision::{Declined, assess, read_trailing_spread};
 pub use crate::common::decision::{
     DepthCap, EntryCap, ForecastModel, ModelRefusal, NonPositiveSpan, PriceBand, Scorer, Sizing,
     Span, ZeroNotional,
 };
+use crate::common::fold::event::EventNumber;
+use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
+use crate::common::fold::timing::{Horizon, PointInTime};
+use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, Members, OpenRefusal};
 use crate::common::laboratory::admission::{ExpectRefusal, Threshold, Thresholds};
 use crate::common::laboratory::entry::{
     Entry, EntryRefusal, ExitUnread, RestingLabels, UnknownCause, enter,
@@ -41,8 +41,8 @@ use crate::common::learning::execution::{
 };
 use crate::common::learning::matrix::Matrix;
 use crate::common::learning::registry::{Inputs, InputsRefusal, Weights, WeightsRefusal};
-use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::Symbol;
+use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::monoid::{Monoid, Tally};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
@@ -1123,13 +1123,8 @@ mod tests {
     use super::*;
     use crate::common::cost::PerShare;
     use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
-    use crate::common::decision::forecast_per_share;
-    use crate::common::laboratory::entry::trailing_spread;
-    use crate::common::learning::boosting::ensemble::WidthError;
-    use crate::common::learning::recipe::Recipe;
-    use crate::common::learning::ridge::Ridge;
-    use crate::common::market::{DollarVolume, Price, Shares};
     use crate::common::cost::model::{CostBasis, CostEstimate, CostModel};
+    use crate::common::decision::forecast_per_share;
     use crate::common::fold::context::{SessionContext, weekdays_before};
     use crate::common::fold::depth::DepthFeature;
     use crate::common::fold::event::{
@@ -1142,20 +1137,25 @@ mod tests {
     use crate::common::fold::timing::{EntryWindow, KnownAtSource, ReadDelay};
     use crate::common::fold::{FoldEvent, Members};
     use crate::common::laboratory::entry::How;
+    use crate::common::laboratory::entry::trailing_spread;
     use crate::common::laboratory::forward::{ForwardHorizons, RestingWindow};
     use crate::common::laboratory::sample::{InclusionRate, SampleSeed, SpikeFloor};
+    use crate::common::learning::boosting::ensemble::WidthError;
     use crate::common::learning::boosting::ensemble::{Settings, Stopping};
     use crate::common::learning::boosting::{Fraction, Penalty};
     use crate::common::learning::loss::Loss;
     use crate::common::learning::matrix::{Matrix, Sample};
+    use crate::common::learning::recipe::Recipe;
     use crate::common::learning::recipe::{Cutoff, Derivation};
     use crate::common::learning::registry::Inputs;
+    use crate::common::learning::ridge::Ridge;
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
     use crate::common::market::order_book::{DepthState, Level, OrderFlow};
     use crate::common::market::quote_conditions::Halt;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
+    use crate::common::market::{DollarVolume, Price, Shares};
     use crate::common::monoid::Sequential;
     use crate::common::order::DecisionQuote;
     use crate::common::storage::Dataset;

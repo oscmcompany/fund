@@ -160,6 +160,13 @@ in {
       '';
       after = ["checks:rust:format"];
     };
+    "checks:rust:doctest" = {
+      exec = ''
+        set -euo pipefail
+        cargo test --doc --all-features
+      '';
+      after = ["checks:rust:format"];
+    };
     "checks:rust:unused-dependencies" = {
       exec = ''
         set -euo pipefail
@@ -217,6 +224,7 @@ in {
         "checks:rust:format"
         "checks:rust:lint"
         "checks:rust:test"
+        "checks:rust:doctest"
         "checks:rust:unused-dependencies"
       ];
     };

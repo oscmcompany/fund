@@ -165,8 +165,11 @@ pub enum ChargeRefusal {
 }
 
 /// The fee arms a cost is read under, each carrying its own rates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr, Serialize, Deserialize,
+)]
 #[strum(serialize_all = "snake_case")]
+#[serde(try_from = "FeeRegimeFields", into = "FeeRegimeFields")]
 pub enum FeeRegime {
     /// Commission-free: the broker keeps the venue's fees and rebates, so only the regulatory levy reaches us.
     CommissionFree { regulatory: RegulatoryFees },
@@ -214,6 +217,120 @@ impl FeeRegime {
             }
         };
         Ok(venue.plus(regulatory.per_share(side, price)?)?)
+    }
+}
+
+/// The regulatory levy as stored.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegulatoryFields {
+    sale_rate_per_million: Dollars,
+    sale_per_share: PerShare,
+}
+
+/// A pass-through schedule as stored.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleFields {
+    commission: PerShare,
+    access_fee: PerShare,
+    rebate: PerShare,
+}
+
+/// A fee regime as stored, each rate checked by its constructor on the way back in.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FeeRegimeFields {
+    CommissionFree {
+        regulatory: RegulatoryFields,
+    },
+    PassThrough {
+        regulatory: RegulatoryFields,
+        schedule: ScheduleFields,
+    },
+    AccessFeeCapped {
+        regulatory: RegulatoryFields,
+        schedule: ScheduleFields,
+        cap: PerShare,
+    },
+}
+
+impl From<RegulatoryFees> for RegulatoryFields {
+    fn from(fees: RegulatoryFees) -> Self {
+        Self {
+            sale_rate_per_million: fees.sale_rate_per_million,
+            sale_per_share: fees.sale_per_share,
+        }
+    }
+}
+
+impl From<PassThroughSchedule> for ScheduleFields {
+    fn from(schedule: PassThroughSchedule) -> Self {
+        Self {
+            commission: schedule.commission,
+            access_fee: schedule.access_fee,
+            rebate: schedule.rebate,
+        }
+    }
+}
+
+impl From<FeeRegime> for FeeRegimeFields {
+    fn from(regime: FeeRegime) -> Self {
+        match regime {
+            FeeRegime::CommissionFree { regulatory } => Self::CommissionFree {
+                regulatory: regulatory.into(),
+            },
+            FeeRegime::PassThrough {
+                regulatory,
+                schedule,
+            } => Self::PassThrough {
+                regulatory: regulatory.into(),
+                schedule: schedule.into(),
+            },
+            FeeRegime::AccessFeeCapped {
+                regulatory,
+                schedule,
+                cap,
+            } => Self::AccessFeeCapped {
+                regulatory: regulatory.into(),
+                schedule: schedule.into(),
+                cap: cap.0,
+            },
+        }
+    }
+}
+
+impl TryFrom<FeeRegimeFields> for FeeRegime {
+    type Error = FeeRefusal;
+
+    fn try_from(fields: FeeRegimeFields) -> Result<Self, Self::Error> {
+        let regulatory = |fields: RegulatoryFields| {
+            RegulatoryFees::new(fields.sale_rate_per_million, fields.sale_per_share)
+        };
+        let schedule = |fields: ScheduleFields| {
+            PassThroughSchedule::new(fields.commission, fields.access_fee, fields.rebate)
+        };
+        Ok(match fields {
+            FeeRegimeFields::CommissionFree { regulatory: levy } => Self::CommissionFree {
+                regulatory: regulatory(levy)?,
+            },
+            FeeRegimeFields::PassThrough {
+                regulatory: levy,
+                schedule: rates,
+            } => Self::PassThrough {
+                regulatory: regulatory(levy)?,
+                schedule: schedule(rates)?,
+            },
+            FeeRegimeFields::AccessFeeCapped {
+                regulatory: levy,
+                schedule: rates,
+                cap,
+            } => Self::AccessFeeCapped {
+                regulatory: regulatory(levy)?,
+                schedule: schedule(rates)?,
+                cap: AccessFeeCap::new(cap)?,
+            },
+        })
     }
 }
 

@@ -95,6 +95,11 @@ impl Expected {
 }
 
 /// A candidate whose net cleared its cost's floor; built only by `Expected::admit`, so holding one proves it was priced.
+///
+/// ```compile_fail,E0451
+/// let net = fund::common::cost::PerShare::ZERO;
+/// let forged = fund::common::cost::admission::Admitted { expected: todo!(), net };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admitted {
     expected: Expected,
