@@ -1353,6 +1353,56 @@ pub(crate) mod tests {
     /// An Alpaca quote's letters are read on its tape through the listing: a regular letter is a touch, a pause letter
     /// a halt, a letter the listing does not spell on the tape refuses the row with it, and so do an unknown tape and
     /// an empty list.
+    /// Tape C's Y is a firm one-sided open: the tape takes it as an update, and with one side empty the fold reads it
+    /// as one-sided rather than as a touch.
+    #[test]
+    fn test_a_one_sided_open_on_tape_c_is_firm_and_reads_one_sided() {
+        let rows: [Row; 2] = [
+            ("AAA", Some(0), None, [None, Some(1001), Some(0), Some(100)]),
+            (
+                "AAA",
+                Some(1_000),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            ),
+        ];
+        let tape = quote_tape(
+            conditioned_file(
+                TickProvider::Alpaca,
+                &rows,
+                6,
+                2,
+                &[Some("C:Y"), Some("C:R")],
+            ),
+            TickProvider::Alpaca,
+            &session(),
+            &members(),
+            &quote_letters(),
+        )
+        .unwrap();
+        assert_eq!(tape.refused().count(), 0);
+        let sides: Vec<&str> = tape
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                FoldEvent::Quote(update) => Some(match update.sides() {
+                    QuoteSides::OneSided => "one_sided",
+                    QuoteSides::TwoSided(_) => "two_sided",
+                    QuoteSides::Crossed(_) => "crossed",
+                }),
+                FoldEvent::Halt(_)
+                | FoldEvent::Print(_)
+                | FoldEvent::Depth(_)
+                | FoldEvent::Clock(_) => None,
+            })
+            .collect();
+        assert_eq!(sides, ["one_sided", "two_sided"]);
+        assert_eq!(
+            quote_letters().condition(Tape::UnlistedTrading, ConditionLetter::of('Y')),
+            Some(QuoteCondition::RegularOneSidedOpen)
+        );
+    }
+
     #[test]
     fn test_alpaca_quote_letters_are_classified_through_the_listing() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
@@ -1376,7 +1426,7 @@ pub(crate) mod tests {
             Some("A:R"),
             Some("B:M"),
             Some("C:R,C"),
-            Some("C:Y"),
+            Some("C:Z"),
             Some("A:C"),
             Some("D:R"),
             Some("A:"),
@@ -1413,14 +1463,14 @@ pub(crate) mod tests {
                 ("clock", 0)
             ]
         );
-        // Y spells nothing on tape C, C nothing on tape A, D is no tape, and an empty list is no condition.
+        // Z spells nothing on tape C, C nothing on tape A, D is no tape, and an empty list is no condition.
         assert_eq!(tape.refused().count(), 4);
         assert_eq!(
             tape.refused().first(),
             Some(&RowRefusal::QuoteCondition {
                 symbol: symbol("BBB"),
                 known_at: instant(3_000),
-                spelled: "Y".to_string(),
+                spelled: "Z".to_string(),
             })
         );
     }
@@ -2094,7 +2144,7 @@ pub(crate) mod tests {
 
     /// Code 14 (`F`) sets everything, a sweep; code 37 (`I`) counts volume only.
     /// The listing's letters the fixtures spell: R a regular two-sided quote and O an opening one on every tape, M a
-    /// pause, and C on tape C a corrected price that rides on a regular quote.
+    /// pause, and on tape C a corrected price C that rides on a regular quote and a one-sided open Y.
     pub(crate) fn quote_letters() -> QuoteLetters {
         use crate::common::market::quote_conditions::{
             ListedKind, ListedName, ListedQuoteCondition, QuoteConditionTable,
@@ -2115,6 +2165,7 @@ pub(crate) mod tests {
                 row(13, Some('O'), Some('O')),
                 row(43, Some('M'), Some('M')),
                 row(81, None, Some('C')),
+                row(2, None, Some('Y')),
             ])
             .unwrap(),
         )

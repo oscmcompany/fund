@@ -586,7 +586,7 @@ fn parse_conditions(body: &[u8]) -> Result<ListedConditions, FetchError> {
     ))
 }
 
-/// The rows of the listing whose data types include `bbo`, each kind a quote's conditions can hold; a code
+/// The rows of the listing whose data types include `bbo` or `nbbo`, each kind a quote's conditions can hold; a code
 /// `QuoteCondition` does not name is kept, so the load check rather than the fetch reports it.
 fn parse_quote_conditions(body: &[u8]) -> Result<QuoteConditionTable, FetchError> {
     let malformed = |reason: String| FetchError::Malformed { reason };
@@ -597,7 +597,11 @@ fn parse_quote_conditions(body: &[u8]) -> Result<QuoteConditionTable, FetchError
     }
     let mut rows = Vec::new();
     for row in response.results {
-        if !row.data_types.iter().any(|kind| kind == "bbo") {
+        if !row
+            .data_types
+            .iter()
+            .any(|kind| kind == "bbo" || kind == "nbbo")
+        {
             continue;
         }
         let kind = row
@@ -1097,8 +1101,8 @@ mod tests {
     }
 
     /// Rows trimmed from the live conditions listing of 2026-10-05: the retired CAP election, two sale conditions, the
-    /// trade-through exempt flag, and a quote condition that must be left out.
-    const CONDITIONS: &str = r#"{"results": [{"id": 6, "type": "sale_condition", "name": "CAP Election", "asset_class": "stocks", "sip_mapping": {"CTA": "I"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"], "legacy": true}, {"id": 10, "type": "sale_condition", "name": "Derivatively Priced", "asset_class": "stocks", "sip_mapping": {"CTA": "4", "UTP": "4"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 37, "type": "sale_condition", "name": "Odd Lot Trade", "asset_class": "stocks", "sip_mapping": {"CTA": "I", "UTP": "I", "FINRA_TDDS": "I"}, "update_rules": {"consolidated": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "trade_thru_exempt", "name": "Trade Thru Exempt", "asset_class": "stocks", "sip_mapping": {"CTA": "1", "UTP": "X"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "settlement_condition", "name": "Cash Only Settlement", "asset_class": "stocks", "sip_mapping": {"CTA": "A"}, "data_types": ["bbo", "nbbo"]}, {"id": 1, "type": "quote_condition", "name": "Regular Two-Sided Open", "asset_class": "stocks", "sip_mapping": {"CTA": "R", "UTP": "R"}, "data_types": ["bbo", "nbbo"]}], "status": "OK", "request_id": "x", "count": 5}"#;
+    /// trade-through exempt flag, a settlement condition, and two quote conditions, one listed under `nbbo` alone.
+    const CONDITIONS: &str = r#"{"results": [{"id": 6, "type": "sale_condition", "name": "CAP Election", "asset_class": "stocks", "sip_mapping": {"CTA": "I"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"], "legacy": true}, {"id": 10, "type": "sale_condition", "name": "Derivatively Priced", "asset_class": "stocks", "sip_mapping": {"CTA": "4", "UTP": "4"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 37, "type": "sale_condition", "name": "Odd Lot Trade", "asset_class": "stocks", "sip_mapping": {"CTA": "I", "UTP": "I", "FINRA_TDDS": "I"}, "update_rules": {"consolidated": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "trade_thru_exempt", "name": "Trade Thru Exempt", "asset_class": "stocks", "sip_mapping": {"CTA": "1", "UTP": "X"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "settlement_condition", "name": "Cash Only Settlement", "asset_class": "stocks", "sip_mapping": {"CTA": "A"}, "data_types": ["bbo", "nbbo"]}, {"id": 1, "type": "quote_condition", "name": "Regular Two-Sided Open", "asset_class": "stocks", "sip_mapping": {"CTA": "R", "UTP": "R"}, "data_types": ["bbo", "nbbo"]}, {"id": 2, "type": "quote_condition", "name": "Regular One-Sided Open", "asset_class": "stocks", "sip_mapping": {"UTP": "Y"}, "data_types": ["nbbo"]}], "status": "OK", "request_id": "x", "count": 6}"#;
 
     #[test]
     fn test_conditions_keep_the_trade_kinds_with_their_consolidated_rules() {
@@ -1154,6 +1158,13 @@ mod tests {
                     "Regular Two-Sided Open",
                     Some('R'),
                     Some('R')
+                ),
+                (
+                    2,
+                    ListedKind::QuoteCondition,
+                    "Regular One-Sided Open",
+                    None,
+                    Some('Y')
                 ),
                 (
                     41,

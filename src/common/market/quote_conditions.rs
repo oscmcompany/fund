@@ -25,6 +25,7 @@ use crate::common::market::trade_bars::{ConditionLetter, Tape};
 pub enum QuoteCondition {
     Regular = 0,
     RegularTwoSidedOpen = 1,
+    /// Listed by the vendor under `nbbo` alone, spelled `Y` on the unlisted trading plan's tape.
     RegularOneSidedOpen = 2,
     SlowAsk = 3,
     SlowBid = 4,
