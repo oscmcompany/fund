@@ -1494,13 +1494,7 @@ pub(crate) mod tests {
             ),
         ];
         let tape = quote_tape(
-            conditioned_file(
-                TickProvider::Alpaca,
-                &rows,
-                6,
-                2,
-                &[Some("C:Y"), Some("C:R")],
-            ),
+            conditioned_file(TickProvider::Alpaca, &rows, 2, &[Some("C:Y"), Some("C:R")]),
             TickProvider::Alpaca,
             &session(),
             &members(),
@@ -1562,7 +1556,7 @@ pub(crate) mod tests {
             Some("A:"),
         ];
         let tape = quote_tape(
-            conditioned_file(TickProvider::Alpaca, &rows, 6, 2, &conditions),
+            conditioned_file(TickProvider::Alpaca, &rows, 2, &conditions),
             TickProvider::Alpaca,
             &session(),
             &members(),
@@ -1648,7 +1642,7 @@ pub(crate) mod tests {
             Some("18,1"),
         ];
         let tape = quote_tape(
-            conditioned_file(TickProvider::Massive, &rows, 6, 2, &conditions),
+            conditioned_file(TickProvider::Massive, &rows, 2, &conditions),
             TickProvider::Massive,
             &session(),
             &members(),

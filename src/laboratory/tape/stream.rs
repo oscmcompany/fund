@@ -941,6 +941,7 @@ mod tests {
             provider,
             &session(),
             &members(),
+            &crate::laboratory::tape::tests::quote_letters(),
         )
         .unwrap();
         let (chunks, ..) = streamed(provider, grouped_file(provider, &by_name, 3), None).unwrap();
