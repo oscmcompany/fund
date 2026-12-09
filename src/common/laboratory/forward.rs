@@ -153,9 +153,9 @@ impl HorizonLabel {
     }
 }
 
-/// What tells the labeler a name is halted across a probe: its quote conditions alone, or those and a silence of
-/// `gap` around the probe, for tapes whose quotes carry no halt codes and pauses a vendor marks only by withdrawing
-/// its quotes.
+/// What tells the labeler a name is halted across a probe: its quote conditions alone, or those and a silence of a
+/// `QuoteGap` around the probe, for tapes whose quotes carry no halt codes and pauses a vendor marks only by
+/// withdrawing its quotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HaltRule {
     /// Conditions alone; a pause no resumption code closes ends at the first firm quote after a print of the name or
