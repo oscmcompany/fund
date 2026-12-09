@@ -19,7 +19,7 @@ use crate::common::laboratory::sharpe::{
     IndexReading, IndexUnread, Targets, beside_index, index_returns,
 };
 use crate::common::laboratory::trades::{
-    Booked, BookingError, Borrows, BracketBound, Terms, Trade, book,
+    Booked, BookingError, Borrows, BracketBound, LEDGER_COLUMNS, Terms, Trade, book,
 };
 use crate::common::laboratory::verdict::{Cause, Checks, NullReading};
 use crate::common::market::Symbol;
@@ -368,9 +368,8 @@ impl TradeSet {
 /// The coarsening a trade comparison's paired gains are journaled under.
 const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 
-/// The estimate the optimistic bound's paired difference is journaled under, beside the conservative one; the name
-/// is kept from when the bracket held borrow alone.
-const OPTIMISTIC_DIFFERENCE: &str = "session_return_difference_optimistic_borrow";
+/// The estimate the optimistic bound's paired difference is journaled under, beside the conservative one.
+const OPTIMISTIC_DIFFERENCE: &str = "session_return_difference_optimistic";
 
 /// The optimistic side of a trade comparison's bracket: both arms booked with every unknown borrow available and every
 /// position a halt held through the close out at the last firm quote before its halt.
@@ -443,6 +442,41 @@ pub enum CompareTradesError {
     Experiment(ExperimentRefusal),
     #[error("{0}")]
     Study(StudyError),
+    #[error("the booked trades could not be written to the study's notes: {0}")]
+    Notes(std::io::Error),
+}
+
+/// Writes each arm's ledger record at each bound into the study's notes, numbered by the comparisons already written,
+/// each file headed by the comparison's parameters, so an audit reads what the ledger booked rather than the proposals.
+fn write_ledgers(
+    notes: &std::path::Path,
+    parameters: &Parameters,
+    booked: [(ArmSide, BracketBound, &Booked); 4],
+) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(notes)?;
+    let index = std::fs::read_dir(notes)?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("_candidate_conservative.tsv")
+        })
+        .count();
+    let heading = parameters
+        .settings()
+        .iter()
+        .map(|(name, value)| format!("{}={value}", name.as_str()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for (side, bound, booked) in booked {
+        let rows = booked.ledger_rows().join("\n");
+        std::fs::write(
+            notes.join(format!("ledger_{index:04}_{side}_{bound}.tsv")),
+            format!("# {heading}\n{LEDGER_COLUMNS}\n{rows}\n"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Candidate less baseline in each trade's gain over the opening, at every instant and name either arm entered; an
@@ -602,7 +636,7 @@ pub fn compare_trades(
     ] {
         outputs = outputs
             .metric(
-                format!("{side}_trades_refused_optimistic_borrow"),
+                format!("{side}_trades_refused_optimistic"),
                 booked.counts().2 as f64,
             )
             .map_err(CompareTradesError::Experiment)?;
@@ -639,6 +673,33 @@ pub fn compare_trades(
         .and_then(|outputs| outputs.coarsening(TRADE_DIFFERENCE, coarsening.clone()))
         .and_then(|outputs| outputs.index(index))
         .map_err(CompareTradesError::Experiment)?;
+    write_ledgers(
+        &study.notes(),
+        &parameters,
+        [
+            (
+                ArmSide::Candidate,
+                BracketBound::Conservative,
+                &candidate_booked,
+            ),
+            (
+                ArmSide::Baseline,
+                BracketBound::Conservative,
+                &baseline_booked,
+            ),
+            (
+                ArmSide::Candidate,
+                BracketBound::Optimistic,
+                &optimistic_candidate,
+            ),
+            (
+                ArmSide::Baseline,
+                BracketBound::Optimistic,
+                &optimistic_baseline,
+            ),
+        ],
+    )
+    .map_err(CompareTradesError::Notes)?;
     study
         .experiment(parameters, &[benchmark.dataset.lineage()], outputs)
         .map_err(CompareTradesError::Study)?;
@@ -1815,7 +1876,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         let ran = journaled(&directory);
-        std::fs::remove_dir_all(&directory).unwrap();
         let difference = comparison.conservative().difference();
         assert_eq!(comparison.optimistic().difference(), difference);
         assert!(
@@ -1859,7 +1919,40 @@ pub(crate) mod tests {
         assert_eq!(metrics["candidate_trades_taken"], 1.0);
         assert_eq!(metrics["baseline_trades_taken"], 1.0);
         assert_eq!(metrics["candidate_trades_refused"], 0.0);
-        assert_eq!(metrics["candidate_trades_refused_optimistic_borrow"], 0.0);
+        assert_eq!(metrics["candidate_trades_refused_optimistic"], 0.0);
+        // Each arm's booked trades are written at each bound into the notes, headed by the comparison's settings.
+        let notes = study.notes();
+        let mut written: Vec<String> = std::fs::read_dir(&notes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("ledger_"))
+            .collect();
+        written.sort();
+        assert_eq!(
+            written,
+            [
+                "ledger_0000_baseline_conservative.tsv",
+                "ledger_0000_baseline_optimistic.tsv",
+                "ledger_0000_candidate_conservative.tsv",
+                "ledger_0000_candidate_optimistic.tsv",
+            ]
+        );
+        let candidate =
+            std::fs::read_to_string(notes.join("ledger_0000_candidate_conservative.tsv")).unwrap();
+        let lines: Vec<&str> = candidate.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].starts_with("# ") && lines[0].contains("candidate=candidate_trades()"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(lines[1], LEDGER_COLUMNS);
+        assert!(
+            lines[2].starts_with("AAA\tbuy\t") && lines[2].contains("\ttaken\t"),
+            "{}",
+            lines[2]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
         assert!((metrics["candidate_net_return"] - 45.0 / 20_000.0).abs() < 1e-15);
         // The candidate's $45 gain at its entry and the baseline's $5 at its own, each paired against nothing.
         let coarsening = &ran.coarsenings()[TRADE_DIFFERENCE];
