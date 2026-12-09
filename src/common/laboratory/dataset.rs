@@ -56,6 +56,43 @@ impl DatasetLeg {
     }
 }
 
+/// A dataset leg as a type, so a dataset, the arms read against it and the benchmark beside it name one series that
+/// the compiler holds them to; sealed, so the legs are exactly `DatasetLeg`'s.
+pub trait Leg: sealed::Sealed + std::fmt::Debug + Copy + Default {
+    const LEG: DatasetLeg;
+}
+
+/// One-minute trade bars.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinuteBars;
+
+/// Five-minute trade bars.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FiveMinuteBars;
+
+/// Daily trade bars, the only leg carrying a session's close.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DailyBars;
+
+impl Leg for MinuteBars {
+    const LEG: DatasetLeg = DatasetLeg::MinuteTradeBars;
+}
+
+impl Leg for FiveMinuteBars {
+    const LEG: DatasetLeg = DatasetLeg::FiveMinuteTradeBars;
+}
+
+impl Leg for DailyBars {
+    const LEG: DatasetLeg = DatasetLeg::DailyTradeBars;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::MinuteBars {}
+    impl Sealed for super::FiveMinuteBars {}
+    impl Sealed for super::DailyBars {}
+}
+
 /// The symbols a dataset kept of each partition it read: every one, or only a named set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
