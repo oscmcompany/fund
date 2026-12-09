@@ -235,10 +235,7 @@ fn conforming(batch: &RecordBatch, expected: &Schema) -> Result<(), TicksError> 
 }
 
 /// The ticker and stamp columns of a conforming batch.
-fn keys(
-    batch: &RecordBatch,
-    provider: TickProvider,
-) -> (&StringArray, &TimestampNanosecondArray) {
+fn keys(batch: &RecordBatch, provider: TickProvider) -> (&StringArray, &TimestampNanosecondArray) {
     let tickers = batch
         .column_by_name("ticker")
         .and_then(|column| column.as_any().downcast_ref::<StringArray>())

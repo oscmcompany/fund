@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
 };
 use chrono::{DateTime, Utc};
 
-use super::provenance::{MetadataEntry, Provenance};
+use super::provenance::{MetadataEntry, Provenance, Subscription};
 use super::{Bucket, BucketError};
 use crate::common::heal::FoldVersion;
 use crate::common::storage::{Key, ReferenceKey, StorageClass};
@@ -31,6 +31,8 @@ pub struct Stored {
     fetched_at: Option<DateTime<Utc>>,
     /// `None` on an object no fold stamped.
     fold_version: Option<FoldVersion>,
+    /// `None` on a copy that never recorded it.
+    subscription: Option<Subscription>,
 }
 
 impl Stored {
@@ -48,6 +50,10 @@ impl Stored {
 
     pub fn fold_version(&self) -> Option<FoldVersion> {
         self.fold_version
+    }
+
+    pub fn subscription(&self) -> Option<Subscription> {
+        self.subscription
     }
 }
 
@@ -150,6 +156,7 @@ impl Bucket {
                     .ok_or_else(|| failed("no length".to_string()))?;
                 let fetched_at = fetched_at(response.metadata()).map_err(failed)?;
                 let fold_version = fold_version(response.metadata()).map_err(failed)?;
+                let subscription = subscription(response.metadata()).map_err(failed)?;
                 Ok(Some(Stored {
                     length,
                     checksum: Checksum::of(
@@ -158,6 +165,7 @@ impl Bucket {
                     ),
                     fetched_at,
                     fold_version,
+                    subscription,
                 }))
             }
             Err(error)
@@ -468,6 +476,19 @@ fn fold_version(metadata: Option<&HashMap<String, String>>) -> Result<Option<Fol
         .transpose()
 }
 
+/// The subscription an object's metadata records, refusing one that is present but names none.
+fn subscription(
+    metadata: Option<&HashMap<String, String>>,
+) -> Result<Option<Subscription>, String> {
+    metadata
+        .and_then(|metadata| metadata.get(<&str>::from(MetadataEntry::Subscription)))
+        .map(|raw| {
+            raw.parse()
+                .map_err(|_| format!("subscription {raw:?} names none"))
+        })
+        .transpose()
+}
+
 pub(crate) fn storage_class(key: &Key) -> aws_sdk_s3::types::StorageClass {
     match key.storage_class() {
         StorageClass::Standard => aws_sdk_s3::types::StorageClass::Standard,
@@ -507,6 +528,18 @@ mod tests {
         assert_eq!(fold_version(Some(&HashMap::new())), Ok(None));
         assert!(fold_version(Some(&stamped("0"))).is_err());
         assert!(fold_version(Some(&stamped("latest"))).is_err());
+    }
+
+    #[test]
+    fn test_a_subscription_is_read_absent_or_refused_never_dropped() {
+        let stamped =
+            |raw: &str| HashMap::from([("fund.subscription".to_string(), raw.to_string())]);
+        assert_eq!(
+            subscription(Some(&stamped("stocks_advanced"))),
+            Ok(Some(Subscription::StocksAdvanced))
+        );
+        assert_eq!(subscription(Some(&HashMap::new())), Ok(None));
+        assert!(subscription(Some(&stamped("free"))).is_err());
     }
 
     #[test]

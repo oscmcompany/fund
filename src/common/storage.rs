@@ -833,6 +833,11 @@ impl SeriesPrefix {
         Self(format!("{DATA_ROOT}/"))
     }
 
+    /// Every kind and session of cleaned ticks a study left in a profile bucket's scratch.
+    pub fn scratch_ticks() -> Self {
+        Self("scratch/ticks/".to_string())
+    }
+
     /// Every snapshot of `provider`'s `table`, whatever its date.
     pub fn reference(provider: Provider, table: ReferenceTable) -> Self {
         Self(reference_series("parsed", provider, table))

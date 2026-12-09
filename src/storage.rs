@@ -123,6 +123,14 @@ impl Bucket {
         Self::named(configuration, "AWS_S3_PROFILE_BUCKET_NAME")
     }
 
+    /// A bucket an operator names outright, such as the source of a one-time copy.
+    pub fn named_by(configuration: &aws_config::SdkConfig, bucket_name: String) -> Self {
+        Self {
+            s3_client: aws_sdk_s3::Client::new(configuration),
+            bucket_name,
+        }
+    }
+
     fn named(
         configuration: &aws_config::SdkConfig,
         variable: &'static str,

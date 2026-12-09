@@ -120,3 +120,111 @@ pub fn from_scratch(
         found: error.to_string(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Decimal128Array, StringArray};
+    use arrow_schema::Schema;
+
+    use super::*;
+
+    /// A Massive trade batch as DuckDB wrote scratch: decimals of six places, zone-less stamps, and the path parts.
+    fn scratch_trades(extra: Option<&str>) -> RecordBatch {
+        let text = |value: Option<&str>| -> ArrayRef { Arc::new(StringArray::from(vec![value])) };
+        let decimal = |precision: u8, value: i128| -> ArrayRef {
+            Arc::new(
+                Decimal128Array::from(vec![Some(value)])
+                    .with_precision_and_scale(precision, 6)
+                    .unwrap(),
+            )
+        };
+        let stamp = |value: Option<i64>| -> ArrayRef {
+            Arc::new(TimestampNanosecondArray::from(vec![value]))
+        };
+        let mut columns: Vec<(&str, ArrayRef)> = vec![
+            ("ticker", text(Some("AAA"))),
+            ("conditions", text(Some("12,37"))),
+            ("correction", text(None)),
+            ("exchange", text(Some("4"))),
+            ("id", text(Some("71675"))),
+            ("participant_timestamp", stamp(None)),
+            ("price", decimal(18, 10_005_000)),
+            ("sequence_number", Arc::new(Int64Array::from(vec![Some(9)]))),
+            ("sip_timestamp", stamp(Some(1_796_394_600_000_000_001))),
+            ("size", decimal(20, 100_000_000)),
+            ("tape", text(Some("3"))),
+            ("trf_id", text(None)),
+            ("trf_timestamp", stamp(None)),
+            ("day", text(Some("05"))),
+            ("month", text(Some("01"))),
+            ("provider", text(Some("massive"))),
+            ("stage", text(Some("raw"))),
+            ("year", Arc::new(Int64Array::from(vec![Some(2026)]))),
+        ];
+        if let Some(name) = extra {
+            columns.push((name, text(Some("x"))));
+        }
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, column)| Field::new(*name, column.data_type().clone(), true))
+            .collect();
+        RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns.into_iter().map(|(_, column)| column).collect(),
+        )
+        .unwrap()
+    }
+
+    /// Decimals become millionths, stamps become UTC at the same nanosecond, the path parts go and nothing else does.
+    #[test]
+    fn test_a_scratch_batch_recasts_to_the_familys_columns() {
+        let recast = from_scratch(
+            &scratch_trades(None),
+            TickKind::Trades,
+            TickProvider::Massive,
+        )
+        .unwrap();
+        assert_eq!(
+            recast.schema().fields(),
+            schema(TickKind::Trades, TickProvider::Massive).fields()
+        );
+        let column = |name| recast.column_by_name(name).unwrap();
+        assert_eq!(
+            column("price").as_primitive::<Int64Type>().value(0),
+            10_005_000
+        );
+        assert_eq!(
+            column("size").as_primitive::<Int64Type>().value(0),
+            100_000_000
+        );
+        let stamps = column("sip_timestamp").as_primitive::<TimestampNanosecondType>();
+        assert_eq!(stamps.value(0), 1_796_394_600_000_000_001);
+        assert_eq!(stamps.timezone(), Some("UTC"));
+        assert!(column("participant_timestamp").is_null(0));
+        assert_eq!(column("conditions").as_string::<i32>().value(0), "12,37");
+    }
+
+    /// A column outside the family and the path parts is refused rather than dropped.
+    #[test]
+    fn test_an_unknown_scratch_column_is_refused() {
+        assert_eq!(
+            from_scratch(
+                &scratch_trades(Some("vendor_note")),
+                TickKind::Trades,
+                TickProvider::Massive
+            )
+            .map(|_| ()),
+            Err(TicksError::Schema {
+                found: "vendor_note".to_string()
+            })
+        );
+        assert!(matches!(
+            from_scratch(
+                &scratch_trades(None),
+                TickKind::Quotes,
+                TickProvider::Massive
+            ),
+            Err(TicksError::Schema { .. })
+        ));
+    }
+}
