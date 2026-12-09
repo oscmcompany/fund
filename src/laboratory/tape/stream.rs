@@ -574,7 +574,9 @@ impl TapeStream {
     }
 
     /// Per name and cause, the rows of quotes and prints refused so far once stamped.
-    pub fn refused_by_cause(&self) -> std::collections::BTreeMap<(Symbol, &'static str), u64> {
+    pub fn refused_by_cause(
+        &self,
+    ) -> std::collections::BTreeMap<(Symbol, super::RowRefusalKind), u64> {
         let trades = self
             .trades
             .as_ref()

@@ -82,8 +82,13 @@ fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
 }
 
 /// Why a member's row was not read as an event, with the row's values at fault.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, strum::EnumDiscriminants)]
+#[strum_discriminants(
+    name(RowRefusalKind),
+    vis(pub),
+    derive(PartialOrd, Ord, Hash, strum::Display, strum::IntoStaticStr),
+    strum(serialize_all = "snake_case")
+)]
 pub enum RowRefusal {
     #[error("a row of {symbol} has no SIP stamp")]
     NoSipStamp { symbol: Symbol },
@@ -247,7 +252,7 @@ struct Noted {
     refused: Refusals<RowRefusal>,
     repaired: StampRepairs,
     /// Per name and cause, the rows refused once stamped.
-    refused_by: BTreeMap<(Symbol, &'static str), u64>,
+    refused_by: BTreeMap<(Symbol, RowRefusalKind), u64>,
     /// Per name and cause, the quotes read and not taken as its touch.
     withdrawn: BTreeMap<(Symbol, Withdrawn), u64>,
 }
@@ -257,7 +262,7 @@ impl Noted {
     fn refuse(&mut self, refusal: RowRefusal) {
         *self
             .refused_by
-            .entry((refusal.symbol().clone(), <&'static str>::from(&refusal)))
+            .entry((refusal.symbol().clone(), RowRefusalKind::from(&refusal)))
             .or_insert(0) += 1;
         self.refused.note(refusal);
     }
@@ -320,7 +325,7 @@ pub struct SessionTape {
     repaired: StampRepairs,
     /// With depth once a depth stream is merged in or a book is among the events, so no tape holds a book without it.
     features: FeatureSet,
-    refused_by: BTreeMap<(Symbol, &'static str), u64>,
+    refused_by: BTreeMap<(Symbol, RowRefusalKind), u64>,
     withdrawn: BTreeMap<(Symbol, Withdrawn), u64>,
 }
 
@@ -398,8 +403,8 @@ impl SessionTape {
         &self.repaired
     }
 
-    /// Per name and cause, the rows of quotes and prints refused once stamped.
-    pub fn refused_by_cause(&self) -> &BTreeMap<(Symbol, &'static str), u64> {
+    /// Per name and cause, the rows of quotes and prints refused once stamped; depth rows are not tallied here.
+    pub fn refused_by_cause(&self) -> &BTreeMap<(Symbol, RowRefusalKind), u64> {
         &self.refused_by
     }
 
@@ -1534,9 +1539,9 @@ pub(crate) mod tests {
         assert_eq!(
             tape.refused_by_cause(),
             &BTreeMap::from([
-                ((symbol("BBB"), "no_quote_condition"), 1),
-                ((symbol("BBB"), "quote_condition"), 2),
-                ((symbol("BBB"), "tape"), 1),
+                ((symbol("BBB"), RowRefusalKind::NoQuoteCondition), 1),
+                ((symbol("BBB"), RowRefusalKind::QuoteCondition), 2),
+                ((symbol("BBB"), RowRefusalKind::Tape), 1),
             ])
         );
         assert_eq!(
@@ -1639,8 +1644,8 @@ pub(crate) mod tests {
         assert_eq!(
             tape.refused_by_cause(),
             &BTreeMap::from([
-                ((symbol("AAA"), "quote_condition"), 1),
-                ((symbol("BBB"), "no_quote_condition"), 1),
+                ((symbol("AAA"), RowRefusalKind::QuoteCondition), 1),
+                ((symbol("BBB"), RowRefusalKind::NoQuoteCondition), 1),
             ])
         );
         // The unknown code and the null conditions are refused, a null guessed neither touch nor withdrawn.
