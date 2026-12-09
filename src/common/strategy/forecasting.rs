@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::common::book::Side;
+use crate::common::book::{Position, Side};
+use crate::common::cost::admission::Admitted;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::decision::{Declined, ForecastModel, Sizing, assess};
 use crate::common::fold::timing::Horizon;
-use crate::common::market::Symbol;
+use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Tally;
-use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger};
+use crate::common::strategy::{Decide, Decided, Decision, Trigger};
 
 /// Until when an open position is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,20 +40,29 @@ impl Until {
     }
 }
 
-/// One name's open position: the side entered and until when it is held.
+/// One name's open position: the shares entered under the admission that licensed them, and until when it is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Opened {
-    side: Side,
+    shares: Shares,
+    admitted: Admitted,
     until: Until,
+}
+
+/// Whether `held` is a holding on `side`.
+fn holds_on(held: Position, side: Side) -> bool {
+    match side {
+        Side::Buy => held.units() > 0,
+        Side::Sell => held.units() < 0,
+    }
 }
 
 /// Why a read entered nothing, by kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unentered {
     Declined,
-    /// Admitted, but sized to no shares at the touch.
+    /// Admitted, but sized to no shares at the touch, or to less than one whole share short.
     Unsized,
-    /// Admitted against an opposing holding, or a fractional short.
+    /// Admitted against an opposing holding.
     Refused,
 }
 
@@ -120,15 +130,11 @@ impl Forecasting {
         let symbol = read.symbol().clone();
         let until = Until::from(read.at(), self.horizon);
         // Only a holding the book has renews; an entry left unfilled enters again under this admission.
-        let held_on_side = decision.book.position(&symbol).units().signum()
-            == match admitted.side() {
-                Side::Buy => 1,
-                Side::Sell => -1,
-            };
+        let held_on_side = holds_on(decision.book.position(&symbol), admitted.side());
         match self.open.get_mut(&symbol) {
-            Some(opened) if opened.side == admitted.side() && held_on_side => {
+            Some(opened) if opened.admitted.side() == admitted.side() && held_on_side => {
                 opened.until = until;
-                return decided;
+                return decided.priced(admitted.floor());
             }
             Some(_) | None => {}
         }
@@ -140,7 +146,16 @@ impl Forecasting {
             Side::Buy => touch.ask(),
             Side::Sell => touch.bid(),
         };
-        let Some(shares) = self.sizing.shares(&touch, admitted.side(), entry) else {
+        // A short opens only whole shares, as the laboratory's ledger opens one.
+        let shares = self
+            .sizing
+            .shares(&touch, admitted.side(), entry)
+            .map(|sized| match admitted.side() {
+                Side::Buy => sized,
+                Side::Sell => Shares::from_units(sized.units() - sized.units() % SHARE_SCALE),
+            })
+            .filter(|shares| !shares.is_zero());
+        let Some(shares) = shares else {
             self.unentered.add(Unentered::Unsized);
             return decided.priced(admitted.floor());
         };
@@ -152,7 +167,8 @@ impl Forecasting {
                 self.open.insert(
                     symbol,
                     Opened {
-                        side: admitted.side(),
+                        shares,
+                        admitted,
                         until,
                     },
                 );
@@ -170,14 +186,26 @@ impl Decide for Forecasting {
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         let now = decision.trigger.at();
         self.open.retain(|_, opened| !opened.until.passed(now));
-        // Each open name keeps what the book holds of it; a name no longer open, or never opened, goes flat.
-        let kept = self.open.keys().fold(Decided::flat(), |decided, symbol| {
-            let held = decision.book.position(symbol);
-            match Holding::try_from(held) {
-                Ok(holding) => decided.keep(decision.book, symbol.clone(), holding),
-                Err(_) => decided,
-            }
-        });
+        // Each open name the book holds on its side wants the size it entered, so a roll into it never shrinks it; a name
+        // no longer open, or never opened, goes flat.
+        let kept =
+            self.open
+                .iter()
+                .fold(Decided::flat(), |decided, (symbol, opened)| match holds_on(
+                    decision.book.position(symbol),
+                    opened.admitted.side(),
+                ) {
+                    true => decided
+                        .clone()
+                        .hold(
+                            decision.book,
+                            symbol.clone(),
+                            opened.shares,
+                            opened.admitted,
+                        )
+                        .unwrap_or(decided),
+                    false => decided,
+                });
         let decided = self.on_read(decision, cost, kept);
         // A position the book no longer holds was exited by risk or the broker, so it is no longer open.
         self.open.retain(|symbol, _| {
@@ -201,7 +229,7 @@ mod tests {
     use crate::common::decision::fixtures::{cost, model, read, symbol};
     use crate::common::market::state::MarketState;
     use crate::common::market::{DollarVolume, Shares};
-    use crate::common::strategy::Want;
+    use crate::common::strategy::{Holding, Want};
 
     /// $1,000 a trade, uncapped.
     fn sizing() -> Sizing {
@@ -262,7 +290,7 @@ mod tests {
     }
 
     /// A read inside the floor enters nothing and counts its floor; an admitted sell against a long is refused, as the
-    /// ledger refuses it, and the long is kept.
+    /// ledger refuses it, and the long keeps wanting the size it entered.
     #[test]
     fn test_a_refused_read_enters_nothing_and_keeps_what_is_held() {
         let mut strategy = forecasting();
@@ -273,14 +301,14 @@ mod tests {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
         let opposed = on_read(&mut strategy, &long, "AAA", 2, -1.0);
-        assert_eq!(
+        assert!(matches!(
             opposed.wants()[&symbol("AAA")],
-            Want::Keep(Holding::Long(Shares::from_units(50_000_000)))
-        );
+            Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
+        ));
         assert_eq!(strategy.unentered().total(), 1);
     }
 
-    /// An entry is kept at what the book holds until its horizon passes, renewed by a later admission on its side,
+    /// An entry is held at the size it entered until its horizon passes, renewed by a later admission on its side,
     /// and wanted flat once the horizon passes.
     #[test]
     fn test_a_position_is_held_to_its_horizon_then_wanted_flat() {
@@ -288,10 +316,10 @@ mod tests {
         on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
         let held = book(&[("AAA", 99_900_099)]);
         let kept = on_read(&mut strategy, &held, "BBB", 59, 0.0);
-        assert_eq!(
+        assert!(matches!(
             kept.wants()[&symbol("AAA")],
-            Want::Keep(Holding::Long(Shares::from_units(99_900_099)))
-        );
+            Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
+        ));
         on_read(&mut strategy, &held, "AAA", 30, 1.0);
         let renewed = on_read(&mut strategy, &held, "BBB", 80, 0.0);
         assert!(renewed.wants().contains_key(&symbol("AAA")));
@@ -311,5 +339,61 @@ mod tests {
             "{again:?}"
         );
         assert_eq!(again.tally().admitted_count(), 1);
+    }
+
+    /// An admitted sell at the 9.99 bid of $1,000 shorts 100 whole shares, since a broker lends no fraction.
+    #[test]
+    fn test_an_admitted_sell_enters_whole_shares_short() {
+        let mut strategy = forecasting();
+        let decided = on_read(&mut strategy, &book(&[]), "AAA", 1, -1.0);
+        let want = decided.wants()[&symbol("AAA")];
+        let Want::Enter { holding, .. } = want else {
+            panic!("{want:?}");
+        };
+        assert_eq!(
+            holding,
+            Holding::short(Shares::from_units(100_000_000)).unwrap()
+        );
+        assert_eq!(strategy.unentered().total(), 0);
+    }
+
+    /// A renewal prices its candidate, so the floor span counts it, without counting another admission.
+    #[test]
+    fn test_a_renewal_counts_its_floor_but_no_admission() {
+        let mut strategy = forecasting();
+        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let held = book(&[("AAA", 99_900_099)]);
+        let renewed = on_read(&mut strategy, &held, "AAA", 30, 1.0);
+        assert_eq!(renewed.tally().floor().unwrap().candidates().get(), 1);
+        assert_eq!(renewed.tally().admitted_count(), 0);
+    }
+
+    /// A held entry keeps wanting the size it entered under its admission, not what the book holds part way, so a roll
+    /// into it from flat only ever raises the holding as it progresses.
+    #[test]
+    fn test_a_held_entry_wants_its_entered_size_through_a_roll() {
+        use crate::common::strategy::{Progress, roll_decided};
+        let mut strategy = forecasting();
+        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let half = book(&[("AAA", 49_950_049)]);
+        let kept = on_read(&mut strategy, &half, "BBB", 1, 0.0);
+        assert!(
+            matches!(
+                kept.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
+            ),
+            "{kept:?}"
+        );
+        let rolled = roll_decided(
+            &Decided::flat(),
+            &kept,
+            &half,
+            Progress::new(600_000).unwrap(),
+        );
+        assert_eq!(
+            rolled.wants()[&symbol("AAA")].holding(),
+            Holding::Long(Shares::from_units(59_940_059))
+        );
+        assert_eq!(kept.tally().admitted_count(), 0);
     }
 }

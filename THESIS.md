@@ -36,7 +36,7 @@
   builds, or on the paper account under its attestation, held by `tests/test_priced_decide.rs`
 - The viability equation's trading half is read in one place, `src/common/viability.rs`: the floor the cost model's
   error sets, the threshold admissions cleared as an output, the admitted trades and the net per session against the
-  iso-line, journaled at each close as `viability_read`
+  iso-line, journaled at each close or halt as `viability_read`
 - An instrument is admitted when it measures what was planted, not merely detects it: the stated strength must lie
   within the recovered interval, in the arm's direction, at a first attempt's bar, by `Recovery::admits_at` in
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on

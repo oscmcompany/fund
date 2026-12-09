@@ -328,6 +328,11 @@ impl<B> CachedTradability<B> {
         }
     }
 
+    /// The broker beneath, for a read the `Broker` trait does not carry.
+    pub fn inner(&self) -> &B {
+        &self.broker
+    }
+
     fn lock(&self) -> MutexGuard<'_, TradabilityRead> {
         self.read
             .lock()

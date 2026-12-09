@@ -10,7 +10,6 @@ use tokio::time::Instant;
 
 use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
-use crate::common::cost::fees::Liquidity;
 use crate::common::cost::model::CostModel;
 use crate::common::fold::read::Read;
 use crate::common::journal::Observation;
@@ -32,7 +31,7 @@ use crate::common::strategy::{Decide, Decision, Trigger};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
-    Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
+    Coverage, Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
 };
 use crate::execution::{
     JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation, execute, flatten,
@@ -294,8 +293,6 @@ pub struct Session<D: Decide> {
     flattened: Option<BookFlattened>,
     /// What the session's decisions priced and admitted.
     viability: ViabilityTally,
-    /// The fees the session's fills would have paid under the cost model's regime.
-    fees: ModeledFees,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -382,19 +379,21 @@ impl<D: Decide> Session<D> {
             standing: Standing::Trading,
             flattened: None,
             viability: ViabilityTally::default(),
-            fees: ModeledFees::default(),
         }
     }
 
-    /// The session's viability reading, its gross the book's worth at fresh prices less the open's or why it is unvalued,
-    /// read against the iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit when no entry sizes a
-    /// trade.
+    /// The session's viability reading from the broker's `closing` book and every fill since the open: its gross the
+    /// closing book's worth at fresh prices less the open's, or why it is unvalued, its fees those of every fill, read
+    /// against the iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit without one.
     pub fn viability(
         &self,
         now: DateTime<Utc>,
         trade_size: Option<DollarVolume>,
+        closing: &Book,
+        fills: &[Fill],
+        coverage: Coverage,
     ) -> Result<ViabilityRead, ViabilityUnread> {
-        let gross = match self.book.value(|symbol| self.fresh_price(symbol, now)) {
+        let gross = match closing.value(|symbol| self.fresh_price(symbol, now)) {
             Ok(worth) => Gross::Valued(Cash::from_units(worth.units() - self.opening.units())),
             Err(refusal) => Gross::Unvalued(refusal),
         };
@@ -406,8 +405,9 @@ impl<D: Decide> Session<D> {
         Ok(ViabilityRead::new(
             SessionDate::at(self.open),
             self.viability,
+            coverage,
             gross,
-            Fees::Modeled(self.fees.clone()),
+            Fees::Modeled(ModeledFees::of_fills(&self.cost.fees(), fills)),
             iso_line,
             None,
         ))
@@ -842,13 +842,6 @@ impl<D: Decide> Session<D> {
         for outcome in outcomes {
             match outcome {
                 OrderOutcome::Closed(Some(fill)) => {
-                    // Every live order crosses until task 11c adds resting ones, which must price their own liquidity.
-                    let fee =
-                        self.cost
-                            .fees()
-                            .per_share(Liquidity::Removing, fill.side(), fill.price());
-                    self.fees =
-                        std::mem::take(&mut self.fees).combine(ModeledFees::of(fee, fill.shares()));
                     self.book = std::mem::take(&mut self.book).combine(Book::of(fill));
                     self.losses.take(fill);
                     self.fills.push(fill.clone());
@@ -1213,6 +1206,32 @@ mod tests {
         async fn any_order_open(&self) -> Result<bool, BrokerError> {
             Ok(false)
         }
+    }
+
+    /// The reading values the broker's closing book, not the session's own, which a backstop's flatten never updates:
+    /// a session that opened at $10,000 and closed flat at $10,010 grossed $10, whatever its own book still holds.
+    #[test]
+    fn test_the_viability_reading_values_the_brokers_closing_book() {
+        let held = Book::funded(Cash::from_units(3_000 * DOLLAR)).combine(Book::of(
+            &Fill::new(
+                at("14:05:02"),
+                spy(),
+                crate::common::book::Side::Buy,
+                Shares::whole(10).unwrap(),
+                Price::from_ticks(700_000_000).unwrap(),
+                DollarVolume::default(),
+            )
+            .unwrap(),
+        ));
+        let session = session(TimeDelta::minutes(1), held);
+        let closing = Book::funded(Cash::from_units(10_010 * DOLLAR));
+        let reading = session
+            .viability(at("20:00:00"), None, &closing, &[], Coverage::Session)
+            .unwrap();
+        assert_eq!(
+            reading.gross(),
+            &Gross::Valued(Cash::from_units(10 * DOLLAR))
+        );
     }
 
     fn session(stale_after: TimeDelta, funded: Book) -> Session<Exercised<OneShare>> {

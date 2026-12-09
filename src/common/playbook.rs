@@ -548,13 +548,17 @@ impl<S> Played<S> {
 
 impl<D: Decide> Decide for Played<D> {
     /// Decides with the stretch at the state's clock, rolled from the stretch before it by the stretch's progress, and
-    /// wants every name flat before any clock.
+    /// wants every name flat before any clock; a stretch rolled whole no longer asks the one before it.
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         let Some((index, stretch)) = self.indexed_stretch_at(decision.state) else {
             return Decided::flat();
         };
         let decided = self.stretches[index].1.decide(decision, cost);
-        match index.checked_sub(1) {
+        let rolling = match stretch.progress == Progress::WHOLE {
+            true => None,
+            false => index.checked_sub(1),
+        };
+        match rolling {
             None => decided,
             Some(previous) => roll_decided(
                 &self.stretches[previous].1.decide(decision, cost),
@@ -1040,6 +1044,44 @@ note = "Exercise the afternoon on paper"
             assert_eq!(rolled, expected, "{minute} minutes in");
         }
         assert!(drew > 0, "the roll-up drew nothing, so it proves nothing");
+    }
+
+    /// A strategy that counts the decisions it was asked for and wants every name flat.
+    #[derive(Debug, Default)]
+    struct Counted(u32);
+
+    impl Decide for Counted {
+        fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
+            self.0 += 1;
+            Decided::flat()
+        }
+    }
+
+    /// The outgoing stretch decides while its roll-off runs and not once it has rolled whole, so a stateful strategy
+    /// past its stretch neither trades nor counts an admission.
+    #[test]
+    fn test_the_outgoing_stretch_stops_deciding_once_rolled_whole() {
+        let mut played = Played {
+            roll_off: TimeDelta::minutes(10),
+            stretches: vec![
+                (time(9, 30), Counted::default()),
+                (time(12, 0), Counted::default()),
+            ],
+        };
+        let book = Book::default();
+        for minute in [5, 10, 30] {
+            let state = at(time(12, minute));
+            let end = state.clock().unwrap();
+            played.decide(
+                Decision {
+                    state: &state,
+                    book: &book,
+                    trigger: Trigger::Bar { end },
+                },
+                &cost(),
+            );
+        }
+        assert_eq!((played.stretches[0].1.0, played.stretches[1].1.0), (1, 3));
     }
 
     const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, notional_dollars = 500, depth_cap = "displayed" }"#;

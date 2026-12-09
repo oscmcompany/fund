@@ -186,6 +186,22 @@ impl Decided {
     /// Enters `shares` of `symbol` on the side `admitted` priced, refused against an opposing holding in `book`, as
     /// the laboratory's ledger refuses it, or for a fractional short.
     pub fn enter(
+        self,
+        book: &Book,
+        symbol: Symbol,
+        shares: Shares,
+        admitted: Admitted,
+    ) -> Result<Self, EntryRefusal> {
+        let mut entered = self.hold(book, symbol, shares, admitted)?;
+        entered.tally = entered
+            .tally
+            .combine(ViabilityTally::admitted(&admitted, shares));
+        Ok(entered)
+    }
+
+    /// Wants `shares` of `symbol` under the admission that entered them, which counted when it entered; refused as
+    /// `enter` refuses.
+    pub fn hold(
         mut self,
         book: &Book,
         symbol: Symbol,
@@ -197,9 +213,6 @@ impl Decided {
             Side::Buy => Holding::Long(shares),
             Side::Sell => Holding::short(shares)?,
         };
-        self.tally = self
-            .tally
-            .combine(ViabilityTally::admitted(&admitted, shares));
         self.wants.insert(symbol, Want::Enter { holding, admitted });
         Ok(self)
     }

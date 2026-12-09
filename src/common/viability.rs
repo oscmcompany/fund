@@ -7,10 +7,12 @@ use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::{Cash, ValuationRefusal};
+use chrono::{DateTime, Utc};
+
+use crate::common::book::{Cash, Fill, ValuationRefusal};
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, Threshold};
-use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind};
+use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind, FeeRegime, Liquidity};
 use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
 use crate::common::market::{DollarVolume, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally};
@@ -67,7 +69,7 @@ pub struct ViabilityTally {
     floor: Option<FloorSpan>,
     /// The loosest bar an admission cleared; producer: `Admitted::bar`. `None` until one is admitted.
     threshold: Option<Threshold>,
-    /// Producer: each `Want::Enter` the live decide returned.
+    /// Producer: each `Decided::enter` the live decide made; a held entry is not counted again.
     admitted: u64,
     /// The admitted entries' net per share times their shares, in `Cash` units.
     expected: Cash,
@@ -155,6 +157,20 @@ impl ModeledFees {
                 unpriced: Tally::of(ChargeRefusalKind::from(refusal)),
             },
         }
+    }
+
+    /// Every fill of `fills` priced under `regime` as removing liquidity, true while every live order crosses; task
+    /// 11c's resting orders must price their own.
+    pub fn of_fills(regime: &FeeRegime, fills: &[Fill]) -> Self {
+        fills
+            .iter()
+            .map(|fill| {
+                Self::of(
+                    regime.per_share(Liquidity::Removing, fill.side(), fill.price()),
+                    fill.shares(),
+                )
+            })
+            .fold(Self::empty(), Self::combine)
     }
 
     pub fn total(&self) -> Cash {
@@ -270,7 +286,16 @@ impl IsoLine {
 
 /// A participation cap in parts per million of a name's volume, from one part to all of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32")]
 pub struct Participation(u32);
+
+impl TryFrom<u32> for Participation {
+    type Error = ParticipationRefusal;
+
+    fn try_from(parts: u32) -> Result<Self, Self::Error> {
+        Self::new(parts)
+    }
+}
 
 /// A participation past the whole volume, with the parts offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -312,48 +337,78 @@ pub enum Gross {
     Unvalued(ValuationRefusal),
 }
 
-/// One session's viability reading, journaled at its close or its halt.
+/// How much of a session a reading's tally covers; its gross and fees always cover the whole session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Coverage {
+    Session,
+    /// The run resumed at this instant, so admissions before it are not in the tally.
+    ResumedAt(DateTime<Utc>),
+}
+
+/// One session's viability reading, journaled at its close or its halt; its net and reach are written for a reader
+/// and derived again when read back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "ViabilityWritten")]
 pub struct ViabilityRead {
     session: SessionDate,
     tally: ViabilityTally,
+    coverage: Coverage,
     gross: Gross,
     fees: Fees,
-    /// `gross` less the fees, the net per session the target is read against; `None` when `gross` is unvalued.
-    net: Option<Cash>,
     iso_line: IsoLine,
-    /// `None` when nothing was admitted or the net is unvalued, so there is no net per trade.
-    reach: Option<Reach>,
     /// `None` until capacity is measured.
     capacity: Option<Capacity>,
+}
+
+/// A reading as journaled, with the net and reach it derives.
+#[derive(Serialize)]
+struct ViabilityWritten {
+    session: SessionDate,
+    tally: ViabilityTally,
+    coverage: Coverage,
+    gross: Gross,
+    fees: Fees,
+    net: Option<Cash>,
+    iso_line: IsoLine,
+    reach: Option<Reach>,
+    capacity: Option<Capacity>,
+}
+
+impl From<ViabilityRead> for ViabilityWritten {
+    fn from(reading: ViabilityRead) -> Self {
+        let (net, reach) = (reading.net(), reading.reach());
+        Self {
+            session: reading.session,
+            tally: reading.tally,
+            coverage: reading.coverage,
+            gross: reading.gross,
+            fees: reading.fees,
+            net,
+            iso_line: reading.iso_line,
+            reach,
+            capacity: reading.capacity,
+        }
+    }
 }
 
 impl ViabilityRead {
     pub fn new(
         session: SessionDate,
         tally: ViabilityTally,
+        coverage: Coverage,
         gross: Gross,
         fees: Fees,
         iso_line: IsoLine,
         capacity: Option<Capacity>,
     ) -> Self {
-        let net = match &gross {
-            Gross::Valued(gross) => Some(Cash::from_units(gross.units() - fees.total().units())),
-            Gross::Unvalued(_) => None,
-        };
-        let reach = net.filter(|_| tally.admitted > 0).map(|net| {
-            iso_line.reach(Cash::from_units(
-                net.units().div_euclid(i128::from(tally.admitted)),
-            ))
-        });
         Self {
             session,
             tally,
+            coverage,
             gross,
             fees,
-            net,
             iso_line,
-            reach,
             capacity,
         }
     }
@@ -366,12 +421,28 @@ impl ViabilityRead {
         &self.gross
     }
 
+    /// The gross less the fees, the net per session the target is read against; `None` when the gross is unvalued.
     pub fn net(&self) -> Option<Cash> {
-        self.net
+        match &self.gross {
+            Gross::Valued(gross) => {
+                Some(Cash::from_units(gross.units() - self.fees.total().units()))
+            }
+            Gross::Unvalued(_) => None,
+        }
     }
 
+    /// The trades at the session's net per admitted trade that reach the target; `None` when nothing was admitted, the
+    /// net is unvalued, or the tally covers only a resumed run.
     pub fn reach(&self) -> Option<Reach> {
-        self.reach
+        let admitted = match self.coverage {
+            Coverage::Session => self.tally.admitted,
+            Coverage::ResumedAt(_) => return None,
+        };
+        self.net().filter(|_| admitted > 0).map(|net| {
+            self.iso_line.reach(Cash::from_units(
+                net.units().div_euclid(i128::from(admitted)),
+            ))
+        })
     }
 }
 
@@ -535,6 +606,7 @@ mod tests {
         let reading = ViabilityRead::new(
             session,
             two,
+            Coverage::Session,
             Gross::Valued(cash(30)),
             fees.clone(),
             line,
@@ -547,6 +619,7 @@ mod tests {
         let none = ViabilityRead::new(
             session,
             ViabilityTally::default(),
+            Coverage::Session,
             Gross::Valued(cash(30)),
             fees,
             line,
@@ -577,6 +650,7 @@ mod tests {
         let reading = ViabilityRead::new(
             session,
             one,
+            Coverage::Session,
             Gross::Unvalued(refusal.clone()),
             Fees::Modeled(ModeledFees::of(Ok(per_share(3)), Shares::from_units(2))),
             line,
@@ -618,5 +692,99 @@ mod tests {
         );
         let written = serde_json::to_string(&fees).unwrap();
         assert!(written.contains("\"cap_below_dollar\":2"), "{written}");
+    }
+
+    /// A participation reads back only between one part and the whole volume, as `Participation::new` admits it.
+    #[test]
+    fn test_a_participation_reads_back_only_in_range() {
+        assert_eq!(
+            serde_json::from_str::<Participation>("250000").unwrap(),
+            Participation::new(250_000).unwrap()
+        );
+        assert!(serde_json::from_str::<Participation>("0").is_err());
+        assert!(serde_json::from_str::<Participation>("1000001").is_err());
+    }
+
+    /// A reading's net and reach are written for a reader but derived on reading back, so a written net that disagrees
+    /// with its gross and fees cannot load.
+    #[test]
+    fn test_a_reading_derives_its_net_and_reach_from_what_it_stores() {
+        let line = IsoLine::new(cash(20), DollarVolume::from_units(100)).unwrap();
+        let two = ViabilityTally {
+            admitted: 2,
+            ..ViabilityTally::default()
+        };
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let reading = ViabilityRead::new(
+            session,
+            two,
+            Coverage::Session,
+            Gross::Valued(cash(30)),
+            Fees::Modeled(ModeledFees::of(Ok(per_share(3)), Shares::from_units(2))),
+            line,
+            None,
+        );
+        let mut written: serde_json::Value = serde_json::to_value(&reading).unwrap();
+        assert_eq!(written["net"], serde_json::json!("24"));
+        written["net"] = serde_json::json!("999");
+        written["reach"] = serde_json::json!({"trades": 1});
+        let read: ViabilityRead = serde_json::from_value(written).unwrap();
+        assert_eq!(
+            (read.net(), read.reach()),
+            (Some(cash(24)), Some(Reach::Trades(2)))
+        );
+    }
+
+    /// A resumed run's tally misses the admissions before it, so its reading has a net but no reach.
+    #[test]
+    fn test_a_resumed_reading_has_no_reach() {
+        let line = IsoLine::new(cash(20), DollarVolume::from_units(100)).unwrap();
+        let two = ViabilityTally {
+            admitted: 2,
+            ..ViabilityTally::default()
+        };
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let reading = ViabilityRead::new(
+            session,
+            two,
+            Coverage::ResumedAt("2026-03-02T16:00:00Z".parse().unwrap()),
+            Gross::Valued(cash(30)),
+            Fees::Modeled(ModeledFees::default()),
+            line,
+            None,
+        );
+        assert_eq!((reading.net(), reading.reach()), (Some(cash(30)), None));
+    }
+
+    /// Two shares bought and two sold at $10 under a levy of three millionths a share sold charge only the sell.
+    #[test]
+    fn test_modeled_fees_price_every_fill() {
+        use crate::common::market::Price;
+        let regime = FeeRegime::CommissionFree {
+            regulatory: crate::common::cost::fees::RegulatoryFees::new(
+                crate::common::market::Dollars::from_millionths(0),
+                per_share(3),
+            )
+            .unwrap(),
+        };
+        let fill = |side, ticks| {
+            Fill::new(
+                "2026-03-02T15:00:00Z".parse().unwrap(),
+                Symbol::new("AAA").unwrap(),
+                side,
+                Shares::whole(2).unwrap(),
+                Price::from_ticks(ticks).unwrap(),
+                DollarVolume::default(),
+            )
+            .unwrap()
+        };
+        let fees = ModeledFees::of_fills(
+            &regime,
+            &[
+                fill(crate::common::book::Side::Buy, 10_000_000),
+                fill(crate::common::book::Side::Sell, 10_000_000),
+            ],
+        );
+        assert_eq!(fees.total(), cash(6_000_000));
     }
 }
