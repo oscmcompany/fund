@@ -737,6 +737,34 @@ pub(crate) mod tests {
         assert_eq!(staged.vouch(&written), Ok(()));
     }
 
+    /// A count held as the same integer type as the millionths, and a null price, add nothing to any sum.
+    #[test]
+    fn test_a_tally_skips_counts_and_nulls() {
+        let schema = Arc::new(schema(TickKind::Trades, TickProvider::Massive));
+        let integers = |values: [Option<i64>; 2]| -> ArrayRef {
+            Arc::new(arrow_array::Int64Array::from(values.to_vec()))
+        };
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "price" => integers([Some(10), None]),
+                "size" => integers([Some(3), Some(4)]),
+                "sequence_number" => integers([Some(1_000), Some(2_000)]),
+                _ => arrow_array::new_null_array(field.data_type(), 2),
+            })
+            .collect();
+        let mut tally = TicksTally::default();
+        tally.add(&RecordBatch::try_new(schema, columns).unwrap());
+        assert_eq!(
+            tally,
+            TicksTally {
+                rows: 2,
+                sums: BTreeMap::from([("price".to_string(), 10), ("size".to_string(), 7)]),
+            }
+        );
+    }
+
     /// A tally that differs is refused by the rows first, then by the first column whose sums differ, both named.
     #[test]
     fn test_a_tally_that_differs_is_refused_with_both_numbers() {
