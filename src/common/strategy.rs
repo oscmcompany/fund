@@ -264,7 +264,10 @@ impl Decided {
 
 /// `wanted` held no larger than `held` on the same side, and flat on the other.
 fn capped_to(held: Position, wanted: Holding) -> Holding {
-    let same_side = held.units().signum() * wanted.position().units().signum() > 0;
+    let same_side = matches!(
+        (held.units().cmp(&0), wanted.position().units().cmp(&0)),
+        (Ordering::Greater, Ordering::Greater) | (Ordering::Less, Ordering::Less)
+    );
     match same_side {
         true => wanted.capped(held.units().unsigned_abs()),
         false => Holding::Long(Shares::default()),
@@ -804,6 +807,25 @@ mod tests {
         use crate::common::decision::assess;
         use crate::common::decision::fixtures::{cost, model, read};
         assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap()
+    }
+
+    /// A wanted holding is capped to the book on its own side, short as long, and flat against the other side, against
+    /// a flat book, or when nothing is wanted.
+    #[test]
+    fn test_a_holding_is_capped_to_the_book_on_its_side() {
+        let long = |whole| Holding::from(Shares::whole(whole).unwrap());
+        let short = |whole| Holding::short(Shares::whole(whole).unwrap()).unwrap();
+        let flat = Holding::from(Shares::default());
+        let position = |units: i128| Position::from_units(units);
+        assert_eq!(capped_to(position(-3_000_000), short(5)), short(3));
+        assert_eq!(capped_to(position(-7_000_000), short(5)), short(5));
+        assert_eq!(capped_to(position(3_000_000), long(5)), long(3));
+        assert_eq!(capped_to(position(3_000_000), flat), flat);
+        assert_eq!(capped_to(position(-3_000_000), flat), flat);
+        assert_eq!(capped_to(position(0), long(5)), flat);
+        assert_eq!(capped_to(position(0), short(5)), flat);
+        assert_eq!(capped_to(position(3_000_000), short(5)), flat);
+        assert_eq!(capped_to(position(-3_000_000), long(5)), flat);
     }
 
     /// A keep never exceeds the book on its side and is flat against the other; an entry against the holding is
