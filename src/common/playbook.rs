@@ -8,7 +8,9 @@ use chrono::{NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::common::cost::model::{CostModel, CostPin};
-use crate::common::decision::{DepthCap, ForecastModel, ModelRefusal, Sizing};
+use crate::common::decision::{
+    CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
+};
 use crate::common::fold::timing::Horizon;
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
@@ -63,7 +65,7 @@ pub enum ScorerKind {
 pub struct ForecastChoice {
     model: ModelName,
     scorer: ScorerKind,
-    calibration_slope: f64,
+    calibration_slope: CalibrationSlope,
     horizon: Horizon,
     sizing: Sizing,
 }
@@ -109,7 +111,7 @@ pub struct Playbook {
 }
 
 /// Why a playbook was refused, with the times or values that refused it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum PlaybookRefusal {
     /// The text is not TOML of the playbook's shape.
     #[error("the playbook is unreadable: {cause}")]
@@ -155,10 +157,10 @@ pub enum PlaybookRefusal {
         first: ScorerKind,
         second: ScorerKind,
     },
-    #[error("the entry from {from} sizes {dollars} dollars, more than a trade can")]
-    TooLargeNotional {
+    #[error("the entry from {from} was refused: {refusal}")]
+    InvalidSlope {
         from: NaiveTime,
-        dollars: NonZeroU64,
+        refusal: InvalidSlope,
     },
     /// No cost model is pinned, so nothing the playbook decides could be priced.
     #[error("the playbook pins no cost model")]
@@ -202,7 +204,7 @@ impl OpenedModel {
         }
     }
 
-    fn forecast(&self, calibration_slope: f64) -> Result<ForecastModel, ModelRefusal> {
+    fn forecast(&self, calibration_slope: CalibrationSlope) -> Result<ForecastModel, ModelRefusal> {
         match self {
             Self::Ridge(model) => ForecastModel::opened(model, calibration_slope),
             Self::Booster(model) => ForecastModel::opened(model, calibration_slope),
@@ -447,20 +449,17 @@ impl TryFrom<EntryFields> for Entry {
                 notional_dollars,
                 depth_cap,
             } => {
-                let too_large = PlaybookRefusal::TooLargeNotional {
-                    from,
-                    dollars: notional_dollars,
-                };
                 // A dollar is `PRICE_SCALE` ticks over `SHARE_SCALE` share units.
                 let units = u128::from(notional_dollars.get())
                     * u128::from(PRICE_SCALE.unsigned_abs())
                     * u128::from(crate::common::market::SHARE_SCALE);
                 let sizing = Sizing::new(DollarVolume::from_units(units), depth_cap)
-                    .map_err(|_| too_large)?;
+                    .expect("a nonzero count of dollars is a positive notional");
                 Choice::Forecast(ForecastChoice {
                     model,
                     scorer,
-                    calibration_slope,
+                    calibration_slope: CalibrationSlope::new(calibration_slope)
+                        .map_err(|refusal| PlaybookRefusal::InvalidSlope { from, refusal })?,
                     horizon: Horizon::After(horizon_seconds),
                     sizing,
                 })
@@ -1100,6 +1099,18 @@ note = "Exercise the afternoon on paper"
                 name: ModelName::new("short_ridge").unwrap(),
                 first: ScorerKind::Ridge,
                 second: ScorerKind::Booster,
+            })
+        );
+        let negative = format!(
+            "{}{}",
+            written(&[("09:30", "16:00", &FORECAST.replace("= 0.5", "= -0.5"))]),
+            pin("short_ridge")
+        );
+        assert_eq!(
+            Playbook::parse(&negative),
+            Err(PlaybookRefusal::InvalidSlope {
+                from: time(9, 30),
+                refusal: InvalidSlope { slope: -0.5 },
             })
         );
         let costless = TWO_ENTRIES.split("[cost]").next().unwrap();

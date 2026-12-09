@@ -1163,9 +1163,7 @@ mod tests {
             )),
             Observation::TargetDecided(TargetDecided::new(
                 "2026-10-07T14:05:00Z".parse().unwrap(),
-                DecisionTrigger::Bar {
-                    end: "2026-10-07T14:05:00Z".parse().unwrap(),
-                },
+                DecisionTrigger::Bar,
                 DecideLatency::new(1_200, None),
                 rolling,
                 target.clone(),
@@ -1196,7 +1194,6 @@ mod tests {
                 DecisionTrigger::Read {
                     symbol: Symbol::new("SPY").unwrap(),
                     quote: 12,
-                    at: "2026-10-07T14:05:01Z".parse().unwrap(),
                     touch: crate::common::order::DecisionQuote::Unquoted {
                         cause: crate::common::order::QuoteAbsence::NoneFolded,
                     },
@@ -1263,8 +1260,8 @@ mod tests {
                 r#"{"event_type":"tradability_read","payload":{"readings":{"VWDRY":"whole_shares_only"},"shortability":{"VWDRY":"easy_to_borrow"},"read_at":{"VWDRY":"2026-10-07T14:04:59Z"}}}"#.to_string(),
                 r#"{"event_type":"tradability_unread","payload":{"cause":{"exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"book_reconciled","payload":{"expected_cash":"1000","reported_cash":"-5","allowance":"0","gaps":[{"symbol":"SPY","expected":"0","reported":"-2000000"}]}}"#.to_string(),
-                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar","end":"2026-10-07T14:05:00Z"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
-                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"at":"2026-10-07T14:05:01Z","touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
+                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
+                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),

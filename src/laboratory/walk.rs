@@ -13,11 +13,11 @@ use self::write::{LabelWriter, SampleWriter, WriteRefusal};
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
-use crate::common::decision::{Declined, assess, read_trailing_spread};
 pub use crate::common::decision::{
-    DepthCap, EntryCap, ForecastModel, ModelRefusal, NonPositiveSpan, PriceBand, Scorer, Sizing,
-    Span, ZeroNotional,
+    CalibrationSlope, DepthCap, EntryCap, ForecastModel, InvalidSlope, ModelRefusal,
+    NonPositiveSpan, PriceBand, Scorer, Sizing, Span, ZeroNotional,
 };
+use crate::common::decision::{Declined, assess, read_trailing_spread};
 use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
 use crate::common::fold::timing::{Horizon, PointInTime};
@@ -1423,7 +1423,7 @@ mod tests {
             ForecastModel::new(
                 &ridge_weights(),
                 Recipe::raw(&[Feature::QuoteImbalance]).unwrap(),
-                slope,
+                CalibrationSlope::new(slope).unwrap(),
             )
             .unwrap()
             .score(&read, &mut Vec::new())
@@ -1500,7 +1500,7 @@ mod tests {
             ForecastModel::new(
                 &weights,
                 Recipe::raw(&[Feature::MicropriceOffset, Feature::QuoteImbalance]).unwrap(),
-                1.0
+                CalibrationSlope::UNIT
             ),
             Err(ModelRefusal::Weights(WeightsRefusal::Order {
                 position: 0,
@@ -1512,7 +1512,7 @@ mod tests {
             ForecastModel::new(
                 &weights,
                 Recipe::raw(&[Feature::QuoteImbalance]).unwrap(),
-                1.0
+                CalibrationSlope::UNIT
             ),
             Err(ModelRefusal::Weights(WeightsRefusal::Count {
                 expected: 1,
@@ -1520,17 +1520,14 @@ mod tests {
             }))
         );
         assert_eq!(
-            ForecastModel::new(
-                &weights,
-                Recipe::raw(&[Feature::QuoteImbalance, Feature::MicropriceOffset]).unwrap(),
-                -1.0
-            ),
-            Err(ModelRefusal::InvalidSlope { slope: -1.0 })
+            CalibrationSlope::new(-1.0),
+            Err(InvalidSlope { slope: -1.0 })
         );
+        assert!(CalibrationSlope::new(f64::INFINITY).is_err());
         let model = ForecastModel::new(
             &weights,
             Recipe::raw(&[Feature::QuoteImbalance, Feature::MicropriceOffset]).unwrap(),
-            0.5,
+            CalibrationSlope::new(0.5).unwrap(),
         )
         .unwrap();
         assert_eq!(

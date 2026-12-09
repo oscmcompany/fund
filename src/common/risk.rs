@@ -321,33 +321,30 @@ fn negated(cash: Cash) -> Cash {
     Cash::from_units(cash.units().checked_neg().expect("cash fits i128"))
 }
 
-/// What woke a decision, as journaled: a bar's end, or a read with the quote it decided on.
+/// What woke a decision, as journaled beside the instant it stands at: a bar, or a read with the quote it decided on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DecisionTrigger {
-    Bar {
-        end: DateTime<Utc>,
-    },
+    Bar,
     Read {
         symbol: Symbol,
         /// The fold's number of the quote update the read was scheduled by.
         quote: u64,
-        at: DateTime<Utc>,
         touch: DecisionQuote,
     },
 }
 
 /// How long the decide step took, from the strategy's decision through risk's solution, on a monotonic clock, and for
-/// a read how long after the read's instant the step began.
+/// a read how long after the read's instant the session's clock stood when it was handed the read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideLatency {
     step_microseconds: u64,
-    /// `None` for a bar, which has no read to lag.
-    read_lag_microseconds: Option<u64>,
+    /// `None` for a bar, which has no read to lag; negative when the read is stamped after the session's clock.
+    read_lag_microseconds: Option<i64>,
 }
 
 impl DecideLatency {
-    pub fn new(step_microseconds: u64, read_lag_microseconds: Option<u64>) -> Self {
+    pub fn new(step_microseconds: u64, read_lag_microseconds: Option<i64>) -> Self {
         Self {
             step_microseconds,
             read_lag_microseconds,
@@ -1147,9 +1144,7 @@ mod tests {
         let decided = |barred| {
             TargetDecided::new(
                 DateTime::UNIX_EPOCH,
-                DecisionTrigger::Bar {
-                    end: DateTime::UNIX_EPOCH,
-                },
+                DecisionTrigger::Bar,
                 DecideLatency::new(1_200, None),
                 None,
                 Target::default(),

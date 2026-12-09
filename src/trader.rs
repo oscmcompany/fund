@@ -52,7 +52,7 @@ const OPENING_WAIT: TimeDelta = RECHECK_AFTER;
 
 const MINUTE: TimeDelta = TimeDelta::minutes(1);
 
-/// Quote arrival to order acknowledgement as measured on 2026-11-18, the budget a decide step's share is read against.
+/// Quote arrival to order acknowledgement as measured on 2026-11-18.
 pub const DECISION_LATENCY_BUDGET: LatencyBudget = LatencyBudget {
     median: Duration::from_millis(27),
     ninety_ninth: Duration::from_millis(207),
@@ -740,26 +740,20 @@ impl<D: Decide> Session<D> {
         if step > DECISION_LATENCY_BUDGET.ninety_ninth {
             tracing::warn!(?step, "Decide step past the latency budget");
         }
-        let microseconds = |span: Duration| u64::try_from(span.as_micros()).unwrap_or(u64::MAX);
-        let (instant, journaled) = match trigger {
-            Trigger::Bar { end } => (end, DecisionTrigger::Bar { end }),
+        let (journaled, lag) = match trigger {
+            Trigger::Bar { .. } => (DecisionTrigger::Bar, None),
             Trigger::Read(read) => (
-                read.at(),
                 DecisionTrigger::Read {
                     symbol: read.symbol().clone(),
                     quote: read.quote().get(),
-                    at: read.at(),
                     touch: read.touch(),
                 },
+                Some((now - read.at()).num_microseconds().unwrap_or(i64::MAX)),
             ),
         };
-        let lag = match trigger {
-            Trigger::Bar { .. } => None,
-            Trigger::Read(read) => Some((now - read.at()).to_std().map_or(0, microseconds)),
-        };
-        let latency = DecideLatency::new(microseconds(step), lag);
+        let latency = DecideLatency::new(u64::try_from(step.as_micros()).unwrap_or(u64::MAX), lag);
         let decided = TargetDecided::new(
-            instant,
+            trigger.at(),
             journaled,
             latency,
             stretch,

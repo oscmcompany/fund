@@ -71,8 +71,33 @@ pub enum ModelRefusal {
     Recipe(#[from] RecipeRefusal),
     #[error(transparent)]
     Weights(#[from] WeightsRefusal),
-    #[error("a calibration slope must be finite and non-negative, got {slope}")]
-    InvalidSlope { slope: f64 },
+}
+
+/// The factor a raw score is multiplied by to forecast basis points: finite and non-negative.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalibrationSlope(f64);
+
+/// A calibration slope refused for being non-finite or negative, with the slope offered.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("a calibration slope must be finite and non-negative, got {slope}")]
+pub struct InvalidSlope {
+    pub slope: f64,
+}
+
+impl CalibrationSlope {
+    /// The slope that leaves a raw score as it is.
+    pub const UNIT: Self = Self(1.0);
+
+    pub fn new(slope: f64) -> Result<Self, InvalidSlope> {
+        match slope.is_finite() && slope >= 0.0 {
+            true => Ok(Self(slope)),
+            false => Err(InvalidSlope { slope }),
+        }
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
 }
 
 /// A fitted `Scorer` bound to the recipe that builds its rows and its calibration slope, predicting returns in basis
@@ -81,7 +106,7 @@ pub enum ModelRefusal {
 pub struct ForecastModel {
     scorer: Scorer,
     recipe: Recipe,
-    calibration_slope: f64,
+    calibration_slope: CalibrationSlope,
 }
 
 impl ForecastModel {
@@ -89,14 +114,9 @@ impl ForecastModel {
     pub fn new<M: Fitted + Clone + Into<Scorer>>(
         weights: &Weights<M>,
         recipe: Recipe,
-        calibration_slope: f64,
+        calibration_slope: CalibrationSlope,
     ) -> Result<Self, ModelRefusal> {
         weights.read_by(&recipe.inputs())?;
-        if !calibration_slope.is_finite() || calibration_slope < 0.0 {
-            return Err(ModelRefusal::InvalidSlope {
-                slope: calibration_slope,
-            });
-        }
         Ok(Self {
             scorer: weights.fitted().clone().into(),
             recipe,
@@ -107,7 +127,7 @@ impl ForecastModel {
     /// The model a pin opened, its rows built by the recipe its stored input names spell.
     pub fn opened<M: Fitted + Clone + Into<Scorer>>(
         model: &Model<M>,
-        calibration_slope: f64,
+        calibration_slope: CalibrationSlope,
     ) -> Result<Self, ModelRefusal> {
         Self::new(
             model.weights(),
@@ -128,7 +148,7 @@ impl ForecastModel {
         weights: &Weights<M>,
         recipe: Recipe,
     ) -> Result<Self, ModelRefusal> {
-        Self::new(weights, recipe, 1.0)
+        Self::new(weights, recipe, CalibrationSlope::UNIT)
     }
 
     /// Calibrated basis-points forecast for `read`, or `None` when the raw score is missing or non-finite.
@@ -138,7 +158,7 @@ impl ForecastModel {
             .scorer
             .score_row(buffer)
             .expect("the weights read the recipe's inputs, checked at construction");
-        let calibrated = raw * self.calibration_slope;
+        let calibrated = raw * self.calibration_slope.get();
         calibrated.is_finite().then_some(calibrated)
     }
 }

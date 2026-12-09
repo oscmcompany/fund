@@ -52,7 +52,8 @@ fn quote_like(expression: &syn::Expr) -> String {
     }
 }
 
-/// Every struct literal of `Admitted` and every call of `Paper::attested` outside test-only items.
+/// Every struct literal of `Admitted` and every call of `Paper::attested` or `Paper`'s constructor outside test-only
+/// items.
 #[derive(Default)]
 struct Builders {
     admitted: usize,
@@ -98,7 +99,14 @@ impl<'ast> Visit<'ast> for Builders {
                 .iter()
                 .map(|segment| segment.ident.to_string())
                 .collect();
-            if names.ends_with(&["Paper".to_string(), "attested".to_string()]) {
+            // The tuple constructor is private, but a child module of `strategy` could still call it; a path through
+            // a module rather than a type (`Licence::Paper`) names it.
+            let constructor = match names.as_slice() {
+                [.., parent, last] => last == "Paper" && parent.starts_with(char::is_lowercase),
+                [last] => last == "Paper",
+                [] => false,
+            };
+            if constructor || names.ends_with(&["Paper".to_string(), "attested".to_string()]) {
                 self.attested += 1;
             }
         }
@@ -281,6 +289,10 @@ fn test_the_checks_see_a_builder() {
     let outside =
         builders("fn f() { let a = Admitted { expected, net }; let p = Paper::attested(); }");
     assert_eq!((outside.admitted, outside.attested), (1, 1));
+    assert_eq!(
+        builders("fn f() { strategy::Paper(()); Paper(()); Licence::Paper(paper); }").attested,
+        2
+    );
     let tested = builders(
         "#[cfg(test)] mod tests { fn f() { let a = Admitted { expected, net }; Paper::attested(); } }",
     );

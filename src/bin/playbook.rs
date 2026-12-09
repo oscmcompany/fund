@@ -183,24 +183,28 @@ async fn upload_playbook(profile: &Bucket, path: &Path) -> ExitCode {
     .await
 }
 
-/// Writes each of `files` under its key once, in order, refusing a version other bytes already hold.
+/// Writes each of `files` under its key once, in order, refusing before any write when other bytes hold one of them.
 async fn write_once(profile: &Bucket, files: &[(ConfigurationKey, &[u8])]) -> Result<(), ExitCode> {
+    let mut absent = Vec::with_capacity(files.len());
     for (key, bytes) in files {
         let held = profile.get(key).await.map_err(|error| {
             tracing::error!(path = key.path(), %error, "Held version not read");
             ExitCode::FAILURE
         })?;
         match versioned(held.as_deref(), bytes) {
+            Versioned::Create => absent.push((key, *bytes)),
             Versioned::Unchanged => tracing::info!(path = key.path(), "Version unchanged"),
             Versioned::Taken => {
                 tracing::error!(path = key.path(), "Version already holds other bytes");
                 return Err(ExitCode::FAILURE);
             }
-            Versioned::Create => profile.create(key, bytes.to_vec()).await.map_err(|error| {
-                tracing::error!(path = key.path(), %error, "Version not uploaded");
-                ExitCode::FAILURE
-            })?,
         }
+    }
+    for (key, bytes) in absent {
+        profile.create(key, bytes.to_vec()).await.map_err(|error| {
+            tracing::error!(path = key.path(), %error, "Version not uploaded");
+            ExitCode::FAILURE
+        })?;
     }
     Ok(())
 }
