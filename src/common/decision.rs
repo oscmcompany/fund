@@ -1,0 +1,508 @@
+//! The one per-read decision both interpreters run: a fitted model scores a fold read, the forecast is priced under the
+//! cost model at the read's touch, and only a candidate past its cost's floor is admitted.
+
+use std::num::NonZeroUsize;
+
+use chrono::{DateTime, Utc};
+
+use crate::common::book::Side;
+use crate::common::cost::PerShare;
+use crate::common::cost::admission::{Admitted, ExpectRefusal, expect};
+use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::fold::read::{Feature, Read};
+use crate::common::laboratory::entry::{basis_points_millionths, displayed, trailing_spread};
+use crate::common::laboratory::trades::Trade;
+use crate::common::learning::boosting::ensemble::{Booster, WidthError};
+use crate::common::learning::matrix::Matrix;
+use crate::common::learning::recipe::{Recipe, RecipeRefusal};
+use crate::common::learning::registry::{Fitted, Model, Weights, WeightsRefusal};
+use crate::common::learning::ridge::Ridge;
+use crate::common::market::quote_bars::{Spread, StandingQuote};
+use crate::common::market::{DollarVolume, Price, Shares};
+
+/// A fitted model read inline on one read's feature vector, dispatched statically over the closed model set.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scorer {
+    Ridge(Ridge),
+    Booster(Booster),
+}
+
+impl Scorer {
+    pub fn width(&self) -> usize {
+        match self {
+            Self::Ridge(ridge) => ridge.coefficients().len(),
+            Self::Booster(booster) => booster.width(),
+        }
+    }
+
+    /// Scores one row of inputs; a ridge model returns `NaN` when any input is `NaN`, while a booster branches on it.
+    pub fn score_row(&self, row: &[f64]) -> Result<f64, WidthError> {
+        let Some(width) = NonZeroUsize::new(row.len()) else {
+            return Err(WidthError {
+                expected: self.width(),
+                actual: 0,
+            });
+        };
+        let matrix = Matrix::new(row, width).expect("one row of its own length is rectangular");
+        let predictions = match self {
+            Self::Ridge(ridge) => ridge.predict(&matrix)?,
+            Self::Booster(booster) => booster.predict(&matrix)?,
+        };
+        Ok(predictions[0].get())
+    }
+}
+
+impl From<Ridge> for Scorer {
+    fn from(ridge: Ridge) -> Self {
+        Self::Ridge(ridge)
+    }
+}
+
+impl From<Booster> for Scorer {
+    fn from(booster: Booster) -> Self {
+        Self::Booster(booster)
+    }
+}
+
+/// Why a forecast model could not be assembled.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ModelRefusal {
+    #[error(transparent)]
+    Recipe(#[from] RecipeRefusal),
+    #[error(transparent)]
+    Weights(#[from] WeightsRefusal),
+    #[error("a calibration slope must be finite and non-negative, got {slope}")]
+    InvalidSlope { slope: f64 },
+}
+
+/// A fitted `Scorer` bound to the recipe that builds its rows and its calibration slope, predicting returns in basis
+/// points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForecastModel {
+    scorer: Scorer,
+    recipe: Recipe,
+    calibration_slope: f64,
+}
+
+impl ForecastModel {
+    /// The model `weights` hold, refused unless they read `recipe`'s inputs in this order.
+    pub fn new<M: Fitted + Clone + Into<Scorer>>(
+        weights: &Weights<M>,
+        recipe: Recipe,
+        calibration_slope: f64,
+    ) -> Result<Self, ModelRefusal> {
+        weights.read_by(&recipe.inputs())?;
+        if !calibration_slope.is_finite() || calibration_slope < 0.0 {
+            return Err(ModelRefusal::InvalidSlope {
+                slope: calibration_slope,
+            });
+        }
+        Ok(Self {
+            scorer: weights.fitted().clone().into(),
+            recipe,
+            calibration_slope,
+        })
+    }
+
+    /// The model a pin opened, its rows built by the recipe its stored input names spell.
+    pub fn opened<M: Fitted + Clone + Into<Scorer>>(
+        model: &Model<M>,
+        calibration_slope: f64,
+    ) -> Result<Self, ModelRefusal> {
+        Self::new(
+            model.weights(),
+            Recipe::try_from(model.inputs())?,
+            calibration_slope,
+        )
+    }
+
+    pub fn scorer(&self) -> &Scorer {
+        &self.scorer
+    }
+
+    pub fn recipe(&self) -> &Recipe {
+        &self.recipe
+    }
+
+    pub fn uncalibrated<M: Fitted + Clone + Into<Scorer>>(
+        weights: &Weights<M>,
+        recipe: Recipe,
+    ) -> Result<Self, ModelRefusal> {
+        Self::new(weights, recipe, 1.0)
+    }
+
+    /// Calibrated basis-points forecast for `read`, or `None` when the raw score is missing or non-finite.
+    pub fn score(&self, read: &Read, buffer: &mut Vec<f64>) -> Option<f64> {
+        self.recipe.row(read.features(), buffer);
+        let raw = self
+            .scorer
+            .score_row(buffer)
+            .expect("the weights read the recipe's inputs, checked at construction");
+        let calibrated = raw * self.calibration_slope;
+        calibrated.is_finite().then_some(calibrated)
+    }
+}
+
+/// A declared price band: a trade whose exit sits more than this many basis points from its entry is counted as out
+/// of band in `Walked::banded`, never refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriceBand(std::num::NonZeroU32);
+
+impl PriceBand {
+    pub fn from_basis_points(basis_points: std::num::NonZeroU32) -> Self {
+        Self(basis_points)
+    }
+
+    pub fn basis_points(self) -> std::num::NonZeroU32 {
+        self.0
+    }
+
+    /// Whether `exit` lies within the band of `entry`, compared in exact ticks.
+    pub fn holds(self, entry: Price, exit: Price) -> bool {
+        let (entry, exit) = (i128::from(entry.ticks()), i128::from(exit.ticks()));
+        (exit - entry).abs() * 10_000 <= i128::from(self.0.get()) * entry
+    }
+}
+
+/// Whether each trade's share ask is capped at the touch's displayed depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthCap {
+    Uncapped,
+    Displayed,
+}
+
+/// How many entries an arm may make in one name within a span, so a spike read again and again enters it a bounded
+/// number of times; every sizing declares one, `Unlimited` included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryCap {
+    Unlimited,
+    PerSpan {
+        entries: std::num::NonZeroU32,
+        span: Span,
+    },
+}
+
+/// A positive length of time an entry cap counts over; a zero or negative span would count no entry and leave the
+/// cap unlimited in all but name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span(chrono::TimeDelta);
+
+/// A span refused for not being positive, with the length given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("an entry cap's span of {length} is not positive")]
+pub struct NonPositiveSpan {
+    pub length: chrono::TimeDelta,
+}
+
+impl Span {
+    pub fn new(length: chrono::TimeDelta) -> Result<Self, NonPositiveSpan> {
+        match length > chrono::TimeDelta::zero() {
+            true => Ok(Self(length)),
+            false => Err(NonPositiveSpan { length }),
+        }
+    }
+
+    pub fn length(self) -> chrono::TimeDelta {
+        self.0
+    }
+}
+
+impl EntryCap {
+    /// Whether `entries`, one instant per entry kept, already hold the cap inside the span ending at `at`, the span's
+    /// far end excluded.
+    pub fn full(self, entries: &[DateTime<Utc>], at: DateTime<Utc>) -> bool {
+        match self {
+            Self::Unlimited => false,
+            Self::PerSpan { entries: cap, span } => {
+                let recent = entries
+                    .iter()
+                    .filter(|entered| at - span.length() < **entered && **entered <= at)
+                    .count();
+                recent >= cap.get() as usize
+            }
+        }
+    }
+}
+
+/// How an arm sizes each admitted trade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sizing {
+    notional: DollarVolume,
+    cap: DepthCap,
+    entries: EntryCap,
+    band: PriceBand,
+}
+
+/// Why a sizing rule was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a trade sizing rule needs positive notional")]
+pub struct ZeroNotional;
+
+impl Sizing {
+    pub fn new(
+        notional: DollarVolume,
+        cap: DepthCap,
+        entries: EntryCap,
+        band: PriceBand,
+    ) -> Result<Self, ZeroNotional> {
+        match notional.units() > 0 {
+            true => Ok(Self {
+                notional,
+                cap,
+                entries,
+                band,
+            }),
+            false => Err(ZeroNotional),
+        }
+    }
+
+    pub fn notional(self) -> DollarVolume {
+        self.notional
+    }
+
+    pub fn cap(self) -> DepthCap {
+        self.cap
+    }
+
+    pub fn entries(self) -> EntryCap {
+        self.entries
+    }
+
+    pub fn band(self) -> PriceBand {
+        self.band
+    }
+
+    /// `trade` marked with what its exit quote displayed on the exit's side under `DepthCap::Displayed`, the walked
+    /// size kept, so the booking reads both; uncapped sizing marks nothing.
+    pub fn exit_capped(self, trade: Trade, displayed: Shares) -> Trade {
+        match self.cap {
+            DepthCap::Uncapped => trade,
+            DepthCap::Displayed => trade.capped(displayed),
+        }
+    }
+
+    /// Share count for `side` at `entry_price` against `touch`, or `None` when capped or rounded down to zero shares.
+    pub fn shares(self, touch: &StandingQuote, side: Side, entry_price: Price) -> Option<Shares> {
+        // `DollarVolume` stores `price.ticks() * shares.units()`, so dividing by ticks yields exact share units.
+        let units = self.notional.units() / u128::from(entry_price.ticks_unsigned());
+        let raw = u64::try_from(units).ok().map(Shares::from_units)?;
+        let sized = match self.cap {
+            DepthCap::Uncapped => raw,
+            DepthCap::Displayed => {
+                let limit = displayed(touch, side);
+                match raw.units() <= limit.units() {
+                    true => raw,
+                    false => limit,
+                }
+            }
+        };
+        (!sized.is_zero()).then_some(sized)
+    }
+}
+
+/// `basis_points` of `touch`'s mid as a signed amount per share, `None` when out of range.
+pub fn forecast_per_share(basis_points: f64, touch: &StandingQuote) -> Option<PerShare> {
+    let doubled_mid = (touch.bid().ticks() + touch.ask().ticks()) as f64;
+    basis_points_millionths(basis_points, doubled_mid)
+        .and_then(|millionths| PerShare::from_millionths(millionths).ok())
+}
+
+/// The trailing spread `read` measured, in ticks at `touch`'s mid, `None` when unmeasured.
+pub fn read_trailing_spread(read: &Read, touch: &StandingQuote) -> Option<Spread> {
+    let doubled_mid = touch.bid().ticks() + touch.ask().ticks();
+    read.features()
+        .get(Feature::ScreenTrailingSpread)
+        .ok()
+        .and_then(|basis_points| trailing_spread(basis_points, doubled_mid))
+}
+
+/// Why a read produced no admitted candidate, with the refusal beneath where one carries numbers.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum Declined {
+    #[error("the read held no standing touch")]
+    Untouched,
+    #[error("the read measured no trailing spread")]
+    UnmeasuredTrailingSpread,
+    #[error("the model scored nothing")]
+    Unscored,
+    #[error("a forecast of {basis_points} basis points is out of range per share")]
+    ForecastOutOfRange { basis_points: f64 },
+    #[error(transparent)]
+    Expect(#[from] ExpectRefusal),
+    #[error(transparent)]
+    Admission(#[from] AdmissionRefusal),
+}
+
+/// Scores `read` with `model`, prices it under `cost` at the read's touch and admits it past the cost's floor; the
+/// single path from a read to a priced candidate.
+pub fn assess(
+    model: &ForecastModel,
+    cost: &CostModel,
+    read: &Read,
+    buffer: &mut Vec<f64>,
+) -> Result<Admitted, Declined> {
+    let touch = read.touch().standing().ok_or(Declined::Untouched)?;
+    let trailing =
+        read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
+    let basis_points = model.score(read, buffer).ok_or(Declined::Unscored)?;
+    let forecast = forecast_per_share(basis_points, &touch)
+        .ok_or(Declined::ForecastOutOfRange { basis_points })?;
+    Ok(expect(cost, read.symbol(), &touch, trailing, forecast)?.admit()?)
+}
+
+/// Fixtures for the live decision's tests: a ridge reading quote imbalance, a cost model and a read at a quoted touch.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    use chrono::{DateTime, TimeZone, Utc};
+
+    use super::ForecastModel;
+    use crate::common::cost::PerShare;
+    use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
+    use crate::common::cost::model::{CostBasis, CostEstimate, CostModel};
+    use crate::common::fold::event::EventNumber;
+    use crate::common::fold::read::{Feature, Features, Read, Unmeasured};
+    use crate::common::learning::boosting::Penalty;
+    use crate::common::learning::loss::Loss;
+    use crate::common::learning::matrix::{Matrix, Sample};
+    use crate::common::learning::recipe::Recipe;
+    use crate::common::learning::registry::{Inputs, Weights};
+    use crate::common::learning::ridge::Ridge;
+    use crate::common::market::quote_bars::StandingQuote;
+    use crate::common::market::state::LastQuote;
+    use crate::common::market::{Dollars, Price, Shares, Symbol};
+    use crate::common::monoid::Monoid;
+    use crate::common::order::DecisionQuote;
+
+    pub fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    pub fn instant(seconds: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 2, 15, 0, 0).unwrap() + chrono::TimeDelta::seconds(seconds)
+    }
+
+    /// A ridge predicting `200 x quote_imbalance` basis points.
+    pub fn model() -> ForecastModel {
+        let values = [-1.0, 0.0, 1.0, -0.5, 0.5];
+        let labels: Vec<f64> = values.iter().map(|value| 200.0 * value).collect();
+        let matrix = Matrix::new(&values, NonZeroUsize::MIN).unwrap();
+        let sample = Sample::new(matrix, &labels, Loss::SquaredError).unwrap();
+        let ridge = Ridge::fit(&sample, Penalty::new(1e-9).unwrap()).unwrap();
+        let weights = Weights::new(
+            Inputs::try_from(vec!["quote_imbalance".to_string()]).unwrap(),
+            ridge,
+        )
+        .unwrap();
+        ForecastModel::uncalibrated(&weights, Recipe::raw(&[Feature::QuoteImbalance]).unwrap())
+            .unwrap()
+    }
+
+    /// `AAA` and `BBB` at a mean of 10,000 millionths a share over 24 fills either side of it by 1,000, fee-free.
+    pub fn cost() -> CostModel {
+        let estimate = (0..24)
+            .map(|index| match index % 2 == 0 {
+                true => CostEstimate::of(PerShare::from_millionths(9_000).unwrap()),
+                false => CostEstimate::of(PerShare::from_millionths(11_000).unwrap()),
+            })
+            .fold(CostEstimate::empty(), CostEstimate::combine);
+        CostModel::new(
+            CostBasis::ByName(BTreeMap::from([(symbol("AAA"), estimate), (symbol("BBB"), estimate)])),
+            FeeRegime::CommissionFree {
+                regulatory: RegulatoryFees::new(Dollars::from_millionths(0), PerShare::ZERO)
+                    .unwrap(),
+            },
+        )
+    }
+
+    /// The touch 9.99 by 10.01, a hundred shares a side.
+    pub fn touch() -> StandingQuote {
+        let size = Shares::whole(100).unwrap();
+        StandingQuote::new(
+            instant(0),
+            Price::from_ticks(9_990_000).unwrap(),
+            Price::from_ticks(10_010_000).unwrap(),
+            size,
+            size,
+        )
+        .unwrap()
+    }
+
+    /// `raw`'s read at `seconds` holding `imbalance` and a trailing spread of 20 basis points at `touch()`.
+    pub fn read(raw: &str, seconds: i64, imbalance: f64) -> Read {
+        read_at(raw, seconds, imbalance, DecisionQuote::Quoted(LastQuote::of_standing(&touch())))
+    }
+
+    pub fn read_at(raw: &str, seconds: i64, imbalance: f64, quote: DecisionQuote) -> Read {
+        Read::new(
+            symbol(raw),
+            EventNumber::FIRST,
+            instant(seconds),
+            quote,
+            Features::measure(|feature| match feature {
+                Feature::QuoteImbalance => Ok(imbalance),
+                Feature::ScreenTrailingSpread => Ok(20.0),
+                _ => Err(Unmeasured::BeforeFirstLookback),
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{cost, model, read, read_at, symbol, touch};
+    use super::*;
+    use crate::common::cost::model::PricingRefusal;
+    use crate::common::fold::read::Unmeasured;
+    use crate::common::order::{DecisionQuote, QuoteAbsence};
+
+    /// An imbalance of one forecasts 200 basis points of a 10.00 mid, 200,000 millionths a share; less the 10,000 half
+    /// spread and the 10,000 exit cost it nets 180,000 on a buy, exactly what pricing the forecast by hand admits.
+    #[test]
+    fn test_a_read_is_scored_priced_and_admitted_as_its_parts_compose() {
+        let assessed = assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap();
+        let forecast = forecast_per_share(
+            model().score(&read("AAA", 1, 1.0), &mut Vec::new()).unwrap(),
+            &touch(),
+        )
+        .unwrap();
+        let by_hand = expect(&cost(), &symbol("AAA"), &touch(), Spread::from_ticks(20_000), forecast)
+            .unwrap()
+            .admit()
+            .unwrap();
+        assert_eq!(assessed, by_hand);
+        assert_eq!(assessed.side(), Side::Buy);
+        assert!((179_990..=180_010).contains(&assessed.net().millionths()));
+    }
+
+    #[test]
+    fn test_a_read_is_declined_with_its_cause() {
+        let declined = |read: &Read| assess(&model(), &cost(), read, &mut Vec::new()).unwrap_err();
+        let unquoted = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::NoneFolded,
+        };
+        assert_eq!(declined(&read_at("AAA", 1, 1.0, unquoted)), Declined::Untouched);
+        assert_eq!(declined(&read("AAA", 1, f64::NAN)), Declined::Unscored);
+        assert_eq!(
+            declined(&read("CCC", 1, 1.0)),
+            Declined::Expect(ExpectRefusal::Pricing(PricingRefusal::Unpriced {
+                symbol: symbol("CCC")
+            }))
+        );
+        // A tenth of an imbalance forecasts about 20,000, which nets about nothing against the floor.
+        assert!(matches!(
+            declined(&read("AAA", 1, 0.1)),
+            Declined::Admission(AdmissionRefusal::InsideFloor { .. })
+        ));
+        let spreadless = Read::new(
+            symbol("AAA"),
+            crate::common::fold::event::EventNumber::FIRST,
+            super::fixtures::instant(1),
+            read("AAA", 1, 1.0).touch(),
+            crate::common::fold::read::Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+        );
+        assert_eq!(declined(&spreadless), Declined::UnmeasuredTrailingSpread);
+    }
+}

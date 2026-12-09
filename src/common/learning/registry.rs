@@ -578,6 +578,10 @@ impl<M: Fitted> Model<M> {
     pub fn fitted(&self) -> &M {
         self.weights.fitted()
     }
+
+    pub fn weights(&self) -> &Weights<M> {
+        &self.weights
+    }
 }
 
 #[cfg(test)]

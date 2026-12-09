@@ -12,15 +12,19 @@ use chrono::{DateTime, Utc};
 use self::write::{LabelWriter, SampleWriter, WriteRefusal};
 use crate::common::book::Side;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
-use crate::common::cost::{FillBound, PerShare};
+use crate::common::cost::FillBound;
 use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
 use crate::common::fold::timing::{Horizon, PointInTime};
 use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, Members, OpenRefusal};
-use crate::common::laboratory::admission::{ExpectRefusal, Threshold, Thresholds, expect};
+use crate::common::decision::{Declined, assess, read_trailing_spread};
+pub use crate::common::decision::{
+    DepthCap, EntryCap, ForecastModel, ModelRefusal, NonPositiveSpan, PriceBand, Scorer, Sizing,
+    Span, ZeroNotional,
+};
+use crate::common::laboratory::admission::{ExpectRefusal, Threshold, Thresholds};
 use crate::common::laboratory::entry::{
-    Entry, EntryRefusal, ExitUnread, RestingLabels, UnknownCause, basis_points_millionths,
-    displayed, enter, trailing_spread,
+    Entry, EntryRefusal, ExitUnread, RestingLabels, UnknownCause, enter,
 };
 use crate::common::laboratory::experiment::Name;
 use crate::common::laboratory::forward::{
@@ -29,68 +33,22 @@ use crate::common::laboratory::forward::{
 };
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
 use crate::common::laboratory::trades::{Trade, TradeShape};
-use crate::common::learning::boosting::ensemble::{Booster, WidthError};
+use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::component::{Component, Diagnostics};
 use crate::common::learning::execution::{
     ExecutionPair, ExecutionRefusal, FillForecast, LossRefusal, MarkoutForecast, OrderInputs,
     OrderInputsRefusal, order_inputs,
 };
 use crate::common::learning::matrix::Matrix;
-use crate::common::learning::recipe::{Recipe, RecipeRefusal};
-use crate::common::learning::registry::{Fitted, Inputs, InputsRefusal, Weights, WeightsRefusal};
-use crate::common::learning::ridge::Ridge;
+use crate::common::learning::registry::{Inputs, InputsRefusal, Weights, WeightsRefusal};
 use crate::common::market::quote_bars::{Spread, StandingQuote};
-use crate::common::market::{DollarVolume, Price, Shares, Symbol};
+use crate::common::market::Symbol;
 use crate::common::monoid::{Monoid, Tally};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::compare::TradeSet;
 use crate::laboratory::tape::depth::DepthTape;
 use crate::laboratory::tape::{SessionTape, TapeContents};
-
-/// A fitted model read inline on one read's feature vector, dispatched statically over the closed model set.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Scorer {
-    Ridge(Ridge),
-    Booster(Booster),
-}
-
-impl Scorer {
-    pub fn width(&self) -> usize {
-        match self {
-            Self::Ridge(ridge) => ridge.coefficients().len(),
-            Self::Booster(booster) => booster.width(),
-        }
-    }
-
-    /// Scores one row of inputs; a ridge model returns `NaN` when any input is `NaN`, while a booster branches on it.
-    pub fn score_row(&self, row: &[f64]) -> Result<f64, WidthError> {
-        let Some(width) = NonZeroUsize::new(row.len()) else {
-            return Err(WidthError {
-                expected: self.width(),
-                actual: 0,
-            });
-        };
-        let matrix = Matrix::new(row, width).expect("one row of its own length is rectangular");
-        let predictions = match self {
-            Self::Ridge(ridge) => ridge.predict(&matrix)?,
-            Self::Booster(booster) => booster.predict(&matrix)?,
-        };
-        Ok(predictions[0].get())
-    }
-}
-
-impl From<Ridge> for Scorer {
-    fn from(ridge: Ridge) -> Self {
-        Self::Ridge(ridge)
-    }
-}
-
-impl From<Booster> for Scorer {
-    fn from(booster: Booster) -> Self {
-        Self::Booster(booster)
-    }
-}
 
 /// The registry's names of `features`' columns, in order.
 fn feature_inputs(features: &[Feature]) -> Result<Inputs, InputsRefusal> {
@@ -100,65 +58,6 @@ fn feature_inputs(features: &[Feature]) -> Result<Inputs, InputsRefusal> {
             .map(|feature| feature.column())
             .collect::<Vec<_>>(),
     )
-}
-
-/// Why a forecast model could not be assembled.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum ModelRefusal {
-    #[error(transparent)]
-    Recipe(#[from] RecipeRefusal),
-    #[error(transparent)]
-    Weights(#[from] WeightsRefusal),
-    #[error("a calibration slope must be finite and non-negative, got {slope}")]
-    InvalidSlope { slope: f64 },
-}
-
-/// A fitted `Scorer` bound to the recipe that builds its rows and its calibration slope, predicting returns in basis
-/// points.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForecastModel {
-    scorer: Scorer,
-    recipe: Recipe,
-    calibration_slope: f64,
-}
-
-impl ForecastModel {
-    /// The model `weights` hold, refused unless they read `recipe`'s inputs in this order.
-    pub fn new<M: Fitted + Clone + Into<Scorer>>(
-        weights: &Weights<M>,
-        recipe: Recipe,
-        calibration_slope: f64,
-    ) -> Result<Self, ModelRefusal> {
-        weights.read_by(&recipe.inputs())?;
-        if !calibration_slope.is_finite() || calibration_slope < 0.0 {
-            return Err(ModelRefusal::InvalidSlope {
-                slope: calibration_slope,
-            });
-        }
-        Ok(Self {
-            scorer: weights.fitted().clone().into(),
-            recipe,
-            calibration_slope,
-        })
-    }
-
-    pub fn uncalibrated<M: Fitted + Clone + Into<Scorer>>(
-        weights: &Weights<M>,
-        recipe: Recipe,
-    ) -> Result<Self, ModelRefusal> {
-        Self::new(weights, recipe, 1.0)
-    }
-
-    /// Calibrated basis-points forecast for `read`, or `None` when the raw score is missing or non-finite.
-    fn score(&self, read: &Read, buffer: &mut Vec<f64>) -> Option<f64> {
-        self.recipe.row(read.features(), buffer);
-        let raw = self
-            .scorer
-            .score_row(buffer)
-            .expect("the weights read the recipe's inputs, checked at construction");
-        let calibrated = raw * self.calibration_slope;
-        calibrated.is_finite().then_some(calibrated)
-    }
 }
 
 /// Why an execution-pair entry rule could not be assembled.
@@ -254,87 +153,6 @@ impl EntryRule {
     }
 }
 
-/// A declared price band: a trade whose exit sits more than this many basis points from its entry is counted as out
-/// of band in `Walked::banded`, never refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PriceBand(std::num::NonZeroU32);
-
-impl PriceBand {
-    pub fn from_basis_points(basis_points: std::num::NonZeroU32) -> Self {
-        Self(basis_points)
-    }
-
-    pub fn basis_points(self) -> std::num::NonZeroU32 {
-        self.0
-    }
-
-    /// Whether `exit` lies within the band of `entry`, compared in exact ticks.
-    fn holds(self, entry: Price, exit: Price) -> bool {
-        let (entry, exit) = (i128::from(entry.ticks()), i128::from(exit.ticks()));
-        (exit - entry).abs() * 10_000 <= i128::from(self.0.get()) * entry
-    }
-}
-
-/// Whether each trade's share ask is capped at the touch's displayed depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DepthCap {
-    Uncapped,
-    Displayed,
-}
-
-/// How many entries an arm may make in one name within a span, so a spike read again and again enters it a bounded
-/// number of times; every sizing declares one, `Unlimited` included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryCap {
-    Unlimited,
-    PerSpan {
-        entries: std::num::NonZeroU32,
-        span: Span,
-    },
-}
-
-/// A positive length of time an entry cap counts over; a zero or negative span would count no entry and leave the
-/// cap unlimited in all but name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span(chrono::TimeDelta);
-
-/// A span refused for not being positive, with the length given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("an entry cap's span of {length} is not positive")]
-pub struct NonPositiveSpan {
-    pub length: chrono::TimeDelta,
-}
-
-impl Span {
-    pub fn new(length: chrono::TimeDelta) -> Result<Self, NonPositiveSpan> {
-        match length > chrono::TimeDelta::zero() {
-            true => Ok(Self(length)),
-            false => Err(NonPositiveSpan { length }),
-        }
-    }
-
-    pub fn length(self) -> chrono::TimeDelta {
-        self.0
-    }
-}
-
-impl EntryCap {
-    /// Whether `entries`, one instant per entry kept, already hold the cap inside the span ending at `at`, the span's
-    /// far end excluded.
-    fn full(self, entries: &[DateTime<Utc>], at: DateTime<Utc>) -> bool {
-        match self {
-            Self::Unlimited => false,
-            Self::PerSpan { entries: cap, span } => {
-                let recent = entries
-                    .iter()
-                    .filter(|entered| at - span.length() < **entered && **entered <= at)
-                    .count();
-                recent >= cap.get() as usize
-            }
-        }
-    }
-}
-
 /// Keeps the trades `cap` allows, read in entry-time order per name whatever order they were collected in, and
 /// returns each dropped trade's name and entry instant; a stable sort keeps the collected order at one instant.
 fn within_cap(trades: &mut Vec<Trade>, cap: EntryCap) -> Vec<(Symbol, DateTime<Utc>)> {
@@ -351,82 +169,6 @@ fn within_cap(trades: &mut Vec<Trade>, cap: EntryCap) -> Vec<(Symbol, DateTime<U
         !full
     });
     dropped
-}
-
-/// How an arm sizes each admitted trade.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Sizing {
-    notional: DollarVolume,
-    cap: DepthCap,
-    entries: EntryCap,
-    band: PriceBand,
-}
-
-/// Why a sizing rule was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a trade sizing rule needs positive notional")]
-pub struct ZeroNotional;
-
-impl Sizing {
-    pub fn new(
-        notional: DollarVolume,
-        cap: DepthCap,
-        entries: EntryCap,
-        band: PriceBand,
-    ) -> Result<Self, ZeroNotional> {
-        match notional.units() > 0 {
-            true => Ok(Self {
-                notional,
-                cap,
-                entries,
-                band,
-            }),
-            false => Err(ZeroNotional),
-        }
-    }
-
-    pub fn notional(self) -> DollarVolume {
-        self.notional
-    }
-
-    pub fn cap(self) -> DepthCap {
-        self.cap
-    }
-
-    pub fn entries(self) -> EntryCap {
-        self.entries
-    }
-
-    pub fn band(self) -> PriceBand {
-        self.band
-    }
-
-    /// `trade` marked with what its exit quote displayed on the exit's side under `DepthCap::Displayed`, the walked
-    /// size kept, so the booking reads both; uncapped sizing marks nothing.
-    fn exit_capped(self, trade: Trade, displayed: Shares) -> Trade {
-        match self.cap {
-            DepthCap::Uncapped => trade,
-            DepthCap::Displayed => trade.capped(displayed),
-        }
-    }
-
-    /// Share count for `side` at `entry_price` against `touch`, or `None` when capped or rounded down to zero shares.
-    fn shares(self, touch: &StandingQuote, side: Side, entry_price: Price) -> Option<Shares> {
-        // `DollarVolume` stores `price.ticks() * shares.units()`, so dividing by ticks yields exact share units.
-        let units = self.notional.units() / u128::from(entry_price.ticks_unsigned());
-        let raw = u64::try_from(units).ok().map(Shares::from_units)?;
-        let sized = match self.cap {
-            DepthCap::Uncapped => raw,
-            DepthCap::Displayed => {
-                let limit = displayed(touch, side);
-                match raw.units() <= limit.units() {
-                    true => raw,
-                    false => limit,
-                }
-            }
-        };
-        (!sized.is_zero()).then_some(sized)
-    }
 }
 
 /// One model arm walked inline across the session's reads.
@@ -498,6 +240,22 @@ pub enum WalkDecisionRefusal {
     FilledAfterExit,
     ZeroShares,
     TradeShape,
+}
+
+impl From<&Declined> for WalkDecisionRefusal {
+    fn from(declined: &Declined) -> Self {
+        match declined {
+            Declined::Untouched => Self::Untouched,
+            Declined::UnmeasuredTrailingSpread => Self::UnmeasuredTrailingSpread,
+            Declined::Unscored => Self::Unscored,
+            Declined::ForecastOutOfRange { .. } => Self::ForecastOutOfRange,
+            Declined::Expect(ExpectRefusal::Flat { .. }) => Self::ExpectFlat,
+            Declined::Expect(ExpectRefusal::Pricing(_)) => Self::ExpectPricing,
+            Declined::Expect(ExpectRefusal::OutOfRange(_)) => Self::ExpectOutOfRange,
+            Declined::Admission(AdmissionRefusal::InsideFloor { .. }) => Self::BelowCostFloor,
+            Declined::Admission(AdmissionRefusal::OutOfRange(_)) => Self::AdmissionOutOfRange,
+        }
+    }
 }
 
 /// Why walking a session failed whole.
@@ -693,20 +451,6 @@ enum Resolved<'l> {
     Resting(&'l Forward<Result<RestingLabels, UnknownCause>>),
 }
 
-fn forecast_per_share(basis_points: f64, touch: &StandingQuote) -> Option<PerShare> {
-    let doubled_mid = (touch.bid().ticks() + touch.ask().ticks()) as f64;
-    basis_points_millionths(basis_points, doubled_mid)
-        .and_then(|millionths| PerShare::from_millionths(millionths).ok())
-}
-
-fn read_trailing_spread(read: &Read, touch: &StandingQuote) -> Option<Spread> {
-    let doubled_mid = touch.bid().ticks() + touch.ask().ticks();
-    read.features()
-        .get(Feature::ScreenTrailingSpread)
-        .ok()
-        .and_then(|basis_points| trailing_spread(basis_points, doubled_mid))
-}
-
 struct Buffers {
     reads: Vec<Read>,
     labels: Vec<Labeled>,
@@ -758,7 +502,7 @@ impl<'a> WalkState<'a> {
                 .find(|arm| &arm.name == name)
                 .expect("every keyed arm is walked");
             dropped.extend(
-                within_cap(trades, arm.sizing.entries)
+                within_cap(trades, arm.sizing.entries())
                     .into_iter()
                     .map(|(symbol, entered_at)| (name.clone(), symbol, entered_at)),
             );
@@ -863,52 +607,17 @@ impl<'a> WalkState<'a> {
         let halted = labeler.halted(read.symbol(), read.at());
         let mut decisions = Vec::new();
         for (arm_index, arm) in self.arms.iter().enumerate() {
-            let Some(touch) = touch.as_ref() else {
-                self.tally_refusal(&arm.name, WalkDecisionRefusal::Untouched);
-                continue;
-            };
-            if halted {
+            if halted && touch.is_some() {
                 self.tally_refusal(&arm.name, WalkDecisionRefusal::Halted);
                 continue;
             }
-            let Some(trailing) = trailing else {
-                self.tally_refusal(&arm.name, WalkDecisionRefusal::UnmeasuredTrailingSpread);
-                continue;
-            };
-            let Some(basis_points) = arm.model.score(&read, &mut self.score_buffer) else {
-                self.tally_refusal(&arm.name, WalkDecisionRefusal::Unscored);
-                continue;
-            };
-            let Some(forecast) = forecast_per_share(basis_points, touch) else {
-                self.tally_refusal(&arm.name, WalkDecisionRefusal::ForecastOutOfRange);
-                continue;
-            };
-            let expected = match expect(&arm.cost, read.symbol(), touch, trailing, forecast) {
-                Ok(expected) => expected,
-                Err(ExpectRefusal::Flat { .. }) => {
-                    self.tally_refusal(&arm.name, WalkDecisionRefusal::ExpectFlat);
-                    continue;
-                }
-                Err(ExpectRefusal::Pricing(_)) => {
-                    self.tally_refusal(&arm.name, WalkDecisionRefusal::ExpectPricing);
-                    continue;
-                }
-                Err(ExpectRefusal::OutOfRange(_)) => {
-                    self.tally_refusal(&arm.name, WalkDecisionRefusal::ExpectOutOfRange);
+            let expected = match assess(&arm.model, &arm.cost, &read, &mut self.score_buffer) {
+                Ok(admitted) => admitted.expected(),
+                Err(declined) => {
+                    self.tally_refusal(&arm.name, WalkDecisionRefusal::from(&declined));
                     continue;
                 }
             };
-            match expected.admit() {
-                Ok(_) => {}
-                Err(AdmissionRefusal::InsideFloor { .. }) => {
-                    self.tally_refusal(&arm.name, WalkDecisionRefusal::BelowCostFloor);
-                    continue;
-                }
-                Err(AdmissionRefusal::OutOfRange(_)) => {
-                    self.tally_refusal(&arm.name, WalkDecisionRefusal::AdmissionOutOfRange);
-                    continue;
-                }
-            }
             let cleared: Vec<Threshold> = arm
                 .thresholds
                 .thresholds()
@@ -1112,7 +821,7 @@ impl<'a> WalkState<'a> {
                     continue;
                 }
             };
-            if !arm.sizing.band.holds(trade.entered().price(), trade.exit()) {
+            if !arm.sizing.band().holds(trade.entered().price(), trade.exit()) {
                 self.banded.add((arm.name.clone(), trade.symbol().clone()));
             }
             for &threshold in &decision.thresholds {
@@ -1414,6 +1123,12 @@ mod tests {
     use super::*;
     use crate::common::cost::PerShare;
     use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
+    use crate::common::decision::forecast_per_share;
+    use crate::common::laboratory::entry::trailing_spread;
+    use crate::common::learning::boosting::ensemble::WidthError;
+    use crate::common::learning::recipe::Recipe;
+    use crate::common::learning::ridge::Ridge;
+    use crate::common::market::{DollarVolume, Price, Shares};
     use crate::common::cost::model::{CostBasis, CostEstimate, CostModel};
     use crate::common::fold::context::{SessionContext, weekdays_before};
     use crate::common::fold::depth::DepthFeature;
@@ -1819,10 +1534,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            model.recipe.inputs().names(),
+            model.recipe().inputs().names(),
             ["quote_imbalance", "microprice_offset"]
         );
-        assert_eq!(model.scorer, Scorer::Ridge(weights.fitted().clone()));
+        assert_eq!(model.scorer(), &Scorer::Ridge(weights.fitted().clone()));
     }
 
     fn cost_model() -> CostModel {
