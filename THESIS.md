@@ -32,6 +32,11 @@
   `src/common/laboratory/blocks.rs` and `FAMILY_WISE_ERROR_RATE` in `src/common/laboratory/haircut.rs`
 - Cost is priced per share with its error, and the error is the floor: an edge net of cost that does not clear it
   is not admitted, by `PricedCost::admit` in `src/common/cost/model.rs`
+- The live decide takes the cost model as an argument and adds exposure only under the `Admitted` that admission
+  builds, or on the paper account under its attestation, held by `tests/test_priced_decide.rs`
+- The viability equation's trading half is read in one place, `src/common/viability.rs`: the floor the cost model's
+  error sets, the threshold admissions cleared as an output, the admitted trades and the net per session against the
+  iso-line, journaled at each close or halt as `viability_read`
 - An instrument is admitted when it measures what was planted, not merely detects it: the stated strength must lie
   within the recovered interval, in the arm's direction, at a first attempt's bar, by `Recovery::admits_at` in
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on

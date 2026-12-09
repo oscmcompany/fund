@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
+use crate::common::fold::event::EventNumber;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
+use crate::common::order::DecisionQuote;
 use crate::common::playbook::Stretch;
 use crate::common::solver::{Solution, Solver};
 use crate::common::strategy::{Holding, Target};
@@ -320,12 +322,53 @@ fn negated(cash: Cash) -> Cash {
     Cash::from_units(cash.units().checked_neg().expect("cash fits i128"))
 }
 
+/// What woke a decision, as journaled beside the instant it stands at: a bar, or a read with the quote it decided on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionTrigger {
+    Bar,
+    Read {
+        symbol: Symbol,
+        /// The fold's number of the quote update the read was scheduled by.
+        quote: EventNumber,
+        touch: DecisionQuote,
+    },
+}
+
+/// How long the decide step took, from the strategy's decision through risk's solution, on a monotonic clock, and for
+/// a read how long after the read's instant the session's clock stood when it was handed the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideLatency {
+    step_microseconds: u64,
+    /// `None` for a bar, which has no read to lag; negative when the read is stamped after the session's clock.
+    read_lag_microseconds: Option<i64>,
+}
+
+impl DecideLatency {
+    pub fn new(step_microseconds: u64, read_lag_microseconds: Option<i64>) -> Self {
+        Self {
+            step_microseconds,
+            read_lag_microseconds,
+        }
+    }
+
+    pub fn step_microseconds(self) -> u64 {
+        self.step_microseconds
+    }
+}
+
 /// A decision as journaled: the playbook stretch that decided, the strategy's target, the names it barred, the solver
 /// asked, and its solution, or why risk could not price the book.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetDecided {
-    /// The end of the decision bar decided at; a bar missed by a late call has no record of its own.
+    /// The end of the decision bar decided at, or the read's instant; a bar missed by a late call has no record.
     bar: DateTime<Utc>,
+    /// `None` on a record journaled before triggers were.
+    #[serde(default)]
+    trigger: Option<DecisionTrigger>,
+    /// `None` on a record journaled before latency was.
+    #[serde(default)]
+    latency: Option<DecideLatency>,
     /// `None` when the state had no clock, so no stretch decided.
     stretch: Option<Stretch>,
     wanted: Target,
@@ -346,8 +389,14 @@ enum Decision {
 }
 
 impl TargetDecided {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one part of the decision as journaled"
+    )]
     pub fn new(
         bar: DateTime<Utc>,
+        trigger: DecisionTrigger,
+        latency: DecideLatency,
         stretch: Option<Stretch>,
         wanted: Target,
         barred: Vec<NameBarred>,
@@ -360,6 +409,8 @@ impl TargetDecided {
         };
         Self {
             bar,
+            trigger: Some(trigger),
+            latency: Some(latency),
             stretch,
             wanted,
             barred,
@@ -1094,6 +1145,8 @@ mod tests {
         let decided = |barred| {
             TargetDecided::new(
                 DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
                 None,
                 Target::default(),
                 barred,

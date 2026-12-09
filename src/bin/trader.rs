@@ -13,17 +13,20 @@ use tokio::time::MissedTickBehavior;
 use tracing::Instrument;
 
 use fund::broker::{Broker, BrokerError, PaperAccount};
-use fund::common::book::{Fill, ValuationRefusal};
+use fund::common::book::{Book, Fill, ValuationRefusal};
+use fund::common::cost::model::{CostModel, CostOpenRefusal};
 use fund::common::journal::{Observation, SessionOpened};
 use fund::common::market::record::BarInterval;
 use fund::common::market::state::{MarketEvent, MarketState};
-use fund::common::market::{Price, Symbol};
+use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Monoid;
-use fund::common::playbook::{Playbook, PlaybookRead, PlaybookRefusal, Played};
+use fund::common::playbook::{PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played};
 use fund::common::standing::{HaltCause, SessionClosed, SessionEnding};
 use fund::common::storage::{ConfigurationKey, Host, Key, ObjectKey, Provider, Service, TradesKey};
+use fund::common::strategy::Decide;
 use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
+use fund::common::viability::{CoverageRead, CoverageSource};
 use fund::execution::CachedTradability;
 use fund::ingest::alpaca::Alpaca;
 use fund::ingest::{FetchError, VariableRefusal};
@@ -33,8 +36,8 @@ use fund::storage::reference::{SnapshotError, latest_conditions};
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
 use fund::trader::parameters::Parameters;
 use fund::trader::{
-    DecisionInterval, Session, SessionError, Standing, last_closes, quote_outcomes_folded, resumed,
-    streamed_quotes, warm,
+    DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
+    quote_outcomes_folded, resumed, streamed_quotes, warm,
 };
 
 const SERVICE: &str = "trader";
@@ -170,6 +173,17 @@ enum StartRefusal {
     PlaybookNotText(std::string::FromUtf8Error),
     #[error("the playbook was refused: {0}")]
     Playbook(PlaybookRefusal),
+    /// A forecast reads the live fold, which the trader does not yet run.
+    #[error("the playbook trades a forecast, and the trader runs no live fold")]
+    NoLiveFold,
+    #[error("the playbook could not be played: {0}")]
+    Play(PlayRefusal),
+    #[error("the cost model was not read: {0}")]
+    CostUnread(BucketError),
+    #[error("no cost model is uploaded at {}", .key.path())]
+    CostAbsent { key: ConfigurationKey },
+    #[error("the cost model was refused: {0}")]
+    Cost(CostOpenRefusal),
     #[error("the paper account refused: {0}")]
     NotPaper(BrokerError),
     #[error("the calendar was not read: {0}")]
@@ -231,12 +245,12 @@ fn ending(traded: &Result<Ran, Stopped>) -> SessionEnding {
     }
 }
 
-/// Reads the profile's uploaded playbook and journals it, so the session's records name the playbook it traded under.
+/// Reads the profile's uploaded playbook and the cost model it pins, and journals the playbook, so the session's records
+/// name the playbook it traded under.
 async fn read_playbook(
-    parameters: &Parameters,
     profile: &Bucket,
     journal: &mut Journal,
-) -> Result<Played, StartRefusal> {
+) -> Result<(Playbook, CostModel), StartRefusal> {
     let key = ConfigurationKey::Playbook;
     let bytes = match profile.get(&key).await {
         Ok(Some(bytes)) => bytes,
@@ -245,13 +259,23 @@ async fn read_playbook(
     };
     let contents = String::from_utf8(bytes).map_err(StartRefusal::PlaybookNotText)?;
     let playbook = Playbook::parse(&contents).map_err(StartRefusal::Playbook)?;
+    if playbook.forecasts() {
+        return Err(StartRefusal::NoLiveFold);
+    }
+    let key = ConfigurationKey::CostModel(playbook.cost().key().clone());
+    let bytes = match profile.get(&key).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(StartRefusal::CostAbsent { key }),
+        Err(error) => return Err(StartRefusal::CostUnread(error)),
+    };
+    let cost = CostModel::open(playbook.cost(), &bytes).map_err(StartRefusal::Cost)?;
     journal
         .append(
             Utc::now(),
             Observation::PlaybookRead(PlaybookRead::new(contents)),
         )
         .map_err(StartRefusal::Journal)?;
-    Ok(playbook.play(parameters.universe().symbols()))
+    Ok((playbook, cost))
 }
 
 async fn trade(
@@ -262,9 +286,7 @@ async fn trade(
     today: SessionDate,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
-    let strategy = read_playbook(parameters, profile, journal)
-        .await
-        .map_err(refused)?;
+    let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
     let (tape, account, streaming) = match (
         Alpaca::from_environment(http_client.clone()),
@@ -278,6 +300,13 @@ async fn trade(
     };
     let broker =
         PaperAccount::new(account).map_err(|error| refused(StartRefusal::NotPaper(error)))?;
+    let strategy: Played = playbook
+        .play(
+            parameters.universe().symbols(),
+            &BTreeMap::new(),
+            Some(broker.paper()),
+        )
+        .map_err(|refusal| refused(StartRefusal::Play(refusal)))?;
     let calendar = tape
         .calendar(
             SessionRange::single(today)
@@ -330,9 +359,10 @@ async fn trade(
         .map_err(|refusal| refused(StartRefusal::PreviousSession(refusal)))?;
     let (opened, opening, losses) = resumed(&book, &fills, |symbol| closes.get(symbol).copied())
         .map_err(|refusal| refused(StartRefusal::Opening(refusal)))?;
+    let started = Utc::now();
     journal
         .append(
-            Utc::now(),
+            started,
             Observation::SessionOpened(SessionOpened::new(today, &opened, opening)),
         )
         .map_err(|error| refused(StartRefusal::Journal(error)))?;
@@ -345,6 +375,23 @@ async fn trade(
         opening = opening.dollars(),
         "Session opened"
     );
+    // A run after another run's opening or decision resumes the session, so its tally misses what that run
+    // admitted; the start is the session-opened record's instant, and an unread journal falls back to the fills.
+    let coverage = match journal.session_lines(today) {
+        Ok(lines) => CoverageRead::new(
+            coverage(&lines, journal.run_id(), started),
+            CoverageSource::Journal,
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "Journal unread, coverage read from the fills");
+            CoverageRead::new(
+                coverage_from_fills(&fills, started),
+                CoverageSource::Fills {
+                    journal_unread: error.to_string(),
+                },
+            )
+        }
+    };
     sleep_until(open).await;
     let broker = CachedTradability::new(broker);
     let streamed = Arc::new(Mutex::new(MarketState::empty()));
@@ -355,6 +402,7 @@ async fn trade(
     ));
     let mut session = Session::new(
         strategy,
+        cost,
         parameters.settings(),
         calendar,
         today,
@@ -403,12 +451,30 @@ async fn trade(
             }
             match session.standing() {
                 Standing::Trading => {}
-                Standing::Halted(cause) => return Ok(Ran::Halted(cause.clone())),
+                Standing::Halted(cause) => {
+                    let cause = cause.clone();
+                    let trade_size = playbook.trade_size();
+                    journal_viability(
+                        &session, &broker, &opened, today, trade_size, coverage, journal,
+                    )
+                    .await;
+                    return Ok(Ran::Halted(cause));
+                }
             }
             if session.built_through_close() {
                 break;
             }
         }
+        journal_viability(
+            &session,
+            &broker,
+            &opened,
+            today,
+            playbook.trade_size(),
+            coverage,
+            journal,
+        )
+        .await;
         match broker.book().await {
             Ok(held) if held.positions().is_empty() => Ok(Ran::ToTheClose),
             Ok(held) => Ok(Ran::HeldAtTheClose {
@@ -420,6 +486,36 @@ async fn trade(
     .await;
     streaming.abort();
     ran
+}
+
+/// Journals the session's viability reading from the `opened` book and every fill since the open, at a halt or the
+/// close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
+async fn journal_viability<D: Decide>(
+    session: &Session<D>,
+    broker: &CachedTradability<PaperAccount>,
+    opened: &Book,
+    today: SessionDate,
+    trade_size: Option<DollarVolume>,
+    coverage: CoverageRead,
+    journal: &mut Journal,
+) {
+    let fills = match broker.inner().fills(today.midnight()).await {
+        Ok(fills) => fills,
+        Err(error) => {
+            tracing::warn!(%error, "Viability not read");
+            return;
+        }
+    };
+    match session.viability(Utc::now(), trade_size, opened, &fills, coverage) {
+        Ok(reading) => {
+            if let Err(error) =
+                journal.append(Utc::now(), Observation::ViabilityRead(Box::new(reading)))
+            {
+                tracing::error!(%error, "Viability reading was not journaled");
+            }
+        }
+        Err(cause) => tracing::warn!(%cause, "Viability not read"),
+    }
 }
 
 /// The previous session's one-minute trade bars of `symbols` as the archive derived them, folded into a state beside

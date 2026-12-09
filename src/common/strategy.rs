@@ -1,17 +1,24 @@
 //! A strategy as an arrow from what is known, the market state and the book, to the holdings it wants; the roll that
 //! blends one such target into another; and the orders that close the gap between a book and a target.
 
+pub mod forecasting;
 pub mod modelled;
 pub mod noise;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::TimeDelta;
+use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::common::book::{Book, Position, Side};
+use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
+use crate::common::cost::PerShare;
+use crate::common::cost::admission::Admitted;
+use crate::common::cost::model::CostModel;
+use crate::common::fold::read::Read;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
+use crate::common::monoid::Monoid;
+use crate::common::viability::ViabilityTally;
 
 /// Decides the holdings wanted after each decision bar; pure, so replay and the live loop share one `decide`.
 pub trait Strategy {
@@ -22,6 +29,283 @@ pub trait Strategy {
 impl<S: Strategy + ?Sized> Strategy for &S {
     fn decide(&self, state: &MarketState, book: &Book) -> Target {
         (**self).decide(state, book)
+    }
+}
+
+/// What a live decision reads: the market state, the book, and what woke it.
+#[derive(Debug, Clone, Copy)]
+pub struct Decision<'a> {
+    pub state: &'a MarketState,
+    pub book: &'a Book,
+    pub trigger: Trigger<'a>,
+}
+
+/// What woke a live decision.
+#[derive(Debug, Clone, Copy)]
+pub enum Trigger<'a> {
+    /// A traded name's quote update, released by the fold once its read delay passed.
+    Read(&'a Read),
+    /// The bar cadence's fallback, which keeps, expires and rolls but enters nothing.
+    Bar { end: DateTime<Utc> },
+}
+
+impl Trigger<'_> {
+    /// The instant the decision stands at.
+    pub fn at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Read(read) => read.at(),
+            Self::Bar { end } => *end,
+        }
+    }
+}
+
+/// Decides live holdings; the cost model is an argument, so no live decision is made without a priced cost.
+pub trait Decide {
+    fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided;
+}
+
+/// That the broker is the paper account, the only licence for holdings no cost priced.
+///
+/// ```compile_fail,E0624
+/// let forged = fund::common::strategy::Paper::attested();
+/// ```
+// Built only by `broker::PaperAccount::paper`, which `tests/test_priced_decide.rs` enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paper(());
+
+impl Paper {
+    pub(crate) fn attested() -> Self {
+        Self(())
+    }
+}
+
+/// A bar strategy traded on the paper account's licence, its target exercised with no cost priced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exercised<S> {
+    strategy: S,
+    paper: Paper,
+}
+
+impl<S> Exercised<S> {
+    pub fn new(strategy: S, paper: Paper) -> Self {
+        Self { strategy, paper }
+    }
+}
+
+impl<S: Strategy> Decide for Exercised<S> {
+    fn decide(&mut self, decision: Decision<'_>, _: &CostModel) -> Decided {
+        Decided::exercised(
+            &self.strategy.decide(decision.state, decision.book),
+            self.paper,
+        )
+    }
+}
+
+/// One name's live want and what licenses any exposure it adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// No more than the book holds on that side: keeping or reducing needs no licence.
+    Keep(Holding),
+    /// Exposure the admission that priced it licenses.
+    Enter {
+        holding: Holding,
+        admitted: Admitted,
+    },
+    /// Exposure on the paper account alone, which exercises the order path and earns nothing.
+    Exercise { holding: Holding, paper: Paper },
+}
+
+impl Want {
+    pub fn holding(&self) -> Holding {
+        match self {
+            Self::Keep(holding) | Self::Enter { holding, .. } | Self::Exercise { holding, .. } => {
+                *holding
+            }
+        }
+    }
+
+    /// The licence a want carries for exposure on `side`, if any.
+    fn licence(&self, side: Side) -> Option<Licence> {
+        let on_side = |holding: &Holding| holding_side(*holding) == Some(side);
+        match self {
+            Self::Keep(_) => None,
+            Self::Enter { holding, admitted } => {
+                on_side(holding).then_some(Licence::Admitted(*admitted))
+            }
+            Self::Exercise { holding, paper } => on_side(holding).then_some(Licence::Paper(*paper)),
+        }
+    }
+}
+
+/// What lets a want add exposure.
+#[derive(Debug, Clone, Copy)]
+enum Licence {
+    Admitted(Admitted),
+    Paper(Paper),
+}
+
+/// The side a holding sits on, `None` when flat.
+fn holding_side(holding: Holding) -> Option<Side> {
+    match holding.position().units().cmp(&0) {
+        Ordering::Greater => Some(Side::Buy),
+        Ordering::Less => Some(Side::Sell),
+        Ordering::Equal => None,
+    }
+}
+
+/// Why a live entry was not made, with the holding or count that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EntryRefusal {
+    #[error(transparent)]
+    Opposes(#[from] OpposesHolding),
+    #[error(transparent)]
+    Holding(#[from] HoldingRefusal),
+}
+
+/// The holdings a live decision wants, every exposure it adds licensed, and what it priced along the way; a name
+/// absent is wanted flat.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decided {
+    wants: BTreeMap<Symbol, Want>,
+    tally: ViabilityTally,
+}
+
+impl Decided {
+    /// Every name wanted flat.
+    pub fn flat() -> Self {
+        Self::default()
+    }
+
+    /// Keeps `wanted` of `symbol`, capped to what `book` holds on that side, so a keep never raises exposure.
+    pub fn keep(mut self, book: &Book, symbol: Symbol, wanted: Holding) -> Self {
+        let kept = capped_to(book.position(&symbol), wanted);
+        self.wants.insert(symbol, Want::Keep(kept));
+        self
+    }
+
+    /// Enters `shares` of `symbol` on the side `admitted` priced, refused against an opposing holding in `book`, as
+    /// the laboratory's ledger refuses it, or for a fractional short.
+    pub fn enter(
+        self,
+        book: &Book,
+        symbol: Symbol,
+        shares: Shares,
+        admitted: Admitted,
+    ) -> Result<Self, EntryRefusal> {
+        let mut entered = self.hold(book, symbol, shares, admitted)?;
+        entered.tally = entered
+            .tally
+            .combine(ViabilityTally::admitted(&admitted, shares));
+        Ok(entered)
+    }
+
+    /// Wants `shares` of `symbol` under the admission that entered them, which counted when it entered; refused as
+    /// `enter` refuses. It tallies nothing, so a renewal passes the shares first entered rather than a new size.
+    pub fn hold(
+        mut self,
+        book: &Book,
+        symbol: Symbol,
+        shares: Shares,
+        admitted: Admitted,
+    ) -> Result<Self, EntryRefusal> {
+        admits_entry(book.position(&symbol), admitted.side())?;
+        let holding = match admitted.side() {
+            Side::Buy => Holding::Long(shares),
+            Side::Sell => Holding::short(shares)?,
+        };
+        self.wants.insert(symbol, Want::Enter { holding, admitted });
+        Ok(self)
+    }
+
+    /// Every holding of `target` on the paper account's licence.
+    pub fn exercised(target: &Target, paper: Paper) -> Self {
+        Self {
+            wants: target
+                .holdings()
+                .iter()
+                .map(|(symbol, holding)| {
+                    (
+                        symbol.clone(),
+                        Want::Exercise {
+                            holding: *holding,
+                            paper,
+                        },
+                    )
+                })
+                .collect(),
+            tally: ViabilityTally::default(),
+        }
+    }
+
+    /// Records a candidate priced and refused at `floor`.
+    pub fn priced(mut self, floor: PerShare) -> Self {
+        self.tally = self.tally.combine(ViabilityTally::priced(floor));
+        self
+    }
+
+    pub fn wants(&self) -> &BTreeMap<Symbol, Want> {
+        &self.wants
+    }
+
+    pub fn tally(&self) -> ViabilityTally {
+        self.tally
+    }
+
+    /// The holdings wanted, for risk and the orders.
+    pub fn target(&self) -> Target {
+        Target::new(
+            self.wants
+                .iter()
+                .map(|(symbol, want)| (symbol.clone(), want.holding()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+}
+
+/// `wanted` held no larger than `held` on the same side, and flat on the other.
+fn capped_to(held: Position, wanted: Holding) -> Holding {
+    match (held.units().cmp(&0), wanted.position().units().cmp(&0)) {
+        (Ordering::Greater, Ordering::Greater) | (Ordering::Less, Ordering::Less) => {
+            wanted.capped(held.units().unsigned_abs())
+        }
+        (Ordering::Greater, Ordering::Less | Ordering::Equal)
+        | (Ordering::Less, Ordering::Greater | Ordering::Equal)
+        | (Ordering::Equal, Ordering::Less | Ordering::Equal | Ordering::Greater) => {
+            Holding::Long(Shares::default())
+        }
+    }
+}
+
+/// The decision `progress` of the way from `from` to `to`, each name rolled as `roll` rolls a target; a rolled holding
+/// past what `book` holds keeps the licence of whichever decision wanted at least as much on that side, the incoming
+/// one first, so an admission never licenses more than it sized, and is capped to the book when neither did.
+pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progress) -> Decided {
+    let rolled = roll(&from.target(), &to.target(), progress);
+    let symbols: BTreeSet<&Symbol> = from.wants.keys().chain(to.wants.keys()).collect();
+    let wants = symbols
+        .into_iter()
+        .filter_map(|symbol| {
+            let holding = *rolled.holdings().get(symbol)?;
+            let held = book.position(symbol);
+            let raises = capped_to(held, holding) != holding;
+            let licence = holding_side(holding).and_then(|side| {
+                [to.wants.get(symbol), from.wants.get(symbol)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|want| want.holding().shares() >= holding.shares())
+                    .find_map(|want| want.licence(side))
+            });
+            let want = match (raises, licence) {
+                (true, Some(Licence::Admitted(admitted))) => Want::Enter { holding, admitted },
+                (true, Some(Licence::Paper(paper))) => Want::Exercise { holding, paper },
+                (true, None) | (false, Some(_) | None) => Want::Keep(capped_to(held, holding)),
+            };
+            Some((symbol.clone(), want))
+        })
+        .collect();
+    Decided {
+        wants,
+        tally: from.tally.combine(to.tally),
     }
 }
 
@@ -367,8 +651,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        BTreeMap, Book, Holding, HoldingRefusal, Leg, Order, Position, Progress, ProgressRefusal,
-        Shares, Side, Symbol, Target, TimeDelta, orders, roll,
+        Admitted, BTreeMap, Book, Decided, EntryRefusal, Holding, HoldingRefusal, Leg,
+        OpposesHolding, Order, Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol,
+        Target, TimeDelta, Want, capped_to, orders, roll, roll_decided,
     };
     use crate::common::book::{Cash, Fill};
     use crate::common::market::{DollarVolume, Price};
@@ -519,6 +804,137 @@ mod tests {
         assert!(serde_json::from_str::<Progress>("1000001").is_err());
     }
 
+    /// An admission to buy `AAA`, from the decision fixtures.
+    fn admitted_buy() -> Admitted {
+        use crate::common::decision::assess;
+        use crate::common::decision::fixtures::{cost, model, read};
+        assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap()
+    }
+
+    /// A wanted holding is capped to the book on its own side, short as long, and flat against the other side, against
+    /// a flat book, or when nothing is wanted.
+    #[test]
+    fn test_a_holding_is_capped_to_the_book_on_its_side() {
+        let long = |whole| Holding::from(Shares::whole(whole).unwrap());
+        let short = |whole| Holding::short(Shares::whole(whole).unwrap()).unwrap();
+        let flat = Holding::from(Shares::default());
+        let position = |units: i128| Position::from_units(units);
+        assert_eq!(capped_to(position(-3_000_000), short(5)), short(3));
+        assert_eq!(capped_to(position(-7_000_000), short(5)), short(5));
+        assert_eq!(capped_to(position(3_000_000), long(5)), long(3));
+        assert_eq!(capped_to(position(3_000_000), flat), flat);
+        assert_eq!(capped_to(position(-3_000_000), flat), flat);
+        assert_eq!(capped_to(position(0), long(5)), flat);
+        assert_eq!(capped_to(position(0), short(5)), flat);
+        assert_eq!(capped_to(position(3_000_000), short(5)), flat);
+        assert_eq!(capped_to(position(-3_000_000), long(5)), flat);
+    }
+
+    /// A keep never exceeds the book on its side and is flat against the other; an entry against the holding is
+    /// refused naming it, as the ledger refuses one.
+    #[test]
+    fn test_a_keep_never_raises_exposure_and_an_entry_obeys_the_booking_rule() {
+        let long = holding(&BTreeMap::from([(
+            symbol("AAA"),
+            Holding::from(Shares::whole(3).unwrap()),
+        )]));
+        let short = holding(&BTreeMap::from([(
+            symbol("AAA"),
+            Holding::short(Shares::whole(3).unwrap()).unwrap(),
+        )]));
+        let kept = |book: &Book, wanted| {
+            Decided::flat().keep(book, symbol("AAA"), wanted).wants()[&symbol("AAA")].holding()
+        };
+        let five = Holding::from(Shares::whole(5).unwrap());
+        assert_eq!(kept(&long, five), Holding::from(Shares::whole(3).unwrap()));
+        assert_eq!(kept(&short, five), Holding::from(Shares::default()));
+        assert_eq!(
+            kept(
+                &Book::default(),
+                Holding::short(Shares::whole(1).unwrap()).unwrap()
+            ),
+            Holding::from(Shares::default())
+        );
+        assert_eq!(
+            Decided::flat().enter(
+                &short,
+                symbol("AAA"),
+                Shares::whole(2).unwrap(),
+                admitted_buy()
+            ),
+            Err(EntryRefusal::Opposes(OpposesHolding {
+                held: Position::from_units(-3_000_000)
+            }))
+        );
+        let entered = Decided::flat()
+            .enter(
+                &long,
+                symbol("AAA"),
+                Shares::whole(2).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        assert_eq!(entered.tally().admitted_count(), 1);
+        assert_eq!(
+            entered.target(),
+            Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(2).unwrap())]))
+        );
+    }
+
+    /// Halfway from an entry of 4 to flat holds 2 under the entry's licence, more than the book's 1; halfway from flat
+    /// to a keep of the book's 1 keeps a half; with no licence a rolled holding past the book is capped to it; halfway from
+    /// a paper 4 to an entry of 1 holds 2.5 under the paper licence, since the admission sized only 1.
+    #[test]
+    fn test_a_rolled_decision_keeps_the_licence_of_what_it_rolls_toward_or_from() {
+        let book = holding(&BTreeMap::from([(
+            symbol("AAA"),
+            Holding::from(Shares::whole(1).unwrap()),
+        )]));
+        let entry = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(4).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        let half = Progress(500_000);
+        let rolled = roll_decided(&entry, &Decided::flat(), &book, half);
+        assert!(matches!(
+            rolled.wants()[&symbol("AAA")],
+            Want::Enter { holding, .. } if holding == Holding::from(Shares::whole(2).unwrap())
+        ));
+        let keep = Decided::flat().keep(
+            &book,
+            symbol("AAA"),
+            Holding::from(Shares::whole(1).unwrap()),
+        );
+        assert_eq!(
+            roll_decided(&Decided::flat(), &keep, &book, half).wants()[&symbol("AAA")],
+            Want::Keep(Holding::from(Shares::from_units(500_000)))
+        );
+        let paper = Decided::exercised(
+            &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(4).unwrap())])),
+            Paper::attested(),
+        );
+        assert!(matches!(
+            roll_decided(&Decided::flat(), &paper, &book, half).wants()[&symbol("AAA")],
+            Want::Exercise { .. }
+        ));
+        let small_entry = Decided::flat()
+            .enter(
+                &Book::default(),
+                symbol("AAA"),
+                Shares::whole(1).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        assert!(matches!(
+            roll_decided(&paper, &small_entry, &Book::default(), half).wants()[&symbol("AAA")],
+            Want::Exercise { holding, .. } if holding == Holding::from(Shares::from_units(2_500_000))
+        ));
+    }
+
     proptest! {
         /// Every progress from none to whole is journaled as its parts and reads back as itself.
         #[test]
@@ -634,6 +1050,30 @@ mod tests {
     }
 
     proptest! {
+        /// Every rolled want that holds more than the book on its side carries a licence: a keep never raises exposure.
+        #[test]
+        fn property_a_rolled_keep_never_exceeds_the_book(
+            held in arbitrary_holdings(),
+            from in arbitrary_holdings(),
+            to in arbitrary_holdings(),
+            parts in 0..=1_000_000u32,
+        ) {
+            let book = holding(&held);
+            let decided = |wants: BTreeMap<Symbol, Holding>| {
+                wants.into_iter().fold(Decided::flat(), |decided, (symbol, wanted)| decided.keep(&book, symbol, wanted))
+            };
+            let paper = Decided::exercised(&Target::new(to), Paper::attested());
+            let rolled = roll_decided(&decided(from), &paper, &book, Progress(parts));
+            for (symbol, want) in rolled.wants() {
+                match want {
+                    Want::Keep(kept) => {
+                        prop_assert_eq!(capped_to(book.position(symbol), *kept), *kept);
+                    }
+                    Want::Enter { .. } | Want::Exercise { .. } => {}
+                }
+            }
+        }
+
         /// A roll starts at its outgoing target, ends at its incoming one, keeps every holding between the two, and
         /// rolling a target into itself changes nothing.
         #[test]

@@ -56,6 +56,18 @@ impl Journal {
         &self.directory
     }
 
+    /// Every line `session`'s file holds, from every run, none when no run has written it yet.
+    pub fn session_lines(
+        &self,
+        session: SessionDate,
+    ) -> io::Result<Vec<crate::common::journal::ReadLine>> {
+        match std::fs::read_to_string(self.directory.join(file_name(session))) {
+            Ok(contents) => Ok(crate::common::journal::read(&contents)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Every record in this journal's directory, from every run, oldest file first, skipping a line that is not JSON
     /// since a crash can tear the last line it wrote; panics on any other line that does not type.
     #[cfg(test)]
@@ -361,6 +373,18 @@ mod tests {
 
     fn lines(directory: &std::path::Path) -> Vec<ReadLine> {
         read(&std::fs::read_to_string(directory.join("session-2026-07-31.jsonl")).unwrap())
+    }
+
+    /// A session no run has written reads as no lines, while a file that exists but does not read is an error.
+    #[test]
+    fn test_session_lines_tells_a_missing_file_from_an_unreadable_one() {
+        let directory = temporary_directory();
+        let journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 7, 31).unwrap());
+        assert_eq!(journal.session_lines(session).unwrap(), Vec::new());
+        std::fs::create_dir(directory.join("session-2026-07-31.jsonl")).unwrap();
+        assert!(journal.session_lines(session).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

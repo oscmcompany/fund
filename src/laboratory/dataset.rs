@@ -2,10 +2,11 @@
 //! from the specification that generates it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 
 use crate::common::journal::RunId;
 use crate::common::laboratory::dataset::{
-    Contamination, DatasetLeg, Fingerprint, FingerprintRefusal, PartitionRead, Symbols,
+    Contamination, Fingerprint, FingerprintRefusal, Leg, MinuteBars, PartitionRead, Symbols,
 };
 use crate::common::laboratory::synthetic::Specification;
 use crate::common::laboratory::synthetic::generate::{GenerationRefusal, Market, Planted};
@@ -19,11 +20,12 @@ use crate::laboratory::Study;
 use crate::storage::provenance::Provenance;
 use crate::storage::{Bucket, BucketError, parquet, trade_bars};
 
-/// Trade bars by session and the lineage of the partitions they came from.
+/// Trade bars of leg `L` by session and the lineage of the partitions they came from.
 #[derive(Debug)]
-pub struct Dataset {
+pub struct Dataset<L: Leg> {
     bars: BTreeMap<SessionDate, Partition<TradeBar>>,
     lineage: Lineage,
+    leg: PhantomData<L>,
 }
 
 /// Where a dataset came from and the run that holds it.
@@ -63,7 +65,7 @@ impl Lineage {
     }
 }
 
-impl Dataset {
+impl<L: Leg> Dataset<L> {
     pub fn bars(&self) -> &BTreeMap<SessionDate, Partition<TradeBar>> {
         &self.bars
     }
@@ -84,7 +86,7 @@ pub fn synthetic(
     specification: &Specification,
     universe: &BTreeSet<Symbol>,
     sessions: &[TradingSession],
-) -> Result<(Dataset, Vec<Planted>), GenerationRefusal> {
+) -> Result<(Dataset<MinuteBars>, Vec<Planted>), GenerationRefusal> {
     let (mut bars, mut planted) = (BTreeMap::new(), Vec::new());
     for session in Market::new(specification, universe, sessions)? {
         planted.extend_from_slice(session.planted());
@@ -106,6 +108,7 @@ pub fn synthetic(
             },
             run: study.run_id(),
         },
+        leg: PhantomData,
     };
     Ok((dataset, planted))
 }
@@ -126,32 +129,25 @@ pub enum DatasetError {
     },
 }
 
-/// Trade bars of `symbols` at `interval` for every trading session in `range`, each session from Massive where it
-/// holds one and Alpaca otherwise, journaled to `study` before it is returned with the provider of each session and the
+/// Trade bars of `symbols` on leg `L` for every trading session in `range`, each session from Massive where it holds
+/// one and Alpaca otherwise, journaled to `study` before it is returned with the provider of each session and the
 /// symbols kept in its fingerprint.
-pub async fn trade_bars(
+pub async fn trade_bars<L: Leg>(
     archive: &Bucket,
     calendar: &TradingCalendar,
     range: SessionRange,
-    interval: BarInterval,
     symbols: Symbols,
     study: &mut Study,
-) -> Result<Dataset, DatasetError> {
-    load(
-        DatasetLeg::trade_bars(interval),
-        calendar,
-        range,
-        symbols.clone(),
-        study,
-        async |session| {
-            let found = preferred(trade_keys(interval, session), async |provider, key| {
-                read(archive, provider, key, session, trade_bars::decode).await
-            })
-            .await?;
-            // Kept as each session decodes, so a subset never holds more than one whole session at once.
-            Ok(found.map(|(partition, read)| (kept(partition, &symbols), read)))
-        },
-    )
+) -> Result<Dataset<L>, DatasetError> {
+    let interval = L::LEG.interval();
+    load(calendar, range, symbols.clone(), study, async |session| {
+        let found = preferred(trade_keys(interval, session), async |provider, key| {
+            read(archive, provider, key, session, trade_bars::decode).await
+        })
+        .await?;
+        // Kept as each session decodes, so a subset never holds more than one whole session at once.
+        Ok(found.map(|(partition, read)| (kept(partition, &symbols), read)))
+    })
     .await
 }
 
@@ -192,10 +188,9 @@ fn trade_keys(interval: BarInterval, session: SessionDate) -> [(Provider, Trades
         .map(|provider| (provider, TradesKey::new(provider, interval, session)))
 }
 
-/// `leg`'s bars for every trading session in `range`, each read by `partition`, journaled to `study` before it is
+/// Leg `L`'s bars for every trading session in `range`, each read by `partition`, journaled to `study` before it is
 /// returned.
-async fn load(
-    leg: DatasetLeg,
+async fn load<L: Leg>(
     calendar: &TradingCalendar,
     range: SessionRange,
     symbols: Symbols,
@@ -206,10 +201,10 @@ async fn load(
         Option<(Option<Partition<TradeBar>>, PartitionRead)>,
         DatasetError,
     >,
-) -> Result<Dataset, DatasetError> {
+) -> Result<Dataset<L>, DatasetError> {
     // Taken empty first, so the window is checked before any read and its missing sessions are the ones to read.
     let owed =
-        Fingerprint::new(leg, range, calendar, BTreeMap::new()).map_err(DatasetError::Window)?;
+        Fingerprint::new(L::LEG, range, calendar, BTreeMap::new()).map_err(DatasetError::Window)?;
     let (mut bars, mut reads) = (BTreeMap::new(), BTreeMap::new());
     for session in owed.missing() {
         let Some((rows, read)) = partition(*session).await? else {
@@ -220,7 +215,7 @@ async fn load(
         }
         reads.insert(*session, read);
     }
-    let fingerprint = Fingerprint::new(leg, range, calendar, reads)
+    let fingerprint = Fingerprint::new(L::LEG, range, calendar, reads)
         .map_err(DatasetError::Window)?
         .keeping(symbols);
     study.read(&fingerprint).map_err(DatasetError::Journal)?;
@@ -230,6 +225,7 @@ async fn load(
             origin: Origin::Archive(fingerprint),
             run: study.run_id(),
         },
+        leg: PhantomData,
     })
 }
 
@@ -286,6 +282,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::common::journal::{Observation, ReadLine, read};
+    use crate::common::laboratory::dataset::{DailyBars, DatasetLeg};
     use crate::common::laboratory::estimate::{Estimate, summarize};
     use crate::common::laboratory::experiment::{Label, Outputs, Parameters};
     use crate::common::laboratory::series::Series;
@@ -359,9 +356,9 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// `dataset` with each session read as two AAPL minute bars an hour before the close, opening at $10.
-    pub(crate) fn minute_dataset(run: RunId) -> Dataset {
-        let mut dataset = dataset(run);
+    /// `dataset`'s sessions read as minute bars, each session two AAPL bars an hour before the close, opening at $10.
+    pub(crate) fn minute_dataset(run: RunId) -> Dataset<MinuteBars> {
+        let mut dataset = dataset_of::<MinuteBars>(run);
         dataset.bars = dataset
             .bars
             .into_keys()
@@ -379,8 +376,13 @@ pub(crate) mod tests {
         dataset
     }
 
-    /// Sessions 0, 1 and 3 read by `run` with one, two and three bars, and session 2 missing.
-    pub(crate) fn dataset(run: RunId) -> Dataset {
+    /// Sessions 0, 1 and 3 read by `run` with one, two and three daily bars, and session 2 missing.
+    pub(crate) fn dataset(run: RunId) -> Dataset<DailyBars> {
+        dataset_of(run)
+    }
+
+    /// `dataset`'s bars and reads, fingerprinted as leg `L`.
+    fn dataset_of<L: Leg>(run: RunId) -> Dataset<L> {
         let calendar = calendar();
         let bars = |day: i64, count: usize| {
             let bar = trade_bar(
@@ -406,7 +408,7 @@ pub(crate) mod tests {
             lineage: Lineage {
                 origin: Origin::Archive(
                     Fingerprint::new(
-                        DatasetLeg::DailyTradeBars,
+                        L::LEG,
                         SessionRange::new(session(0), session(3)).unwrap(),
                         &calendar,
                         read,
@@ -415,6 +417,7 @@ pub(crate) mod tests {
                 ),
                 run,
             },
+            leg: PhantomData,
         }
     }
 
@@ -435,7 +438,11 @@ pub(crate) mod tests {
 
     /// Daily bars from session `first` on, read by `run`, one per symbol and session, each bar's open, high, low and
     /// close all at that session's entry of the symbol's closes.
-    pub(crate) fn daily_dataset(run: RunId, first: i64, closes: &[(&str, Vec<f64>)]) -> Dataset {
+    pub(crate) fn daily_dataset(
+        run: RunId,
+        first: i64,
+        closes: &[(&str, Vec<f64>)],
+    ) -> Dataset<DailyBars> {
         let sessions = closes[0].1.len() as i64;
         let last = first + sessions - 1;
         let bars = (first..=last)
@@ -480,6 +487,7 @@ pub(crate) mod tests {
                 ),
                 run,
             },
+            leg: PhantomData,
         }
     }
 
@@ -564,8 +572,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let symbols = Symbols::only([Symbol::new("AAPL").unwrap()].into()).unwrap();
-        let dataset = load(
-            DatasetLeg::DailyTradeBars,
+        let dataset = load::<DailyBars>(
             &calendar(),
             SessionRange::new(session(0), session(2)).unwrap(),
             symbols.clone(),
@@ -738,16 +745,10 @@ pub(crate) mod tests {
             Source::new("test.rs", ""),
         )
         .unwrap();
-        let dataset = trade_bars(
-            &archive,
-            &calendar,
-            range,
-            BarInterval::OneMinute,
-            Symbols::Every,
-            &mut study,
-        )
-        .await
-        .unwrap();
+        let dataset =
+            trade_bars::<MinuteBars>(&archive, &calendar, range, Symbols::Every, &mut study)
+                .await
+                .unwrap();
         let fingerprint = dataset.fingerprint().unwrap();
         assert!(!fingerprint.partitions().is_empty(), "{fingerprint:?}");
         let mut sessions: Vec<SessionDate> = fingerprint.partitions().keys().copied().collect();

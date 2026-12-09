@@ -1,6 +1,7 @@
 //! Broker clients: where an order leaves the process and a broker's account comes back, mapped into `common` types.
 //! Alpaca's paper account is the one broker: refused for keys that trade live, so nothing here can reach real money.
 
+use crate::common::strategy::Paper;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
@@ -354,6 +355,11 @@ impl PaperAccount {
             Account::Paper => Ok(Self { alpaca }),
             Account::Live => Err(BrokerError::NotPaper),
         }
+    }
+
+    /// The attestation that orders go to the paper account, which alone licenses holdings no cost priced.
+    pub fn paper(&self) -> Paper {
+        Paper::attested()
     }
 
     /// Sends `request` once as a limit order for the day at `limit`, never retried, as `Broker::submit` explains.

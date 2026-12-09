@@ -258,7 +258,7 @@ impl From<Digest> for String {
 }
 
 /// A model's name: lowercase ASCII letters, digits and `_`, starting with a letter, so it is one path segment.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ModelName(String);
 
@@ -442,6 +442,13 @@ impl Manifest {
         serde_json::to_vec_pretty(&fields).expect("a manifest serializes to JSON")
     }
 
+    fn pin_of(self, bytes: &[u8]) -> ModelPin {
+        ModelPin {
+            key: self.key,
+            manifest: Digest::of(bytes),
+        }
+    }
+
     /// The pin a playbook holds for this manifest's bytes.
     pub fn pin(&self) -> ModelPin {
         ModelPin {
@@ -500,6 +507,11 @@ impl From<PinFields> for ModelPin {
 }
 
 impl ModelPin {
+    /// The pin of stored manifest `bytes`, refused unless they are a manifest.
+    pub fn of(bytes: &[u8]) -> Result<Self, ManifestRefusal> {
+        Ok(Manifest::decode(bytes)?.pin_of(bytes))
+    }
+
     pub fn key(&self) -> &ModelKey {
         &self.key
     }
@@ -566,6 +578,24 @@ impl<M: Fitted> Model<M> {
         Ok(Self { manifest, weights })
     }
 
+    /// Opens stored bytes as `open` does for a caller that builds its rows from the input names the weights store,
+    /// as `ForecastModel::opened` does, so the order is the stored one by construction.
+    pub fn open_as_stored(
+        pin: &ModelPin,
+        manifest: &[u8],
+        weights: &[u8],
+    ) -> Result<Self, ModelRefusal> {
+        #[derive(Deserialize)]
+        struct Named {
+            inputs: Inputs,
+        }
+        let named: Named =
+            serde_json::from_slice(weights).map_err(|error| WeightsRefusal::Unreadable {
+                cause: error.to_string(),
+            })?;
+        Self::open(pin, &named.inputs, manifest, weights)
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -577,6 +607,10 @@ impl<M: Fitted> Model<M> {
 
     pub fn fitted(&self) -> &M {
         self.weights.fitted()
+    }
+
+    pub fn weights(&self) -> &Weights<M> {
+        &self.weights
     }
 }
 

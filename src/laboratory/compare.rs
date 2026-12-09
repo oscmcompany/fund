@@ -3,6 +3,7 @@
 //! set beside the index over the same sessions, none of which a study can leave out.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, Utc};
@@ -10,6 +11,7 @@ use chrono::{DateTime, Utc};
 use crate::common::book::{Cash, ValuationRefusal};
 use crate::common::fold::timing::PointInTime;
 use crate::common::laboratory::blocks::{BlocksRefusal, Coarsening, Observations, coarsen};
+use crate::common::laboratory::dataset::{DailyBars, Leg};
 use crate::common::laboratory::estimate::{
     Control, Estimate, EstimateRefusal, Treatment, flipped_share, paired, summarize,
 };
@@ -23,7 +25,7 @@ use crate::common::laboratory::trades::{
 };
 use crate::common::laboratory::verdict::{Cause, Checks, NullReading};
 use crate::common::market::Symbol;
-use crate::common::market::record::{BarInterval, Partition};
+use crate::common::market::record::Partition;
 use crate::common::monoid::Monoid;
 use crate::common::replay::{Controls, FillModel, Replay, Replayer};
 use crate::common::strategy::Strategy;
@@ -57,16 +59,27 @@ enum ArmSide {
     Baseline,
 }
 
-/// One side of a comparison: what it runs (a strategy, or a list of trades) and the name that says what it is and
-/// the settings that make it so.
-pub struct Arm<S> {
+/// One side of a comparison: what it runs (a strategy, or a list of trades), the series `L` it reads, and the name that
+/// says what it is and the settings that make it so.
+pub struct Arm<S, L> {
     payload: S,
     name: Name,
+    leg: PhantomData<L>,
 }
 
-impl<S> Arm<S> {
-    /// Named `kind("setting"="value",...)`, each quoted and escaped, so two arms of one kind are told apart by their settings in the journal.
-    pub fn new(payload: S, kind: &str, parameters: &Parameters) -> Result<Self, ExperimentRefusal> {
+/// The series a trade arm reads: trades walked from a tape under one point in time, which `compare_trades` checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Walked;
+
+impl<S, L> Arm<S, L> {
+    /// Named `kind("setting"="value",...)`, each quoted and escaped, so two arms of one kind are told apart by their
+    /// settings in the journal; `leg` names the series the study built it for, which a comparison holds it to.
+    pub fn new(
+        payload: S,
+        _leg: L,
+        kind: &str,
+        parameters: &Parameters,
+    ) -> Result<Self, ExperimentRefusal> {
         let settings: Vec<String> = parameters
             .settings()
             .iter()
@@ -75,6 +88,7 @@ impl<S> Arm<S> {
         Ok(Self {
             payload,
             name: Name::new(format!("{kind}({})", settings.join(",")))?,
+            leg: PhantomData,
         })
     }
 
@@ -86,7 +100,7 @@ impl<S> Arm<S> {
 /// What a comparison's candidate is set beside: an index's daily returns from a dataset the study read, and the
 /// risk-free rate both Sharpes take off.
 pub struct Benchmark<'a> {
-    dataset: &'a Dataset,
+    dataset: &'a Dataset<DailyBars>,
     symbol: Symbol,
     returns: Series,
     risk_free: &'a RiskFree,
@@ -98,35 +112,40 @@ pub enum BenchmarkRefusal {
     /// No bar of the index at all, which would read as every session missing its return.
     #[error("the dataset holds no bar of {symbol}")]
     Absent { symbol: Symbol },
-    /// A bar of the index at another interval, whose close the daily returns would read as a session's.
-    #[error("the index has a {interval} bar, where only daily bars carry a session's close")]
-    NotDaily { interval: BarInterval },
     #[error("the index returns were refused: {0}")]
     Series(SeriesRefusal),
 }
 
 impl<'a> Benchmark<'a> {
     /// `symbol`'s close-to-close returns from `dataset`'s daily bars, a session counting only when `calendar` puts the
-    /// dataset's previous session on the trading day before it.
+    /// dataset's previous session on the trading day before it; only daily bars carry a session's close, so no other
+    /// leg compiles here.
+    ///
+    /// ```compile_fail,E0308
+    /// # use fund::common::laboratory::dataset::MinuteBars;
+    /// # use fund::laboratory::compare::{Benchmark, BenchmarkRefusal};
+    /// # use fund::laboratory::dataset::Dataset;
+    /// fn beside<'a>(
+    ///     minutes: &'a Dataset<MinuteBars>,
+    ///     calendar: &fund::common::time::calendar::TradingCalendar,
+    ///     risk_free: &'a fund::laboratory::risk_free::RiskFree,
+    /// ) -> Result<Benchmark<'a>, BenchmarkRefusal> {
+    ///     Benchmark::new(minutes, fund::common::market::Symbol::new("SPY").unwrap(), calendar, risk_free)
+    /// }
+    /// ```
     pub fn new(
-        dataset: &'a Dataset,
+        dataset: &'a Dataset<DailyBars>,
         symbol: Symbol,
         calendar: &TradingCalendar,
         risk_free: &'a RiskFree,
     ) -> Result<Self, BenchmarkRefusal> {
-        let mut held = dataset
+        if !dataset
             .bars()
             .values()
             .flat_map(Partition::rows)
-            .filter(|bar| bar.symbol() == &symbol)
-            .peekable();
-        if held.peek().is_none() {
+            .any(|bar| bar.symbol() == &symbol)
+        {
             return Err(BenchmarkRefusal::Absent { symbol });
-        }
-        if let Some(bar) = held.find(|bar| bar.interval() != BarInterval::OneDay) {
-            return Err(BenchmarkRefusal::NotDaily {
-                interval: bar.interval(),
-            });
         }
         let returns =
             index_returns(dataset.bars(), &symbol, calendar).map_err(BenchmarkRefusal::Series)?;
@@ -187,23 +206,32 @@ impl<R> Comparison<R> {
     }
 }
 
-/// Replays both arms over `dataset` with one fill model, decision interval, opening and controls, so they differ only
-/// in the strategy, and journals one experiment naming both arms, with the candidate set beside `benchmark`.
+/// Replays both arms over `dataset` with one fill model, opening and controls, deciding on the dataset's own bars, so
+/// they differ only in the strategy, and journals one experiment naming both arms, with the candidate set beside
+/// `benchmark`; both arms must have been built for the dataset's leg.
+///
+/// ```compile_fail,E0308
+/// # use fund::common::laboratory::dataset::{DailyBars, MinuteBars};
+/// # use fund::laboratory::compare::Arm;
+/// fn for_days<S>(arm: Arm<S, MinuteBars>) -> Arm<S, DailyBars> {
+///     arm
+/// }
+/// ```
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one condition both arms share, named at the call so none is mistaken for another"
 )]
-pub fn compare<C: Strategy, B: Strategy>(
+pub fn compare<L: Leg, C: Strategy, B: Strategy>(
     study: &mut Study,
-    dataset: &Dataset,
-    candidate: Arm<C>,
-    baseline: Arm<B>,
+    dataset: &Dataset<L>,
+    candidate: Arm<C, L>,
+    baseline: Arm<B, L>,
     fill_model: FillModel,
-    decision: BarInterval,
     opening: Opening,
     controls: Controls,
     benchmark: &Benchmark,
 ) -> Result<Comparison<Replay>, ReplayStudyError> {
+    let decision = L::LEG.interval();
     let parameters = beside(
         [
             (
@@ -520,8 +548,8 @@ fn trade_differences(
 )]
 pub fn compare_trades(
     study: &mut Study,
-    candidate: Arm<TradeSet>,
-    baseline: Arm<TradeSet>,
+    candidate: Arm<TradeSet, Walked>,
+    baseline: Arm<TradeSet, Walked>,
     terms: &Terms,
     calendar: &TradingCalendar,
     borrows: &Borrows,
@@ -909,7 +937,7 @@ pub(crate) mod tests {
         (study, directory)
     }
 
-    fn sessions(dataset: &Dataset) -> Vec<SessionDate> {
+    fn sessions<L: Leg>(dataset: &Dataset<L>) -> Vec<SessionDate> {
         dataset.bars().keys().copied().collect()
     }
 
@@ -955,9 +983,12 @@ pub(crate) mod tests {
                         | Observation::TradabilityRead(_)
                         | Observation::SessionHalted(_)
                         | Observation::BookFlattened(_)
+                        | Observation::ViabilityRead(_)
                         | Observation::SessionClosed(_)
                         | Observation::PlaybookRead(_)
-                        | Observation::PlaybookUploaded(_) => {}
+                        | Observation::PlaybookUploaded(_)
+                        | Observation::ModelUploaded(_)
+                        | Observation::CostModelUploaded(_) => {}
                     },
                     ReadLine::Unreadable { line, cause, .. } => panic!("line {line}: {cause:?}"),
                 }
@@ -982,18 +1013,18 @@ pub(crate) mod tests {
         .unwrap();
         let candidate = Arm::new(
             OneShare,
+            Default::default(),
             "one_share",
             &Parameters::new([("symbol", "AAPL")]).unwrap(),
         )
         .unwrap();
-        let baseline = Arm::new(Flat, "flat", &Parameters::default()).unwrap();
+        let baseline = Arm::new(Flat, Default::default(), "flat", &Parameters::default()).unwrap();
         let comparison = compare(
             &mut study,
             &dataset,
             candidate,
             baseline,
             fill_model(),
-            BarInterval::OneDay,
             opening(),
             Controls::Unrestrained,
             &benchmark,
@@ -1145,10 +1176,15 @@ pub(crate) mod tests {
         let comparison = compare(
             &mut study,
             &dataset,
-            Arm::new(OneShare, "one_share", &Parameters::default()).unwrap(),
-            Arm::new(Flat, "flat", &Parameters::default()).unwrap(),
+            Arm::new(
+                OneShare,
+                Default::default(),
+                "one_share",
+                &Parameters::default(),
+            )
+            .unwrap(),
+            Arm::new(Flat, Default::default(), "flat", &Parameters::default()).unwrap(),
             fill_model(),
-            BarInterval::OneDay,
             opening(),
             Controls::Unrestrained,
             &benchmark,
@@ -1224,10 +1260,15 @@ pub(crate) mod tests {
         let comparison = compare(
             &mut study,
             &dataset,
-            Arm::new(OneShare, "one_share", &Parameters::default()).unwrap(),
-            Arm::new(Flat, "flat", &Parameters::default()).unwrap(),
+            Arm::new(
+                OneShare,
+                Default::default(),
+                "one_share",
+                &Parameters::default(),
+            )
+            .unwrap(),
+            Arm::new(Flat, Default::default(), "flat", &Parameters::default()).unwrap(),
             fill_model(),
-            BarInterval::OneDay,
             opening(),
             Controls::Unrestrained,
             &benchmark,
@@ -1260,19 +1301,7 @@ pub(crate) mod tests {
             ),
             Err(BenchmarkRefusal::Absent { symbol }) if symbol.as_str() == "QQQ"
         ));
-        let minutes = crate::laboratory::dataset::tests::minute_dataset(study.run_id());
         std::fs::remove_dir_all(&directory).unwrap();
-        assert!(matches!(
-            Benchmark::new(
-                &minutes,
-                Symbol::new("AAPL").unwrap(),
-                &calendar(),
-                &risk_free
-            ),
-            Err(BenchmarkRefusal::NotDaily {
-                interval: BarInterval::OneMinute
-            })
-        ));
     }
 
     /// Each arm's gain is taken from its own previous mark: an unpriced mark leaves it and the next undefined, an
@@ -1327,6 +1356,7 @@ pub(crate) mod tests {
         let name = |settings: &[(&str, &str)]| {
             Arm::new(
                 Flat,
+                DailyBars,
                 "flat",
                 &Parameters::new(settings.iter().copied()).unwrap(),
             )
@@ -1355,14 +1385,21 @@ pub(crate) mod tests {
             &risk_free,
         )
         .unwrap();
-        let arm = || Arm::new(OneShare, "one_share", &Parameters::default()).unwrap();
+        let arm = || {
+            Arm::new(
+                OneShare,
+                Default::default(),
+                "one_share",
+                &Parameters::default(),
+            )
+            .unwrap()
+        };
         let comparison = compare(
             &mut study,
             &dataset,
             arm(),
             arm(),
             fill_model(),
-            BarInterval::OneDay,
             opening(),
             Controls::Unrestrained,
             &benchmark,
@@ -1414,10 +1451,15 @@ pub(crate) mod tests {
         let comparison = compare(
             &mut study,
             &dataset,
-            Arm::new(OneShare, "one_share", &Parameters::default()).unwrap(),
-            Arm::new(Flat, "flat", &Parameters::default()).unwrap(),
+            Arm::new(
+                OneShare,
+                Default::default(),
+                "one_share",
+                &Parameters::default(),
+            )
+            .unwrap(),
+            Arm::new(Flat, Default::default(), "flat", &Parameters::default()).unwrap(),
             fill_model(),
-            BarInterval::OneMinute,
             opening(),
             crate::laboratory::replay::tests::restrained(15, untradable),
             &benchmark,
@@ -1510,13 +1552,13 @@ pub(crate) mod tests {
                         .map(|name| Symbol::new(name).unwrap())
                         .collect(),
                 ),
+                DailyBars,
                 "one_each",
                 &Parameters::default(),
             )
             .unwrap(),
-            Arm::new(Flat, "flat", &Parameters::default()).unwrap(),
+            Arm::new(Flat, Default::default(), "flat", &Parameters::default()).unwrap(),
             fill_model(),
-            BarInterval::OneDay,
             opening,
             Controls::Unrestrained,
             &benchmark,
@@ -1715,10 +1757,15 @@ pub(crate) mod tests {
         let refused = compare(
             &mut study,
             &dataset,
-            Arm::new(OneShare, "one_share", &Parameters::default()).unwrap(),
-            Arm::new(Flat, "flat", &Parameters::default()).unwrap(),
+            Arm::new(
+                OneShare,
+                Default::default(),
+                "one_share",
+                &Parameters::default(),
+            )
+            .unwrap(),
+            Arm::new(Flat, Default::default(), "flat", &Parameters::default()).unwrap(),
             fill_model(),
-            BarInterval::OneDay,
             opening(),
             Controls::Unrestrained,
             &benchmark,
@@ -1852,9 +1899,10 @@ pub(crate) mod tests {
         )
     }
 
-    fn trade_arm(name: &str, trades: Vec<Trade>) -> Arm<TradeSet> {
+    fn trade_arm(name: &str, trades: Vec<Trade>) -> Arm<TradeSet, Walked> {
         Arm::new(
             TradeSet::new(default_point_in_time(), trades),
+            Walked,
             name,
             &Parameters::default(),
         )
@@ -2297,12 +2345,14 @@ pub(crate) mod tests {
         let slow = default_point_in_time();
         let candidate = Arm::new(
             TradeSet::new(fast, vec![round_trip("AAA", 90.0, 50.51, 0, 0)]),
+            Walked,
             "candidate_trades",
             &Parameters::default(),
         )
         .unwrap();
         let baseline = Arm::new(
             TradeSet::new(slow, vec![round_trip("BBB", 10.0, 50.51, 0, 10)]),
+            Walked,
             "baseline_trades",
             &Parameters::default(),
         )
@@ -2325,46 +2375,5 @@ pub(crate) mod tests {
         ));
         assert!(experiments(&directory).is_empty());
         std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// A comparison with no bar to decide on is refused before anything is journaled.
-    #[test]
-    fn test_a_comparison_with_nothing_to_decide_on_is_refused() {
-        let (mut study, directory) = study();
-        let dataset = dataset(study.run_id());
-        let risk_free = zero_rate(&sessions(&dataset));
-        let benchmark = Benchmark::new(
-            &dataset,
-            Symbol::new("AAPL").unwrap(),
-            &calendar(),
-            &risk_free,
-        )
-        .unwrap();
-        let refused = compare(
-            &mut study,
-            &dataset,
-            Arm::new(OneShare, "one_share", &Parameters::default()).unwrap(),
-            Arm::new(Flat, "flat", &Parameters::default()).unwrap(),
-            fill_model(),
-            BarInterval::OneMinute,
-            opening(),
-            Controls::Unrestrained,
-            &benchmark,
-        );
-        assert!(matches!(
-            refused,
-            Err(ReplayStudyError::NoDecisionBars {
-                decision: BarInterval::OneMinute
-            })
-        ));
-        assert!(
-            !directory.exists()
-                || std::fs::read_dir(&directory)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.is_file())
-                    .all(|file| std::fs::read_to_string(file).unwrap().is_empty())
-        );
-        let _ = std::fs::remove_dir_all(&directory);
     }
 }

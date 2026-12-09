@@ -2,10 +2,14 @@
 //! regime; the error is the floor a net edge must clear before a candidate is admitted.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use serde::{Deserialize, Serialize};
 
 use super::fees::{ChargeRefusal, FeeRegime, Liquidity};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
+use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::market::quote_bars::Spread;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::Monoid;
@@ -385,6 +389,228 @@ impl CostModel {
                 .plus(self.fees.per_share(liquidity, side, price)?)?,
             floor: estimate.error()?,
         })
+    }
+}
+
+/// Where stored cost models sit, one directory per name and version, as models do.
+pub const COSTS_ROOT: &str = "costs";
+pub const COST_FILE: &str = "cost.json";
+
+/// One version of one cost model, named by a model's rules, stored under `costs/<name>/<version>/`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CostKey {
+    name: ModelName,
+    version: NonZeroU32,
+}
+
+impl CostKey {
+    pub fn new(name: ModelName, version: NonZeroU32) -> Self {
+        Self { name, version }
+    }
+
+    pub fn directory(&self) -> String {
+        format!("{COSTS_ROOT}/{}/{}", self.name, self.version)
+    }
+}
+
+/// A cost model version and the digest of its stored bytes, as a playbook holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "CostPinFields")]
+pub struct CostPin {
+    key: CostKey,
+    digest: Digest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CostPinFields {
+    name: ModelName,
+    version: NonZeroU32,
+    sha256: Digest,
+}
+
+impl From<CostPinFields> for CostPin {
+    fn from(fields: CostPinFields) -> Self {
+        Self {
+            key: CostKey::new(fields.name, fields.version),
+            digest: fields.sha256,
+        }
+    }
+}
+
+impl CostPin {
+    /// The pin of stored `bytes` under `key`, whatever they hold; `CostModel::open` reads them.
+    pub fn of(key: CostKey, bytes: &[u8]) -> Self {
+        Self {
+            key,
+            digest: Digest::of(bytes),
+        }
+    }
+
+    pub fn key(&self) -> &CostKey {
+        &self.key
+    }
+
+    pub fn digest(&self) -> &Digest {
+        &self.digest
+    }
+}
+
+/// Why a pinned cost model would not open, with the digests or cause that stopped it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CostOpenRefusal {
+    #[error("the cost model's digest is {}, and the pin holds {}", .actual.as_str(), .pinned.as_str())]
+    Digest { pinned: Digest, actual: Digest },
+    #[error("the cost model is unreadable: {cause}")]
+    Unreadable { cause: String },
+}
+
+/// An estimate as stored: its exact sums as decimal text, since a tagged record cannot buffer a 128-bit integer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "sums", rename_all = "snake_case", deny_unknown_fields)]
+enum EstimateFields {
+    Exact {
+        fills: u64,
+        sum: String,
+        sum_of_squares: String,
+    },
+    Overflowed {
+        fills: u64,
+    },
+}
+
+impl From<CostEstimate> for EstimateFields {
+    fn from(estimate: CostEstimate) -> Self {
+        match estimate.sums {
+            Sums::Exact {
+                sum,
+                sum_of_squares,
+            } => Self::Exact {
+                fills: estimate.fills,
+                sum: sum.to_string(),
+                sum_of_squares: sum_of_squares.to_string(),
+            },
+            Sums::Overflowed => Self::Overflowed {
+                fills: estimate.fills,
+            },
+        }
+    }
+}
+
+impl TryFrom<EstimateFields> for CostEstimate {
+    type Error = String;
+
+    fn try_from(fields: EstimateFields) -> Result<Self, Self::Error> {
+        match fields {
+            EstimateFields::Exact {
+                fills,
+                sum,
+                sum_of_squares,
+            } => Ok(Self {
+                fills,
+                sums: Sums::Exact {
+                    sum: sum
+                        .parse()
+                        .map_err(|error| format!("sum {sum:?}: {error}"))?,
+                    sum_of_squares: sum_of_squares
+                        .parse()
+                        .map_err(|error| format!("sum of squares {sum_of_squares:?}: {error}"))?,
+                },
+            }),
+            EstimateFields::Overflowed { fills } => Ok(Self {
+                fills,
+                sums: Sums::Overflowed,
+            }),
+        }
+    }
+}
+
+/// A cost model's basis as stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum BasisFields {
+    ByName(BTreeMap<Symbol, EstimateFields>),
+    BySpreadDecile {
+        lower_bounds: [u64; 9],
+        estimates: Box<[EstimateFields; 10]>,
+    },
+}
+
+/// A cost model as stored: its basis and the fee regime it prices under.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CostModelFields {
+    basis: BasisFields,
+    fees: FeeRegime,
+}
+
+impl CostModel {
+    /// The bytes a cost model is stored as, exact sums included, so a refit from later fills combines with them.
+    pub fn encode(&self) -> Vec<u8> {
+        let basis = match &self.basis {
+            CostBasis::ByName(estimates) => BasisFields::ByName(
+                estimates
+                    .iter()
+                    .map(|(symbol, estimate)| (symbol.clone(), EstimateFields::from(*estimate)))
+                    .collect(),
+            ),
+            CostBasis::BySpreadDecile(deciles) => BasisFields::BySpreadDecile {
+                lower_bounds: deciles.lower_bounds.map(Spread::ticks),
+                estimates: Box::new(deciles.estimates.map(EstimateFields::from)),
+            },
+        };
+        serde_json::to_vec_pretty(&CostModelFields {
+            basis,
+            fees: self.fees,
+        })
+        .expect("a cost model serializes to JSON")
+    }
+
+    /// The pin of these bytes under `key`.
+    pub fn pin(&self, key: CostKey) -> CostPin {
+        CostPin {
+            key,
+            digest: Digest::of(&self.encode()),
+        }
+    }
+
+    /// Opens the stored `bytes`, refused unless they are the bytes `pin` names and decode whole.
+    pub fn open(pin: &CostPin, bytes: &[u8]) -> Result<Self, CostOpenRefusal> {
+        let actual = Digest::of(bytes);
+        if actual != pin.digest {
+            return Err(CostOpenRefusal::Digest {
+                pinned: pin.digest.clone(),
+                actual,
+            });
+        }
+        let unreadable = |cause: String| CostOpenRefusal::Unreadable { cause };
+        let fields: CostModelFields =
+            serde_json::from_slice(bytes).map_err(|error| unreadable(error.to_string()))?;
+        let basis = match fields.basis {
+            BasisFields::ByName(estimates) => CostBasis::ByName(
+                estimates
+                    .into_iter()
+                    .map(|(symbol, estimate)| Ok((symbol, CostEstimate::try_from(estimate)?)))
+                    .collect::<Result<_, String>>()
+                    .map_err(unreadable)?,
+            ),
+            BasisFields::BySpreadDecile {
+                lower_bounds,
+                estimates,
+            } => {
+                let mut read = Vec::with_capacity(10);
+                for estimate in *estimates {
+                    read.push(CostEstimate::try_from(estimate).map_err(unreadable)?);
+                }
+                let estimates: [CostEstimate; 10] =
+                    read.try_into().expect("ten estimates were read");
+                CostBasis::BySpreadDecile(Box::new(
+                    SpreadDeciles::new(lower_bounds.map(Spread::from_ticks), estimates)
+                        .map_err(|refusal| unreadable(refusal.to_string()))?,
+                ))
+            }
+        };
+        Ok(Self::new(basis, fields.fees))
     }
 }
 
@@ -948,6 +1174,109 @@ mod tests {
             prop_assert_eq!(models.keys().copied().collect::<BTreeSet<_>>(), folds);
             prop_assert!(models.contains_key(&held));
             prop_assert_eq!(models.get(&held), replanted_models.get(&held));
+        }
+    }
+
+    fn regimes() -> [FeeRegime; 3] {
+        let regulatory =
+            RegulatoryFees::new(Dollars::from_millionths(27_800_000), per_share(166)).unwrap();
+        let schedule =
+            PassThroughSchedule::new(per_share(2_500), per_share(3_000), per_share(2_000)).unwrap();
+        [
+            FeeRegime::CommissionFree { regulatory },
+            FeeRegime::PassThrough {
+                regulatory,
+                schedule,
+            },
+            FeeRegime::AccessFeeCapped {
+                regulatory,
+                schedule,
+                cap: crate::common::cost::fees::AccessFeeCap::new(per_share(1_000)).unwrap(),
+            },
+        ]
+    }
+
+    fn name() -> ModelName {
+        ModelName::new("spread_deciles").unwrap()
+    }
+
+    /// A model by name and one by spread decile, under each fee regime, open from their stored bytes as themselves.
+    #[test]
+    fn test_a_stored_cost_model_opens_as_itself_under_each_regime() {
+        let by_name = CostBasis::ByName(BTreeMap::from([
+            (Symbol::new("AAA").unwrap(), estimate(3_000, 300)),
+            (
+                Symbol::new("BBB").unwrap(),
+                CostEstimate::of(per_share(-12)),
+            ),
+        ]));
+        let by_decile = CostBasis::BySpreadDecile(Box::new(
+            SpreadDeciles::new(
+                std::array::from_fn(|index| Spread::from_ticks(index as u64 * 10)),
+                std::array::from_fn(|index| estimate(1_000 + index as i64, 50)),
+            )
+            .unwrap(),
+        ));
+        for basis in [by_name, by_decile] {
+            for fees in regimes() {
+                let model = CostModel::new(basis.clone(), fees);
+                let pin = model.pin(CostKey::new(name(), NonZeroU32::MIN));
+                assert_eq!(CostModel::open(&pin, &model.encode()), Ok(model));
+            }
+        }
+    }
+
+    /// Bytes other than the pinned ones are refused naming both digests before they are read; a negative rate in the
+    /// pinned bytes is refused on the way in.
+    #[test]
+    fn test_a_cost_model_opens_only_from_the_bytes_its_pin_names() {
+        let model = CostModel::new(
+            CostBasis::ByName(BTreeMap::from([(
+                Symbol::new("AAA").unwrap(),
+                estimate(3_000, 300),
+            )])),
+            regimes()[0],
+        );
+        let pin = model.pin(CostKey::new(name(), NonZeroU32::MIN));
+        let other = b"{}".to_vec();
+        assert_eq!(
+            CostModel::open(&pin, &other),
+            Err(CostOpenRefusal::Digest {
+                pinned: pin.digest().clone(),
+                actual: Digest::of(&other),
+            })
+        );
+        let negative = String::from_utf8(model.encode())
+            .unwrap()
+            .replace("\"sale_per_share\": 166", "\"sale_per_share\": -166");
+        assert_ne!(negative.as_bytes(), model.encode().as_slice());
+        let repinned = CostPin {
+            key: CostKey::new(name(), NonZeroU32::MIN),
+            digest: Digest::of(negative.as_bytes()),
+        };
+        assert!(matches!(
+            CostModel::open(&repinned, negative.as_bytes()),
+            Err(CostOpenRefusal::Unreadable { .. })
+        ));
+    }
+
+    proptest! {
+        /// Any estimates, overflowed ones included, read back exactly from their stored form.
+        #[test]
+        fn property_stored_estimates_read_back_exactly(
+            costs in prop::collection::vec(-1_000_000i64..1_000_000, 0..30),
+            overflowed in any::<bool>(),
+        ) {
+            let mut estimate = concatenate(costs.into_iter().map(|cost| CostEstimate::of(per_share(cost))));
+            if overflowed {
+                estimate.sums = Sums::Overflowed;
+            }
+            let model = CostModel::new(
+                CostBasis::ByName(BTreeMap::from([(Symbol::new("AAA").unwrap(), estimate)])),
+                regimes()[1],
+            );
+            let pin = model.pin(CostKey::new(name(), NonZeroU32::MIN));
+            prop_assert_eq!(CostModel::open(&pin, &model.encode()), Ok(model));
         }
     }
 }

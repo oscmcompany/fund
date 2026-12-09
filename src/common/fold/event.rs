@@ -12,7 +12,10 @@ use crate::common::market::{Price, Shares, Symbol};
 use crate::common::storage::Dataset;
 
 /// Our own count of a name's events of one kind in the session, from 1, in tape order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct EventNumber(NonZeroU64);
 
 impl EventNumber {

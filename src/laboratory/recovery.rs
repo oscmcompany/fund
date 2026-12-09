@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::common::laboratory::dataset::MinuteBars;
 use crate::common::laboratory::estimate::{Control, EstimateRefusal, Treatment};
 use crate::common::laboratory::experiment::{ExperimentRefusal, Parameters};
 use crate::common::laboratory::recovery::{Attempt, Direction, Recovery, Shortfall};
@@ -122,8 +123,8 @@ impl<A: ModelArm> Recovered<A> {
         AccruedCheck::of(&self.recovery)
     }
 
-    /// The arm's reading of `dataset`, real sessions included.
-    pub fn read(&self, dataset: &Dataset) -> Result<Series, A::Refusal> {
+    /// The arm's reading of `dataset`, real sessions included, on the minute bars it was recovered on.
+    pub fn read(&self, dataset: &Dataset<MinuteBars>) -> Result<Series, A::Refusal> {
         self.arm.read(dataset.bars(), &Harness(()))
     }
 }

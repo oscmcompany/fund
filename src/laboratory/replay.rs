@@ -3,6 +3,7 @@
 
 use crate::common::book::{Book, Cash};
 use crate::common::laboratory::blocks::BlocksRefusal;
+use crate::common::laboratory::dataset::Leg;
 use crate::common::laboratory::estimate::EstimateRefusal;
 use crate::common::laboratory::experiment::{ExperimentRefusal, Outputs, Parameters};
 use crate::common::laboratory::series::SeriesRefusal;
@@ -112,9 +113,9 @@ impl Opening {
 }
 
 /// Replays `dataset` from a book funded with `opening` and journals it beside the strategy's own `parameters`.
-pub fn replay<S: Strategy>(
+pub fn replay<S: Strategy, L: Leg>(
     study: &mut Study,
-    dataset: &Dataset,
+    dataset: &Dataset<L>,
     replayer: &Replayer<S>,
     opening: Opening,
     parameters: &Parameters,
@@ -214,8 +215,8 @@ pub(crate) fn beside<'a>(
 }
 
 /// Replays the whole of `dataset` from a book funded with `opening`, refused where it could only misreport.
-pub(crate) fn run<S: Strategy>(
-    dataset: &Dataset,
+pub(crate) fn run<S: Strategy, L: Leg>(
+    dataset: &Dataset<L>,
     replayer: &Replayer<S>,
     opening: Opening,
 ) -> Result<Replay, ReplayStudyError> {
@@ -529,9 +530,12 @@ pub(crate) mod tests {
                     | Observation::TradabilityRead(_)
                     | Observation::SessionHalted(_)
                     | Observation::BookFlattened(_)
+                    | Observation::ViabilityRead(_)
                     | Observation::SessionClosed(_)
                     | Observation::PlaybookRead(_)
-                    | Observation::PlaybookUploaded(_) => None,
+                    | Observation::PlaybookUploaded(_)
+                    | Observation::ModelUploaded(_)
+                    | Observation::CostModelUploaded(_) => None,
                 },
                 ReadLine::Unreadable { line, cause, .. } => panic!("line {line}: {cause:?}"),
             })

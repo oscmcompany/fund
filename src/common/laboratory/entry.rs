@@ -5,8 +5,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use strum::IntoEnumIterator;
 
 use crate::common::book::Side;
+use crate::common::cost::admission::half_spread;
 use crate::common::cost::{FillBound, PerShare};
-use crate::common::laboratory::admission::half_spread;
 use crate::common::learning::execution::OrderForecast;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Shares, Symbol};

@@ -1,34 +1,11 @@
-//! What a candidate is expected to earn net of its priced cost, and which candidates each of a descending set of
-//! thresholds admits, swept from tight to loose.
+//! Which candidates each of a descending set of thresholds admits, swept from tight to loose; the admission itself is
+//! `common::cost::admission`, which the trader reads too.
 
 use std::num::NonZeroU32;
 
-use crate::common::book::Side;
-use crate::common::cost::fees::Liquidity;
-use crate::common::cost::model::{AdmissionRefusal, CostModel, PricedCost, PricingRefusal};
-use crate::common::cost::{PerShare, PerShareRefusal};
-use crate::common::market::quote_bars::{Spread, StandingQuote};
-use crate::common::market::{Price, Symbol};
-
-/// A bar on the expected net per share, in signed hundredths of a basis point of the mid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Threshold(i32);
-
-impl Threshold {
-    pub fn from_hundredths(hundredths: i32) -> Self {
-        Self(hundredths)
-    }
-
-    pub fn hundredths(self) -> i32 {
-        self.0
-    }
-
-    /// Whether `net` lies strictly above the threshold's share of `mid`, compared exactly in integers.
-    pub fn clears(self, net: PerShare, mid: Price) -> bool {
-        // A hundredth of a basis point is a millionth of the mid, and both amounts are in millionths of a dollar.
-        i128::from(net.millionths()) * 1_000_000 > i128::from(self.0) * i128::from(mid.ticks())
-    }
-}
+pub use crate::common::cost::admission::{
+    Admitted, ExpectRefusal, Expected, Threshold, expect, half_spread,
+};
 
 /// The thresholds a sweep reads, strictly descending from tight to loose and never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,115 +48,15 @@ impl Thresholds {
     }
 }
 
-/// A candidate's trade: its entry side, the mid of the touch it was read at, its edge per share net of the entry,
-/// and the priced cost of its exit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Expected {
-    side: Side,
-    mid: Price,
-    edge: PerShare,
-    priced: PricedCost,
-}
-
-/// Why a candidate has no expectation, with the forecast or the refusal beneath.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ExpectRefusal {
-    #[error("a forecast of {forecast} names no side")]
-    Flat { forecast: PerShare },
-    #[error("the candidate could not be priced: {0}")]
-    Pricing(#[from] PricingRefusal),
-    #[error("the expectation is out of range: {0}")]
-    OutOfRange(#[from] PerShareRefusal),
-}
-
-impl Expected {
-    pub fn side(self) -> Side {
-        self.side
-    }
-
-    /// The touch's midpoint, rounded down to the millionth; a threshold is read against it.
-    pub fn mid(self) -> Price {
-        self.mid
-    }
-
-    /// The forecast's magnitude less the entry's half spread, rounded up, and its fees.
-    pub fn edge(self) -> PerShare {
-        self.edge
-    }
-
-    pub fn priced(self) -> PricedCost {
-        self.priced
-    }
-
-    /// The edge net of the exit's priced cost.
-    pub fn net(self) -> PerShare {
-        self.edge
-            .minus(self.priced.point())
-            .expect("the net is checked in range when expected")
-    }
-
-    /// The net, admitted only when it clears the exit cost's floor.
-    pub fn admit(self) -> Result<PerShare, AdmissionRefusal> {
-        self.priced.admit(self.edge)
-    }
-
-    /// Whether the net is admitted and lies strictly above `threshold`'s share of the mid.
-    pub fn clears(self, threshold: Threshold) -> bool {
-        self.admit()
-            .is_ok_and(|net| threshold.clears(net, self.mid))
-    }
-}
-
-/// Half of `touch`'s spread per share, rounded up to the millionth: what taking it costs over its mid.
-pub fn half_spread(touch: &StandingQuote) -> PerShare {
-    // An uncrossed quote's difference is nonnegative, so adding one before halving rounds up.
-    PerShare::from_millionths((touch.ask().ticks() - touch.bid().ticks() + 1) / 2)
-        .expect("half an uncrossed quote's spread lies within a price")
-}
-
-/// The trade `forecast` per share implies for `symbol`: entered by taking `touch`, exited by taking its other side,
-/// the exit priced by `model` at the `trailing` spread.
-pub fn expect(
-    model: &CostModel,
-    symbol: &Symbol,
-    touch: &StandingQuote,
-    trailing: Spread,
-    forecast: PerShare,
-) -> Result<Expected, ExpectRefusal> {
-    let (side, entry, exit_side, exit) = match forecast.cmp(&PerShare::ZERO) {
-        std::cmp::Ordering::Greater => (Side::Buy, touch.ask(), Side::Sell, touch.bid()),
-        std::cmp::Ordering::Less => (Side::Sell, touch.bid(), Side::Buy, touch.ask()),
-        std::cmp::Ordering::Equal => return Err(ExpectRefusal::Flat { forecast }),
-    };
-    let half_spread = half_spread(touch);
-    let entry_fees = model
-        .fees()
-        .per_share(Liquidity::Removing, side, entry)
-        .map_err(PricingRefusal::from)?;
-    let edge = PerShare::from_millionths(forecast.millionths().abs())?
-        .minus(half_spread)?
-        .minus(entry_fees)?;
-    let priced = model.price(symbol, trailing, exit, exit_side, Liquidity::Removing)?;
-    edge.minus(priced.point())?;
-    let mid = Price::from_ticks((touch.bid().ticks() + touch.ask().ticks()) / 2)
-        .expect("a midpoint lies between two prices");
-    Ok(Expected {
-        side,
-        mid,
-        edge,
-        priced,
-    })
-}
-
 /// What one threshold admits: every admitted row whose net clears it, and the band of those no tighter threshold admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Admitted<'a, T> {
+pub struct Swept<'a, T> {
     threshold: Threshold,
     cumulative: Vec<&'a (Expected, T)>,
     band: Vec<&'a (Expected, T)>,
 }
 
-impl<'a, T> Admitted<'a, T> {
+impl<'a, T> Swept<'a, T> {
     pub fn threshold(&self) -> Threshold {
         self.threshold
     }
@@ -195,7 +72,7 @@ impl<'a, T> Admitted<'a, T> {
 
 /// Each threshold's admissions from tight to loose, each row admitted past its cost floor and its net read against
 /// the bar at its own mid.
-pub fn sweep<'a, T>(thresholds: &Thresholds, rows: &'a [(Expected, T)]) -> Vec<Admitted<'a, T>> {
+pub fn sweep<'a, T>(thresholds: &Thresholds, rows: &'a [(Expected, T)]) -> Vec<Swept<'a, T>> {
     let mut tighter: Option<Threshold> = None;
     thresholds
         .thresholds()
@@ -211,7 +88,7 @@ pub fn sweep<'a, T>(thresholds: &Thresholds, rows: &'a [(Expected, T)]) -> Vec<A
                 .filter(|(expected, _)| tighter.is_none_or(|bar| !expected.clears(bar)))
                 .collect();
             tighter = Some(*threshold);
-            Admitted {
+            Swept {
                 threshold: *threshold,
                 cumulative,
                 band,
@@ -229,9 +106,14 @@ mod tests {
     use chrono::DateTime;
     use proptest::prelude::*;
 
+    use crate::common::book::Side;
+    use crate::common::cost::PerShare;
     use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
-    use crate::common::cost::model::{CostBasis, CostEstimate, EstimateRefusal};
-    use crate::common::market::{Dollars, Shares};
+    use crate::common::cost::model::{
+        CostBasis, CostEstimate, CostModel, EstimateRefusal, PricingRefusal,
+    };
+    use crate::common::market::quote_bars::{Spread, StandingQuote};
+    use crate::common::market::{Dollars, Price, Shares, Symbol};
     use crate::common::monoid::{Monoid, concatenate};
 
     fn per_share(millionths: i64) -> PerShare {
@@ -333,7 +215,7 @@ mod tests {
             (per_share(36_400), per_share(36_400))
         );
         assert_eq!(
-            (long.admit(), long.priced().floor()),
+            (long.admit().map(Admitted::net), long.priced().floor()),
             (Ok(per_share(36_400)), per_share(300))
         );
         // An odd spread's half rounds up.
@@ -474,7 +356,7 @@ mod tests {
             }
             let admitted = sweep(&thresholds, &rows);
             prop_assert_eq!(
-                admitted.iter().map(Admitted::threshold).collect::<Vec<_>>(),
+                admitted.iter().map(Swept::threshold).collect::<Vec<_>>(),
                 thresholds.thresholds().to_vec()
             );
             let mut union = BTreeSet::new();

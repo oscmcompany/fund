@@ -22,12 +22,13 @@ use crate::common::market::trade_bars::{BarBuilt, TradeFoldCounts};
 use crate::common::monoid::Tally;
 use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnresolved};
 use crate::common::parameter::Parameter;
-use crate::common::playbook::{PlaybookRead, PlaybookUploaded};
+use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::TargetDecided;
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::Key;
 use crate::common::time::SessionDate;
+use crate::common::viability::ViabilityRead;
 
 /// Stamped on every record this build writes.
 const SCHEMA_VERSION: u64 = 1;
@@ -233,8 +234,11 @@ pub enum Observation {
     BarBuilt(BarBuilt),
     PlaybookRead(PlaybookRead),
     PlaybookUploaded(PlaybookUploaded),
+    ModelUploaded(VersionUploaded),
+    CostModelUploaded(VersionUploaded),
     SessionHalted(SessionHalted),
     BookFlattened(BookFlattened),
+    ViabilityRead(Box<ViabilityRead>),
     SessionClosed(SessionClosed),
 }
 
@@ -1046,7 +1050,9 @@ mod tests {
         };
         use crate::common::problem::formulate;
         use crate::common::reconcile::{reconcile, rounding_allowance};
-        use crate::common::risk::{Limits, NameLosses, TargetDecided};
+        use crate::common::risk::{
+            DecideLatency, DecisionTrigger, Limits, NameLosses, TargetDecided,
+        };
         use crate::common::solver::Solver;
         use crate::common::strategy::{Target, orders};
         use crate::common::time::calendar::SessionPhase;
@@ -1094,10 +1100,15 @@ mod tests {
             BTreeMap::new(),
         );
         let rolling = crate::common::playbook::Playbook::parse(
-            "roll_off_minutes = 10\n\n[[entries]]\nfrom = \"09:30\"\nuntil = \"12:00\"\nstrategy = { kind = \"flat\" }\nnote = \"n\"\n\n[[entries]]\nfrom = \"12:00\"\nuntil = \"16:00\"\nstrategy = { kind = \"flat\" }\nnote = \"n\"\n",
+            "roll_off_minutes = 10\n\n[[entries]]\nfrom = \"09:30\"\nuntil = \"12:00\"\nstrategy = { kind = \"flat\" }\nnote = \"n\"\n\n[[entries]]\nfrom = \"12:00\"\nuntil = \"16:00\"\nstrategy = { kind = \"flat\" }\nnote = \"n\"\n\n[cost]\nname = \"spread_deciles\"\nversion = 1\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n",
         )
         .unwrap()
-        .play(&std::collections::BTreeSet::new())
+        .play(
+            &std::collections::BTreeSet::new(),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap()
         .stretch_at(&crate::common::market::state::MarketState::of(
             crate::common::market::state::MarketEvent::Clock(
                 "2026-10-07T16:05:00Z".parse().unwrap(),
@@ -1152,6 +1163,8 @@ mod tests {
             )),
             Observation::TargetDecided(TargetDecided::new(
                 "2026-10-07T14:05:00Z".parse().unwrap(),
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
                 rolling,
                 target.clone(),
                 Vec::new(),
@@ -1177,7 +1190,17 @@ mod tests {
                 .map(|problem| Solver::Clip.solve(&problem)),
             )),
             Observation::TargetDecided(TargetDecided::new(
-                "2026-10-07T14:05:00Z".parse().unwrap(),
+                "2026-10-07T14:05:01Z".parse().unwrap(),
+                DecisionTrigger::Read {
+                    symbol: Symbol::new("SPY").unwrap(),
+                    quote: crate::common::fold::event::EventNumber::new(
+                        std::num::NonZeroU64::new(12).unwrap(),
+                    ),
+                    touch: crate::common::order::DecisionQuote::Unquoted {
+                        cause: crate::common::order::QuoteAbsence::NoneFolded,
+                    },
+                },
+                DecideLatency::new(2_500, Some(40_000)),
                 None,
                 target.clone(),
                 Vec::new(),
@@ -1239,8 +1262,8 @@ mod tests {
                 r#"{"event_type":"tradability_read","payload":{"readings":{"VWDRY":"whole_shares_only"},"shortability":{"VWDRY":"easy_to_borrow"},"read_at":{"VWDRY":"2026-10-07T14:04:59Z"}}}"#.to_string(),
                 r#"{"event_type":"tradability_unread","payload":{"cause":{"exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"book_reconciled","payload":{"expected_cash":"1000","reported_cash":"-5","allowance":"0","gaps":[{"symbol":"SPY","expected":"0","reported":"-2000000"}]}}"#.to_string(),
-                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
-                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
+                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
+                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),

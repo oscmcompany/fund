@@ -3,6 +3,7 @@
 pub mod book;
 pub mod constraint;
 pub mod cost;
+pub mod decision;
 pub mod fold;
 pub mod guard;
 pub mod heal;
@@ -23,3 +24,4 @@ pub mod standing;
 pub mod storage;
 pub mod strategy;
 pub mod time;
+pub mod viability;
