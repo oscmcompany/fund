@@ -1348,11 +1348,6 @@ pub(crate) mod tests {
         Bytes::from(writer.into_inner().unwrap())
     }
 
-    /// A Massive quote is a touch only when firm: a withdrawn or unqualified one updates nothing and is counted
-    /// against its name, a pause and a resumption become halts, and a code no condition names refuses the row.
-    /// An Alpaca quote's letters are read on its tape through the listing: a regular letter is a touch, a pause letter
-    /// a halt, a letter the listing does not spell on the tape refuses the row with it, and so do an unknown tape and
-    /// an empty list.
     /// Tape C's Y is a firm one-sided open: the tape takes it as an update, and with one side empty the fold reads it
     /// as one-sided rather than as a touch.
     #[test]
@@ -1403,6 +1398,9 @@ pub(crate) mod tests {
         );
     }
 
+    /// An Alpaca quote's letters are read on its tape through the listing: a regular letter is a touch, a pause letter
+    /// a halt, a letter the listing does not spell on the tape refuses the row with it, and so do an unknown tape and
+    /// an empty list.
     #[test]
     fn test_alpaca_quote_letters_are_classified_through_the_listing() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
@@ -1475,6 +1473,8 @@ pub(crate) mod tests {
         );
     }
 
+    /// A Massive quote is a touch only when firm: a withdrawn or unqualified one updates nothing and is counted
+    /// against its name, a pause and a resumption become halts, and a code no condition names refuses the row.
     #[test]
     fn test_massive_quotes_are_touches_only_when_firm_and_halts_carry_none() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
@@ -2142,7 +2142,6 @@ pub(crate) mod tests {
         Bytes::from(writer.into_inner().unwrap())
     }
 
-    /// Code 14 (`F`) sets everything, a sweep; code 37 (`I`) counts volume only.
     /// The listing's letters the fixtures spell: R a regular two-sided quote and O an opening one on every tape, M a
     /// pause, and on tape C a corrected price C that rides on a regular quote and a one-sided open Y.
     pub(crate) fn quote_letters() -> QuoteLetters {
@@ -2176,6 +2175,7 @@ pub(crate) mod tests {
         TapeConditions::new(trade_conditions(), quote_letters())
     }
 
+    /// Code 14 (`F`) sets everything, a sweep; code 37 (`I`) counts volume only.
     pub(super) fn trade_conditions() -> TradeConditions {
         let letter = |spelled| Some(ConditionLetter::new(spelled).unwrap());
         let current = |rules, spelled| {

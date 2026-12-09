@@ -258,7 +258,7 @@ pub enum SuccessStop {
 }
 
 /// A sequential read over sessions in declared order: each session read, the futility stop if it killed the arm, the
-/// first session the success stop held, whether a breach switched the success stop off, and every session whose
+/// first session the success stop held, whether and why the success stop was switched off, and every session whose
 /// difference was not finite, which neither stop read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequentialRead {

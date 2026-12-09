@@ -371,8 +371,8 @@ const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 /// The estimate the optimistic bound's paired difference is journaled under, beside the conservative one.
 const OPTIMISTIC_DIFFERENCE: &str = "session_return_difference_optimistic";
 
-/// The optimistic side of a trade comparison's bracket: both arms booked with every unknown borrow available and every
-/// position a halt held through the close out at the last firm quote before its halt.
+/// The optimistic side of a trade comparison's bracket: the candidate booked at its optimistic bound and the baseline
+/// at its conservative one, so the difference reads high.
 #[derive(Debug)]
 pub struct Optimistic {
     candidate: Booked,
@@ -394,9 +394,9 @@ impl Optimistic {
     }
 }
 
-/// A trade comparison read at the conservative bound, which refuses a short on an unknown borrow and books a position
-/// a halt held through the close at its worst firm quote, with the optimistic bound beside it, so a reading that
-/// leans on unmeasured borrow or an unexited position shows the lean.
+/// A trade comparison read at the conservative side of its bracket, the candidate at its conservative bound (a short on
+/// an unknown borrow refused, a position a halt held through the close out at its worst firm quote) and the baseline
+/// at its optimistic one, with the optimistic side beside it, so a reading that leans on either shows the lean.
 #[derive(Debug)]
 pub struct TradeComparison {
     conservative: Comparison<Booked>,
@@ -454,15 +454,16 @@ fn write_ledgers(
     booked: [(ArmSide, &Booked); 4],
 ) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(notes)?;
-    let index = std::fs::read_dir(notes)?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with("_candidate_conservative.tsv")
-        })
-        .count();
+    let mut index = 0;
+    for entry in std::fs::read_dir(notes)? {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .ends_with("_candidate_conservative.tsv")
+        {
+            index += 1;
+        }
+    }
     let heading = parameters
         .settings()
         .iter()
@@ -584,25 +585,26 @@ pub fn compare_trades(
     // The baseline is subtracted, so the conservative difference books it at its optimistic bound and the optimistic
     // difference at its conservative one; each arm at its own bound would let a better baseline raise the low reading.
     let candidate_booked = booked(&candidate.payload.trades, ArmSide::Candidate, &borrows)?;
-    let baseline_booked = booked(
+    let baseline_optimistic = booked(
         &baseline.payload.trades,
         ArmSide::Baseline,
         &optimistic_borrows,
     )?;
-    let optimistic_candidate = booked(
+    let candidate_optimistic = booked(
         &candidate.payload.trades,
         ArmSide::Candidate,
         &optimistic_borrows,
     )?;
-    let optimistic_baseline = booked(&baseline.payload.trades, ArmSide::Baseline, &borrows)?;
+    let baseline_conservative = booked(&baseline.payload.trades, ArmSide::Baseline, &borrows)?;
     let returns = |booked: &Booked| booked.returns().map_err(CompareTradesError::Series);
     let (candidate_returns, baseline_returns) =
-        (returns(&candidate_booked)?, returns(&baseline_booked)?);
+        (returns(&candidate_booked)?, returns(&baseline_optimistic)?);
+    let baseline_conservative_returns = returns(&baseline_conservative)?;
     let difference = paired(Treatment(&candidate_returns), Control(&baseline_returns))
         .map_err(CompareTradesError::Estimate)?;
     let optimistic_difference = paired(
-        Treatment(&returns(&optimistic_candidate)?),
-        Control(&returns(&optimistic_baseline)?),
+        Treatment(&returns(&candidate_optimistic)?),
+        Control(&baseline_conservative_returns),
     )
     .map_err(CompareTradesError::Estimate)?;
     tracing::info!(
@@ -611,13 +613,13 @@ pub fn compare_trades(
         optimistic_mean = optimistic_difference.mean(),
         optimistic_standard_error = optimistic_difference.standard_error(),
         candidate_refused_conservative = candidate_booked.counts().2,
-        candidate_refused_optimistic = optimistic_candidate.counts().2,
+        candidate_refused_optimistic = candidate_optimistic.counts().2,
         candidate_unexited = candidate_booked.unexited().trades,
-        baseline_unexited = baseline_booked.unexited().trades,
+        baseline_unexited = baseline_conservative.unexited().trades,
         "Bracket read"
     );
     let checks = checks(&candidate_returns, &baseline_returns, difference)?;
-    let differences = trade_differences(&candidate_booked, &baseline_booked);
+    let differences = trade_differences(&candidate_booked, &baseline_optimistic);
     if differences.is_empty() {
         return Err(CompareTradesError::NothingTaken);
     }
@@ -632,9 +634,10 @@ pub fn compare_trades(
         .estimate(DIFFERENCE, difference)
         .and_then(|outputs| outputs.estimate(OPTIMISTIC_DIFFERENCE, optimistic_difference))
         .map_err(CompareTradesError::Experiment)?;
+    // Each arm's own metrics read it at its own bound, whichever bound the difference pairs it at.
     for (side, booked) in [
-        (ArmSide::Candidate, &optimistic_candidate),
-        (ArmSide::Baseline, &optimistic_baseline),
+        (ArmSide::Candidate, &candidate_optimistic),
+        (ArmSide::Baseline, &baseline_optimistic),
     ] {
         outputs = outputs
             .metric(
@@ -645,7 +648,11 @@ pub fn compare_trades(
     }
     for (side, booked, returns) in [
         (ArmSide::Candidate, &candidate_booked, &candidate_returns),
-        (ArmSide::Baseline, &baseline_booked, &baseline_returns),
+        (
+            ArmSide::Baseline,
+            &baseline_conservative,
+            &baseline_conservative_returns,
+        ),
     ] {
         let own =
             Estimate::from_summary(summarize(returns)).map_err(CompareTradesError::Estimate)?;
@@ -680,9 +687,9 @@ pub fn compare_trades(
         &parameters,
         [
             (ArmSide::Candidate, &candidate_booked),
-            (ArmSide::Baseline, &baseline_booked),
-            (ArmSide::Candidate, &optimistic_candidate),
-            (ArmSide::Baseline, &optimistic_baseline),
+            (ArmSide::Baseline, &baseline_optimistic),
+            (ArmSide::Candidate, &candidate_optimistic),
+            (ArmSide::Baseline, &baseline_conservative),
         ],
     )
     .map_err(CompareTradesError::Notes)?;
@@ -692,15 +699,15 @@ pub fn compare_trades(
     Ok(TradeComparison {
         conservative: Comparison {
             candidate: candidate_booked,
-            baseline: baseline_booked,
+            baseline: baseline_optimistic,
             difference,
             checks,
             coarsening,
             index,
         },
         optimistic: Optimistic {
-            candidate: optimistic_candidate,
-            baseline: optimistic_baseline,
+            candidate: candidate_optimistic,
+            baseline: baseline_conservative,
             difference: optimistic_difference,
         },
     })
@@ -1947,7 +1954,6 @@ pub(crate) mod tests {
         assert_eq!(ran.fingerprints(), [dataset.fingerprint().unwrap().clone()]);
     }
 
-    /// A trade arm against itself differs by nothing in every session and at every trade.
     /// The bracket bounds the difference, not each arm: a flat candidate against a baseline holding a position a halt
     /// held through the close reads below zero at the conservative bound, the baseline out at its pre-halt quote, and
     /// above zero at the optimistic one, the baseline out at its worst quote.
@@ -1997,7 +2003,15 @@ pub(crate) mod tests {
             &benchmark,
         )
         .unwrap();
+        let ran = journaled(&directory);
         std::fs::remove_dir_all(&directory).unwrap();
+        let metrics: BTreeMap<&str, f64> = ran
+            .metrics()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.value()))
+            .collect();
+        // Each arm's own metrics read it at its own bound: the baseline's unsuffixed net at its conservative bound.
+        assert!((metrics["baseline_net_return"] + 10.0 / 20_000.0).abs() < 1e-15);
         let (low, high) = (
             comparison.conservative().difference().mean(),
             comparison.optimistic().difference().mean(),
@@ -2011,6 +2025,7 @@ pub(crate) mod tests {
         );
     }
 
+    /// A trade arm against itself differs by nothing in every session and at every trade.
     #[test]
     fn test_a_trade_arm_against_itself_differs_by_nothing() {
         let (mut study, directory) = study();

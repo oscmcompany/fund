@@ -754,7 +754,6 @@ impl Labeler {
                     return;
                 }
                 if let Some(halt) = self.halted.get(symbol).copied()
-                    && touched
                     && halt.ended_by_firm_quote(known_at, self.rule.unresumed_pause())
                 {
                     self.halted.remove(symbol);
@@ -762,7 +761,7 @@ impl Labeler {
                     self.ended(symbol, halt.since(), known_at);
                 }
                 self.silence(symbol, known_at);
-                self.settle(symbol, known_at, touched, &mut emit);
+                self.settle(symbol, known_at, true, &mut emit);
                 self.last_seen.insert(symbol.clone(), known_at);
             }
             FoldEvent::Print(print) => {
