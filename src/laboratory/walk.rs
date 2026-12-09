@@ -289,8 +289,33 @@ pub enum EntryCap {
     Unlimited,
     PerSpan {
         entries: std::num::NonZeroU32,
-        span: chrono::TimeDelta,
+        span: Span,
     },
+}
+
+/// A positive length of time an entry cap counts over; a zero or negative span would count no entry and leave the
+/// cap unlimited in all but name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span(chrono::TimeDelta);
+
+/// A span refused for not being positive, with the length given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("an entry cap's span of {length} is not positive")]
+pub struct NonPositiveSpan {
+    pub length: chrono::TimeDelta,
+}
+
+impl Span {
+    pub fn new(length: chrono::TimeDelta) -> Result<Self, NonPositiveSpan> {
+        match length > chrono::TimeDelta::zero() {
+            true => Ok(Self(length)),
+            false => Err(NonPositiveSpan { length }),
+        }
+    }
+
+    pub fn length(self) -> chrono::TimeDelta {
+        self.0
+    }
 }
 
 impl EntryCap {
@@ -302,7 +327,7 @@ impl EntryCap {
             Self::PerSpan { entries: cap, span } => {
                 let recent = entries
                     .iter()
-                    .filter(|entered| at - span < **entered && **entered <= at)
+                    .filter(|entered| at - span.length() < **entered && **entered <= at)
                     .count();
                 recent >= cap.get() as usize
             }
@@ -769,7 +794,7 @@ impl<'a> WalkState<'a> {
         buffers.labels.clear();
         labeler.observe(event, |labeled| buffers.labels.push(labeled));
         for labeled in buffers.labels.drain(..) {
-            self.spanning += u64::from(labeler.spans_halt(&labeled));
+            labeler.count_span(&labeled);
             self.on_labeled(labeled, sinks.labels)?;
         }
         self.resolve_closed()
@@ -790,9 +815,10 @@ impl<'a> WalkState<'a> {
         buffers.labels.clear();
         labeler.close(|labeled| buffers.labels.push(labeled));
         for labeled in buffers.labels.drain(..) {
-            self.spanning += u64::from(labeler.spans_halt(&labeled));
+            labeler.count_span(&labeled);
             self.on_labeled(labeled, sinks.labels)?;
         }
+        self.spanning = labeler.spanning();
         self.resolve_closed()?;
         self.cap_entries();
         match self.pending.is_empty() {
@@ -834,7 +860,7 @@ impl<'a> WalkState<'a> {
         let trailing = touch
             .as_ref()
             .and_then(|touch| read_trailing_spread(&read, touch));
-        let halted = labeler.halted(read.symbol());
+        let halted = labeler.halted(read.symbol(), read.at());
         let mut decisions = Vec::new();
         for (arm_index, arm) in self.arms.iter().enumerate() {
             let Some(touch) = touch.as_ref() else {
@@ -1431,7 +1457,7 @@ mod tests {
         let notional = DollarVolume::from_units(1_000_000_000_000_000);
         let cap = EntryCap::PerSpan {
             entries: std::num::NonZeroU32::new(3).unwrap(),
-            span: chrono::TimeDelta::seconds(60),
+            span: Span::new(chrono::TimeDelta::seconds(60)).unwrap(),
         };
         assert_eq!(
             Sizing::new(
@@ -1455,6 +1481,18 @@ mod tests {
             .entries(),
             EntryCap::Unlimited
         );
+    }
+
+    /// A cap's span must be positive: zero and negative lengths are refused with the length.
+    #[test]
+    fn test_an_entry_cap_span_must_be_positive() {
+        assert_eq!(
+            Span::new(chrono::TimeDelta::seconds(1)).map(Span::length),
+            Ok(chrono::TimeDelta::seconds(1))
+        );
+        for length in [chrono::TimeDelta::zero(), chrono::TimeDelta::seconds(-5)] {
+            assert_eq!(Span::new(length), Err(NonPositiveSpan { length }));
+        }
     }
 
     /// The cap reads entries by entry time: three entries of one name collected latest first keep the two earliest
@@ -1495,7 +1533,7 @@ mod tests {
         };
         let cap = EntryCap::PerSpan {
             entries: std::num::NonZeroU32::new(2).unwrap(),
-            span: chrono::TimeDelta::seconds(60),
+            span: Span::new(chrono::TimeDelta::seconds(60)).unwrap(),
         };
         let mut collected = vec![
             entered("AAA", 30),
@@ -1531,7 +1569,7 @@ mod tests {
         let second = |seconds| start + chrono::TimeDelta::seconds(seconds);
         let cap = EntryCap::PerSpan {
             entries: std::num::NonZeroU32::new(2).unwrap(),
-            span: chrono::TimeDelta::seconds(10),
+            span: Span::new(chrono::TimeDelta::seconds(10)).unwrap(),
         };
         let entries = [second(0), second(4)];
         assert!(cap.full(&entries, second(5)));

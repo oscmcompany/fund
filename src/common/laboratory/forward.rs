@@ -617,6 +617,10 @@ pub struct Labeler {
     halted: BTreeMap<Symbol, CodeHalt>,
     /// Per name, each halt and, under the quote-gap rule, each silence that has ended, as its start and end.
     spans: BTreeMap<Symbol, Vec<Span>>,
+    /// Labels that span a halt or silence, counted as `count_span` and the silences found later settle them.
+    spanning: u64,
+    /// Per name, labels emitted while its stretch since its last event was still open, settled by its next event.
+    undecided: BTreeMap<Symbol, Vec<Span>>,
     rule: HaltRule,
     /// Per name, the horizon probes waiting on its next event.
     waiting: BTreeMap<Symbol, Vec<Waiting>>,
@@ -661,6 +665,8 @@ impl Labeler {
             last_seen: BTreeMap::new(),
             halted: BTreeMap::new(),
             spans: BTreeMap::new(),
+            spanning: 0,
+            undecided: BTreeMap::new(),
             waiting: BTreeMap::new(),
             rule: halts,
         }
@@ -743,6 +749,10 @@ impl Labeler {
                     }
                     QuoteSides::OneSided | QuoteSides::Crossed(_) => false,
                 };
+                // A one-sided or crossed quote shows no touch, so it neither ends a silence nor settles a probe.
+                if !touched {
+                    return;
+                }
                 if let Some(halt) = self.halted.get(symbol).copied()
                     && touched
                     && halt.ended_by_firm_quote(known_at, self.rule.unresumed_pause())
@@ -838,16 +848,70 @@ impl Labeler {
 
     /// Records the silence an event of `symbol` at `known_at` ends, where the rule reads one.
     fn silence(&mut self, symbol: &Symbol, known_at: DateTime<Utc>) {
-        if let Some(last) = self.last_seen.get(symbol).copied()
-            && self.rule.silent(last, known_at)
-        {
+        let last = self.last_seen.get(symbol).copied();
+        let silent = last.is_some_and(|last| self.rule.silent(last, known_at));
+        if let Some(last) = last.filter(|_| silent) {
             self.ended(symbol, last, known_at);
+        }
+        // Labels emitted inside this stretch span it if it was a silence.
+        if let Some(undecided) = self.undecided.remove(symbol)
+            && silent
+        {
+            self.spanning += undecided.len() as u64;
         }
     }
 
-    /// Whether a quote condition holds `symbol` halted now, so a read of it may not enter.
-    pub fn halted(&self, symbol: &Symbol) -> bool {
+    /// Counts `labeled` if its span overlaps a halt or silence of its name, now or once its name's open stretch since
+    /// its last event is known, so a silence found later still counts the labels emitted inside it.
+    pub fn count_span(&mut self, labeled: &Labeled) {
+        let (symbol, from, to) = match labeled {
+            Labeled::Horizon(forward) => (&forward.symbol, forward.at, forward.label.exit_at),
+            Labeled::Resting(forward) => (
+                &forward.symbol,
+                forward.at,
+                forward.at + self.resting.duration(),
+            ),
+            Labeled::AwaitingClose(_) | Labeled::Close(_) => return,
+        };
+        if self.spans_halt(labeled) {
+            self.spanning += 1;
+            return;
+        }
+        let open = match self.rule {
+            HaltRule::Conditions { .. } => false,
+            HaltRule::QuoteGap { .. } => self.last_seen.get(symbol).is_some_and(|last| *last < to),
+        };
+        if open {
+            self.undecided
+                .entry(symbol.clone())
+                .or_default()
+                .push((from, to));
+        }
+    }
+
+    /// The labels counted as spanning a halt or silence, the stretches still open read through the last read.
+    pub fn spanning(&mut self) -> u64 {
+        let last_read = self.last_read;
+        for (symbol, undecided) in std::mem::take(&mut self.undecided) {
+            if self
+                .last_seen
+                .get(&symbol)
+                .is_some_and(|last| self.rule.silent(*last, last_read))
+            {
+                self.spanning += undecided.len() as u64;
+            }
+        }
+        self.spanning
+    }
+
+    /// Whether `symbol` is halted at `at`, so a read of it may not enter: a quote condition holds it, or the rule
+    /// already reads its silence since its last firm quote or print as one.
+    pub fn halted(&self, symbol: &Symbol, at: DateTime<Utc>) -> bool {
         self.halted.contains_key(symbol)
+            || self
+                .last_seen
+                .get(symbol)
+                .is_some_and(|last| self.rule.silent(*last, at))
     }
 
     /// Whether a horizon or resting label's span, from its read to its exit or its window's end, overlaps a halt or
@@ -1079,9 +1143,8 @@ impl Labeler {
             *dropped += 1;
         }
         if due(*last_read) {
-            // A probe still waiting at the last read exits at the quote in force at it unless a halt, or a silence
-            // through the last read, holds it; a held one is labeled at the last firm quote before its halt and
-            // booked unexited, since dropping it would keep only the trades a halt let out.
+            // A probe still waiting at the last read exits at the quote in force at it; one a halt or silence holds is
+            // labeled at the last firm quote before it and booked unexited rather than dropped.
             for probe in std::mem::take(waiting).into_values().flatten() {
                 let halted = probe.halted.or_else(|| {
                     rule.silent(probe.last_seen, *last_read)
@@ -1564,9 +1627,9 @@ mod tests {
         );
         labeler.observe(&halt("AAA", 1_000, Halt::Paused), |_| {});
         labeler.observe(&quote("AAA", 62_000, two_sided(990, 992)), |_| {});
-        assert!(labeler.halted(&symbol("AAA")));
+        assert!(labeler.halted(&symbol("AAA"), instant(0)));
         labeler.observe(&quote("AAA", 121_500, two_sided(990, 992)), |_| {});
-        assert!(!labeler.halted(&symbol("AAA")));
+        assert!(!labeler.halted(&symbol("AAA"), instant(0)));
     }
 
     /// A pause no resumption code closes ends at the first firm quote after a print of the name, or after
@@ -1587,11 +1650,11 @@ mod tests {
             labeler.observe(&halt("AAA", 1_000, Halt::Paused), |labeled| {
                 labels.push(labeled)
             });
-            assert!(labeler.halted(&symbol("AAA")));
+            assert!(labeler.halted(&symbol("AAA"), instant(0)));
             for event in events {
                 labeler.observe(&event, |labeled| labels.push(labeled));
             }
-            let still = labeler.halted(&symbol("AAA"));
+            let still = labeler.halted(&symbol("AAA"), instant(0));
             labeler.close(|labeled| labels.push(labeled));
             let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
             (five.exit_at(), still)
@@ -1618,6 +1681,96 @@ mod tests {
             run(vec![quote("AAA", 30_000, two_sided(990, 992))]),
             (instant(23_399_000), true)
         );
+    }
+
+    fn gapped(resting: u32) -> Labeler {
+        Labeler::new(
+            &ForwardHorizons::from_seconds([seconds(5)].into()),
+            RestingWindow::from_seconds(seconds(resting)),
+            &session(),
+            HaltRule::QuoteGap {
+                gap: TimeDelta::seconds(60),
+            },
+        )
+    }
+
+    /// A one-sided quote shows no touch, so it neither ends a silence nor settles a waiting probe: the probe waits
+    /// through it for the firm quote that ends the silence.
+    #[test]
+    fn test_a_one_sided_quote_does_not_end_a_silence() {
+        let mut labeler = gapped(60);
+        let mut labels = Vec::new();
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+            labels.push(labeled)
+        });
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            quote("AAA", 10_000, QuoteSides::OneSided),
+            quote("AAA", 90_000, two_sided(1100, 1102)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        labeler.close(|labeled| labels.push(labeled));
+        let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
+        assert_eq!(five.exit_at(), instant(90_000));
+        assert!(
+            matches!(
+                five.cause(),
+                ExitCause::AfterHalt {
+                    signal: HaltSignal::QuoteGap,
+                    ..
+                }
+            ),
+            "{:?}",
+            five.cause()
+        );
+    }
+
+    /// Under the quote-gap rule a name silent for the gap at a read is halted there, before any later event shows it.
+    #[test]
+    fn test_a_silence_already_long_enough_at_a_read_halts_the_name() {
+        let mut labeler = gapped(60);
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
+        assert!(!labeler.halted(&symbol("AAA"), instant(30_000)));
+        assert!(labeler.halted(&symbol("AAA"), instant(61_000)));
+        assert!(!labeler.halted(&symbol("BBB"), instant(61_000)));
+    }
+
+    /// A label emitted inside a stretch later found to be a silence is counted once the silence ends, not missed for
+    /// having been emitted before it was known.
+    #[test]
+    fn test_a_label_inside_a_silence_found_later_is_counted() {
+        let mut labeler = gapped(10);
+        let mut labels = Vec::new();
+        for event in [
+            quote("AAA", 0, two_sided(1000, 1002)),
+            quote("BBB", 0, two_sided(2000, 2002)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            quote("BBB", 11_000, two_sided(2000, 2002)),
+            quote("AAA", 90_000, two_sided(1100, 1102)),
+        ] {
+            let mut emitted = Vec::new();
+            labeler.observe(&event, |labeled| emitted.push(labeled));
+            for labeled in &emitted {
+                labeler.count_span(labeled);
+            }
+            labels.extend(emitted);
+        }
+        // AAA's resting label (0.5 s to 10.5 s) was emitted at 11 s, before its silence was known; its horizon label
+        // exits at 90 s after the silence.
+        assert_eq!(labeler.spanning(), 2);
     }
 
     /// Under the quote-gap rule a probe inside a silence of at least the gap exits at the name's next firm quote,
