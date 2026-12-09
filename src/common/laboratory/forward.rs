@@ -194,13 +194,13 @@ impl HaltRule {
     pub fn setting(self) -> String {
         match self {
             Self::Conditions { unresumed_pause } => format!(
-                "conditions_unresumed_pause_seconds={}",
-                unresumed_pause.num_seconds()
+                "conditions_unresumed_pause_milliseconds={}",
+                unresumed_pause.num_milliseconds()
             ),
             Self::QuoteGap(gap) => {
                 format!(
-                    "conditions_and_quote_gap_seconds={}",
-                    gap.span().num_seconds()
+                    "conditions_and_quote_gap_milliseconds={}",
+                    gap.span().num_milliseconds()
                 )
             }
         }
@@ -1899,16 +1899,30 @@ mod tests {
             ))),
             [false, true, true, true]
         );
-        assert_eq!(
-            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()).setting(),
-            "conditions_and_quote_gap_seconds=60"
-        );
+    }
+
+    /// The conditions rule journals its unresumed pause in whole milliseconds, so a part second round-trips exactly.
+    #[test]
+    fn test_the_conditions_rule_journals_its_pause_in_milliseconds() {
         assert_eq!(
             HaltRule::Conditions {
-                unresumed_pause: TimeDelta::seconds(300)
+                unresumed_pause: TimeDelta::milliseconds(1_500)
             }
             .setting(),
-            "conditions_unresumed_pause_seconds=300"
+            "conditions_unresumed_pause_milliseconds=1500"
+        );
+    }
+
+    /// The quote-gap rule journals its gap in whole milliseconds, a part second and the declared minute alike.
+    #[test]
+    fn test_the_quote_gap_rule_journals_its_gap_in_milliseconds() {
+        assert_eq!(
+            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::milliseconds(1_500)).unwrap()).setting(),
+            "conditions_and_quote_gap_milliseconds=1500"
+        );
+        assert_eq!(
+            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()).setting(),
+            "conditions_and_quote_gap_milliseconds=60000"
         );
     }
 
