@@ -189,7 +189,8 @@ pub enum BorrowState {
     Unknown,
 }
 
-/// A name on a session, the unit an unknown borrow is one fact over: every short on it that day is borrowable or none.
+/// A name on a session, the unit an unknown borrow is one fact over: every short on the name that day whose borrow is
+/// unknown shares one assumed state; a snapshot known mid-session gives the shorts after it a read.
 type NameSession = (Symbol, SessionDate);
 
 /// What a leg's borrow reads as once an unknown name-session takes its assumed state.

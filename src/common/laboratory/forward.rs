@@ -1871,6 +1871,246 @@ mod tests {
         );
     }
 
+    /// A halt resolves the probes due strictly before it first: a probe a millisecond before the halt exits at its
+    /// horizon, and one at the halt's own instant waits through it.
+    #[test]
+    fn test_a_halt_holds_a_probe_at_its_own_instant_and_not_one_before() {
+        let run = |halted_at: i64| {
+            let mut labeler = labeler(&[5], 60);
+            let mut labels = Vec::new();
+            labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+                labels.push(labeled)
+            });
+            track(
+                &mut labeler,
+                &read("AAA", 2, 500, 0, 1000, 1002),
+                &mut labels,
+            );
+            for event in [
+                halt("AAA", halted_at, Halt::Paused),
+                halt("AAA", 10_000, Halt::Resumed),
+                quote("AAA", 11_000, two_sided(1010, 1012)),
+            ] {
+                labeler.observe(&event, |labeled| labels.push(labeled));
+            }
+            labeler.close(|labeled| labels.push(labeled));
+            let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
+            (five.exit_at(), five.cause())
+        };
+        assert_eq!(run(5_501), (instant(5_500), ExitCause::Horizon));
+        assert_eq!(
+            run(5_500),
+            (
+                instant(11_000),
+                ExitCause::AfterHalt {
+                    probed_at: instant(5_500),
+                    signal: HaltSignal::Condition,
+                }
+            )
+        );
+    }
+
+    /// A pause code on a name already paused keeps the firm quote in force when the halt opened, so a probe held
+    /// through the close is labeled at it rather than at a quote shown inside the halt.
+    #[test]
+    fn test_a_second_pause_keeps_the_quote_from_before_the_first() {
+        let mut labeler = labeler(&[5], 60);
+        let mut labels = Vec::new();
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+            labels.push(labeled)
+        });
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            halt("AAA", 1_000, Halt::Paused),
+            quote("AAA", 7_000, two_sided(900, 902)),
+            halt("AAA", 8_000, Halt::Paused),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        labeler.close(|labeled| labels.push(labeled));
+        let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
+        assert!(
+            matches!(five.cause(), ExitCause::HaltedThroughClose { .. }),
+            "{:?}",
+            five.cause()
+        );
+        assert_eq!(
+            five.label().unwrap().exit(),
+            ExitQuote::new(cents(1000), cents(1002)).unwrap()
+        );
+    }
+
+    /// Firm quotes fold into one entry per whole second, its lowest bid and highest ask, and a second is kept until it
+    /// falls more than one past the longest horizon behind the latest.
+    #[test]
+    fn test_extremes_fold_per_second_and_keep_one_past_the_longest_horizon() {
+        let mut labeler = labeler(&[5], 60);
+        let origin = instant(0).timestamp();
+        let seen = |labeler: &mut Labeler, milliseconds: i64, bid: i64, ask: i64| {
+            labeler.observe(&quote("AAA", milliseconds, two_sided(bid, ask)), |_| {});
+            labeler.extremes[&symbol("AAA")]
+                .iter()
+                .map(|(second, low, high)| (second - origin, *low, *high))
+                .collect::<Vec<_>>()
+        };
+        seen(&mut labeler, 0, 1000, 1002);
+        assert_eq!(
+            seen(&mut labeler, 500, 990, 1001),
+            [(0, cents(990), cents(1002))]
+        );
+        assert_eq!(
+            seen(&mut labeler, 1_500, 1010, 1012),
+            [(0, cents(990), cents(1002)), (1, cents(1010), cents(1012))]
+        );
+        // Second 6 is the longest horizon plus one past second 0, so second 0 is kept.
+        assert_eq!(
+            seen(&mut labeler, 6_000, 1020, 1022),
+            [
+                (0, cents(990), cents(1002)),
+                (1, cents(1010), cents(1012)),
+                (6, cents(1020), cents(1022))
+            ]
+        );
+        assert_eq!(
+            seen(&mut labeler, 7_000, 1030, 1032),
+            [
+                (1, cents(1010), cents(1012)),
+                (6, cents(1020), cents(1022)),
+                (7, cents(1030), cents(1032))
+            ]
+        );
+    }
+
+    /// A label emitted while its name's silence is still open is counted once the silence runs to the last read.
+    #[test]
+    fn test_a_silence_open_through_the_last_read_counts_the_labels_inside_it() {
+        let mut labeler = gapped(10);
+        let mut labels = Vec::new();
+        for event in [
+            quote("AAA", 0, two_sided(1000, 1002)),
+            quote("BBB", 0, two_sided(2000, 2002)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        let mut emitted = Vec::new();
+        labeler.observe(&quote("BBB", 11_000, two_sided(2000, 2002)), |labeled| {
+            emitted.push(labeled)
+        });
+        for labeled in &emitted {
+            labeler.count_span(labeled);
+        }
+        // AAA's resting label (0.5 s to 10.5 s) is emitted at 11 s, and AAA is silent from 0 s to the last read.
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(labeler.spanning(), 1);
+    }
+
+    /// A label whose span ends at its name's latest event leaves no stretch open behind it, so a silence after that
+    /// event does not count it.
+    #[test]
+    fn test_a_label_ending_at_its_names_last_event_is_not_left_open() {
+        let mut labeler = gapped(1);
+        let mut labels = Vec::new();
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+            labels.push(labeled)
+        });
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            quote("AAA", 2_000, two_sided(1000, 1002)),
+            FoldEvent::Clock(instant(5_500)),
+            quote("AAA", 5_500, two_sided(1000, 1002)),
+        ] {
+            let mut emitted = Vec::new();
+            labeler.observe(&event, |labeled| emitted.push(labeled));
+            for labeled in &emitted {
+                labeler.count_span(labeled);
+            }
+            labels.extend(emitted);
+        }
+        let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5)));
+        assert_eq!(five.label().exit_at(), instant(5_500));
+        assert_eq!(labeler.spanning(), 0);
+    }
+
+    /// A label's span touches a halt or silence only at an endpoint without overlapping it: a halt opening at its
+    /// exit, a silence starting at its exit, and a silence ending at its read span none of it.
+    #[test]
+    fn test_a_halt_or_silence_meeting_a_label_at_an_endpoint_is_not_spanned() {
+        let five = |labels: &[Labeled], at: i64| {
+            Labeled::Horizon(at_horizon(labels, "AAA", at, Horizon::After(seconds(5))))
+        };
+        // A pause opening at the label's exit.
+        let mut labeler = labeler(&[5], 1);
+        let mut labels = Vec::new();
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+            labels.push(labeled)
+        });
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            FoldEvent::Clock(instant(5_500)),
+            halt("AAA", 5_500, Halt::Paused),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        assert!(!labeler.spans_halt(&five(&labels, 500)));
+        // A silence starting at the label's exit.
+        let mut labeler = gapped(1);
+        let mut labels = Vec::new();
+        labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+            labels.push(labeled)
+        });
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            FoldEvent::Clock(instant(5_500)),
+            quote("AAA", 5_500, two_sided(1000, 1002)),
+            quote("AAA", 90_000, two_sided(1000, 1002)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        assert!(!labeler.spans_halt(&five(&labels, 500)));
+        // A silence ending at the label's read.
+        let mut labeler = gapped(1);
+        let mut labels = Vec::new();
+        for event in [
+            quote("AAA", 0, two_sided(1000, 1002)),
+            quote("AAA", 90_000, two_sided(1000, 1002)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        track(
+            &mut labeler,
+            &read("AAA", 3, 90_000, 90_000, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            FoldEvent::Clock(instant(95_000)),
+            quote("AAA", 95_000, two_sided(1000, 1002)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        assert!(!labeler.spans_halt(&five(&labels, 90_000)));
+    }
+
     #[test]
     fn test_each_horizon_reads_the_last_valid_quote_at_or_before_it() {
         let mut labeler = labeler(&[1, 5, 23_398], 60);
