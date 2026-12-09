@@ -1933,10 +1933,13 @@ mod tests {
         }
         labeler.close(|labeled| labels.push(labeled));
         let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
-        assert!(
-            matches!(five.cause(), ExitCause::HaltedThroughClose { .. }),
-            "{:?}",
-            five.cause()
+        assert_eq!(
+            five.cause(),
+            ExitCause::HaltedThroughClose {
+                probed_at: instant(5_500),
+                signal: HaltSignal::Condition,
+                adverse: Adverse::new(Some(cents(900)), Some(cents(1002))),
+            }
         );
         assert_eq!(
             five.label().unwrap().exit(),
