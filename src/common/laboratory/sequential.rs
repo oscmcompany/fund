@@ -674,13 +674,7 @@ mod tests {
         assert_eq!(read.success, SuccessStop::Armed);
         assert_eq!(read.unmeasured, [(session(3), f64::INFINITY)]);
         differences.insert(session(3), Some(f64::NEG_INFINITY));
-        let read = read_in_order(
-            &sessions,
-            &differences,
-            0.0,
-            haircut(),
-            Support::Unbounded,
-        );
+        let read = read_in_order(&sessions, &differences, 0.0, haircut(), Support::Unbounded);
         assert_eq!(read.unmeasured, [(session(3), f64::NEG_INFINITY)]);
     }
 
