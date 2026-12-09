@@ -283,16 +283,15 @@ pub enum EntryCap {
 }
 
 impl EntryCap {
-    /// Whether `entries` already hold the cap inside the span ending at `at`, the span's far end excluded.
-    fn full(self, entries: &BTreeSet<DateTime<Utc>>, at: DateTime<Utc>) -> bool {
+    /// Whether `entries`, one instant per entry kept, already hold the cap inside the span ending at `at`, the span's
+    /// far end excluded.
+    fn full(self, entries: &[DateTime<Utc>], at: DateTime<Utc>) -> bool {
         match self {
             Self::Unlimited => false,
             Self::PerSpan { entries: cap, span } => {
                 let recent = entries
-                    .range((
-                        std::ops::Bound::Excluded(at - span),
-                        std::ops::Bound::Included(at),
-                    ))
+                    .iter()
+                    .filter(|entered| at - span < **entered && **entered <= at)
                     .count();
                 recent >= cap.get() as usize
             }
@@ -301,20 +300,21 @@ impl EntryCap {
 }
 
 /// Keeps the trades `cap` allows, read in entry-time order per name whatever order they were collected in, and
-/// returns how many it dropped; a stable sort keeps the collected order of entries at one instant.
-fn within_cap(trades: &mut Vec<Trade>, cap: EntryCap) -> usize {
+/// returns each dropped trade's name and entry instant; a stable sort keeps the collected order at one instant.
+fn within_cap(trades: &mut Vec<Trade>, cap: EntryCap) -> Vec<(Symbol, DateTime<Utc>)> {
     trades.sort_by_key(Trade::entered_at);
-    let mut entries: BTreeMap<Symbol, BTreeSet<DateTime<Utc>>> = BTreeMap::new();
-    let before = trades.len();
+    let mut entries: BTreeMap<Symbol, Vec<DateTime<Utc>>> = BTreeMap::new();
+    let mut dropped = Vec::new();
     trades.retain(|trade| {
         let entered = entries.entry(trade.symbol().clone()).or_default();
         let full = cap.full(entered, trade.entered_at());
-        if !full {
-            entered.insert(trade.entered_at());
+        match full {
+            true => dropped.push((trade.symbol().clone(), trade.entered_at())),
+            false => entered.push(trade.entered_at()),
         }
         !full
     });
-    before - trades.len()
+    dropped
 }
 
 /// How an arm sizes each admitted trade.
@@ -704,18 +704,24 @@ impl<'a> WalkState<'a> {
     }
 
     /// Drops each trade past its arm's entry cap, read in entry-time order per threshold and name, so which trade a
-    /// cap keeps does not hang on the order the labels resolved in; each dropped trade is tallied.
+    /// cap keeps does not hang on the order the labels resolved in; a name's entry at one instant is tallied once
+    /// however many thresholds drop it.
     fn cap_entries(&mut self) {
+        let mut dropped: BTreeSet<(Name, Symbol, DateTime<Utc>)> = BTreeSet::new();
         for ((name, _), trades) in self.trades.iter_mut() {
             let arm = self
                 .arms
                 .iter()
                 .find(|arm| &arm.name == name)
                 .expect("every keyed arm is walked");
-            for _ in 0..within_cap(trades, arm.sizing.entries) {
-                self.refused
-                    .add((name.clone(), WalkDecisionRefusal::EntryCapped));
-            }
+            dropped.extend(
+                within_cap(trades, arm.sizing.entries)
+                    .into_iter()
+                    .map(|(symbol, entered_at)| (name.clone(), symbol, entered_at)),
+            );
+        }
+        for (name, _, _) in dropped {
+            self.refused.add((name, WalkDecisionRefusal::EntryCapped));
         }
     }
 
@@ -1467,7 +1473,7 @@ mod tests {
             entered("AAA", 20),
             entered("AAA", 10),
         ];
-        assert_eq!(within_cap(&mut collected, cap), 1);
+        assert_eq!(within_cap(&mut collected, cap), [(symbol("AAA"), instant(30))]);
         assert_eq!(
             collected
                 .iter()
@@ -1480,7 +1486,8 @@ mod tests {
             ]
         );
         let mut unlimited = vec![entered("AAA", 30), entered("AAA", 20), entered("AAA", 10)];
-        assert_eq!(within_cap(&mut unlimited, EntryCap::Unlimited), 0);
+        assert_eq!(within_cap(&mut unlimited, EntryCap::Unlimited), []);
+        assert_eq!(unlimited.len(), 3);
     }
 
     /// A cap of two entries per ten seconds is full at the third inside the span and frees once the first falls out
@@ -1493,11 +1500,13 @@ mod tests {
             entries: std::num::NonZeroU32::new(2).unwrap(),
             span: chrono::TimeDelta::seconds(10),
         };
-        let entries: BTreeSet<DateTime<Utc>> = [second(0), second(4)].into_iter().collect();
+        let entries = [second(0), second(4)];
         assert!(cap.full(&entries, second(5)));
         assert!(cap.full(&entries, second(9)));
         assert!(!cap.full(&entries, second(10)));
         assert!(!EntryCap::Unlimited.full(&entries, second(5)));
+        // Two entries at one instant are two entries.
+        assert!(cap.full(&[second(4), second(4)], second(4)));
     }
 
     /// The band is a backstop read in exact ticks: a ten percent move is inside it and one tick more is out.

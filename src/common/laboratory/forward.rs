@@ -781,7 +781,12 @@ impl Labeler {
             .halted
             .get(symbol)
             .is_some_and(|halt| halt.since() < to);
-        open || self
+        // A silence no event has ended yet, as one a held probe is booked through at the last read.
+        let silent = self
+            .last_seen
+            .get(symbol)
+            .is_some_and(|last| *last < to && self.rule.silent(*last, to));
+        open || silent || self
             .spans
             .get(symbol)
             .is_some_and(|spans| spans.iter().any(|(start, end)| *start < to && *end > from))
@@ -1479,7 +1484,8 @@ mod tests {
     }
 
     /// Under the quote-gap rule a probe inside a silence of at least the gap exits at the name's next firm quote,
-    /// one in a shorter silence at the quote in force at it, and a halt no quote ends by the last read is unread.
+    /// one in a shorter silence at the quote in force at it, and one whose silence no quote ends by the last read is
+    /// booked there; each held label is counted as spanning its silence, ended or still open.
     #[test]
     fn test_a_silence_past_the_gap_holds_a_probe_and_a_shorter_one_does_not() {
         let mut labeler = labeler(&[5], 60).halting(HaltRule::QuoteGap {
@@ -1490,10 +1496,11 @@ mod tests {
             quote("AAA", 0, two_sided(1000, 1002)),
             quote("BBB", 0, two_sided(2000, 2002)),
             quote("CCC", 0, two_sided(3000, 3002)),
+            quote("DDD", 0, two_sided(4000, 4002)),
         ] {
             labeler.observe(&event, |labeled| labels.push(labeled));
         }
-        for (raw, bid) in [("AAA", 1000), ("BBB", 2000), ("CCC", 3000)] {
+        for (raw, bid) in [("AAA", 1000), ("BBB", 2000), ("CCC", 3000), ("DDD", 4000)] {
             track(
                 &mut labeler,
                 &read(raw, 2, 500, 0, bid, bid + 2),
@@ -1544,6 +1551,13 @@ mod tests {
         assert_eq!(
             five("CCC").label().unwrap().exit(),
             ExitQuote::new(cents(3000), cents(3002)).unwrap()
+        );
+        // DDD never quotes or prints again, so only a silence still open at the last read holds its label.
+        assert_eq!(
+            ["AAA", "BBB", "CCC", "DDD"].map(|raw| labeler.spans_halt(&Labeled::Horizon(
+                at_horizon(&labels, raw, 500, Horizon::After(seconds(5)))
+            ))),
+            [false, true, true, true]
         );
         assert_eq!(
             HaltRule::QuoteGap {

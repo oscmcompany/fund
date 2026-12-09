@@ -396,7 +396,6 @@ impl Ledger {
         Ok(closed)
     }
 
-    /// Each closed session's return on the equity it opened with, the series a Sharpe reads.
     /// The equity each closed session opened with: the opening cash for the first, each close for the next.
     pub fn openings(&self) -> BTreeMap<SessionDate, Cash> {
         let mut start = self.opening;
@@ -406,6 +405,7 @@ impl Ledger {
             .collect()
     }
 
+    /// Each closed session's return on the equity it opened with, the series a Sharpe reads.
     pub fn returns(&self) -> Result<Series, SeriesRefusal> {
         let mut start = self.opening;
         Series::new(self.closes.iter().map(|(session, end)| {
