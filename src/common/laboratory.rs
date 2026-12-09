@@ -20,6 +20,7 @@ pub mod residual;
 pub mod risk_free;
 pub mod sample;
 pub mod score;
+pub mod sequential;
 pub mod series;
 pub mod share;
 pub mod sharpe;

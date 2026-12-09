@@ -74,6 +74,10 @@ promoted into the archive.
 - Beside any confirm reading, report how many declared questions were re-checked over the same sessions and the
   standard errors that count requires through `common::laboratory::haircut`, since at a 5% bar at least one of ten
   independent questions read on one block passes by luck about 40% of the time; the count informs and gates nothing
+- Read a confirm block's sessions in their declared order through `laboratory::sequential::read_in_order`: the
+  futility stop kills an arm once its upper bound at the haircut level sits below the bar with `QUOTED_BLOCKS`
+  sessions read, and admits nothing; the success stop, a betting confidence sequence whose bets the daily loss limit
+  bounds, is journaled and admits nothing until a read is long enough
 - Scope a kill precisely — say exactly what was refuted and under what conditions, because over-claiming a
   refutation closes doors that are still open and under-claiming reopens ones that are shut; record what would reopen
   it (a cost level, a data source, a latency), since a change in what we can do undoes a refutation that rested on it;
