@@ -185,9 +185,25 @@ pub enum TicksError {
     /// The minutes written do not hold what was staged, so the upload is abandoned before it completes.
     #[error("{0}")]
     Tally(TallyMismatch),
-    /// The stored file's footer counts other rows than were written, so the object is deleted.
-    #[error("the stored footer counts {stored} rows where {written} were written")]
-    Stored { stored: i64, written: u64 },
+    /// The stored file could not be read back, so it is left in place unverified.
+    #[error("the stored file was not read back: {0}")]
+    ReadBack(BucketError),
+    /// The stored file's footer is not the rows written; `deleted` is false when the object remains.
+    #[error("the stored footer {footer} where {written} rows were written; deleted: {deleted}")]
+    Stored {
+        footer: StoredFooter,
+        written: u64,
+        deleted: bool,
+    },
+}
+
+/// What a stored session file's footer was read back as.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoredFooter {
+    #[error("counts {0} rows")]
+    Rows(i64),
+    #[error("is unreadable: {reason}")]
+    Unreadable { reason: String },
 }
 
 /// The rows a session's ticks hold and each millionths column's sum, counted where the rows enter and leave.
@@ -650,55 +666,58 @@ impl Bucket {
     }
 }
 
-/// The row count a stored session file's footer records, read from the file's tail alone.
-async fn stored_rows(archive: &Bucket, key: &TicksKey) -> Result<i64, TicksError> {
-    let unread = |reason: String| TicksError::Parquet { reason };
-    let (length, tag) = archive
-        .extent(key)
-        .await
-        .map_err(|error| unread(error.to_string()))?
-        .ok_or_else(|| unread("the file vanished once written".to_string()))?;
-    let tail_start = length
-        .checked_sub(FOOTER_TAIL)
-        .ok_or_else(|| unread(format!("{length} bytes hold no footer")))?;
+/// The footer of the session file stored under `key`, read from its tail alone; refused only when a read fails.
+async fn stored_footer(archive: &Bucket, key: &TicksKey) -> Result<StoredFooter, BucketError> {
+    let Some((length, tag)) = archive.extent(key).await? else {
+        return Ok(StoredFooter::Unreadable {
+            reason: "the file vanished once written".to_string(),
+        });
+    };
+    let Some(tail_start) = length.checked_sub(FOOTER_TAIL) else {
+        return Ok(StoredFooter::Unreadable {
+            reason: format!("{length} bytes hold no footer"),
+        });
+    };
     let tail = archive
         .get_range_billed(key, &tag, tail_start..length)
-        .await
-        .map_err(|error| unread(error.to_string()))?;
-    let metadata = archive
-        .get_range_billed(key, &tag, metadata_span(length, &tail)?)
-        .await
-        .map_err(|error| unread(error.to_string()))?;
-    rows_in(&metadata)
+        .await?;
+    let span = match metadata_span(length, &tail) {
+        Ok(span) => span,
+        Err(reason) => return Ok(StoredFooter::Unreadable { reason }),
+    };
+    let metadata = archive.get_range_billed(key, &tag, span).await?;
+    Ok(match rows_in(&metadata) {
+        Ok(rows) => StoredFooter::Rows(rows),
+        Err(reason) => StoredFooter::Unreadable { reason },
+    })
 }
 
 /// The bytes a Parquet file ends with: its metadata's length and the magic.
 const FOOTER_TAIL: u64 = 8;
 
 /// Where a file of `length` bytes holds its metadata, read from the `tail` it ends with.
-fn metadata_span(length: u64, tail: &[u8]) -> Result<std::ops::Range<u64>, TicksError> {
-    let unread = |reason: String| TicksError::Parquet { reason };
+fn metadata_span(length: u64, tail: &[u8]) -> Result<std::ops::Range<u64>, String> {
     let (size, magic) = match tail {
         [size @ .., m0, m1, m2, m3] if size.len() == 4 => (size, [*m0, *m1, *m2, *m3]),
-        _ => return Err(unread(format!("a tail of {} bytes", tail.len()))),
+        _ => return Err(format!("a tail of {} bytes", tail.len())),
     };
     if &magic != b"PAR1" {
-        return Err(unread("the file does not end as Parquet".to_string()));
+        return Err("the file does not end as Parquet".to_string());
     }
     let size = u64::from(u32::from_le_bytes(size.try_into().expect("four bytes")));
     let end = length
         .checked_sub(FOOTER_TAIL)
-        .ok_or_else(|| unread(format!("{length} bytes hold no footer")))?;
+        .ok_or_else(|| format!("{length} bytes hold no footer"))?;
     end.checked_sub(size)
         .map(|start| start..end)
-        .ok_or_else(|| unread(format!("a footer of {size} bytes in {length}")))
+        .ok_or_else(|| format!("a footer of {size} bytes in {length}"))
 }
 
 /// The row count a file's metadata records.
-fn rows_in(metadata: &[u8]) -> Result<i64, TicksError> {
+fn rows_in(metadata: &[u8]) -> Result<i64, String> {
     parquet::file::metadata::ParquetMetaDataReader::decode_metadata(metadata)
         .map(|metadata| metadata.file_metadata().num_rows())
-        .map_err(parquet_error)
+        .map_err(|error| error.to_string())
 }
 
 impl MinuteSink for TicksWriter {
@@ -724,7 +743,7 @@ impl MinuteSink for TicksWriter {
     }
 
     /// Writes the footer and completes the object, then reads the stored footer's row count back and deletes the
-    /// object unless it is the count written.
+    /// object when it is not the count written; a read that fails leaves the object in place and refuses.
     async fn finish(self) -> Result<Stored, TicksError> {
         let Self {
             archive,
@@ -742,16 +761,27 @@ impl MinuteSink for TicksWriter {
             }
         };
         let stored = upload.finish(last).await.map_err(TicksError::Upload)?;
-        let rows = stored_rows(&archive, &key).await?;
-        if u64::try_from(rows).ok() == Some(tally.rows()) {
+        let footer = stored_footer(&archive, &key)
+            .await
+            .map_err(TicksError::ReadBack)?;
+        let whole = match &footer {
+            StoredFooter::Rows(rows) => u64::try_from(*rows) == Ok(tally.rows()),
+            StoredFooter::Unreadable { .. } => false,
+        };
+        if whole {
             return Ok(stored);
         }
-        if let Err(error) = archive.delete(&key).await {
-            tracing::error!(path = %Key::from(key).path(), %error, "A file whose footer disagrees was not deleted");
-        }
+        let deleted = match archive.delete(&key).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(path = %Key::from(key).path(), %error, "A file whose footer disagrees was not deleted");
+                false
+            }
+        };
         Err(TicksError::Stored {
-            stored: rows,
+            footer,
             written: tally.rows(),
+            deleted,
         })
     }
 
@@ -956,6 +986,7 @@ pub(crate) mod tests {
             rows_in(&file[span.start as usize..span.end as usize]),
             Ok(3)
         );
+        assert!(rows_in(&file[span.start as usize + 1..span.end as usize]).is_err());
         assert!(metadata_span(length, b"\x10\0\0\0PAR2").is_err());
         assert!(metadata_span(4, b"\xff\0\0\0PAR1").is_err());
     }
