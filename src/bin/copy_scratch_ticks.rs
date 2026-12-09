@@ -1,13 +1,17 @@
 //! Copies every session of cleaned ticks in a bucket's `scratch/ticks/` into the archive's ticks family, once, on a
-//! held archiver: `copy_scratch_ticks <source-bucket>`. Each copy is journaled, and a session already in the family is
-//! journaled as found when its footer counts the scratch file's rows, else deleted and copied again, so a rerun resumes.
+//! held archiver: `copy_scratch_ticks <source-bucket> <sessions-at-once>`. Each copy is journaled, and a session in
+//! the family is journaled as found when its footer counts the scratch rows, else replaced, so a rerun resumes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use chrono::Utc;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use fund::common::heal::{FoldVersion, Leg};
@@ -25,7 +29,7 @@ use fund::storage::provenance::Provenance;
 use fund::storage::ticks::scratch::{Found, from_scratch, verify_found};
 use fund::storage::ticks::{MinuteStage, TicksError, scratch_footer, store_minutes, stored_footer};
 
-const USAGE: &str = "copy_scratch_ticks <source-bucket>";
+const USAGE: &str = "copy_scratch_ticks <source-bucket> <sessions-at-once>";
 const SERVICE: &str = "copy_scratch_ticks";
 
 /// Why one session was not copied.
@@ -72,8 +76,14 @@ fn fold_version(key: &TicksKey) -> Option<FoldVersion> {
 async fn provenance(
     archive: &Bucket,
     key: &ScratchTicksKey,
-    journal: &Journal,
+    journal: &Mutex<Journal>,
 ) -> Result<Provenance, CopyRefusal> {
+    let (run_id, commit) = {
+        let journal = journal.lock().map_err(|_| {
+            CopyRefusal::Journal(std::io::Error::other("the journal's lock is poisoned"))
+        })?;
+        (journal.run_id(), journal.commit().cloned())
+    };
     let raw = raw_key(key);
     let unprovenanced = |entry| CopyRefusal::Unprovenanced {
         path: raw.path(),
@@ -90,13 +100,8 @@ async fn provenance(
     let fetched_at = stored
         .fetched_at()
         .ok_or_else(|| unprovenanced("fetch time"))?;
-    Ok(Provenance::new(
-        subscription,
-        fetched_at,
-        journal.run_id(),
-        journal.commit().cloned(),
-    )
-    .folded(fold_version(&key.archived())))
+    Ok(Provenance::new(subscription, fetched_at, run_id, commit)
+        .folded(fold_version(&key.archived())))
 }
 
 /// Copies one session and journals it: the footer's row count must match the rows staged, and `store_minutes` refuses
@@ -105,7 +110,7 @@ async fn copy(
     source: &Bucket,
     archive: &Bucket,
     key: &ScratchTicksKey,
-    journal: &mut Journal,
+    journal: &Mutex<Journal>,
 ) -> Result<u64, CopyRefusal> {
     let provenance = provenance(archive, key, journal).await?;
     let file = Bytes::from(
@@ -147,12 +152,11 @@ async fn copy(
     )
     .await
     .map_err(CopyRefusal::Ticks)?;
-    journal
-        .append(
-            Utc::now(),
-            Observation::TicksCopied(TicksCopied::new(target, written.rows())),
-        )
-        .map_err(CopyRefusal::Journal)?;
+    append(
+        journal,
+        Observation::TicksCopied(TicksCopied::new(target, written.rows())),
+    )
+    .map_err(CopyRefusal::Journal)?;
     Ok(written.rows())
 }
 
@@ -164,8 +168,12 @@ async fn main() -> ExitCode {
     let span = started.span();
     async move {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
-        let [source_name] = arguments.as_slice() else {
+        let [source_name, at_once] = arguments.as_slice() else {
             tracing::error!(usage = USAGE, "Usage refused");
+            return RefusedToStart.into();
+        };
+        let Ok(at_once) = at_once.parse::<NonZeroUsize>() else {
+            tracing::error!(usage = USAGE, at_once, "Sessions at once refused");
             return RefusedToStart.into();
         };
         let (parameters, configuration) = match resolved(parameters) {
@@ -173,8 +181,7 @@ async fn main() -> ExitCode {
             Err(refused) => return refused.into(),
         };
         // The lock is held until the process exits.
-        let (mut journal, _lock) = match started.open(parameters.journal_directory(), configuration)
-        {
+        let (journal, _lock) = match started.open(parameters.journal_directory(), configuration) {
             Ok(opened) => opened,
             Err(refused) => return refused.into(),
         };
@@ -190,7 +197,7 @@ async fn main() -> ExitCode {
             }
         };
         let source = Bucket::named_by(&sdk_configuration, source_name.clone());
-        let refused = copy_all(&source, &archive, &mut journal).await;
+        let refused = copy_all(&source, &archive, journal, at_once).await;
         let all_shipped = ship_logged(
             &profile,
             Host::Archiver,
@@ -208,9 +215,14 @@ async fn main() -> ExitCode {
     .await
 }
 
-/// Copies every scratch session not yet in the family, returning how many were refused, or `None` when the scratch
-/// ticks could not be listed or a journal append failed.
-async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> Option<usize> {
+/// Copies every scratch session not yet in the family, `at_once` sessions at a time, returning how many were refused,
+/// or `None` when the scratch ticks could not be listed, a journal append failed or a session's task panicked.
+async fn copy_all(
+    source: &Bucket,
+    archive: &Bucket,
+    journal: Journal,
+    at_once: NonZeroUsize,
+) -> Option<usize> {
     let paths = match source.list(&SeriesPrefix::scratch_ticks()).await {
         Ok(paths) => paths,
         Err(error) => {
@@ -225,85 +237,50 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
     tracing::info!(
         sessions = keys.len(),
         passed_over = others.len(),
+        at_once,
         "Scratch ticks listed"
     );
+    let journal = Arc::new(Mutex::new(journal));
+    let mut keys = keys.into_iter().filter_map(|(_, key)| key);
+    // A stop starts no further session and waits for the running ones, which cannot be aborted on their threads.
+    let mut running = JoinSet::new();
+    let mut running_paths = HashMap::new();
+    let mut stopped = false;
     let mut refused = BTreeMap::new();
     let (mut copied, mut skipped) = (0_u64, 0_u64);
-    for key in keys.into_iter().filter_map(|(_, key)| key) {
-        let path = key.archived().path();
-        match archive.stored(&Key::from(key.archived())).await {
-            Ok(Some(stored)) => {
-                let footers = match (
-                    stored_footer(archive, &key.archived()).await,
-                    scratch_footer(source, &key).await,
-                ) {
-                    (Ok(archived), Ok(scratch)) => (archived, scratch),
-                    (Err(error), _) | (_, Err(error)) => {
-                        refused.insert(path, CopyRefusal::Bucket(error).to_string());
-                        continue;
-                    }
-                };
-                match verify_found(&footers.0, &footers.1) {
-                    Found::Verified { rows } => {
-                        let found = TicksFound::new(
-                            key.archived(),
-                            stored.length(),
-                            rows,
-                            stored.run_id(),
-                            stored.fetched_at(),
-                        );
-                        if let Err(error) =
-                            journal.append(Utc::now(), Observation::TicksFound(found))
-                        {
-                            tracing::error!(path, %error, "Found session not journaled; stopping");
-                            return None;
-                        }
-                        skipped += 1;
-                        continue;
-                    }
-                    Found::Unverifiable { reason } => {
-                        refused.insert(path, reason);
-                        continue;
-                    }
-                    Found::Unverified(cause) => {
-                        tracing::warn!(
-                            path,
-                            ?cause,
-                            "Found session unverified; deleting and copying again"
-                        );
-                        // Journaled before the delete is sent, so every delete sent is on record even if the run stops after it.
-                        let deleted = TicksDeleted::new(key.archived(), cause);
-                        if let Err(error) =
-                            journal.append(Utc::now(), Observation::TicksDeleted(deleted))
-                        {
-                            tracing::error!(path, %error, "Deletion not journaled; stopping");
-                            return None;
-                        }
-                        if let Err(error) = archive.delete(&Key::from(key.archived())).await {
-                            refused.insert(path, CopyRefusal::Bucket(error).to_string());
-                            continue;
-                        }
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                refused.insert(path, CopyRefusal::Bucket(error).to_string());
-                continue;
-            }
+    loop {
+        while !stopped && running.len() < at_once.get() {
+            let Some(key) = keys.next() else { break };
+            let (source, archive, journal) =
+                (source.clone(), archive.clone(), Arc::clone(&journal));
+            let (runtime, span) = (Handle::current(), tracing::Span::current());
+            // A blocking thread drives each session, whose storage futures are not `Send` and so cannot be spawned.
+            let path = key.archived().path();
+            let task = running.spawn_blocking(move || {
+                runtime.block_on(settle(&source, &archive, &key, &journal).instrument(span))
+            });
+            running_paths.insert(task.id(), path);
         }
-        match copy(source, archive, &key, journal).await {
-            Ok(rows) => {
-                copied += 1;
-                tracing::info!(path, rows, "Session copied");
+        let Some(joined) = running.join_next_with_id().await else {
+            break;
+        };
+        let (id, settled) = match joined {
+            Ok((id, settled)) => (id, Ok(settled)),
+            Err(error) => (error.id(), Err(error)),
+        };
+        let path = running_paths
+            .remove(&id)
+            .expect("every running task's path is held");
+        match settled {
+            Ok(Settled::Copied) => copied += 1,
+            Ok(Settled::Found) => skipped += 1,
+            Ok(Settled::Refused(reason)) => {
+                refused.insert(path, reason);
             }
-            Err(CopyRefusal::Journal(error)) => {
-                tracing::error!(path, %error, "Copy not journaled; stopping");
-                return None;
-            }
-            Err(refusal) => {
-                tracing::warn!(path, %refusal, "Session not copied");
-                refused.insert(path, refusal.to_string());
+            Ok(Settled::Stopped) => stopped = true,
+            Err(error) => {
+                tracing::error!(path, %error, "Session task failed; stopping");
+                stopped = true;
             }
         }
     }
@@ -312,7 +289,97 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
         skipped,
         refused = refused.len(),
         ?refused,
+        stopped,
         "Copy finished"
     );
-    Some(refused.len())
+    (!stopped).then_some(refused.len())
+}
+
+/// How one session ended.
+enum Settled {
+    Copied,
+    Found,
+    Refused(String),
+    /// The shared journal could not be written, so the run stops.
+    Stopped,
+}
+
+/// Appends under the shared journal's lock, which is never held across an await.
+fn append(journal: &Mutex<Journal>, observation: Observation) -> std::io::Result<()> {
+    journal
+        .lock()
+        .map_err(|_| std::io::Error::other("the journal's lock is poisoned"))?
+        .append(Utc::now(), observation)
+}
+
+/// Copies one session unless it is already in the family with its scratch file's row count.
+async fn settle(
+    source: &Bucket,
+    archive: &Bucket,
+    key: &ScratchTicksKey,
+    journal: &Mutex<Journal>,
+) -> Settled {
+    let path = key.archived().path();
+    match archive.stored(&Key::from(key.archived())).await {
+        Ok(Some(stored)) => {
+            let footers = match (
+                stored_footer(archive, &key.archived()).await,
+                scratch_footer(source, key).await,
+            ) {
+                (Ok(archived), Ok(scratch)) => (archived, scratch),
+                (Err(error), _) | (_, Err(error)) => {
+                    return Settled::Refused(CopyRefusal::Bucket(error).to_string());
+                }
+            };
+            match verify_found(&footers.0, &footers.1) {
+                Found::Verified { rows } => {
+                    let found = TicksFound::new(
+                        key.archived(),
+                        stored.length(),
+                        rows,
+                        stored.run_id(),
+                        stored.fetched_at(),
+                    );
+                    if let Err(error) = append(journal, Observation::TicksFound(found)) {
+                        tracing::error!(path, %error, "Found session not journaled; stopping");
+                        return Settled::Stopped;
+                    }
+                    return Settled::Found;
+                }
+                Found::Unverifiable { reason } => return Settled::Refused(reason),
+                Found::Unverified(cause) => {
+                    tracing::warn!(
+                        path,
+                        ?cause,
+                        "Found session unverified; deleting and copying again"
+                    );
+                    // Journaled before the delete is sent, so every delete sent is on record even if the run stops after it.
+                    let deleted = TicksDeleted::new(key.archived(), cause);
+                    if let Err(error) = append(journal, Observation::TicksDeleted(deleted)) {
+                        tracing::error!(path, %error, "Deletion not journaled; stopping");
+                        return Settled::Stopped;
+                    }
+                    if let Err(error) = archive.delete(&Key::from(key.archived())).await {
+                        return Settled::Refused(CopyRefusal::Bucket(error).to_string());
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => return Settled::Refused(CopyRefusal::Bucket(error).to_string()),
+    }
+    match copy(source, archive, key, journal).await {
+        Ok(rows) => {
+            tracing::info!(path, rows, "Session copied");
+            Settled::Copied
+        }
+        Err(CopyRefusal::Journal(error)) => {
+            tracing::error!(path, %error, "Copy not journaled; stopping");
+            Settled::Stopped
+        }
+        Err(refusal) => {
+            tracing::warn!(path, %refusal, "Session not copied");
+            Settled::Refused(refusal.to_string())
+        }
+    }
 }
