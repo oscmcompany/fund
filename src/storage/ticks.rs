@@ -28,7 +28,7 @@ use super::{Bucket, BucketError};
 use crate::common::market::ticks::{
     AlpacaQuoteTick, AlpacaTradeTick, Millionths, Placement, RefusedCasts,
 };
-use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
+use crate::common::storage::{Key, ScratchTicksKey, TickKind, TickProvider, TicksKey};
 
 pub mod scratch;
 
@@ -666,26 +666,56 @@ impl Bucket {
     }
 }
 
-/// The footer of the session file stored under `key`, read from its tail alone; refused only when a read fails.
-async fn stored_footer(archive: &Bucket, key: &TicksKey) -> Result<StoredFooter, BucketError> {
-    let Some((length, tag)) = archive.extent(key).await? else {
-        return Ok(StoredFooter::Unreadable {
-            reason: "the file vanished once written".to_string(),
-        });
-    };
+/// The footer of the session file stored under `key`, read from its tail alone at a few billed kilobytes; refused only
+/// when a read fails.
+pub async fn stored_footer(archive: &Bucket, key: &TicksKey) -> Result<StoredFooter, BucketError> {
+    match archive.extent(key).await? {
+        Some((length, tag)) => {
+            footer_of(length, async |range| {
+                archive.get_range_billed(key, &tag, range).await
+            })
+            .await
+        }
+        None => Ok(StoredFooter::Unreadable {
+            reason: "the file is gone".to_string(),
+        }),
+    }
+}
+
+/// The footer of the scratch file under `key`, read from its tail alone; refused only when a read fails.
+pub async fn scratch_footer(
+    source: &Bucket,
+    key: &ScratchTicksKey,
+) -> Result<StoredFooter, BucketError> {
+    match source.extent(key).await? {
+        Some((length, tag)) => {
+            footer_of(length, async |range| {
+                source.get_range(key, &tag, range).await
+            })
+            .await
+        }
+        None => Ok(StoredFooter::Unreadable {
+            reason: "the file is gone".to_string(),
+        }),
+    }
+}
+
+/// The footer of a file of `length` bytes, its tail and then its metadata fetched with `read`.
+async fn footer_of(
+    length: u64,
+    read: impl AsyncFn(std::ops::Range<u64>) -> Result<Bytes, BucketError>,
+) -> Result<StoredFooter, BucketError> {
     let Some(tail_start) = length.checked_sub(FOOTER_TAIL) else {
         return Ok(StoredFooter::Unreadable {
             reason: format!("{length} bytes hold no footer"),
         });
     };
-    let tail = archive
-        .get_range_billed(key, &tag, tail_start..length)
-        .await?;
+    let tail = read(tail_start..length).await?;
     let span = match metadata_span(length, &tail) {
         Ok(span) => span,
         Err(reason) => return Ok(StoredFooter::Unreadable { reason }),
     };
-    let metadata = archive.get_range_billed(key, &tag, span).await?;
+    let metadata = read(span).await?;
     Ok(match rows_in(&metadata) {
         Ok(rows) => StoredFooter::Rows(rows),
         Err(reason) => StoredFooter::Unreadable { reason },

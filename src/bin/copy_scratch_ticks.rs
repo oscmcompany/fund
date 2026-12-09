@@ -1,6 +1,7 @@
 //! Copies every session of cleaned ticks in a bucket's `scratch/ticks/` into the archive's ticks family, once, on a
 //! held archiver: `copy_scratch_ticks <source-bucket>`. Each session copied is journaled under the archiver, and one
-//! already in the family is journaled as found from its metadata alone and skipped, so a run resumes with a whole log.
+//! already in the family is journaled as found once its footer counts the scratch file's rows, or deleted and copied
+//! again when it does not, so a run resumes with a whole log.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -22,8 +23,8 @@ use fund::journal::Journal;
 use fund::records::{RefusedToStart, resolved, ship_logged, start};
 use fund::storage::Bucket;
 use fund::storage::provenance::Provenance;
-use fund::storage::ticks::scratch::from_scratch;
-use fund::storage::ticks::{MinuteStage, TicksError, store_minutes};
+use fund::storage::ticks::scratch::{Found, from_scratch, verify_found};
+use fund::storage::ticks::{MinuteStage, TicksError, scratch_footer, store_minutes, stored_footer};
 
 const USAGE: &str = "copy_scratch_ticks <source-bucket>";
 const SERVICE: &str = "copy_scratch_ticks";
@@ -141,6 +142,7 @@ async fn copy(
         archive,
         target,
         &provenance,
+        // No count of absent values: the DuckDB clean that wrote scratch failed a whole session on a bad cast.
         &RefusedCasts::default(),
         stage,
     )
@@ -232,18 +234,46 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
         let path = key.archived().path();
         match archive.stored(&Key::from(key.archived())).await {
             Ok(Some(stored)) => {
-                let found = TicksFound::new(
-                    key.archived(),
-                    stored.length(),
-                    stored.run_id(),
-                    stored.fetched_at(),
-                );
-                if let Err(error) = journal.append(Utc::now(), Observation::TicksFound(found)) {
-                    tracing::error!(path, %error, "Found session not journaled; stopping");
-                    return None;
+                let footers = match (
+                    stored_footer(archive, &key.archived()).await,
+                    scratch_footer(source, &key).await,
+                ) {
+                    (Ok(archived), Ok(scratch)) => (archived, scratch),
+                    (Err(error), _) | (_, Err(error)) => {
+                        refused.insert(path, CopyRefusal::Bucket(error).to_string());
+                        continue;
+                    }
+                };
+                match verify_found(&footers.0, &footers.1) {
+                    Found::Verified { rows } => {
+                        let found = TicksFound::new(
+                            key.archived(),
+                            stored.length(),
+                            rows,
+                            stored.run_id(),
+                            stored.fetched_at(),
+                        );
+                        if let Err(error) =
+                            journal.append(Utc::now(), Observation::TicksFound(found))
+                        {
+                            tracing::error!(path, %error, "Found session not journaled; stopping");
+                            return None;
+                        }
+                        skipped += 1;
+                        continue;
+                    }
+                    Found::Unverified { reason } => {
+                        tracing::warn!(
+                            path,
+                            reason,
+                            "Found session unverified; deleting and copying again"
+                        );
+                        if let Err(error) = archive.delete(&Key::from(key.archived())).await {
+                            refused.insert(path, CopyRefusal::Bucket(error).to_string());
+                            continue;
+                        }
+                    }
                 }
-                skipped += 1;
-                continue;
             }
             Ok(None) => {}
             Err(error) => {

@@ -100,6 +100,23 @@ fn test_a_billed_read_outside_the_tape_fails_and_is_named() {
     }
 }
 
+/// A grouped import formatted across lines, with a nested group before `fetch`, and a glob import each fail, named at
+/// the line the import opens on.
+#[test]
+fn test_a_multiline_or_glob_import_of_fetch_fails() {
+    let grouped = "use crate::common::storage::TicksKey;\nuse crate::storage::ticks::{\n    scratch::{from_scratch},\n    MinuteStage,\n    fetch,\n};\n\nfn read() { fetch(archive, &key); }\n";
+    let (code, output) = check(&[("src/heal.rs", grouped)]);
+    assert_eq!(code, 3, "{output}");
+    assert!(output.contains("src/heal.rs: 2:"), "{output}");
+    let (code, output) = check(&[("src/heal.rs", "use crate::storage::ticks::*;\n")]);
+    assert_eq!(code, 3, "{output}");
+    let (code, output) = check(&[(
+        "src/heal.rs",
+        "use crate::storage::ticks::{\n    MinuteStage,\n    store_minutes,\n};\n",
+    )]);
+    assert_eq!(code, 0, "{output}");
+}
+
 #[test]
 fn test_a_view_reading_the_familys_rows_fails() {
     let view = "SELECT * FROM sessions('archive_bucket', 'data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/');\n";

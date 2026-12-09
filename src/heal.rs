@@ -1418,11 +1418,11 @@ async fn write_conditions(
     Ok(conditions)
 }
 
-/// `per_symbol` from `subscription`, storing every page under the raw `key`, the object complete before this returns
-/// so nothing folded from the pages is published without them; a failed fetch abandons the upload. The object is
-/// stamped when its upload opens, since S3 fixes its metadata there. `held_by` is deleted first and added to `deleted`
-/// once that succeeds, so a session that fails after its new raw object is written reads as owed rather than held.
-/// Every page is handed to `ticks` as it is stored.
+/// `per_symbol` from `subscription`, storing every page under the raw `key` and handing it to `ticks`, the object
+/// complete before this returns so nothing folded from the pages is published without them; a failed fetch abandons
+/// the upload. The object is stamped when its upload opens, since S3 fixes its metadata there. `held_by` is deleted
+/// first and added to `deleted` once that succeeds, so a session that fails after its new raw object is written reads
+/// as owed rather than held.
 #[allow(clippy::too_many_arguments)]
 async fn per_symbol_raw<Fetch, Pending, Row>(
     archive: &Bucket,

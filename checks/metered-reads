@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Fails when anything but a study's tape could read the ticks family's rows, which Glacier Instant Retrieval bills per
-# byte: a billed read (`get_range_billed`, `ticks::fetch`) in Rust outside `src/storage` and `src/laboratory/tape`, or
-# a view naming the family anywhere but in `held_sessions`, which lists files without reading them.
+# byte: a billed read (`get_range_billed`, `ticks::fetch`, a glob import of `ticks`, or `fetch` in a grouped import of
+# `ticks` across any number of lines) in Rust outside `src/storage` and `src/laboratory/tape`, or a view naming the
+# family anywhere but in `held_sessions`, which lists files without reading them.
 # Exits 0 when none is found, 3 when any is, and 1 when the check could not be made. Checks the repository given as the
 # argument, or the one holding this script.
 set -euo pipefail
 export LC_ALL=C
 
 repository="${1:-$(dirname "${BASH_SOURCE[0]}")/..}"
-billed='get_range_billed|ticks::fetch\b|ticks::\{[^}]*\bfetch\b'
+billed='get_range_billed|ticks::fetch\b|ticks::\*'
+# A grouped import read across line breaks, one level of nested braces allowed, reported at the line it opens on.
+grouped='while (/ticks::\{(?:[^{}]|\{[^{}]*\})*?\bfetch\b/sg) { print 1 + (substr($_, 0, $-[0]) =~ tr/\n//), ":", "fetch imported from ticks\n" }'
 readers='^src/storage(\.rs|/ticks\.rs|/ticks/)|^src/laboratory/tape(\.rs|/)'
 
 listing="$(mktemp)"
@@ -35,7 +38,10 @@ while IFS= read -r -d '' path; do
       if [[ ! "${path}" =~ ${readers} ]]; then
         while IFS= read -r line; do
           found+=("${path}: ${line}")
-        done < <(grep -nE "${billed}" "${file}" || true)
+        done < <(
+          grep -nE "${billed}" "${file}" || true
+          perl -0777 -ne "${grouped}" "${file}"
+        )
       fi
       ;;
   esac

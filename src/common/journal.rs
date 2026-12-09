@@ -477,14 +477,16 @@ impl TicksCopied {
     }
 }
 
-/// One session of the ticks family already present when a copy ran, read from its object's metadata alone, so the
-/// journal records every session the family holds even when the copy that wrote it went unrecorded.
+/// One session of the ticks family already present when a copy ran, its footer's row count verified against the
+/// scratch file's, so the journal records every session the family holds even when the copy that wrote it went
+/// unrecorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicksFound {
     kind: TickKind,
     provider: TickProvider,
     session: SessionDate,
     length: u64,
+    rows: u64,
     /// The run that wrote it, absent when its metadata records none.
     run_id: Option<RunId>,
     /// When the bytes it was cleaned from were fetched, absent when its metadata records none.
@@ -495,6 +497,7 @@ impl TicksFound {
     pub fn new(
         key: TicksKey,
         length: u64,
+        rows: u64,
         run_id: Option<RunId>,
         fetched_at: Option<DateTime<Utc>>,
     ) -> Self {
@@ -503,6 +506,7 @@ impl TicksFound {
             provider: key.provider(),
             session: key.session(),
             length,
+            rows,
             run_id,
             fetched_at,
         }
@@ -1670,10 +1674,11 @@ mod tests {
         let found = Observation::TicksFound(TicksFound::new(
             TicksKey::new(TickKind::Trades, TickProvider::Alpaca, session),
             4_096,
+            12,
             Some(RunId::new(uuid::Uuid::from_u128(7))),
             None,
         ));
-        let line = r#"{"event_type":"ticks_found","payload":{"kind":"trades","provider":"alpaca","session":"2026-01-05","length":4096,"run_id":"00000000-0000-0000-0000-000000000007","fetched_at":null}}"#;
+        let line = r#"{"event_type":"ticks_found","payload":{"kind":"trades","provider":"alpaca","session":"2026-01-05","length":4096,"rows":12,"run_id":"00000000-0000-0000-0000-000000000007","fetched_at":null}}"#;
         assert_eq!(serde_json::to_string(&found).unwrap(), line);
         assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), found);
     }
@@ -2101,13 +2106,15 @@ mod tests {
                 prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
                 any_session(),
                 any::<u64>(),
+                any::<u64>(),
                 prop::option::of(any::<u128>()),
                 prop::option::of(0_i64..4_000_000_000),
             )
-                .prop_map(|(kind, session, length, run, seconds)| {
+                .prop_map(|(kind, session, length, rows, run, seconds)| {
                     Observation::TicksFound(TicksFound::new(
                         TicksKey::new(kind, TickProvider::Massive, session),
                         length,
+                        rows,
                         run.map(|run| RunId::new(uuid::Uuid::from_u128(run))),
                         seconds.map(|seconds| DateTime::from_timestamp(seconds, 0).unwrap()),
                     ))

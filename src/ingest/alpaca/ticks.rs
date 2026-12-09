@@ -81,6 +81,9 @@ fn stamp(raw: Option<String>, refused: &mut RefusedCasts) -> Option<DateTime<Utc
     }
 }
 
+/// The value in millionths, or absent and counted when it does not cast. JSON carries no NaN or infinity, so a page
+/// reaches only two refusals: a magnitude past what a signed 64-bit count of millionths holds, and one so large that
+/// scaling it overflows to infinity.
 fn millionths(
     column: &'static str,
     value: Option<f64>,
@@ -235,6 +238,16 @@ mod tests {
         assert_eq!(
             quotes.refused.counts(),
             &BTreeMap::from([("timestamp".to_string(), 1)])
+        );
+        let past = trade_ticks(
+            br#"{"trades":{"AAA":[{"t":"2026-12-04T14:30:00Z","p":1,"s":10000000000000}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(past.ticks[0].size, None);
+        assert_eq!(past.ticks[0].price.map(Millionths::value), Some(1_000_000));
+        assert_eq!(
+            past.refused.counts(),
+            &BTreeMap::from([("size".to_string(), 1)])
         );
         assert!(matches!(
             quote_ticks(b"not json"),

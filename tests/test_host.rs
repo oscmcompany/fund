@@ -840,6 +840,35 @@ fn test_a_new_archiver_is_granted_its_prefixes_and_scheduled_once_bootstrapped()
             "{resource} is not writable: {grant}"
         );
     }
+    // The one-time copy reads and lists its own profile bucket's scratch ticks, and no other part of scratch.
+    let scratch_ticks = "arn:aws:s3:::oscm-fund-production/scratch/ticks/*";
+    assert!(allows(&grant, "s3:GetObject", scratch_ticks), "{grant}");
+    let mut readable = allowed_resources(&grant, "s3:GetObject");
+    readable.sort();
+    assert_eq!(
+        readable,
+        [
+            "arn:aws:s3:::oscm-fund-archive/data/equity/*",
+            "arn:aws:s3:::oscm-fund-production/records/*",
+            scratch_ticks,
+        ],
+        "{grant}"
+    );
+    let scratch_listing: Vec<&serde_json::Value> = grant["Statement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|statement| statement["Resource"] == "arn:aws:s3:::oscm-fund-production")
+        .map(|statement| &statement["Condition"]["StringLike"]["s3:prefix"])
+        .collect();
+    assert_eq!(
+        scratch_listing,
+        [
+            &serde_json::json!(["records/*"]),
+            &serde_json::json!(["scratch/ticks/*"])
+        ],
+        "{grant}"
+    );
     // The heal deletes a session's parsed key before re-fetching it, and nothing may delete the raw tee.
     let parsed = "arn:aws:s3:::oscm-fund-archive/data/equity/stage=parsed/*";
     assert!(allows(&grant, "s3:DeleteObject", parsed), "{grant}");

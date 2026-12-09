@@ -10,7 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, TimeUnit};
 
-use super::{TicksError, schema};
+use super::{StoredFooter, TicksError, schema};
 use crate::common::market::ticks::Millionths;
 use crate::common::storage::{TickKind, TickProvider};
 
@@ -121,6 +121,43 @@ pub fn from_scratch(
     })
 }
 
+/// What a rerun of the copy makes of a session already in the family, from its footer and the scratch file's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The family's file counts the scratch file's rows, so it stands and is journaled with them.
+    Verified { rows: u64 },
+    /// The family's file is unreadable or counts other rows, so it is deleted and copied again.
+    Unverified { reason: String },
+}
+
+/// Whether the family's file of a session, its footer read as `archived`, holds what the scratch file's footer counts.
+pub fn verify_found(archived: &StoredFooter, scratch: &StoredFooter) -> Found {
+    match (archived, scratch) {
+        (StoredFooter::Rows(archived), StoredFooter::Rows(scratch)) if archived == scratch => {
+            match u64::try_from(*archived) {
+                Ok(rows) => Found::Verified { rows },
+                Err(_) => Found::Unverified {
+                    reason: format!("the footer counts {archived} rows"),
+                },
+            }
+        }
+        (StoredFooter::Rows(archived), StoredFooter::Rows(scratch)) => Found::Unverified {
+            reason: format!(
+                "the family's file counts {archived} rows and the scratch file {scratch}"
+            ),
+        },
+        (
+            StoredFooter::Unreadable { reason },
+            StoredFooter::Rows(_) | StoredFooter::Unreadable { .. },
+        ) => Found::Unverified {
+            reason: format!("the family's file {reason}"),
+        },
+        (StoredFooter::Rows(_), StoredFooter::Unreadable { reason }) => Found::Unverified {
+            reason: format!("the scratch file {reason}"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::{Decimal128Array, StringArray};
@@ -202,6 +239,29 @@ mod tests {
         assert_eq!(stamps.timezone(), Some("UTC"));
         assert!(column("participant_timestamp").is_null(0));
         assert_eq!(column("conditions").as_string::<i32>().value(0), "12,37");
+    }
+
+    /// A found file stands only when its footer counts exactly the scratch file's rows; anything else is copied again.
+    #[test]
+    fn test_a_found_file_stands_only_when_it_counts_the_scratch_rows() {
+        let unreadable = || StoredFooter::Unreadable {
+            reason: "does not end as Parquet".to_string(),
+        };
+        assert_eq!(
+            verify_found(&StoredFooter::Rows(12), &StoredFooter::Rows(12)),
+            Found::Verified { rows: 12 }
+        );
+        for (archived, scratch) in [
+            (StoredFooter::Rows(11), StoredFooter::Rows(12)),
+            (unreadable(), StoredFooter::Rows(12)),
+            (StoredFooter::Rows(12), unreadable()),
+            (StoredFooter::Rows(-1), StoredFooter::Rows(-1)),
+        ] {
+            assert!(
+                matches!(verify_found(&archived, &scratch), Found::Unverified { .. }),
+                "{archived:?} against {scratch:?}"
+            );
+        }
     }
 
     /// A column outside the family and the path parts is refused rather than dropped.
