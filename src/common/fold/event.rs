@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 use crate::common::market::order_book::DepthState;
 use crate::common::market::quote_bars::StandingQuote;
+use crate::common::market::quote_conditions::Halt;
 use crate::common::market::trade_bars::Eligibility;
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::storage::Dataset;
@@ -118,6 +119,36 @@ pub struct QuoteUpdate {
     known_at: DateTime<Utc>,
     venue_time: DateTime<Utc>,
     sides: QuoteSides,
+}
+
+/// A name's trading pausing or resuming, read off a quote whose condition says so; it carries no touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaltUpdate {
+    symbol: Symbol,
+    known_at: DateTime<Utc>,
+    halt: Halt,
+}
+
+impl HaltUpdate {
+    pub fn new(symbol: Symbol, known_at: DateTime<Utc>, halt: Halt) -> Self {
+        Self {
+            symbol,
+            known_at,
+            halt,
+        }
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.known_at
+    }
+
+    pub fn halt(&self) -> Halt {
+        self.halt
+    }
 }
 
 /// Why an event was refused, with the values at fault.

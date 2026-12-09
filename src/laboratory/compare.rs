@@ -18,7 +18,9 @@ use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{
     IndexReading, IndexUnread, Targets, beside_index, index_returns,
 };
-use crate::common::laboratory::trades::{Booked, BookingError, Borrows, Terms, Trade, book};
+use crate::common::laboratory::trades::{
+    Booked, BookingError, Borrows, BracketBound, LEDGER_COLUMNS, Terms, Trade, book,
+};
 use crate::common::laboratory::verdict::{Cause, Checks, NullReading};
 use crate::common::market::Symbol;
 use crate::common::market::record::{BarInterval, Partition};
@@ -366,6 +368,52 @@ impl TradeSet {
 /// The coarsening a trade comparison's paired gains are journaled under.
 const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 
+/// The estimate the optimistic bound's paired difference is journaled under, beside the conservative one.
+const OPTIMISTIC_DIFFERENCE: &str = "session_return_difference_optimistic";
+
+/// The optimistic side of a trade comparison's bracket: the candidate booked at its optimistic bound and the baseline
+/// at its conservative one, so the difference reads high.
+#[derive(Debug)]
+pub struct Optimistic {
+    candidate: Booked,
+    baseline: Booked,
+    difference: Estimate,
+}
+
+impl Optimistic {
+    pub fn candidate(&self) -> &Booked {
+        &self.candidate
+    }
+
+    pub fn baseline(&self) -> &Booked {
+        &self.baseline
+    }
+
+    pub fn difference(&self) -> Estimate {
+        self.difference
+    }
+}
+
+/// A trade comparison read at the conservative side of its bracket, the candidate at its conservative bound (each
+/// name-session of unknown borrow in the state that nets less, a position a halt held through the close out at its
+/// worst firm quote) and the baseline at its optimistic one, with the optimistic side beside it, so a reading that
+/// leans on either shows the lean.
+#[derive(Debug)]
+pub struct TradeComparison {
+    conservative: Comparison<Booked>,
+    optimistic: Optimistic,
+}
+
+impl TradeComparison {
+    pub fn conservative(&self) -> &Comparison<Booked> {
+        &self.conservative
+    }
+
+    pub fn optimistic(&self) -> &Optimistic {
+        &self.optimistic
+    }
+}
+
 /// Why a trade comparison was not read.
 #[derive(Debug, thiserror::Error)]
 pub enum CompareTradesError {
@@ -395,6 +443,42 @@ pub enum CompareTradesError {
     Experiment(ExperimentRefusal),
     #[error("{0}")]
     Study(StudyError),
+    #[error("the booked trades could not be written to the study's notes: {0}")]
+    Notes(std::io::Error),
+}
+
+/// Writes each arm's ledger record at each bound into the study's notes, numbered by the comparisons already written,
+/// each file headed by the comparison's parameters, so an audit reads what the ledger booked rather than the proposals.
+fn write_ledgers(
+    notes: &std::path::Path,
+    parameters: &Parameters,
+    booked: [(ArmSide, &Booked); 4],
+) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(notes)?;
+    let mut index = 0;
+    for entry in std::fs::read_dir(notes)? {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .ends_with("_candidate_conservative.tsv")
+        {
+            index += 1;
+        }
+    }
+    let heading = parameters
+        .settings()
+        .iter()
+        .map(|(name, value)| format!("{}={value}", name.as_str()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for (side, booked) in booked {
+        let (bound, rows) = (booked.bound(), booked.ledger_rows().join("\n"));
+        std::fs::write(
+            notes.join(format!("ledger_{index:04}_{side}_{bound}.tsv")),
+            format!("# {heading}\n{LEDGER_COLUMNS}\n{rows}\n"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Candidate less baseline in each trade's gain over the opening, at every instant and name either arm entered; an
@@ -443,10 +527,12 @@ pub fn compare_trades(
     borrows: &Borrows,
     sessions: &BTreeSet<SessionDate>,
     benchmark: &Benchmark,
-) -> Result<Comparison<Booked>, CompareTradesError> {
+) -> Result<TradeComparison, CompareTradesError> {
     if sessions.is_empty() {
         return Err(CompareTradesError::NoSessions);
     }
+    let borrows = borrows.clone().bounded(BracketBound::Conservative);
+    let optimistic_borrows = borrows.clone().bounded(BracketBound::Optimistic);
     let point_in_time = candidate.payload.point_in_time;
     if point_in_time != baseline.payload.point_in_time {
         return Err(CompareTradesError::PointInTimeDiffers {
@@ -465,7 +551,7 @@ pub fn compare_trades(
                 baseline.name.as_str().to_string(),
             ),
             (INDEX.to_string(), benchmark.symbol.as_str().to_string()),
-            ("borrow".to_string(), borrows.provenance().flag()),
+            ("borrow".to_string(), borrows.flag()),
         ]
         .into_iter()
         .chain(
@@ -489,23 +575,52 @@ pub fn compare_trades(
         ),
     )
     .map_err(CompareTradesError::Experiment)?;
-    let booked = |arm: Arm<TradeSet>, side: ArmSide| {
-        book(terms, calendar, borrows, sessions, arm.payload.trades).map_err(|cause| {
+    let booked = |trades: &[Trade], side: ArmSide, borrows: &Borrows| {
+        book(terms, calendar, borrows, sessions, trades.to_vec()).map_err(|cause| {
             CompareTradesError::Booking {
                 arm: side.into(),
                 cause,
             }
         })
     };
-    let candidate_booked = booked(candidate, ArmSide::Candidate)?;
-    let baseline_booked = booked(baseline, ArmSide::Baseline)?;
+    // The baseline is subtracted, so the conservative difference books it at its optimistic bound and the optimistic
+    // difference at its conservative one; each arm at its own bound would let a better baseline raise the low reading.
+    let candidate_booked = booked(&candidate.payload.trades, ArmSide::Candidate, &borrows)?;
+    let baseline_optimistic = booked(
+        &baseline.payload.trades,
+        ArmSide::Baseline,
+        &optimistic_borrows,
+    )?;
+    let candidate_optimistic = booked(
+        &candidate.payload.trades,
+        ArmSide::Candidate,
+        &optimistic_borrows,
+    )?;
+    let baseline_conservative = booked(&baseline.payload.trades, ArmSide::Baseline, &borrows)?;
     let returns = |booked: &Booked| booked.returns().map_err(CompareTradesError::Series);
     let (candidate_returns, baseline_returns) =
-        (returns(&candidate_booked)?, returns(&baseline_booked)?);
+        (returns(&candidate_booked)?, returns(&baseline_optimistic)?);
+    let baseline_conservative_returns = returns(&baseline_conservative)?;
     let difference = paired(Treatment(&candidate_returns), Control(&baseline_returns))
         .map_err(CompareTradesError::Estimate)?;
+    let optimistic_difference = paired(
+        Treatment(&returns(&candidate_optimistic)?),
+        Control(&baseline_conservative_returns),
+    )
+    .map_err(CompareTradesError::Estimate)?;
+    tracing::info!(
+        conservative_mean = difference.mean(),
+        conservative_standard_error = difference.standard_error(),
+        optimistic_mean = optimistic_difference.mean(),
+        optimistic_standard_error = optimistic_difference.standard_error(),
+        candidate_refused_conservative = candidate_booked.counts().2,
+        candidate_refused_optimistic = candidate_optimistic.counts().2,
+        candidate_unexited = candidate_booked.unexited().trades,
+        baseline_unexited = baseline_conservative.unexited().trades,
+        "Bracket read"
+    );
     let checks = checks(&candidate_returns, &baseline_returns, difference)?;
-    let differences = trade_differences(&candidate_booked, &baseline_booked);
+    let differences = trade_differences(&candidate_booked, &baseline_optimistic);
     if differences.is_empty() {
         return Err(CompareTradesError::NothingTaken);
     }
@@ -518,10 +633,27 @@ pub fn compare_trades(
     ));
     let mut outputs = Outputs::default()
         .estimate(DIFFERENCE, difference)
+        .and_then(|outputs| outputs.estimate(OPTIMISTIC_DIFFERENCE, optimistic_difference))
         .map_err(CompareTradesError::Experiment)?;
+    // Each arm's own metrics read it at its own bound, whichever bound the difference pairs it at.
+    for (side, booked) in [
+        (ArmSide::Candidate, &candidate_optimistic),
+        (ArmSide::Baseline, &baseline_optimistic),
+    ] {
+        outputs = outputs
+            .metric(
+                format!("{side}_trades_refused_optimistic"),
+                booked.counts().2 as f64,
+            )
+            .map_err(CompareTradesError::Experiment)?;
+    }
     for (side, booked, returns) in [
         (ArmSide::Candidate, &candidate_booked, &candidate_returns),
-        (ArmSide::Baseline, &baseline_booked, &baseline_returns),
+        (
+            ArmSide::Baseline,
+            &baseline_conservative,
+            &baseline_conservative_returns,
+        ),
     ] {
         let own =
             Estimate::from_summary(summarize(returns)).map_err(CompareTradesError::Estimate)?;
@@ -534,27 +666,63 @@ pub fn compare_trades(
             ("trades_trimmed", trimmed as f64),
             ("trades_refused", refused as f64),
             ("net_return", booked.net_return()),
+            ("net_return_exit_capped", booked.exit_capped_net_return()),
+            ("unexited_trades", booked.unexited().trades as f64),
+            (
+                "unexited_unquoted_notional_units",
+                booked.unexited().unquoted_notional.units() as f64,
+            ),
         ] {
             outputs = outputs
                 .metric(format!("{side}_{metric}"), value)
                 .map_err(CompareTradesError::Experiment)?;
         }
     }
+    // The bracket bounds each arm exactly only where the ledger's room bound none of its trades, at either bound.
+    let exact = [
+        &candidate_booked,
+        &baseline_optimistic,
+        &candidate_optimistic,
+        &baseline_conservative,
+    ]
+    .iter()
+    .all(|booked| !booked.room_bound());
+    let outputs = outputs
+        .metric("bracket_exact", f64::from(u8::from(exact)))
+        .map_err(CompareTradesError::Experiment)?;
     let outputs = outputs
         .checks(checks.clone())
         .and_then(|outputs| outputs.coarsening(TRADE_DIFFERENCE, coarsening.clone()))
         .and_then(|outputs| outputs.index(index))
         .map_err(CompareTradesError::Experiment)?;
+    write_ledgers(
+        &study.notes(),
+        &parameters,
+        [
+            (ArmSide::Candidate, &candidate_booked),
+            (ArmSide::Baseline, &baseline_optimistic),
+            (ArmSide::Candidate, &candidate_optimistic),
+            (ArmSide::Baseline, &baseline_conservative),
+        ],
+    )
+    .map_err(CompareTradesError::Notes)?;
     study
         .experiment(parameters, &[benchmark.dataset.lineage()], outputs)
         .map_err(CompareTradesError::Study)?;
-    Ok(Comparison {
-        candidate: candidate_booked,
-        baseline: baseline_booked,
-        difference,
-        checks,
-        coarsening,
-        index,
+    Ok(TradeComparison {
+        conservative: Comparison {
+            candidate: candidate_booked,
+            baseline: baseline_optimistic,
+            difference,
+            checks,
+            coarsening,
+            index,
+        },
+        optimistic: Optimistic {
+            candidate: candidate_optimistic,
+            baseline: baseline_conservative,
+            difference: optimistic_difference,
+        },
     })
 }
 
@@ -1567,7 +1735,6 @@ pub(crate) mod tests {
         Entry as EventEntry, EventRow, ExitUnread, UnknownCause, enter,
     };
     use crate::common::laboratory::ledger::Leverage;
-    use crate::common::laboratory::trades::BorrowProvenance;
     use crate::common::market::borrow::Borrow;
     use crate::common::market::quote_bars::{Spread, StandingQuote};
     use crate::common::market::{Price, SHARE_SCALE};
@@ -1582,6 +1749,25 @@ pub(crate) mod tests {
 
     /// A crossed round trip of `whole` shares at a $49.99 by $50.01 touch, exiting at `exit` dollars 5 minutes in.
     fn round_trip(name: &str, whole: f64, exit: f64, day: i64, minutes: i64) -> Trade {
+        sided_trip(
+            name,
+            crate::common::book::Side::Buy,
+            whole,
+            exit,
+            day,
+            minutes,
+        )
+    }
+
+    /// `round_trip` on `side`, a short entering at the $49.99 bid.
+    fn sided_trip(
+        name: &str,
+        side: crate::common::book::Side,
+        whole: f64,
+        exit: f64,
+        day: i64,
+        minutes: i64,
+    ) -> Trade {
         let at = trade_at(day, minutes);
         let price = |dollars: f64| Price::from_ticks((dollars * 1e6).round() as i64).unwrap();
         let size = Shares::whole(1_000).unwrap();
@@ -1602,15 +1788,16 @@ pub(crate) mod tests {
             Err(UnknownCause::WindowPastLastRead),
         )
         .unwrap();
-        let entered = enter(&row, crate::common::book::Side::Buy, EventEntry::Cross).unwrap();
+        let entered = enter(&row, side, EventEntry::Cross).unwrap();
         Trade::new(
             Symbol::new(name).unwrap(),
-            crate::common::book::Side::Buy,
+            side,
             Shares::from_units((whole * SHARE_SCALE as f64).round() as u64),
             at,
             entered,
             at + chrono::TimeDelta::minutes(5),
             price(exit),
+            crate::common::laboratory::forward::ExitCause::Horizon,
         )
         .unwrap()
     }
@@ -1639,13 +1826,19 @@ pub(crate) mod tests {
         )
     }
 
+    /// A snapshot dated before every session the tests book, so each reads it.
     fn snapshot_borrows() -> Borrows {
         Borrows::new(
-            BorrowProvenance::Snapshot {
-                fetched: crate::laboratory::dataset::tests::session(0),
-            },
-            BTreeMap::from([(Symbol::new("AAA").unwrap(), Borrow::Available)]),
+            BTreeMap::from([(
+                SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2000, 1, 3).unwrap()),
+                crate::common::laboratory::trades::Snapshot::new(
+                    crate::common::laboratory::trades::Stamp::Unstamped,
+                    BTreeMap::from([(Symbol::new("AAA").unwrap(), Borrow::Available)]),
+                ),
+            )]),
+            crate::common::laboratory::trades::BracketBound::Conservative,
         )
+        .unwrap()
     }
 
     fn default_point_in_time() -> PointInTime {
@@ -1708,8 +1901,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let ran = journaled(&directory);
-        std::fs::remove_dir_all(&directory).unwrap();
-        let difference = comparison.difference();
+        let difference = comparison.conservative().difference();
+        assert_eq!(comparison.optimistic().difference(), difference);
         assert!(
             (difference.mean() - 0.002 / 3.0).abs() < 1e-15,
             "{difference:?}"
@@ -1725,7 +1918,7 @@ pub(crate) mod tests {
         assert_eq!(settings["baseline"], "baseline_trades()");
         assert_eq!(
             settings["borrow"],
-            "snapshot(fetched=2026-03-02, not point in time)"
+            "snapshots(first=2000-01-03, last=2000-01-03, count=1; unknown before the first is known, booked conservative)"
         );
         assert_eq!(settings["opening_cash_units"], "20000000000000000");
         assert_eq!(settings["leverage"], "2");
@@ -1751,12 +1944,218 @@ pub(crate) mod tests {
         assert_eq!(metrics["candidate_trades_taken"], 1.0);
         assert_eq!(metrics["baseline_trades_taken"], 1.0);
         assert_eq!(metrics["candidate_trades_refused"], 0.0);
+        assert_eq!(metrics["candidate_trades_refused_optimistic"], 0.0);
+        assert_eq!(metrics["bracket_exact"], 1.0);
+        // Each arm's booked trades are written at each bound into the notes, headed by the comparison's settings.
+        let notes = study.notes();
+        let mut written: Vec<String> = std::fs::read_dir(&notes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("ledger_"))
+            .collect();
+        written.sort();
+        assert_eq!(
+            written,
+            [
+                "ledger_0000_baseline_conservative.tsv",
+                "ledger_0000_baseline_optimistic.tsv",
+                "ledger_0000_candidate_conservative.tsv",
+                "ledger_0000_candidate_optimistic.tsv",
+            ]
+        );
+        let candidate =
+            std::fs::read_to_string(notes.join("ledger_0000_candidate_conservative.tsv")).unwrap();
+        let lines: Vec<&str> = candidate.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].starts_with("# ") && lines[0].contains("candidate=candidate_trades()"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(lines[1], LEDGER_COLUMNS);
+        assert!(
+            lines[2].starts_with("AAA\tbuy\t") && lines[2].contains("\ttaken\t"),
+            "{}",
+            lines[2]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
         assert!((metrics["candidate_net_return"] - 45.0 / 20_000.0).abs() < 1e-15);
         // The candidate's $45 gain at its entry and the baseline's $5 at its own, each paired against nothing.
         let coarsening = &ran.coarsenings()[TRADE_DIFFERENCE];
         assert_eq!((coarsening.measured(), coarsening.undefined()), (2, 0));
         assert!((coarsening.mean() - (0.00225 - 0.00025) / 2.0).abs() < 1e-15);
         assert_eq!(ran.fingerprints(), [dataset.fingerprint().unwrap().clone()]);
+    }
+
+    /// A trade a cap trims makes the bracket inexact: an unknown borrow's state was chosen on its name-session alone,
+    /// so where room binds in the arm the choice may not be the worse or the better for it.
+    #[test]
+    fn test_a_trade_trimmed_for_room_journals_the_bracket_inexact() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        // 200 shares near $50 is $10,000 against the $5,000 per-name cap.
+        compare_trades(
+            &mut study,
+            trade_arm(
+                "candidate_trades",
+                vec![round_trip("AAA", 200.0, 50.51, 0, 0)],
+            ),
+            trade_arm(
+                "baseline_trades",
+                vec![round_trip("BBB", 10.0, 50.51, 0, 10)],
+            ),
+            &terms(),
+            &calendar_between(0, 2),
+            &snapshot_borrows(),
+            &fit_sessions(),
+            &benchmark,
+        )
+        .unwrap();
+        let ran = journaled(&directory);
+        let metrics: BTreeMap<&str, f64> = ran
+            .metrics()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.value()))
+            .collect();
+        assert_eq!(metrics["bracket_exact"], 0.0);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A losing short on an unknown borrow on each arm keeps the bracket ordered: the conservative difference takes
+    /// the candidate's loss and refuses the baseline's, the optimistic one the reverse.
+    #[test]
+    fn test_losing_unknown_borrow_shorts_on_both_arms_keep_the_bracket_ordered() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        // No snapshot predates the sessions, so every short's borrow is unknown.
+        let unknown = Borrows::new(
+            BTreeMap::from([(
+                SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap()),
+                crate::common::laboratory::trades::Snapshot::new(
+                    crate::common::laboratory::trades::Stamp::Unstamped,
+                    BTreeMap::new(),
+                ),
+            )]),
+            BracketBound::Conservative,
+        )
+        .unwrap();
+        let short = crate::common::book::Side::Sell;
+        // A flat buy both arms take, so the paired gains have a second trade to coarsen.
+        let shared = || round_trip("CCC", 10.0, 50.01, 2, 0);
+        // Each short sells at $49.99: the candidate covers at $50.49 ($5 lost on 10), the baseline at $50.99 ($10).
+        let comparison = compare_trades(
+            &mut study,
+            trade_arm(
+                "candidate_shorts",
+                vec![sided_trip("AAA", short, 10.0, 50.49, 0, 0), shared()],
+            ),
+            trade_arm(
+                "baseline_shorts",
+                vec![sided_trip("BBB", short, 10.0, 50.99, 0, 0), shared()],
+            ),
+            &terms(),
+            &calendar_between(0, 2),
+            &unknown,
+            &fit_sessions(),
+            &benchmark,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let (low, high) = (
+            comparison.conservative().difference().mean(),
+            comparison.optimistic().difference().mean(),
+        );
+        assert!((low + 5.0 / 20_000.0 / 3.0).abs() < 1e-15, "{low}");
+        assert!((high - 10.0 / 20_000.0 / 3.0).abs() < 1e-15, "{high}");
+    }
+
+    /// The bracket bounds the difference, not each arm: a flat candidate against a baseline holding a position a halt
+    /// held through the close reads below zero at the conservative bound, the baseline out at its pre-halt quote, and
+    /// above zero at the optimistic one, the baseline out at its worst quote.
+    #[test]
+    fn test_the_bracket_books_the_baseline_at_the_opposite_bound() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        // The candidate buys at $50.01 and exits there: it gains nothing whichever bound reads it.
+        let flat = round_trip("AAA", 10.0, 50.01, 0, 0);
+        // The baseline's buy is held through the close: out at $50.51 optimistically, at $49.01 conservatively.
+        let walked = round_trip("BBB", 10.0, 50.51, 0, 0);
+        let halted = Trade::new(
+            walked.symbol().clone(),
+            walked.side(),
+            walked.shares(),
+            walked.entered_at(),
+            walked.entered(),
+            walked.exited_at(),
+            walked.exit(),
+            crate::common::laboratory::forward::ExitCause::HaltedThroughClose {
+                probed_at: walked.entered_at(),
+                signal: crate::common::laboratory::forward::HaltSignal::Condition,
+                adverse: crate::common::laboratory::forward::Adverse::new(
+                    Some(Price::from_ticks(49_010_000).unwrap()),
+                    Some(Price::from_ticks(50_510_000).unwrap()),
+                ),
+            },
+        )
+        .unwrap();
+        let comparison = compare_trades(
+            &mut study,
+            trade_arm("flat_trades", vec![flat]),
+            trade_arm("halted_trades", vec![halted]),
+            &terms(),
+            &calendar_between(0, 2),
+            &snapshot_borrows(),
+            &fit_sessions(),
+            &benchmark,
+        )
+        .unwrap();
+        let ran = journaled(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        let metrics: BTreeMap<&str, f64> = ran
+            .metrics()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.value()))
+            .collect();
+        // Each arm's own metrics read it at its own bound: the baseline's unsuffixed net at its conservative bound.
+        assert!((metrics["baseline_net_return"] + 10.0 / 20_000.0).abs() < 1e-15);
+        let (low, high) = (
+            comparison.conservative().difference().mean(),
+            comparison.optimistic().difference().mean(),
+        );
+        // 10 shares x $0.50 = $5, and 10 x $1.00 = $10, over three sessions on $20,000.
+        assert!((low + 5.0 / 20_000.0 / 3.0).abs() < 1e-15, "{low}");
+        assert!((high - 10.0 / 20_000.0 / 3.0).abs() < 1e-15, "{high}");
+        assert_eq!(
+            comparison.conservative().baseline().bound(),
+            BracketBound::Optimistic
+        );
     }
 
     /// A trade arm against itself differs by nothing in every session and at every trade.
@@ -1791,6 +2190,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
+        let comparison = comparison.conservative();
         let difference = comparison.difference();
         // Three sessions close: the two traded ones and the eventless one between them.
         assert_eq!(
@@ -1802,7 +2202,11 @@ pub(crate) mod tests {
             (0.0, 0.0, 3)
         );
         assert_eq!(comparison.coarsening().mean(), 0.0);
-        assert_eq!(comparison.candidate(), comparison.baseline());
+        // The arms are booked at opposite bounds, which an arm with no unknown borrow or halted exit reads alike.
+        assert_eq!(
+            comparison.candidate().ledger(),
+            comparison.baseline().ledger()
+        );
     }
 
     /// Two empty arms have no session to read, and two arms whose every trade is refused have nothing to coarsen;
@@ -1845,6 +2249,7 @@ pub(crate) mod tests {
                     built.entered(),
                     built.exited_at(),
                     built.exit(),
+                    crate::common::laboratory::forward::ExitCause::Horizon,
                 )
                 .unwrap(),
             ]

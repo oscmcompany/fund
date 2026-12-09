@@ -53,11 +53,13 @@ impl Haircut {
         Self { tests }
     }
 
+    /// The share of the family-wise error rate each of the family's tests is read at.
+    pub fn error_rate(self) -> f64 {
+        FAMILY_WISE_ERROR_RATE / f64::from(self.tests.get())
+    }
+
     pub fn required_standard_errors(self, degrees_of_freedom: DegreesOfFreedom) -> f64 {
-        student_quantile(
-            FAMILY_WISE_ERROR_RATE / f64::from(self.tests.get()),
-            degrees_of_freedom,
-        )
+        student_quantile(self.error_rate(), degrees_of_freedom)
     }
 
     /// Whether `standard_errors` from zero, in either direction, clears the bar.
@@ -231,6 +233,10 @@ mod tests {
         assert!(
             by_freedom.windows(2).all(|pair| pair[1] < pair[0]),
             "{by_freedom:?}"
+        );
+        assert_eq!(
+            Haircut::new(NonZeroU32::new(4).unwrap()).error_rate(),
+            0.0125
         );
     }
 

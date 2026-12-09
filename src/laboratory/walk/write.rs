@@ -1172,7 +1172,14 @@ pub(crate) mod tests {
         let horizons =
             ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
         let resting = RestingWindow::from_seconds(NonZeroU32::new(60).unwrap());
-        let mut labeler = Labeler::new(&horizons, resting, &trading);
+        let mut labeler = Labeler::new(
+            &horizons,
+            resting,
+            &trading,
+            crate::common::laboratory::forward::HaltRule::Conditions {
+                unresumed_pause: chrono::TimeDelta::seconds(60),
+            },
+        );
         let mut writer =
             LabelWriter::with_batch_rows(Vec::new(), Vec::new(), spill_file(), NonZeroUsize::MIN)
                 .unwrap();
@@ -1387,6 +1394,9 @@ pub(crate) mod tests {
             &ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(5).unwrap()])),
             RestingWindow::default(),
             &session(),
+            crate::common::laboratory::forward::HaltRule::Conditions {
+                unresumed_pause: chrono::TimeDelta::seconds(60),
+            },
         )
     }
 

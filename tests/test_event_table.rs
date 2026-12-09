@@ -346,7 +346,7 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
             "(TIMESTAMP_NS '2025-06-16 13:30:00' + to_seconds(2 * step))::TIMESTAMP_NS AS sip_timestamp,
         NULL::TIMESTAMP_NS AS participant_timestamp,
         (100 + 0.001 * step - 0.01)::DECIMAL(18, 6) AS bid_price, (100 + 0.001 * step + 0.01)::DECIMAL(18, 6) AS ask_price,
-        100::DECIMAL(20, 6) AS bid_size, 200::DECIMAL(20, 6) AS ask_size",
+        100::DECIMAL(20, 6) AS bid_size, 200::DECIMAL(20, 6) AS ask_size, '1,81' AS conditions",
             "TIMESTAMP_NS '2025-06-16 13:30:01' + to_seconds(3 * step) AS sip_timestamp,
         100 + 0.0015 * step AS price, 100.0 AS size, '' AS conditions, NULL::VARCHAR AS correction,
         CASE WHEN step % 2 = 0 THEN '4' ELSE '11' END AS exchange",
@@ -419,9 +419,9 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         ) => "",
         (Probes::Spike, TickProvider::Massive) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL::TIMESTAMP_NS, 100.99::DECIMAL(18, 6),
-        101.01::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)
+        101.01::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6), '1,81'
         UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL::TIMESTAMP_NS, 99.00::DECIMAL(18, 6),
-        99.02::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)"
+        99.02::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6), '1,81'"
         }
         (Probes::Spike, TickProvider::Alpaca) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99::DECIMAL(18, 6), 100::DECIMAL(20, 6),
@@ -431,7 +431,7 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         }
         (Probes::Nanosecond, TickProvider::Massive) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01.000000500', NULL::TIMESTAMP_NS,
-        100.49::DECIMAL(18, 6), 100.51::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)"
+        100.49::DECIMAL(18, 6), 100.51::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6), '1,81'"
         }
         (Probes::Nanosecond, TickProvider::Alpaca) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01.000000500', 100.49::DECIMAL(18, 6),
@@ -1545,12 +1545,23 @@ fn labeled(
     });
     let market = MarketSet::of(&universe, UniverseSize::new(NonZeroU16::new(10).unwrap())).unwrap();
     let members = Members::new(contexts, market);
-    let tape = quote_tape(file, TickProvider::Massive, &session, &members).unwrap();
+    let listing = fund::common::market::quote_conditions::QuoteLetters::of(
+        &fund::common::market::quote_conditions::QuoteConditionTable::new(Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let tape = quote_tape(file, TickProvider::Massive, &session, &members, &listing).unwrap();
     assert_eq!(tape.refused().count(), 0);
     let mut fold = EventFold::open(&session, point_in_time, members).unwrap();
     let horizons = ForwardHorizons::from_seconds([NonZeroU32::new(horizon).unwrap()].into());
     let window = RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap());
-    let mut labeler = Labeler::new(&horizons, window, &session);
+    let mut labeler = Labeler::new(
+        &horizons,
+        window,
+        &session,
+        fund::common::laboratory::forward::HaltRule::Conditions {
+            unresumed_pause: chrono::TimeDelta::seconds(60),
+        },
+    );
     let (open, _) = session.hours();
     let (mut reads, mut forwards, mut awaiting) = (Vec::new(), Vec::new(), Vec::new());
     let mut prints = prints.iter().peekable();
@@ -1559,6 +1570,7 @@ fn labeled(
             FoldEvent::Quote(update) => update.known_at(),
             FoldEvent::Print(print) => print.known_at(),
             FoldEvent::Depth(update) => update.known_at(),
+            FoldEvent::Halt(update) => update.known_at(),
             FoldEvent::Clock(now) => *now,
         };
         // Each print stamped at or before the next quote is folded first, as the table's prints are regular sales.

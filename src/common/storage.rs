@@ -89,6 +89,8 @@ impl TickProvider {
 #[strum(serialize_all = "snake_case")]
 pub enum ReferenceTable {
     Conditions,
+    /// The bbo quote conditions, parsed from the same listing as `Conditions`.
+    QuoteConditions,
     SecurityDetails,
     Splits,
     SeriesBoundaries,
@@ -118,6 +120,7 @@ impl ReferenceTable {
     pub fn known_at(self) -> KnownAt {
         match self {
             Self::Conditions
+            | Self::QuoteConditions
             | Self::SecurityDetails
             | Self::Splits
             | Self::SeriesBoundaries

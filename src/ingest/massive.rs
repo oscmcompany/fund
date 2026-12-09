@@ -12,6 +12,9 @@ use super::{
 };
 use crate::common::laboratory::risk_free::AnnualYield;
 use crate::common::market::corporate_actions::{ActionId, Split, SplitRatio};
+use crate::common::market::quote_conditions::{
+    ListedKind, ListedName, ListedQuoteCondition, QuoteConditionTable,
+};
 use crate::common::market::record::{Bar, BarInterval, BarPrices};
 use crate::common::market::security_details::{
     CentralIndexKey, IndustryCode, MarketIdentifierCode, SecurityDetails, SecurityType,
@@ -134,8 +137,9 @@ impl Massive {
         }
     }
 
-    /// The sale conditions a stock print can carry, with the consolidated tape's update rules for each.
-    pub async fn trade_conditions(&self) -> Fetched<TradeConditions> {
+    /// The sale conditions a stock print can carry, with the consolidated tape's update rules for each, and the bbo
+    /// quote conditions, both parsed from the one listing.
+    pub async fn conditions(&self) -> Fetched<ListedConditions> {
         let url = format!("{}/v3/reference/conditions", self.base_url);
         let body = with_retries(|| {
             send(
@@ -147,7 +151,7 @@ impl Massive {
         })
         .await;
         match body {
-            Ok(body) => Fetched::new(parse_trade_conditions(&body), vec![body]),
+            Ok(body) => Fetched::new(parse_conditions(&body), vec![body]),
             Err(error) => Fetched::new(Err(error), Vec::new()),
         }
     }
@@ -548,11 +552,99 @@ struct ConditionsResponse {
     next_url: Option<String>,
 }
 
+/// The two tables the vendor's condition listing holds: the sale conditions a print carries and the bbo conditions a
+/// quote carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedConditions {
+    trades: TradeConditions,
+    quotes: QuoteConditionTable,
+}
+
+impl ListedConditions {
+    pub fn new(trades: TradeConditions, quotes: QuoteConditionTable) -> Self {
+        Self { trades, quotes }
+    }
+
+    pub fn trades(&self) -> &TradeConditions {
+        &self.trades
+    }
+
+    pub fn quotes(&self) -> &QuoteConditionTable {
+        &self.quotes
+    }
+
+    pub fn into_trades(self) -> TradeConditions {
+        self.trades
+    }
+}
+
+/// Both tables of one listing, each refused whole as its own parse refuses it.
+fn parse_conditions(body: &[u8]) -> Result<ListedConditions, FetchError> {
+    Ok(ListedConditions::new(
+        parse_trade_conditions(body)?,
+        parse_quote_conditions(body)?,
+    ))
+}
+
+/// The rows of the listing whose data types include `bbo` or `nbbo`, each kind a quote's conditions can hold; a code
+/// `QuoteCondition` does not name is kept, so the load check rather than the fetch reports it.
+fn parse_quote_conditions(body: &[u8]) -> Result<QuoteConditionTable, FetchError> {
+    let malformed = |reason: String| FetchError::Malformed { reason };
+    let response: ConditionsResponse =
+        serde_json::from_slice(body).map_err(|error| malformed(error.to_string()))?;
+    if let Some(next) = response.next_url {
+        return Err(malformed(format!("the listing continues at {next}")));
+    }
+    let mut rows = Vec::new();
+    for row in response.results {
+        if !row
+            .data_types
+            .iter()
+            .any(|kind| kind == "bbo" || kind == "nbbo")
+        {
+            continue;
+        }
+        let kind = row
+            .kind
+            .parse::<ListedKind>()
+            .map_err(|_| malformed(format!("bbo condition {} is of kind {}", row.id, row.kind)))?;
+        let letter = |plan: &str| -> Result<Option<ConditionLetter>, FetchError> {
+            row.sip_mapping
+                .get(plan)
+                .map(|spelled| ConditionLetter::new(spelled))
+                .transpose()
+                .map_err(|refusal| {
+                    malformed(format!("bbo condition {} spells {plan}: {refusal}", row.id))
+                })
+        };
+        rows.push(ListedQuoteCondition::new(
+            row.id,
+            row.legacy,
+            kind,
+            ListedName::new(row.name.clone()),
+            letter("CTA")?,
+            letter("UTP")?,
+        ));
+    }
+    QuoteConditionTable::new(rows).map_err(|duplicate| {
+        malformed(format!(
+            "bbo condition {} is listed twice as current",
+            duplicate.code
+        ))
+    })
+}
+
 #[derive(Deserialize)]
 struct ConditionRow {
     id: u16,
     #[serde(rename = "type")]
     kind: String,
+    /// The vendor's display name.
+    #[serde(default)]
+    name: String,
+    /// Which feeds the condition appears on: `trade`, `bbo` or `nbbo`.
+    #[serde(default)]
+    data_types: Vec<String>,
     update_rules: Option<ConditionUpdateRules>,
     /// The letter each tape spells the condition with, keyed by the vendor's name for the plan.
     #[serde(default)]
@@ -1009,8 +1101,8 @@ mod tests {
     }
 
     /// Rows trimmed from the live conditions listing of 2026-10-05: the retired CAP election, two sale conditions, the
-    /// trade-through exempt flag, and a quote condition that must be left out.
-    const CONDITIONS: &str = r#"{"results": [{"id": 6, "type": "sale_condition", "name": "CAP Election", "asset_class": "stocks", "sip_mapping": {"CTA": "I"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"], "legacy": true}, {"id": 10, "type": "sale_condition", "name": "Derivatively Priced", "asset_class": "stocks", "sip_mapping": {"CTA": "4", "UTP": "4"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 37, "type": "sale_condition", "name": "Odd Lot Trade", "asset_class": "stocks", "sip_mapping": {"CTA": "I", "UTP": "I", "FINRA_TDDS": "I"}, "update_rules": {"consolidated": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "trade_thru_exempt", "name": "Trade Thru Exempt", "asset_class": "stocks", "sip_mapping": {"CTA": "1", "UTP": "X"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "settlement_condition", "name": "Cash Only Settlement", "asset_class": "stocks", "sip_mapping": {"CTA": "A"}, "data_types": ["bbo", "nbbo"]}, {"id": 1, "type": "quote_condition", "name": "Regular Two-Sided Open", "asset_class": "stocks", "sip_mapping": {"CTA": "R", "UTP": "R"}, "data_types": ["bbo", "nbbo"]}], "status": "OK", "request_id": "x", "count": 5}"#;
+    /// trade-through exempt flag, a settlement condition, and two quote conditions, one listed under `nbbo` alone.
+    const CONDITIONS: &str = r#"{"results": [{"id": 6, "type": "sale_condition", "name": "CAP Election", "asset_class": "stocks", "sip_mapping": {"CTA": "I"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"], "legacy": true}, {"id": 10, "type": "sale_condition", "name": "Derivatively Priced", "asset_class": "stocks", "sip_mapping": {"CTA": "4", "UTP": "4"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 37, "type": "sale_condition", "name": "Odd Lot Trade", "asset_class": "stocks", "sip_mapping": {"CTA": "I", "UTP": "I", "FINRA_TDDS": "I"}, "update_rules": {"consolidated": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}, "market_center": {"updates_high_low": false, "updates_open_close": false, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "trade_thru_exempt", "name": "Trade Thru Exempt", "asset_class": "stocks", "sip_mapping": {"CTA": "1", "UTP": "X"}, "update_rules": {"consolidated": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}, "market_center": {"updates_high_low": true, "updates_open_close": true, "updates_volume": true}}, "data_types": ["trade"]}, {"id": 41, "type": "settlement_condition", "name": "Cash Only Settlement", "asset_class": "stocks", "sip_mapping": {"CTA": "A"}, "data_types": ["bbo", "nbbo"]}, {"id": 1, "type": "quote_condition", "name": "Regular Two-Sided Open", "asset_class": "stocks", "sip_mapping": {"CTA": "R", "UTP": "R"}, "data_types": ["bbo", "nbbo"]}, {"id": 2, "type": "quote_condition", "name": "Regular One-Sided Open", "asset_class": "stocks", "sip_mapping": {"UTP": "Y"}, "data_types": ["nbbo"]}], "status": "OK", "request_id": "x", "count": 6}"#;
 
     #[test]
     fn test_conditions_keep_the_trade_kinds_with_their_consolidated_rules() {
@@ -1038,6 +1130,70 @@ mod tests {
         );
         assert_eq!(condition(37).status(), ConditionStatus::Current);
         assert_eq!(condition(6).status(), ConditionStatus::Retired);
+    }
+
+    #[test]
+    fn test_quote_conditions_keep_every_bbo_row_and_no_trade_row() {
+        let table = parse_quote_conditions(CONDITIONS.as_bytes()).unwrap();
+        type Listed<'a> = (u16, ListedKind, &'a str, Option<char>, Option<char>);
+        let rows: Vec<Listed> = table
+            .rows()
+            .iter()
+            .map(|row| {
+                (
+                    row.code(),
+                    row.kind(),
+                    row.name().as_str(),
+                    row.consolidated_tape_letter().map(ConditionLetter::get),
+                    row.unlisted_trading_letter().map(ConditionLetter::get),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    1,
+                    ListedKind::QuoteCondition,
+                    "Regular Two-Sided Open",
+                    Some('R'),
+                    Some('R')
+                ),
+                (
+                    2,
+                    ListedKind::QuoteCondition,
+                    "Regular One-Sided Open",
+                    None,
+                    Some('Y')
+                ),
+                (
+                    41,
+                    ListedKind::SettlementCondition,
+                    "Cash Only Settlement",
+                    Some('A'),
+                    None
+                ),
+            ]
+        );
+        let both = parse_conditions(CONDITIONS.as_bytes()).unwrap();
+        assert_eq!(both.quotes(), &table);
+        assert_eq!(both.trades().conditions().len(), 4);
+    }
+
+    /// Two current bbo rows under one code, as a retired row would be if its flag were lost, refuse the table.
+    #[test]
+    fn test_a_bbo_code_listed_twice_as_current_refuses_the_table() {
+        let twice = CONDITIONS.replacen(
+            r#"{"id": 41, "type": "settlement_condition""#,
+            r#"{"id": 1, "type": "settlement_condition""#,
+            1,
+        );
+        assert_eq!(
+            parse_quote_conditions(twice.as_bytes()),
+            Err(FetchError::Malformed {
+                reason: "bbo condition 1 is listed twice as current".to_string()
+            })
+        );
     }
 
     #[test]

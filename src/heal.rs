@@ -46,7 +46,7 @@ use crate::ingest::alpaca::corporate_actions::SeriesBoundaries;
 use crate::ingest::alpaca::{
     Alpaca, AlpacaQuoteOutcome, AlpacaTradeOutcome, Page, invalid_symbol, tape_of,
 };
-use crate::ingest::massive::{DetailsAnswer, Massive};
+use crate::ingest::massive::{DetailsAnswer, ListedConditions, Massive};
 use crate::ingest::sec::{AnnualReport, Sec};
 use crate::ingest::{
     FetchError, Fetched, QuoteOrigin, RefusedRow, RowRefusal, SessionBars, VariableRefusal,
@@ -57,9 +57,10 @@ use crate::parameter::{Directories, environment_variable};
 use crate::storage::provenance::{Provenance, Subscription};
 use crate::storage::raw::TeeError;
 use crate::storage::reference::{
-    conditions_key, decode_filed_industry_codes, decode_security_details, decode_series_boundaries,
-    encode_borrow_flags, encode_conditions, encode_filed_industry_codes, encode_security_details,
-    encode_series_boundaries, encode_splits, latest_conditions, latest_snapshot,
+    SnapshotError, conditions_key, decode_filed_industry_codes, decode_security_details,
+    decode_series_boundaries, encode_borrow_flags, encode_conditions, encode_filed_industry_codes,
+    encode_quote_conditions, encode_security_details, encode_series_boundaries, encode_splits,
+    latest_conditions, latest_quote_conditions, latest_snapshot, quote_conditions_key,
 };
 use crate::storage::{self, Bucket, BucketError};
 use crate::storage::{quote_bars, trade_bars};
@@ -1268,18 +1269,44 @@ async fn trade_conditions(
     journal: &mut Journal,
     deleted: &mut Vec<Key>,
 ) -> Result<TradeConditions, PartitionFailure> {
-    match latest_conditions(&clients.archive).await {
-        Ok((_, conditions)) => Ok(conditions),
+    let held = match latest_conditions(&clients.archive).await {
+        Ok((_, conditions)) => match latest_quote_conditions(&clients.archive).await {
+            Ok(_) => return Ok(conditions),
+            // A table that reads but names a code no quote condition does is the vendor's change, which a refetch
+            // cannot mend, so the trade leg goes on and the warning stands until the enum names it.
+            Err(error @ (SnapshotError::UnknownQuoteCondition(_) | SnapshotError::Decode(_))) => {
+                tracing::warn!(%error, "Quote conditions snapshot unreadable");
+                return Ok(conditions);
+            }
+            Err(
+                error @ (SnapshotError::Absent
+                | SnapshotError::Vanished { .. }
+                | SnapshotError::Bucket(_)),
+            ) => {
+                tracing::warn!(%error, "No quote conditions snapshot; fetching today's listing");
+                Some(conditions)
+            }
+        },
         Err(error) => {
             tracing::warn!(%error, "No readable conditions snapshot; fetching today's");
-            write_conditions(
-                journal,
-                async || clients.massive.trade_conditions().await,
-                clients.store(deleted),
-                clients.put(),
-            )
-            .await
+            None
         }
+    };
+    let written = write_conditions(
+        journal,
+        async || clients.massive.conditions().await,
+        clients.store(deleted),
+        clients.put(),
+    )
+    .await;
+    // Only the quote table was owed, so a failed refetch leaves the trade leg on the snapshot it already read.
+    match (written, held) {
+        (Ok(conditions), _) => Ok(conditions),
+        (Err(failure), Some(conditions)) => {
+            tracing::warn!(error = %failure, "Quote conditions refetch failed; reading the held trade conditions");
+            Ok(conditions)
+        }
+        (Err(failure), None) => Err(failure),
     }
 }
 
@@ -1287,17 +1314,22 @@ async fn trade_conditions(
 /// write before returning them.
 async fn write_conditions(
     journal: &mut Journal,
-    fetch: impl AsyncFnOnce() -> Fetched<TradeConditions>,
+    fetch: impl AsyncFnOnce() -> Fetched<ListedConditions>,
     store: impl AsyncFnOnce(ReferenceKey, &Provenance, Vec<Vec<u8>>) -> Result<(), PartitionFailure>,
-    put: impl AsyncFnOnce(&Key, Vec<u8>) -> Result<(), BucketError>,
+    mut put: impl AsyncFnMut(&Key, Vec<u8>) -> Result<(), BucketError>,
 ) -> Result<TradeConditions, PartitionFailure> {
     let fetched = fetch().await;
     let provenance = fetched_now(Subscription::StocksStarter, journal);
     let key = conditions_key(SessionDate::at(provenance.fetched_at()));
-    let conditions = kept(store, key, &provenance, fetched).await?;
-    let body =
-        encode_conditions(&key, &conditions, &provenance).map_err(storage::EncodeRefusal::from)?;
+    let listed = kept(store, key, &provenance, fetched).await?;
+    let body = encode_conditions(&key, listed.trades(), &provenance)
+        .map_err(storage::EncodeRefusal::from)?;
     put(&key.into(), body).await?;
+    let quote_key = quote_conditions_key(key.as_of());
+    let quotes = encode_quote_conditions(&quote_key, listed.quotes(), &provenance)
+        .map_err(storage::EncodeRefusal::from)?;
+    put(&quote_key.into(), quotes).await?;
+    let conditions = listed.into_trades();
     let written = ConditionsWritten::new(
         key.as_of(),
         u64::try_from(conditions.conditions().len())
@@ -1786,15 +1818,21 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 *answered.lock().unwrap() = Some(Utc::now());
                 Fetched::new(
-                    Ok(TradeConditions::new(BTreeMap::from([(
-                        ConditionCode::new(37),
-                        Condition::new(
-                            UpdateRules::VOLUME_ONLY,
-                            None,
-                            None,
-                            ConditionStatus::Current,
-                        ),
-                    )]))),
+                    Ok(ListedConditions::new(
+                        TradeConditions::new(BTreeMap::from([(
+                            ConditionCode::new(37),
+                            Condition::new(
+                                UpdateRules::VOLUME_ONLY,
+                                None,
+                                None,
+                                ConditionStatus::Current,
+                            ),
+                        )])),
+                        crate::common::market::quote_conditions::QuoteConditionTable::new(
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                    )),
                     vec![b"{}".to_vec()],
                 )
             },
@@ -1825,15 +1863,21 @@ mod tests {
             &mut journal,
             async || {
                 Fetched::new(
-                    Ok(TradeConditions::new(BTreeMap::from([(
-                        ConditionCode::new(37),
-                        Condition::new(
-                            UpdateRules::VOLUME_ONLY,
-                            None,
-                            None,
-                            ConditionStatus::Current,
-                        ),
-                    )]))),
+                    Ok(ListedConditions::new(
+                        TradeConditions::new(BTreeMap::from([(
+                            ConditionCode::new(37),
+                            Condition::new(
+                                UpdateRules::VOLUME_ONLY,
+                                None,
+                                None,
+                                ConditionStatus::Current,
+                            ),
+                        )])),
+                        crate::common::market::quote_conditions::QuoteConditionTable::new(
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                    )),
                     vec![b"{}".to_vec()],
                 )
             },
@@ -1853,7 +1897,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(conditions.conditions().len(), 1);
-        assert_eq!(written.len(), 1);
+        assert_eq!(written.len(), 2);
         let as_of = written[0].session();
         assert_eq!(
             order.into_inner().unwrap(),
@@ -1867,6 +1911,12 @@ mod tests {
                 (
                     format!(
                         "data/equity/stage=parsed/reference/provider=massive/table=conditions/as_of={as_of}/data.parquet"
+                    ),
+                    Vec::new(),
+                ),
+                (
+                    format!(
+                        "data/equity/stage=parsed/reference/provider=massive/table=quote_conditions/as_of={as_of}/data.parquet"
                     ),
                     Vec::new(),
                 ),

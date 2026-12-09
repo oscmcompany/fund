@@ -24,8 +24,8 @@ use crate::common::laboratory::entry::{
 };
 use crate::common::laboratory::experiment::Name;
 use crate::common::laboratory::forward::{
-    AtHorizon, CloseMismatch, CloseQuote, EventRowRefusal, Forward, ForwardHorizons, IndexAtRead,
-    Labeled, Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
+    AtHorizon, CloseMismatch, CloseQuote, EventRowRefusal, Forward, ForwardHorizons, HaltRule,
+    IndexAtRead, Labeled, Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
 };
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
 use crate::common::laboratory::trades::{Trade, TradeShape};
@@ -254,6 +254,27 @@ impl EntryRule {
     }
 }
 
+/// A declared price band: a trade whose exit sits more than this many basis points from its entry is counted as out
+/// of band in `Walked::banded`, never refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriceBand(std::num::NonZeroU32);
+
+impl PriceBand {
+    pub fn from_basis_points(basis_points: std::num::NonZeroU32) -> Self {
+        Self(basis_points)
+    }
+
+    pub fn basis_points(self) -> std::num::NonZeroU32 {
+        self.0
+    }
+
+    /// Whether `exit` lies within the band of `entry`, compared in exact ticks.
+    fn holds(self, entry: Price, exit: Price) -> bool {
+        let (entry, exit) = (i128::from(entry.ticks()), i128::from(exit.ticks()));
+        (exit - entry).abs() * 10_000 <= i128::from(self.0.get()) * entry
+    }
+}
+
 /// Whether each trade's share ask is capped at the touch's displayed depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepthCap {
@@ -261,11 +282,84 @@ pub enum DepthCap {
     Displayed,
 }
 
+/// How many entries an arm may make in one name within a span, so a spike read again and again enters it a bounded
+/// number of times; every sizing declares one, `Unlimited` included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryCap {
+    Unlimited,
+    PerSpan {
+        entries: std::num::NonZeroU32,
+        span: Span,
+    },
+}
+
+/// A positive length of time an entry cap counts over; a zero or negative span would count no entry and leave the
+/// cap unlimited in all but name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span(chrono::TimeDelta);
+
+/// A span refused for not being positive, with the length given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("an entry cap's span of {length} is not positive")]
+pub struct NonPositiveSpan {
+    pub length: chrono::TimeDelta,
+}
+
+impl Span {
+    pub fn new(length: chrono::TimeDelta) -> Result<Self, NonPositiveSpan> {
+        match length > chrono::TimeDelta::zero() {
+            true => Ok(Self(length)),
+            false => Err(NonPositiveSpan { length }),
+        }
+    }
+
+    pub fn length(self) -> chrono::TimeDelta {
+        self.0
+    }
+}
+
+impl EntryCap {
+    /// Whether `entries`, one instant per entry kept, already hold the cap inside the span ending at `at`, the span's
+    /// far end excluded.
+    fn full(self, entries: &[DateTime<Utc>], at: DateTime<Utc>) -> bool {
+        match self {
+            Self::Unlimited => false,
+            Self::PerSpan { entries: cap, span } => {
+                let recent = entries
+                    .iter()
+                    .filter(|entered| at - span.length() < **entered && **entered <= at)
+                    .count();
+                recent >= cap.get() as usize
+            }
+        }
+    }
+}
+
+/// Keeps the trades `cap` allows, read in entry-time order per name whatever order they were collected in, and
+/// returns each dropped trade's name and entry instant; a stable sort keeps the collected order at one instant.
+fn within_cap(trades: &mut Vec<Trade>, cap: EntryCap) -> Vec<(Symbol, DateTime<Utc>)> {
+    trades.sort_by_key(Trade::entered_at);
+    let mut entries: BTreeMap<Symbol, Vec<DateTime<Utc>>> = BTreeMap::new();
+    let mut dropped = Vec::new();
+    trades.retain(|trade| {
+        let entered = entries.entry(trade.symbol().clone()).or_default();
+        let full = cap.full(entered, trade.entered_at());
+        match full {
+            true => dropped.push((trade.symbol().clone(), trade.entered_at())),
+            false => entered.push(trade.entered_at()),
+        }
+        !full
+    });
+    dropped
+}
+
 /// How an arm sizes each admitted trade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizing {
     notional: DollarVolume,
     cap: DepthCap,
+    entries: EntryCap,
+    band: PriceBand,
 }
 
 /// Why a sizing rule was refused.
@@ -274,9 +368,19 @@ pub struct Sizing {
 pub struct ZeroNotional;
 
 impl Sizing {
-    pub fn new(notional: DollarVolume, cap: DepthCap) -> Result<Self, ZeroNotional> {
+    pub fn new(
+        notional: DollarVolume,
+        cap: DepthCap,
+        entries: EntryCap,
+        band: PriceBand,
+    ) -> Result<Self, ZeroNotional> {
         match notional.units() > 0 {
-            true => Ok(Self { notional, cap }),
+            true => Ok(Self {
+                notional,
+                cap,
+                entries,
+                band,
+            }),
             false => Err(ZeroNotional),
         }
     }
@@ -287,6 +391,23 @@ impl Sizing {
 
     pub fn cap(self) -> DepthCap {
         self.cap
+    }
+
+    pub fn entries(self) -> EntryCap {
+        self.entries
+    }
+
+    pub fn band(self) -> PriceBand {
+        self.band
+    }
+
+    /// `trade` marked with what its exit quote displayed on the exit's side under `DepthCap::Displayed`, the walked
+    /// size kept, so the booking reads both; uncapped sizing marks nothing.
+    fn exit_capped(self, trade: Trade, displayed: Shares) -> Trade {
+        match self.cap {
+            DepthCap::Uncapped => trade,
+            DepthCap::Displayed => trade.capped(displayed),
+        }
     }
 
     /// Share count for `side` at `entry_price` against `touch`, or `None` when capped or rounded down to zero shares.
@@ -369,6 +490,10 @@ pub enum WalkDecisionRefusal {
     ExecutionForecast,
     RestingUnknown,
     ExitUnread,
+    /// A quote condition held the name halted at the read, so nothing may open.
+    Halted,
+    /// The name's entries in the arm's span, counted by entry time, were already at the cap.
+    EntryCapped,
     TouchAfterArrival,
     FilledAfterExit,
     ZeroShares,
@@ -457,6 +582,8 @@ pub struct Walked {
     strata: Tally<Stratum>,
     unmeasured: Tally<(Feature, Unmeasured)>,
     refused: Tally<(Name, WalkDecisionRefusal)>,
+    banded: Tally<(Name, Symbol)>,
+    spanning: u64,
 }
 
 impl Walked {
@@ -497,6 +624,18 @@ impl Walked {
         &self.refused
     }
 
+    /// Each arm's trades per name whose exit moved past its sizing's price band from the entry, counted and never
+    /// refused.
+    pub fn banded(&self) -> &Tally<(Name, Symbol)> {
+        &self.banded
+    }
+
+    /// The horizon and resting labels whose span overlapped a halt or silence of their name, which the walk marks
+    /// only by an exit's cause and otherwise counts here.
+    pub fn spanning(&self) -> u64 {
+        self.spanning
+    }
+
     /// Combines two walks run under equal `PointInTime`s, concatenating trades per key and summing reads and tallies.
     pub fn combine(mut self, other: Self) -> Result<Self, CombineRefusal> {
         if self.point_in_time != other.point_in_time {
@@ -518,6 +657,8 @@ impl Walked {
             strata: self.strata.combine(other.strata),
             unmeasured: self.unmeasured.combine(other.unmeasured),
             refused: self.refused.combine(other.refused),
+            banded: self.banded.combine(other.banded),
+            spanning: self.spanning + other.spanning,
         })
     }
 }
@@ -587,6 +728,9 @@ struct WalkState<'a> {
     strata: Tally<Stratum>,
     unmeasured: Tally<(Feature, Unmeasured)>,
     refused: Tally<(Name, WalkDecisionRefusal)>,
+    banded: Tally<(Name, Symbol)>,
+    /// Horizon and resting labels whose span overlapped a halt or silence of their name.
+    spanning: u64,
     pending: BTreeMap<ReadKey, PendingRead>,
     /// Close quotes labeled since the last step, held so their reads resolve in tracked order rather than by name.
     closes: BTreeMap<Symbol, CloseQuote>,
@@ -600,6 +744,28 @@ struct WalkState<'a> {
 impl<'a> WalkState<'a> {
     fn tally_refusal(&mut self, arm: &Name, cause: WalkDecisionRefusal) {
         self.refused.add((arm.clone(), cause));
+    }
+
+    /// Drops each trade past its arm's entry cap, read in entry-time order per threshold and name, so which trade a
+    /// cap keeps does not hang on the order the labels resolved in; a name's entry at one instant is tallied once
+    /// however many thresholds drop it.
+    fn cap_entries(&mut self) {
+        let mut dropped: BTreeSet<(Name, Symbol, DateTime<Utc>)> = BTreeSet::new();
+        for ((name, _), trades) in self.trades.iter_mut() {
+            let arm = self
+                .arms
+                .iter()
+                .find(|arm| &arm.name == name)
+                .expect("every keyed arm is walked");
+            dropped.extend(
+                within_cap(trades, arm.sizing.entries)
+                    .into_iter()
+                    .map(|(symbol, entered_at)| (name.clone(), symbol, entered_at)),
+            );
+        }
+        for (name, _, _) in dropped {
+            self.refused.add((name, WalkDecisionRefusal::EntryCapped));
+        }
     }
 
     fn step<S: Write + Send, L: Write + Send>(
@@ -618,7 +784,7 @@ impl<'a> WalkState<'a> {
                 });
             }
             (FoldEvent::Depth(_), FeatureSet::WithDepth)
-            | (FoldEvent::Quote(_) | FoldEvent::Clock(_), _) => {}
+            | (FoldEvent::Quote(_) | FoldEvent::Halt(_) | FoldEvent::Clock(_), _) => {}
         }
         buffers.reads.clear();
         fold.apply(event, |read| buffers.reads.push(read))?;
@@ -628,6 +794,7 @@ impl<'a> WalkState<'a> {
         buffers.labels.clear();
         labeler.observe(event, |labeled| buffers.labels.push(labeled));
         for labeled in buffers.labels.drain(..) {
+            labeler.count_span(&labeled);
             self.on_labeled(labeled, sinks.labels)?;
         }
         self.resolve_closed()
@@ -648,9 +815,12 @@ impl<'a> WalkState<'a> {
         buffers.labels.clear();
         labeler.close(|labeled| buffers.labels.push(labeled));
         for labeled in buffers.labels.drain(..) {
+            labeler.count_span(&labeled);
             self.on_labeled(labeled, sinks.labels)?;
         }
+        self.spanning = labeler.spanning();
         self.resolve_closed()?;
+        self.cap_entries();
         match self.pending.is_empty() {
             true => Ok(()),
             false => Err(WalkRefusal::Unresolved {
@@ -690,12 +860,17 @@ impl<'a> WalkState<'a> {
         let trailing = touch
             .as_ref()
             .and_then(|touch| read_trailing_spread(&read, touch));
+        let halted = labeler.halted(read.symbol(), read.at());
         let mut decisions = Vec::new();
         for (arm_index, arm) in self.arms.iter().enumerate() {
             let Some(touch) = touch.as_ref() else {
                 self.tally_refusal(&arm.name, WalkDecisionRefusal::Untouched);
                 continue;
             };
+            if halted {
+                self.tally_refusal(&arm.name, WalkDecisionRefusal::Halted);
+                continue;
+            }
             let Some(trailing) = trailing else {
                 self.tally_refusal(&arm.name, WalkDecisionRefusal::UnmeasuredTrailingSpread);
                 continue;
@@ -880,8 +1055,10 @@ impl<'a> WalkState<'a> {
                     | EventRowRefusal::TrailingSpread { .. }),
                 ) => return Err(WalkRefusal::Seam(seam)),
             };
-            let exit_quote = match row.exit() {
-                Ok(exit) => exit,
+            // The row's exit is the horizon label's, which `event_row_from_parts` checked; the label also carries
+            // the exit quote's displayed sizes.
+            let exit_label = match horizon_forward.label().label() {
+                Ok(label) => label,
                 Err(ExitUnread::PastLastRead) => {
                     self.tally_refusal(&arm.name, WalkDecisionRefusal::ExitUnread);
                     continue;
@@ -906,10 +1083,12 @@ impl<'a> WalkState<'a> {
                 self.tally_refusal(&arm.name, WalkDecisionRefusal::ZeroShares);
                 continue;
             };
-            let exit_price = match decision.side {
-                Side::Buy => exit_quote.bid(),
-                Side::Sell => exit_quote.ask(),
+            let exit_quote = exit_label.exit();
+            let (exit_side, exit_price) = match decision.side {
+                Side::Buy => (Side::Sell, exit_quote.bid()),
+                Side::Sell => (Side::Buy, exit_quote.ask()),
             };
+            let displayed = exit_label.exit_displayed(exit_side);
             let trade = match Trade::new(
                 pending_entry.awaiting.symbol().clone(),
                 decision.side,
@@ -918,17 +1097,24 @@ impl<'a> WalkState<'a> {
                 entered,
                 exited_at,
                 exit_price,
-            ) {
-                Ok(trade) => trade,
+                horizon_forward.label().cause(),
+            )
+            .and_then(|trade| trade.decided(pending_entry.awaiting.at()))
+            {
+                Ok(trade) => arm.sizing.exit_capped(trade, displayed),
                 Err(
                     TradeShape::NothingTraded
                     | TradeShape::ExitNotAfterEntry { .. }
-                    | TradeShape::AcrossSessions { .. },
+                    | TradeShape::AcrossSessions { .. }
+                    | TradeShape::DecidedAfterEntry { .. },
                 ) => {
                     self.tally_refusal(&arm.name, WalkDecisionRefusal::TradeShape);
                     continue;
                 }
             };
+            if !arm.sizing.band.holds(trade.entered().price(), trade.exit()) {
+                self.banded.add((arm.name.clone(), trade.symbol().clone()));
+            }
             for &threshold in &decision.thresholds {
                 self.trades
                     .get_mut(&(arm.name.clone(), threshold))
@@ -965,13 +1151,14 @@ pub fn walk<S: Write + Send, L: Write + Send>(
     design: &SampleDesign,
     sample: &mut SampleWriter<S>,
     labels: &mut LabelWriter<L>,
+    halts: HaltRule,
 ) -> Result<Walked, WalkRefusal> {
     let depth = match tape.features() {
         FeatureSet::WithDepth => DepthStream::InTape,
         FeatureSet::WithoutDepth => DepthStream::Absent,
     };
     let fold = EventFold::open(session, point_in_time, members)?;
-    let labeler = Labeler::new(horizons, resting, session);
+    let labeler = Labeler::new(horizons, resting, session, halts);
     let mut walk = Walk::folded(
         session.date(),
         tape.contents(),
@@ -1010,9 +1197,10 @@ impl<'a> Walk<'a> {
         resting: RestingWindow,
         arms: &'a [WalkArm],
         design: &'a SampleDesign,
+        halts: HaltRule,
     ) -> Result<Self, WalkRefusal> {
         let fold = EventFold::open(session, point_in_time, members)?;
-        let labeler = Labeler::new(horizons, resting, session);
+        let labeler = Labeler::new(horizons, resting, session, halts);
         Self::folded(
             session.date(),
             contents,
@@ -1039,9 +1227,10 @@ impl<'a> Walk<'a> {
         arms: &'a [WalkArm],
         design: &'a SampleDesign,
         depth: DepthTape,
+        halts: HaltRule,
     ) -> Result<Self, WalkRefusal> {
         let fold = EventFold::open(session, point_in_time, members)?;
-        let labeler = Labeler::new(horizons, resting, session);
+        let labeler = Labeler::new(horizons, resting, session, halts);
         Self::folded(
             session.date(),
             contents,
@@ -1111,6 +1300,8 @@ impl<'a> Walk<'a> {
                 strata: Tally::empty(),
                 unmeasured: Tally::empty(),
                 refused: Tally::empty(),
+                banded: Tally::empty(),
+                spanning: 0,
                 pending: BTreeMap::new(),
                 closes: BTreeMap::new(),
                 score_buffer: Vec::new(),
@@ -1208,6 +1399,8 @@ impl<'a> Walk<'a> {
             strata: state.strata,
             unmeasured: state.unmeasured,
             refused: state.refused,
+            banded: state.banded,
+            spanning: state.spanning,
         })
     }
 }
@@ -1245,12 +1438,162 @@ mod tests {
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
     use crate::common::market::order_book::{DepthState, Level, OrderFlow};
+    use crate::common::market::quote_conditions::Halt;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::monoid::Sequential;
     use crate::common::order::DecisionQuote;
     use crate::common::storage::Dataset;
     use crate::common::time::SessionDate;
+
+    /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
+    const HALTS: HaltRule = HaltRule::Conditions {
+        unresumed_pause: TimeDelta::seconds(60),
+    };
+
+    /// The declared entry cap is carried as given, `Unlimited` included.
+    #[test]
+    fn test_a_sizing_carries_its_declared_entry_cap() {
+        let notional = DollarVolume::from_units(1_000_000_000_000_000);
+        let cap = EntryCap::PerSpan {
+            entries: std::num::NonZeroU32::new(3).unwrap(),
+            span: Span::new(chrono::TimeDelta::seconds(60)).unwrap(),
+        };
+        assert_eq!(
+            Sizing::new(
+                notional,
+                DepthCap::Displayed,
+                cap,
+                PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap())
+            )
+            .unwrap()
+            .entries(),
+            cap
+        );
+        assert_eq!(
+            Sizing::new(
+                notional,
+                DepthCap::Uncapped,
+                EntryCap::Unlimited,
+                PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap())
+            )
+            .unwrap()
+            .entries(),
+            EntryCap::Unlimited
+        );
+    }
+
+    /// A cap's span must be positive: zero and negative lengths are refused with the length.
+    #[test]
+    fn test_an_entry_cap_span_must_be_positive() {
+        assert_eq!(
+            Span::new(chrono::TimeDelta::seconds(1)).map(Span::length),
+            Ok(chrono::TimeDelta::seconds(1))
+        );
+        for length in [chrono::TimeDelta::zero(), chrono::TimeDelta::seconds(-5)] {
+            assert_eq!(Span::new(length), Err(NonPositiveSpan { length }));
+        }
+    }
+
+    /// The cap reads entries by entry time: three entries of one name collected latest first keep the two earliest
+    /// under a cap of two a minute, as collected earliest first would, and another name's entry counts apart.
+    #[test]
+    fn test_the_entry_cap_reads_entries_in_entry_time_order() {
+        let entered = |raw: &str, seconds: i64| {
+            let at = instant(seconds);
+            let touch = StandingQuote::new(
+                at,
+                price(1_000),
+                price(1_002),
+                Shares::whole(100).unwrap(),
+                Shares::whole(100).unwrap(),
+            )
+            .unwrap();
+            let row = crate::common::laboratory::entry::EventRow::new(
+                symbol(raw),
+                at,
+                touch,
+                Spread::from_ticks(20_000),
+                Err(ExitUnread::PastLastRead),
+                Err(UnknownCause::WindowPastLastRead),
+            )
+            .unwrap();
+            let entered = enter(&row, Side::Buy, Entry::Cross).unwrap();
+            Trade::new(
+                symbol(raw),
+                Side::Buy,
+                Shares::whole(1).unwrap(),
+                at,
+                entered,
+                at + chrono::TimeDelta::seconds(30),
+                price(1_000),
+                crate::common::laboratory::forward::ExitCause::Horizon,
+            )
+            .unwrap()
+        };
+        let cap = EntryCap::PerSpan {
+            entries: std::num::NonZeroU32::new(2).unwrap(),
+            span: Span::new(chrono::TimeDelta::seconds(60)).unwrap(),
+        };
+        let mut collected = vec![
+            entered("AAA", 30),
+            entered("BBB", 25),
+            entered("AAA", 20),
+            entered("AAA", 10),
+        ];
+        assert_eq!(
+            within_cap(&mut collected, cap),
+            [(symbol("AAA"), instant(30))]
+        );
+        assert_eq!(
+            collected
+                .iter()
+                .map(|trade| (trade.symbol().as_str(), trade.entered_at()))
+                .collect::<Vec<_>>(),
+            [
+                ("AAA", instant(10)),
+                ("AAA", instant(20)),
+                ("BBB", instant(25))
+            ]
+        );
+        let mut unlimited = vec![entered("AAA", 30), entered("AAA", 20), entered("AAA", 10)];
+        assert_eq!(within_cap(&mut unlimited, EntryCap::Unlimited), []);
+        assert_eq!(unlimited.len(), 3);
+    }
+
+    /// A cap of two entries per ten seconds is full at the third inside the span and frees once the first falls out
+    /// of it, the span's far end excluded.
+    #[test]
+    fn test_an_entry_cap_counts_only_entries_inside_its_span() {
+        let start: DateTime<Utc> = "2026-03-02T15:00:00Z".parse().unwrap();
+        let second = |seconds| start + chrono::TimeDelta::seconds(seconds);
+        let cap = EntryCap::PerSpan {
+            entries: std::num::NonZeroU32::new(2).unwrap(),
+            span: Span::new(chrono::TimeDelta::seconds(10)).unwrap(),
+        };
+        let entries = [second(0), second(4)];
+        assert!(cap.full(&entries, second(5)));
+        assert!(cap.full(&entries, second(9)));
+        assert!(!cap.full(&entries, second(10)));
+        assert!(!EntryCap::Unlimited.full(&entries, second(5)));
+        // Two entries at one instant are two entries.
+        assert!(cap.full(&[second(4), second(4)], second(4)));
+    }
+
+    /// The band is a backstop read in exact ticks: a ten percent move is inside it and one tick more is out.
+    #[test]
+    fn test_the_price_band_holds_a_move_up_to_its_width_either_way() {
+        let price = |ticks| Price::from_ticks(ticks).unwrap();
+        let band = PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap());
+        assert!(band.holds(price(10_000_000), price(11_000_000)));
+        assert!(band.holds(price(10_000_000), price(9_000_000)));
+        assert!(!band.holds(price(10_000_000), price(11_000_001)));
+        assert!(!band.holds(price(10_000_000), price(8_999_999)));
+        // The band is the declared one: half as wide refuses a six percent move the wider one holds.
+        let narrow = PriceBand::from_basis_points(std::num::NonZeroU32::new(500).unwrap());
+        assert!(band.holds(price(10_000_000), price(10_600_000)));
+        assert!(!narrow.holds(price(10_000_000), price(10_600_000)));
+    }
 
     fn session() -> TradingSession {
         let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
@@ -1681,7 +2024,13 @@ mod tests {
     #[test]
     fn test_a_sizing_rule_keeps_its_notional() {
         let notional = DollarVolume::of(price(1_000), Shares::whole(100).unwrap());
-        let sizing = Sizing::new(notional, DepthCap::Displayed).unwrap();
+        let sizing = Sizing::new(
+            notional,
+            DepthCap::Displayed,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
+        )
+        .unwrap();
         // 100 shares at 10.00, in ticks times share units.
         assert_eq!(sizing.notional().units(), 1_000_000_000_000_000);
         assert_eq!(sizing.cap(), DepthCap::Displayed);
@@ -1706,6 +2055,8 @@ mod tests {
         let capped = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(100).unwrap()),
             DepthCap::Displayed,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
         assert_eq!(
@@ -1717,7 +2068,13 @@ mod tests {
             Some(Shares::whole(25).unwrap())
         );
         // Notional smaller than one share unit rounds down to zero shares.
-        let tiny = Sizing::new(DollarVolume::from_units(1), DepthCap::Uncapped).unwrap();
+        let tiny = Sizing::new(
+            DollarVolume::from_units(1),
+            DepthCap::Uncapped,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
+        )
+        .unwrap();
         assert_eq!(tiny.shares(&touch, Side::Buy, price(1_002)), None);
     }
 
@@ -1758,9 +2115,17 @@ mod tests {
         let sizing = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(50).unwrap()),
             DepthCap::Displayed,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
-        let tiny_sizing = Sizing::new(DollarVolume::from_units(1), DepthCap::Uncapped).unwrap();
+        let tiny_sizing = Sizing::new(
+            DollarVolume::from_units(1),
+            DepthCap::Uncapped,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
+        )
+        .unwrap();
 
         // EntryRule::choose refuses weights that read fewer names than the order inputs (13).
         let one = Inputs::try_from(vec!["quote_imbalance".to_string()]).unwrap();
@@ -1847,6 +2212,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
+            HALTS,
         )
         .unwrap();
 
@@ -2051,6 +2417,8 @@ mod tests {
         let sizing = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
             DepthCap::Uncapped,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
         let arm = WalkArm::new(
@@ -2081,6 +2449,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
+            HALTS,
         )
         .unwrap();
         assert_eq!(walked.reads(), 2);
@@ -2111,6 +2480,8 @@ mod tests {
         let sizing = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
             DepthCap::Uncapped,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
         let design = SampleDesign::new(
@@ -2157,6 +2528,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
+            HALTS,
         )
         .unwrap();
         assert_eq!(
@@ -2216,6 +2588,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
+            HALTS,
         )
         .unwrap();
         assert_eq!(
@@ -2230,6 +2603,162 @@ mod tests {
         );
     }
 
+    /// Through a whole walk, a buy whose horizon falls in a pause exits at the first firm quote after the resumption,
+    /// at that quote's bid, its walked size kept and marked capped at the bid it displays, and counted out of band;
+    /// one whose pause never ends is booked unexited, labeled at the quote before the pause; a read inside the pause
+    /// opens nothing, and every label spanning the pause is counted.
+    #[test]
+    fn test_walk_exits_a_halted_trade_after_resumption_at_displayed_size() {
+        let trading = session();
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let threshold = Threshold::from_hundredths(1_000);
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 385),
+            thirty,
+            KnownAtSource::SipStamp,
+        );
+        let halt = |seconds, halt| {
+            FoldEvent::Halt(crate::common::fold::event::HaltUpdate::new(
+                symbol("AAA"),
+                instant(seconds),
+                halt,
+            ))
+        };
+        let walked = |events: Vec<FoldEvent>| {
+            let arm = WalkArm::new(
+                Name::new("cross").unwrap(),
+                ridge_model(),
+                cost_model(),
+                Thresholds::new(vec![threshold]).unwrap(),
+                thirty,
+                EntryRule::Cross,
+                Sizing::new(
+                    DollarVolume::of(price(1_002), Shares::whole(10).unwrap()),
+                    DepthCap::Displayed,
+                    EntryCap::Unlimited,
+                    PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
+                )
+                .unwrap(),
+            );
+            let mut sample_writer =
+                SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+            let mut label_writer = new_label_writer();
+            walk(
+                &trading,
+                &SessionTape::from_events(events).unwrap(),
+                point_in_time,
+                members(&trading, market_set(&["AAA"])),
+                &ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()])),
+                RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
+                &[arm],
+                &SampleDesign::new(
+                    SampleSeed::new(1),
+                    SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+                    InclusionRate::ALL,
+                ),
+                &mut sample_writer,
+                &mut label_writer,
+                HALTS,
+            )
+            .unwrap()
+        };
+        let opening = || {
+            vec![
+                quote("SPY", 0, 50_000, 50_002, 100),
+                print("SPY", 0, 50_001, 100),
+                sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
+                halt(10, Halt::Paused),
+                // Firm, but inside the pause, so the exit does not take it.
+                sided_quote("AAA", 50, 900, 902, 900, 900),
+            ]
+        };
+        let mut resumed = opening();
+        resumed.extend([
+            halt(100, Halt::Resumed),
+            // Balanced, so its own read decides nothing.
+            sided_quote("AAA", 101, 1_200, 1_202, 3, 3),
+            FoldEvent::Clock(trading.hours().1),
+        ]);
+        let resumed = walked(resumed);
+        let name = Name::new("cross").unwrap();
+        let trades = resumed.trades_for(&name, threshold).unwrap();
+        assert_eq!(trades.len(), 1, "{trades:?}");
+        assert_eq!(
+            (
+                trades[0].side(),
+                trades[0].shares(),
+                trades[0].exit_size(),
+                trades[0].exited_at(),
+                trades[0].exit(),
+                trades[0].exit_cause(),
+            ),
+            (
+                Side::Buy,
+                Shares::whole(10).unwrap(),
+                crate::common::laboratory::trades::ExitSize::Capped {
+                    exitable: Shares::whole(3).unwrap()
+                },
+                instant(101),
+                price(1_200),
+                crate::common::laboratory::forward::ExitCause::AfterHalt {
+                    probed_at: instant(31),
+                    signal: crate::common::laboratory::forward::HaltSignal::Condition,
+                },
+            )
+        );
+        assert_eq!(
+            resumed.banded().counts(),
+            &BTreeMap::from([((name.clone(), symbol("AAA")), NonZeroU64::new(1).unwrap())])
+        );
+        assert_eq!(resumed.spanning(), 4);
+        assert_eq!(
+            resumed.refused().counts(),
+            // The quote inside the pause opens nothing; the balanced one after it reads flat.
+            &BTreeMap::from([
+                (
+                    (name.clone(), WalkDecisionRefusal::Halted),
+                    NonZeroU64::new(1).unwrap()
+                ),
+                (
+                    (name.clone(), WalkDecisionRefusal::ExpectFlat),
+                    NonZeroU64::new(1).unwrap()
+                ),
+            ])
+        );
+        let mut paused = opening();
+        paused.push(FoldEvent::Clock(trading.hours().1));
+        let paused = walked(paused);
+        let trades = paused.trades_for(&name, threshold).unwrap();
+        assert_eq!(
+            trades
+                .iter()
+                .map(|trade| (trade.exited_at(), trade.exit(), trade.exit_cause()))
+                .collect::<Vec<_>>(),
+            // Labeled at the quote in force when the pause began, the firm quote inside it the worst bid since the read.
+            [(
+                trading.hours().1 - chrono::TimeDelta::seconds(1),
+                price(1_000),
+                crate::common::laboratory::forward::ExitCause::HaltedThroughClose {
+                    probed_at: instant(31),
+                    signal: crate::common::laboratory::forward::HaltSignal::Condition,
+                    adverse: crate::common::laboratory::forward::Adverse::new(
+                        Some(price(900)),
+                        Some(price(902))
+                    ),
+                },
+            )]
+        );
+        assert_eq!(
+            paused.refused().counts(),
+            &BTreeMap::from([(
+                (name, WalkDecisionRefusal::Halted),
+                NonZeroU64::new(1).unwrap()
+            )])
+        );
+        assert_eq!(paused.spanning(), 4);
+    }
+
     #[test]
     fn test_walk_refuses_duplicate_arm_untracked_past_declared_close_under_flatten_and_seam_break()
     {
@@ -2241,6 +2770,8 @@ mod tests {
         let sizing = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
             DepthCap::Uncapped,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
         let design = SampleDesign::new(
@@ -2291,6 +2822,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
+                HALTS,
             ),
             Err(WalkRefusal::DuplicateArm {
                 name: Name::new("same").unwrap()
@@ -2317,6 +2849,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
+                HALTS,
             )
             .is_ok()
         );
@@ -2333,6 +2866,7 @@ mod tests {
                     &design,
                     &mut sample_writer,
                     &mut label_writer,
+                    HALTS,
                 ),
                 Err(WalkRefusal::CloseHorizonUnderFlatten {
                     flatten_before_close: 10,
@@ -2350,6 +2884,7 @@ mod tests {
             crate::common::storage::TickProvider::Alpaca,
             &trading,
             &members_one,
+            &crate::laboratory::tape::tests::quote_letters(),
         )
         .unwrap();
         assert_eq!(
@@ -2364,6 +2899,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
+                HALTS,
             ),
             Err(WalkRefusal::QuotesOnlyTape)
         );
@@ -2387,6 +2923,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
+                HALTS,
             ),
             Err(WalkRefusal::HorizonPastDeclared {
                 arm: Name::new("too_long").unwrap(),
@@ -2408,6 +2945,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
+                HALTS,
             ),
             Err(WalkRefusal::UntrackedHorizon {
                 arm: Name::new("untracked").unwrap(),
@@ -2420,6 +2958,7 @@ mod tests {
             &horizons,
             RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
             &trading,
+            HALTS,
         );
         stale_labeler.observe(&sided_quote("AAA", 0, 990, 992, 100, 100), |_| {});
         let mut fold = EventFold::open(&trading, thirty_point_in_time, members_one).unwrap();
@@ -2472,7 +3011,7 @@ mod tests {
         .unwrap();
         let horizons =
             ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
-        let labeler = Labeler::new(&horizons, RestingWindow::default(), &trading);
+        let labeler = Labeler::new(&horizons, RestingWindow::default(), &trading, HALTS);
         let arm = WalkArm::new(
             Name::new("cross").unwrap(),
             ridge_model(),
@@ -2483,6 +3022,8 @@ mod tests {
             Sizing::new(
                 DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
                 DepthCap::Uncapped,
+                EntryCap::Unlimited,
+                PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
             )
             .unwrap(),
         );
@@ -2502,6 +3043,8 @@ mod tests {
             strata: Tally::empty(),
             unmeasured: Tally::empty(),
             refused: Tally::empty(),
+            banded: Tally::empty(),
+            spanning: 0,
             pending: BTreeMap::new(),
             closes: BTreeMap::new(),
             score_buffer: Vec::new(),
@@ -2546,7 +3089,7 @@ mod tests {
         let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
         let mut label_writer = new_label_writer();
         // The close quote of A, which sorts before AAA, leaves AAA's read waiting.
-        let mut other = Labeler::new(&horizons, RestingWindow::default(), &trading);
+        let mut other = Labeler::new(&horizons, RestingWindow::default(), &trading, HALTS);
         other.observe(&quote("A", 0, 1_000, 1_002, 100), |_| {});
         let other_read = Read::new(
             symbol("A"),
@@ -2602,6 +3145,8 @@ mod tests {
         let sizing = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
             DepthCap::Uncapped,
+            EntryCap::Unlimited,
+            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
         [
@@ -2675,6 +3220,7 @@ mod tests {
             RestingWindow::from_seconds(NonZeroU32::new(15).unwrap()),
             &arms,
             &design,
+            HALTS,
         )
         .unwrap();
         for chunk in chunks {
@@ -2796,6 +3342,7 @@ mod tests {
             &design,
             &mut SampleWriter::new(columns, Vec::new()).unwrap(),
             &mut new_label_writer(),
+            HALTS,
         )
     }
 
@@ -2919,6 +3466,7 @@ mod tests {
             &[],
             &design,
             depth,
+            HALTS,
         )
         .unwrap();
         let mut sample = SampleWriter::new(FeatureSet::WithDepth.features(), Vec::new()).unwrap();
@@ -2980,6 +3528,7 @@ mod tests {
                     &[],
                     &design,
                     depth,
+                    HALTS,
                 ),
                 None => Walk::open(
                     &trading,
@@ -2990,6 +3539,7 @@ mod tests {
                     resting,
                     &[],
                     &design,
+                    HALTS,
                 ),
             }
             .unwrap()
@@ -3041,6 +3591,7 @@ mod tests {
             RestingWindow::default(),
             &[],
             &design,
+            HALTS,
         )
         .unwrap();
         let mut sample = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use chrono::{DateTime, Utc};
 
 use self::context::SessionContext;
-use self::event::{DepthUpdate, EventNumber, PrintUpdate, QuoteUpdate};
+use self::event::{DepthUpdate, EventNumber, HaltUpdate, PrintUpdate, QuoteUpdate};
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
@@ -32,6 +32,8 @@ pub enum FoldEvent {
     Quote(QuoteUpdate),
     Print(PrintUpdate),
     Depth(DepthUpdate),
+    /// A name's trading pausing or resuming; it moves no touch.
+    Halt(HaltUpdate),
     Clock(DateTime<Utc>),
 }
 
@@ -133,6 +135,8 @@ pub enum Applied {
     Print,
     /// A traded name's venue book, folded into its name's depth; depth never schedules a read.
     Depth,
+    /// A name's halt or resumption, which moves nothing the fold holds and schedules no read.
+    Halt,
     /// A traded name's valid update whose read falls due at `at`, taking over any read of the name at that instant.
     Scheduled {
         at: DateTime<Utc>,
@@ -261,6 +265,15 @@ impl EventFold {
                     &mut emit,
                 )?;
                 Ok(self.fold_quote(update))
+            }
+            FoldEvent::Halt(update) => {
+                self.admit(
+                    update.known_at(),
+                    update.symbol(),
+                    Opening::Refused,
+                    &mut emit,
+                )?;
+                Ok(Applied::Halt)
             }
             FoldEvent::Depth(update) => {
                 self.admit(update.known_at(), update.symbol(), Opening::Kept, &mut emit)?;
@@ -1711,6 +1724,7 @@ mod tests {
             FoldEvent::Quote(update) => update.known_at(),
             FoldEvent::Print(print) => print.known_at(),
             FoldEvent::Depth(update) => update.known_at(),
+            FoldEvent::Halt(update) => update.known_at(),
             FoldEvent::Clock(now) => *now,
         }
     }
@@ -1755,13 +1769,21 @@ mod tests {
                     }
                     (
                         FoldEvent::Quote(_),
-                        Applied::Unread(_) | Applied::Clock | Applied::Print | Applied::Depth,
+                        Applied::Unread(_)
+                        | Applied::Clock
+                        | Applied::Print
+                        | Applied::Depth
+                        | Applied::Halt,
                     )
                     | (
-                        FoldEvent::Print(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_),
+                        FoldEvent::Print(_)
+                        | FoldEvent::Depth(_)
+                        | FoldEvent::Halt(_)
+                        | FoldEvent::Clock(_),
                         Applied::Clock
                         | Applied::Print
                         | Applied::Depth
+                        | Applied::Halt
                         | Applied::Scheduled { .. }
                         | Applied::Unread(_),
                     ) => {}
@@ -1799,6 +1821,9 @@ mod tests {
                         ).unwrap())
                     }
                     FoldEvent::Depth(update) => FoldEvent::Depth(shifted_depth(&update, shift)),
+                    FoldEvent::Halt(update) => FoldEvent::Halt(crate::common::fold::event::HaltUpdate::new(
+                        update.symbol().clone(), update.known_at() + shift, update.halt(),
+                    )),
                     FoldEvent::Clock(now) => FoldEvent::Clock(now + shift),
                 })
                 .collect();
@@ -1848,6 +1873,7 @@ mod tests {
                     FoldEvent::Quote(update) => update.symbol().as_str() != "CCC",
                     FoldEvent::Print(print) => print.symbol().as_str() != "CCC",
                     FoldEvent::Depth(update) => update.symbol().as_str() != "CCC",
+                    FoldEvent::Halt(update) => update.symbol().as_str() != "CCC",
                     FoldEvent::Clock(_) => true,
                 })
                 .cloned()
