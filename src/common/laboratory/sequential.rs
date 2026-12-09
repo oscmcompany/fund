@@ -1,6 +1,6 @@
 //! The sequential read: a confirm block's paired differences read in declared order, a futility stop that kills an
-//! arm whose upper bound falls below its bar, and a success stop as a betting confidence sequence whose bets each
-//! session's loss floor bounds. Neither admits anything yet.
+//! arm whose upper bound falls below its bar, and a success stop as a betting confidence sequence whose bets a
+//! declared floor on the difference bounds. Neither admits anything yet.
 
 use std::collections::BTreeMap;
 
@@ -31,17 +31,6 @@ impl LossFloor {
     /// The floor the account's daily loss limit sets on the equity a session opened with.
     pub fn of(daily_loss_limit: Cash, opening: Cash) -> Result<Self, LossFloorRefusal> {
         Self::new(daily_loss_limit.units() as f64 / opening.units() as f64)
-    }
-
-    /// Each session's floor from the equity it opened with, so the floor follows the account as it grows or shrinks.
-    pub fn each(
-        daily_loss_limit: Cash,
-        openings: &BTreeMap<SessionDate, Cash>,
-    ) -> Result<BTreeMap<SessionDate, Self>, LossFloorRefusal> {
-        openings
-            .iter()
-            .map(|(session, opening)| Ok((*session, Self::of(daily_loss_limit, *opening)?)))
-            .collect()
     }
 
     pub fn fraction(self) -> f64 {
@@ -95,9 +84,6 @@ pub enum BettingRefusal {
     },
     #[error("{session} reads {reading}, which is not finite")]
     NotFinite { session: SessionDate, reading: f64 },
-    /// A session read with no loss floor, so its bet has no bound.
-    #[error("{session} has a difference but no loss floor")]
-    NoFloor { session: SessionDate },
 }
 
 /// Session readings read as a betting confidence sequence for their mean (Waudby-Smith and Ramdas), valid at every
@@ -236,36 +222,67 @@ pub struct Step {
     pub lower: f64,
 }
 
-/// A sequential read over sessions in declared order, with the first stop it took.
+/// A difference below the success stop's declared floor, which breaks the bound its bets rely on: the session, the
+/// difference read and the floor it fell below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Breach {
+    pub session: SessionDate,
+    pub difference: f64,
+    pub floor: f64,
+}
+
+/// Whether the success stop still reads: armed, or switched off for the rest of the read by its first breach, which
+/// a read reports, since losing the early-success option is never optimistic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SuccessStop {
+    Armed,
+    Off(Breach),
+}
+
+/// A sequential read over sessions in declared order, with the first stop it took and whether the success stop was
+/// switched off.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequentialRead {
     pub steps: Vec<Step>,
     pub stop: Option<Stop>,
+    pub success: SuccessStop,
 }
 
 /// Reads `sessions` in their declared order: the paired `differences` (candidate less baseline) recomputed after
-/// each against `bar` at `haircut`, and the same differences as a betting sequence against the same bar at the same
-/// haircut, each bet bounded by its session's `floors` entry and the bound searched within `domain`, stopping at the
-/// first futility or success; a session without a difference is skipped.
+/// each against `bar` at `haircut` for the futility stop, and the same differences as a betting sequence against the
+/// same bar for the success stop, each bet bounded by the declared `difference_floor`, stopping at the first futility
+/// or success. A difference has no bound of its own, since the baseline may gain, so one below the floor (or not
+/// finite) switches the success stop off for the rest of the read rather than aborting it; the futility stop reads
+/// on. A session without a difference is skipped.
 pub fn read_in_order(
     sessions: &[SessionDate],
     differences: &BTreeMap<SessionDate, Option<f64>>,
-    floors: &BTreeMap<SessionDate, LossFloor>,
     bar: f64,
     haircut: Haircut,
-    domain: LossFloor,
-) -> Result<SequentialRead, BettingRefusal> {
-    let mut betting = BettingSequence::new(domain, haircut);
+    difference_floor: LossFloor,
+) -> SequentialRead {
+    let mut betting = BettingSequence::new(difference_floor, haircut);
+    let mut success = SuccessStop::Armed;
     let mut measured = Vec::new();
     let mut steps = Vec::new();
     for &session in sessions {
         if let Some(difference) = differences.get(&session).copied().flatten() {
-            measured.push(difference);
-            let floor = floors
-                .get(&session)
-                .copied()
-                .ok_or(BettingRefusal::NoFloor { session })?;
-            betting.read(session, difference, floor)?;
+            if difference.is_finite() {
+                measured.push(difference);
+            }
+            match (success, betting.read(session, difference, difference_floor)) {
+                (SuccessStop::Armed, Ok(_)) | (SuccessStop::Off(_), _) => {}
+                (
+                    SuccessStop::Armed,
+                    Err(BettingRefusal::BelowFloor { .. } | BettingRefusal::NotFinite { .. }),
+                ) => {
+                    success = SuccessStop::Off(Breach {
+                        session,
+                        difference,
+                        floor: difference_floor.fraction(),
+                    });
+                }
+            }
         }
         let read = futility(&measured, bar, haircut);
         steps.push(Step {
@@ -273,25 +290,34 @@ pub fn read_in_order(
             futility: read,
             lower: betting.lower_bound(),
         });
-        let stop = match read {
-            Futility::Futile { upper, sessions } => Some(Stop::Futile {
+        let stop = match (read, success) {
+            (Futility::Futile { upper, sessions }, _) => Some(Stop::Futile {
                 session,
                 upper,
                 sessions,
             }),
-            Futility::TooFew { .. } | Futility::Open { .. } => {
+            (Futility::TooFew { .. } | Futility::Open { .. }, SuccessStop::Armed) => {
                 betting.succeeded(bar).then(|| Stop::Succeeded {
                     session,
                     lower: betting.lower_bound(),
                     sessions: betting.sessions(),
                 })
             }
+            (Futility::TooFew { .. } | Futility::Open { .. }, SuccessStop::Off(_)) => None,
         };
         if stop.is_some() {
-            return Ok(SequentialRead { steps, stop });
+            return SequentialRead {
+                steps,
+                stop,
+                success,
+            };
         }
     }
-    Ok(SequentialRead { steps, stop: None })
+    SequentialRead {
+        steps,
+        stop: None,
+        success,
+    }
 }
 
 #[cfg(test)]
@@ -404,19 +430,13 @@ mod tests {
             .enumerate()
             .map(|(index, session)| (*session, Some(if index % 2 == 0 { -0.002 } else { -0.004 })))
             .collect();
-        let floors: BTreeMap<_, _> = sessions
-            .iter()
-            .map(|session| (*session, LossFloor::new(0.02).unwrap()))
-            .collect();
         let read = read_in_order(
             &sessions,
             &differences,
-            &floors,
             0.0,
             haircut(),
             LossFloor::new(0.02).unwrap(),
-        )
-        .unwrap();
+        );
         assert_eq!(read.steps.len(), 20);
         match read.stop {
             Some(Stop::Futile {
@@ -436,10 +456,6 @@ mod tests {
     #[test]
     fn test_the_futility_stop_kills_an_arm_planted_below_the_bar_and_never_one_above() {
         let sessions: Vec<SessionDate> = (0..200).map(session).collect();
-        let floors: BTreeMap<_, _> = sessions
-            .iter()
-            .map(|session| (*session, LossFloor::new(0.02).unwrap()))
-            .collect();
         let read = |planted: f64, seed: u64| {
             let mut random = SplitMix(seed);
             let differences: BTreeMap<_, _> = sessions
@@ -454,12 +470,10 @@ mod tests {
             read_in_order(
                 &sessions,
                 &differences,
-                &floors,
                 0.0,
                 haircut(),
                 LossFloor::new(0.02).unwrap(),
             )
-            .unwrap()
             .stop
         };
         for seed in 0..50 {
@@ -478,42 +492,55 @@ mod tests {
         }
     }
 
-    /// Each session's floor is the loss limit over the equity it opened with, so a reading a grown account's floor
-    /// would refuse is read under the smaller account's wider floor.
+    /// A difference below the declared floor switches the success stop off and is reported with its session, value
+    /// and floor; a later run that would have crossed the bar admits nothing, and the futility stop still reads.
     #[test]
-    fn test_the_floor_follows_each_sessions_opening_equity() {
-        let dollar = 1_000_000_000_000_i128;
-        let openings = BTreeMap::from([
-            (session(0), Cash::from_units(20_000 * dollar)),
-            (session(1), Cash::from_units(10_000 * dollar)),
-        ]);
-        let floors = LossFloor::each(Cash::from_units(400 * dollar), &openings).unwrap();
-        assert_eq!(
-            floors
-                .values()
-                .map(|floor| floor.fraction())
-                .collect::<Vec<_>>(),
-            [0.02, 0.04]
-        );
-        let mut betting = BettingSequence::new(LossFloor::new(0.02).unwrap(), haircut());
+    fn test_a_breach_switches_the_success_stop_off_and_the_read_goes_on() {
+        let sessions: Vec<SessionDate> = (0..200).map(session).collect();
+        let steady = |breach: Option<f64>| -> BTreeMap<SessionDate, Option<f64>> {
+            sessions
+                .iter()
+                .enumerate()
+                .map(|(index, session)| {
+                    let difference = match (index, breach) {
+                        (0, Some(breach)) => breach,
+                        _ => 0.005,
+                    };
+                    (*session, Some(difference))
+                })
+                .collect()
+        };
+        let floor = LossFloor::new(0.02).unwrap();
+        // Unbroken, the steady gain crosses: the run would have succeeded.
+        let crossed = read_in_order(&sessions, &steady(None), 0.0, haircut(), floor);
         assert!(
-            betting
-                .read(session(0), -0.03, floors[&session(0)])
-                .is_err()
+            matches!(crossed.stop, Some(Stop::Succeeded { .. })),
+            "{:?}",
+            crossed.stop
         );
-        assert!(betting.read(session(1), -0.03, floors[&session(1)]).is_ok());
+        assert_eq!(crossed.success, SuccessStop::Armed);
+        // One session the baseline outgained the candidate by 3%, below the 2% floor: no success afterwards.
+        let breached = read_in_order(&sessions, &steady(Some(-0.03)), 0.0, haircut(), floor);
+        assert_eq!(breached.stop, None);
+        assert_eq!(breached.steps.len(), 200);
         assert_eq!(
-            read_in_order(
-                &[session(2)],
-                &BTreeMap::from([(session(2), Some(0.0))]),
-                &floors,
-                0.0,
-                haircut(),
-                floors[&session(0)]
-            ),
-            Err(BettingRefusal::NoFloor {
-                session: session(2)
+            breached.success,
+            SuccessStop::Off(Breach {
+                session: session(0),
+                difference: -0.03,
+                floor: 0.02,
             })
+        );
+        // The futility stop still kills a dead arm after a breach.
+        let mut dead = steady(Some(-0.03));
+        for (index, session) in sessions.iter().enumerate().skip(1) {
+            dead.insert(*session, Some(if index % 2 == 0 { -0.002 } else { -0.004 }));
+        }
+        let killed = read_in_order(&sessions, &dead, 0.0, haircut(), floor);
+        assert!(
+            matches!(killed.stop, Some(Stop::Futile { .. })),
+            "{:?}",
+            killed.stop
         );
     }
 

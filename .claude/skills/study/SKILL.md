@@ -77,8 +77,9 @@ promoted into the archive.
 - Read a confirm block's sessions in their declared order through `laboratory::sequential::read_in_order`: the
   futility stop kills an arm once its upper bound at the haircut level sits below the bar with `QUOTED_BLOCKS`
   sessions read, and admits nothing; the success stop, a betting confidence sequence on the same paired differences
-  whose bets each session's loss floor bounds (the daily loss limit over that session's opening equity), is journaled
-  and admits nothing until a read is long enough
+  whose bets a declared floor on the difference bounds, is journaled and admits nothing until a read is long enough;
+  a difference below that floor switches the success stop off for the rest of the read, and a read whose success
+  stop was switched off reports that it was, with the breach's session, value and floor
 - Scope a kill precisely — say exactly what was refuted and under what conditions, because over-claiming a
   refutation closes doors that are still open and under-claiming reopens ones that are shut; record what would reopen
   it (a cost level, a data source, a latency), since a change in what we can do undoes a refutation that rested on it;
