@@ -395,8 +395,9 @@ impl Optimistic {
 }
 
 /// A trade comparison read at the conservative side of its bracket, the candidate at its conservative bound (each
-/// name-session of unknown borrow in the state that nets less, a position a halt held through the close out at its worst firm quote) and the baseline
-/// at its optimistic one, with the optimistic side beside it, so a reading that leans on either shows the lean.
+/// name-session of unknown borrow in the state that nets less, a position a halt held through the close out at its
+/// worst firm quote) and the baseline at its optimistic one, with the optimistic side beside it, so a reading that
+/// leans on either shows the lean.
 #[derive(Debug)]
 pub struct TradeComparison {
     conservative: Comparison<Booked>,
@@ -677,7 +678,7 @@ pub fn compare_trades(
                 .map_err(CompareTradesError::Experiment)?;
         }
     }
-    // The bracket bounds each trade exactly only where the ledger's room bound none of them, at either bound.
+    // The bracket bounds each arm exactly only where the ledger's room bound none of its trades, at either bound.
     let exact = [
         &candidate_booked,
         &baseline_optimistic,

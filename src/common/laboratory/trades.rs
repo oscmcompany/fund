@@ -18,7 +18,7 @@ use crate::common::market::borrow::Borrow;
 use crate::common::market::{
     DollarVolume, MAXIMUM_PRICE_TICKS, Price, SHARE_SCALE, Shares, Symbol,
 };
-use crate::common::risk::{Limit, Limits};
+use crate::common::risk::{Flat, Limit, Limits};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::{SessionPhase, TradingCalendar};
 
@@ -166,8 +166,8 @@ impl Borrows {
     }
 }
 
-/// The borrow state a trade was booked under: read from a snapshot, or assumed for a name-session no snapshot
-/// covered, the state the bound chose.
+/// The borrow state a trade was booked under: read from a snapshot, assumed for a name-session no snapshot covered
+/// (the state the bound chose), or left unknown where no short on it needed one.
 #[derive(
     Debug,
     Clone,
@@ -185,6 +185,8 @@ pub enum BorrowState {
     Read,
     AssumedAvailable,
     AssumedUnavailable,
+    /// No snapshot covered the name-session and no short on it asked for a state, so nothing was assumed.
+    Unknown,
 }
 
 /// A name on a session, the unit an unknown borrow is one fact over: every short on it that day is borrowable or none.
@@ -203,7 +205,7 @@ fn resolved(read: ShortBorrow, assumed: Option<bool>) -> (ShortBorrow, BorrowSta
         ),
         (ShortBorrow::Read(borrow), _) => (ShortBorrow::Read(borrow), BorrowState::Read),
         (ShortBorrow::Unknown { snapshot_date }, None) => {
-            (ShortBorrow::Unknown { snapshot_date }, BorrowState::Read)
+            (ShortBorrow::Unknown { snapshot_date }, BorrowState::Unknown)
         }
     }
 }
@@ -623,10 +625,9 @@ impl Booked {
             / self.opening.units() as f64
     }
 
-    /// The taken trades a halt held through the close, and the entry notional of those no firm quote on their exit
-    /// side followed since the read.
-    /// Whether the ledger's room bound any trade: one trimmed to the room, or refused for want of it or by the ledger's
-    /// caps. Where none did, each trade is booked on its own and the bracket's per-trade rule bounds the arm exactly.
+    /// Whether the ledger's room bound any trade through the trades booked before it: one trimmed or refused by a
+    /// cap, a loss bar or the daily loss limit. Where none did, each name-session nets as it would alone, so the
+    /// bracket's per-name-session choice bounds the arm exactly.
     pub fn room_bound(&self) -> bool {
         self.bookings.iter().any(|booking| match &booking.outcome {
             Outcome::Taken { trimmed, .. } => match trimmed {
@@ -635,7 +636,15 @@ impl Booked {
             },
             Outcome::Refused { cause } => match cause {
                 RefusalCause::NoRoom { binding } => binds(*binding),
-                RefusalCause::Trade(_) => true,
+                RefusalCause::Trade(refusal) => match refusal {
+                    TradeRefusal::Flat(flat) => binds(Binding::Flat(*flat)),
+                    TradeRefusal::Barred { .. }
+                    | TradeRefusal::Exceeds { .. }
+                    | TradeRefusal::Unpriced(_) => true,
+                    TradeRefusal::Unborrowable { .. } | TradeRefusal::FractionalShort { .. } => {
+                        false
+                    }
+                },
                 RefusalCause::OpposesHolding { .. }
                 | RefusalCause::BorrowUnknown { .. }
                 | RefusalCause::ShortBelowOneShare { .. }
@@ -645,6 +654,8 @@ impl Booked {
         })
     }
 
+    /// The taken trades a halt held through the close, and the entry notional of those no firm quote on their exit
+    /// side followed since the read.
     pub fn unexited(&self) -> Unexited {
         self.bookings
             .iter()
@@ -777,12 +788,12 @@ fn exitable_net(size: ExitSize, taken: Shares, net: Cash) -> Cash {
     }
 }
 
-/// Whether a room's binding is the ledger's capacity, a cap or a loss bar, which depends on the trades booked before
-/// it, rather than the flat window or an unborrowable name, which do not.
+/// Whether a room's binding depends on the trades booked before it (a cap, a name's loss bar or the daily loss
+/// limit) rather than the flat window or an unborrowable name, which do not.
 fn binds(binding: Binding) -> bool {
     match binding {
-        Binding::Bound(_) | Binding::Barred { .. } => true,
-        Binding::Flat(_) | Binding::Unborrowable => false,
+        Binding::Bound(_) | Binding::Barred { .. } | Binding::Flat(Flat::LossLimit { .. }) => true,
+        Binding::Flat(Flat::OutsideTradingWindow { .. }) | Binding::Unborrowable => false,
     }
 }
 
@@ -934,14 +945,15 @@ fn assume(
     borrows: &Borrows,
     trades: &[Trade],
 ) -> Result<BTreeMap<NameSession, bool>, BookingError> {
-    let mut pairs: BTreeMap<NameSession, Vec<Trade>> = BTreeMap::new();
+    let mut pairs: BTreeMap<NameSession, Vec<&Trade>> = BTreeMap::new();
     for trade in trades {
         pairs
             .entry((trade.symbol.clone(), trade.session()))
             .or_default()
-            .push(trade.clone());
+            .push(trade);
     }
-    let unbounded = Cash::from_units(i128::from(u64::MAX));
+    // A quintillion dollars: under the largest dollar limit, and past any trade a study's ledger could book.
+    let unbounded = Cash::from_units(10_i128.pow(30));
     let unbound = Terms::new(
         unbounded,
         Limits::new(
@@ -974,7 +986,7 @@ fn assume(
                 calendar,
                 borrows,
                 &BTreeSet::from([session]),
-                alone.clone(),
+                alone.iter().copied().cloned().collect(),
                 &BTreeMap::from([(key, available)]),
             )?;
             Ok(booked.ledger.session_opening().units() - unbound.opening.units())
@@ -2213,6 +2225,103 @@ mod tests {
         let (gained_at, name, gain) = &gains[0];
         assert_eq!((*gained_at, name.as_str()), (at(2, 0), "AAA"));
         assert!((gain.unwrap() - 5.0 / 20_000.0).abs() < 1e-15);
+    }
+
+    /// A purchase on a name-session no snapshot covers, with no short beside it, assumes no borrow state and is
+    /// journaled as unknown rather than read; a gaining short beside it puts its name-session, purchase included, in
+    /// the unborrowable state at the conservative bound.
+    #[test]
+    fn test_a_purchase_alone_on_an_unknown_borrow_is_booked_unknown() {
+        let unknown = Borrows::new(
+            BTreeMap::from([(session(3), Snapshot::new(Stamp::Unstamped, BTreeMap::new()))]),
+            BracketBound::Conservative,
+        )
+        .unwrap();
+        let booked = book(
+            &terms(free()),
+            &calendar(),
+            &unknown,
+            &sessions(&[2]),
+            vec![
+                trade("AAA", Side::Buy, 1.0, 50.0, 51.0, 2, 0),
+                trade("BBB", Side::Buy, 1.0, 50.0, 51.0, 2, 0),
+                trade("BBB", Side::Sell, 1.0, 50.0, 49.0, 2, 10),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            booked
+                .bookings()
+                .iter()
+                .map(Booking::borrow)
+                .collect::<Vec<_>>(),
+            [
+                BorrowState::Unknown,
+                BorrowState::AssumedUnavailable,
+                BorrowState::AssumedUnavailable
+            ]
+        );
+    }
+
+    /// A refusal for the daily loss limit depends on the trades booked before it, so it binds the room; one in the
+    /// flat window does not.
+    #[test]
+    fn test_the_daily_loss_limit_binds_the_room_and_the_flat_window_does_not() {
+        let limits = Limits::new(
+            Cash::from_units(40_000 * DOLLAR),
+            Cash::from_units(5_000 * DOLLAR),
+            Cash::from_units(50 * DOLLAR),
+            Cash::from_units(100_000 * DOLLAR),
+            TimeDelta::minutes(10),
+        )
+        .unwrap();
+        let tight = Terms::new(
+            Cash::from_units(20_000 * DOLLAR),
+            limits,
+            Leverage::new(NonZeroU8::new(2).unwrap()),
+            free(),
+        );
+        // Buy 10 at the $50.01 ask and sell at $40, a $100.10 loss, past the $50 limit before BBB enters.
+        let booked = book(
+            &tight,
+            &calendar(),
+            &borrows(&[]),
+            &sessions(&[2]),
+            vec![
+                trade("AAA", Side::Buy, 10.0, 50.0, 40.0, 2, 0),
+                trade("BBB", Side::Buy, 1.0, 50.0, 51.0, 2, 10),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            booked.bookings()[1].outcome(),
+            &Outcome::Refused {
+                cause: RefusalCause::NoRoom {
+                    binding: Binding::Flat(Flat::LossLimit {
+                        loss: Cash::from_units(100_100_000_000_000)
+                    })
+                }
+            }
+        );
+        assert!(booked.room_bound());
+        // 15:55 Eastern is inside the ten-minute flat window, which refuses the entry whatever came before it.
+        let late = book(
+            &terms(free()),
+            &calendar(),
+            &borrows(&[]),
+            &sessions(&[2]),
+            vec![trade("AAA", Side::Buy, 1.0, 50.0, 51.0, 2, 355)],
+        )
+        .unwrap();
+        assert!(matches!(
+            late.bookings()[0].outcome(),
+            Outcome::Refused {
+                cause: RefusalCause::NoRoom {
+                    binding: Binding::Flat(Flat::OutsideTradingWindow { .. })
+                }
+            }
+        ));
+        assert!(!late.room_bound());
     }
 
     /// Equity after booking `trades` on session 2 at each bound with every borrow unknown, with the borrow state each
