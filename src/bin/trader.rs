@@ -375,10 +375,13 @@ async fn trade(
         opening = opening.dollars(),
         "Session opened"
     );
-    // A run after an earlier run's opening or decision resumes the session, so its tally misses what that run
+    // A run after another run's opening or decision resumes the session, so its tally misses what that run
     // admitted; the start is the session-opened record's instant, and an unread journal falls back to the fills.
     let coverage = match journal.session_lines(today) {
-        Ok(lines) => CoverageRead::new(coverage(&lines, started), CoverageSource::Journal),
+        Ok(lines) => CoverageRead::new(
+            coverage(&lines, journal.run_id(), started),
+            CoverageSource::Journal,
+        ),
         Err(error) => {
             tracing::warn!(%error, "Journal unread, coverage read from the fills");
             CoverageRead::new(

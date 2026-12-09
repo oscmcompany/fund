@@ -12,7 +12,7 @@ use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::fold::read::Read;
-use crate::common::journal::{Observation, ReadLine};
+use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
@@ -310,17 +310,17 @@ fn journal_refused(error: &std::io::Error) -> HaltCause {
     }
 }
 
-/// How much of the session a run started at `started` covers: resumed when the day's journal `lines` hold an earlier
-/// run's opening or decision stamped before it.
-pub fn coverage(lines: &[ReadLine], started: DateTime<Utc>) -> Coverage {
-    let earlier = lines.iter().any(|line| match line {
+/// How much of the session `this_run`, started at `started`, covers: resumed when the day's journal `lines` hold
+/// another run's opening or decision.
+pub fn coverage(lines: &[ReadLine], this_run: RunId, started: DateTime<Utc>) -> Coverage {
+    let other_run = lines.iter().any(|line| match line {
         ReadLine::Read(line) => {
             matches!(line.event_type(), "session_opened" | "target_decided")
-                && line.timestamp() < started
+                && line.run_id() != this_run
         }
         ReadLine::Unreadable { .. } => false,
     });
-    match earlier {
+    match other_run {
         true => Coverage::ResumedAt(started),
         false => Coverage::Session,
     }
@@ -1277,15 +1277,16 @@ mod tests {
         );
     }
 
-    /// A run resumes the session when the day's journal holds an earlier run's opening before it started; a cold
-    /// start, or an opening stamped at or after the start, covers the whole session.
+    /// A run resumes the session when the day's journal holds another run's opening, written through the journal;
+    /// its own opening, whenever stamped, leaves the session whole.
     #[test]
-    fn test_a_run_resumes_only_after_an_earlier_run_journaled_the_session() {
+    fn test_a_run_resumes_only_after_another_run_journaled_the_session() {
         let (mut journal, directory) = journal();
         let today = SessionDate::at(at("15:00:00"));
         let started = at("15:00:00");
+        let this_run = journal.run_id();
         assert_eq!(
-            coverage(&journal.session_lines(today).unwrap(), started),
+            coverage(&journal.session_lines(today).unwrap(), this_run, started),
             Coverage::Session
         );
         let opened = Observation::SessionOpened(crate::common::journal::SessionOpened::new(
@@ -1293,50 +1294,58 @@ mod tests {
             &Book::funded(Cash::from_units(10_000 * DOLLAR)),
             Cash::from_units(10_000 * DOLLAR),
         ));
-        journal.append(at("15:00:00"), opened.clone()).unwrap();
+        journal.append(at("14:30:00"), opened.clone()).unwrap();
         assert_eq!(
-            coverage(&journal.session_lines(today).unwrap(), started),
+            coverage(&journal.session_lines(today).unwrap(), this_run, started),
             Coverage::Session
         );
-        journal.append(at("14:30:00"), opened).unwrap();
+        let mut earlier = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        earlier.append(at("15:30:00"), opened).unwrap();
         assert_eq!(
-            coverage(&journal.session_lines(today).unwrap(), started),
+            coverage(&journal.session_lines(today).unwrap(), this_run, started),
             Coverage::ResumedAt(started)
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Only an opening or a decision stamped strictly before the start resumes the session; another earlier record,
-    /// or a line that does not read, leaves it whole.
+    /// Only another run's opening or decision resumes the session: this run's own lines, another run's other records
+    /// and a line that does not read each leave it whole.
     #[test]
-    fn test_only_an_earlier_opening_or_decision_resumes_the_session() {
+    fn test_only_another_runs_opening_or_decision_resumes_the_session() {
         let started = at("15:00:00");
-        let line = |timestamp: &str, event_type: &str| {
+        let this_run = RunId::new(Uuid::from_u128(1));
+        let line = |run: u128, event_type: &str| {
             crate::common::journal::read_one(
                 1,
                 &format!(
-                    r#"{{"schema_version":1,"run_id":"00000000-0000-0000-0000-000000000001","sequence":1,"timestamp":"{timestamp}","event_type":"{event_type}","payload":{{}}}}"#
+                    r#"{{"schema_version":1,"run_id":"00000000-0000-0000-0000-00000000000{run}","sequence":1,"timestamp":"2026-10-07T14:00:00Z","event_type":"{event_type}","payload":{{}}}}"#
                 ),
             )
         };
-        let unread = crate::common::journal::read_one(1, r#"{"schema_version":1,"run"#);
-        let earlier_other = line("2026-10-07T14:00:00Z", "configuration_resolved");
-        assert!(matches!(earlier_other, ReadLine::Read(_)));
+        let own = [
+            line(1, "session_opened"),
+            line(1, "target_decided"),
+            line(1, "configuration_resolved"),
+        ];
+        assert!(own.iter().all(|line| matches!(line, ReadLine::Read(_))));
+        assert_eq!(coverage(&own, this_run, started), Coverage::Session);
         assert_eq!(
-            coverage(&[earlier_other, unread], started),
-            Coverage::Session
-        );
-        assert_eq!(
-            coverage(&[line("2026-10-07T15:00:00Z", "target_decided")], started),
-            Coverage::Session
-        );
-        assert_eq!(
-            coverage(
-                &[line("2026-10-07T14:59:59.999999Z", "target_decided")],
-                started
-            ),
+            coverage(&[line(2, "session_opened")], this_run, started),
             Coverage::ResumedAt(started)
         );
+        assert_eq!(
+            coverage(&[line(2, "target_decided")], this_run, started),
+            Coverage::ResumedAt(started)
+        );
+        let other_record = line(2, "configuration_resolved");
+        assert!(matches!(other_record, ReadLine::Read(_)));
+        assert_eq!(
+            coverage(&[other_record], this_run, started),
+            Coverage::Session
+        );
+        let unread = crate::common::journal::read_one(1, r#"{"schema_version":1,"run"#);
+        assert!(matches!(unread, ReadLine::Unreadable { .. }));
+        assert_eq!(coverage(&[unread], this_run, started), Coverage::Session);
     }
 
     /// When the journal does not read, a run resumes only when a fill since the open came before it started.
