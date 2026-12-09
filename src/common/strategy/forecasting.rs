@@ -447,7 +447,7 @@ mod tests {
     fn test_a_renewal_keeps_the_entered_size_under_the_fresh_admission() {
         let admission = |decided: &Decided| match decided.wants()[&symbol("AAA")] {
             Want::Enter { holding, admitted } => (holding, admitted),
-            want => panic!("{want:?}"),
+            want @ (Want::Keep(_) | Want::Exercise { .. }) => panic!("{want:?}"),
         };
         let mut strategy = forecasting();
         let (_, entered) = admission(&on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0));
