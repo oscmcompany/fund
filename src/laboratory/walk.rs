@@ -1473,7 +1473,10 @@ mod tests {
             entered("AAA", 20),
             entered("AAA", 10),
         ];
-        assert_eq!(within_cap(&mut collected, cap), [(symbol("AAA"), instant(30))]);
+        assert_eq!(
+            within_cap(&mut collected, cap),
+            [(symbol("AAA"), instant(30))]
+        );
         assert_eq!(
             collected
                 .iter()
@@ -2513,7 +2516,7 @@ mod tests {
 
     /// Through a whole walk, a buy whose horizon falls in a pause exits at the first firm quote after the resumption,
     /// at that quote's bid, its walked size kept and marked capped at the bid it displays, and counted out of band;
-    /// one whose pause never ends is booked at the last read at the name's last firm quote; a read inside the pause
+    /// one whose pause never ends is booked unexited, labeled at the quote before the pause; a read inside the pause
     /// opens nothing, and every label spanning the pause is counted.
     #[test]
     fn test_walk_exits_a_halted_trade_after_resumption_at_displayed_size() {
@@ -2641,12 +2644,17 @@ mod tests {
                 .iter()
                 .map(|trade| (trade.exited_at(), trade.exit(), trade.exit_cause()))
                 .collect::<Vec<_>>(),
+            // Labeled at the quote in force when the pause began, the firm quote inside it the worst bid after entry.
             [(
                 trading.hours().1 - chrono::TimeDelta::seconds(1),
-                price(900),
-                crate::common::laboratory::forward::ExitCause::AtClose {
+                price(1_000),
+                crate::common::laboratory::forward::ExitCause::HaltedThroughClose {
                     probed_at: instant(31),
                     signal: crate::common::laboratory::forward::HaltSignal::Condition,
+                    adverse: crate::common::laboratory::forward::Adverse::new(
+                        Some(price(900)),
+                        Some(price(902))
+                    ),
                 },
             )]
         );

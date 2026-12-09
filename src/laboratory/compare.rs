@@ -19,7 +19,7 @@ use crate::common::laboratory::sharpe::{
     IndexReading, IndexUnread, Targets, beside_index, index_returns,
 };
 use crate::common::laboratory::trades::{
-    Booked, BookingError, BorrowBound, Borrows, Terms, Trade, book,
+    Booked, BookingError, Borrows, BracketBound, Terms, Trade, book,
 };
 use crate::common::laboratory::verdict::{Cause, Checks, NullReading};
 use crate::common::market::Symbol;
@@ -368,10 +368,12 @@ impl TradeSet {
 /// The coarsening a trade comparison's paired gains are journaled under.
 const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 
-/// The estimate the optimistic borrow bound's paired difference is journaled under, beside the conservative one.
+/// The estimate the optimistic bound's paired difference is journaled under, beside the conservative one; the name
+/// is kept from when the bracket held borrow alone.
 const OPTIMISTIC_DIFFERENCE: &str = "session_return_difference_optimistic_borrow";
 
-/// The optimistic side of a trade comparison's borrow bracket: both arms booked with every unknown borrow available.
+/// The optimistic side of a trade comparison's bracket: both arms booked with every unknown borrow available and every
+/// position a halt held through the close out at the last firm quote before its halt.
 #[derive(Debug)]
 pub struct Optimistic {
     candidate: Booked,
@@ -393,8 +395,9 @@ impl Optimistic {
     }
 }
 
-/// A trade comparison read at the conservative borrow bound, which refuses a short on an unknown borrow, with the
-/// optimistic bound beside it, so a reading that leans on unmeasured borrow shows the lean.
+/// A trade comparison read at the conservative bound, which refuses a short on an unknown borrow and books a position
+/// a halt held through the close at its worst firm quote, with the optimistic bound beside it, so a reading that
+/// leans on unmeasured borrow or an unexited position shows the lean.
 #[derive(Debug)]
 pub struct TradeComparison {
     conservative: Comparison<Booked>,
@@ -492,8 +495,8 @@ pub fn compare_trades(
     if sessions.is_empty() {
         return Err(CompareTradesError::NoSessions);
     }
-    let borrows = borrows.clone().bounded(BorrowBound::Conservative);
-    let optimistic_borrows = borrows.clone().bounded(BorrowBound::Optimistic);
+    let borrows = borrows.clone().bounded(BracketBound::Conservative);
+    let optimistic_borrows = borrows.clone().bounded(BracketBound::Optimistic);
     let point_in_time = candidate.payload.point_in_time;
     if point_in_time != baseline.payload.point_in_time {
         return Err(CompareTradesError::PointInTimeDiffers {
@@ -573,7 +576,9 @@ pub fn compare_trades(
         optimistic_standard_error = optimistic_difference.standard_error(),
         candidate_refused_conservative = candidate_booked.counts().2,
         candidate_refused_optimistic = optimistic_candidate.counts().2,
-        "Borrow bracket read"
+        candidate_unexited = candidate_booked.unexited().trades,
+        baseline_unexited = baseline_booked.unexited().trades,
+        "Bracket read"
     );
     let checks = checks(&candidate_returns, &baseline_returns, difference)?;
     let differences = trade_differences(&candidate_booked, &baseline_booked);
@@ -618,6 +623,11 @@ pub fn compare_trades(
             ("trades_refused", refused as f64),
             ("net_return", booked.net_return()),
             ("net_return_exit_capped", booked.exit_capped_net_return()),
+            ("unexited_trades", booked.unexited().trades as f64),
+            (
+                "unexited_unquoted_notional_units",
+                booked.unexited().unquoted_notional.units() as f64,
+            ),
         ] {
             outputs = outputs
                 .metric(format!("{side}_{metric}"), value)
@@ -1735,9 +1745,12 @@ pub(crate) mod tests {
         Borrows::new(
             BTreeMap::from([(
                 SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2000, 1, 3).unwrap()),
-                BTreeMap::from([(Symbol::new("AAA").unwrap(), Borrow::Available)]),
+                crate::common::laboratory::trades::Snapshot::new(
+                    crate::common::laboratory::trades::Stamp::Unstamped,
+                    BTreeMap::from([(Symbol::new("AAA").unwrap(), Borrow::Available)]),
+                ),
             )]),
-            crate::common::laboratory::trades::BorrowBound::Conservative,
+            crate::common::laboratory::trades::BracketBound::Conservative,
         )
         .unwrap()
     }
@@ -1820,7 +1833,7 @@ pub(crate) mod tests {
         assert_eq!(settings["baseline"], "baseline_trades()");
         assert_eq!(
             settings["borrow"],
-            "snapshots(first=2000-01-03, last=2000-01-03, count=1; unknown on or before the first, booked conservative)"
+            "snapshots(first=2000-01-03, last=2000-01-03, count=1; unknown before the first is known, booked conservative)"
         );
         assert_eq!(settings["opening_cash_units"], "20000000000000000");
         assert_eq!(settings["leverage"], "2");

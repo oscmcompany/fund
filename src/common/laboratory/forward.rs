@@ -206,12 +206,48 @@ pub enum ExitCause {
         probed_at: DateTime<Utc>,
         signal: HaltSignal,
     },
-    /// The probe at `probed_at` fell in a halt no firm quote ended by the last read, so the exit is booked at the last
-    /// read at the name's last firm quote rather than dropped.
-    AtClose {
+    /// The probe at `probed_at` fell in a halt no firm quote ended by the last read, so the position never exited and
+    /// is booked unexited between two bounds: the label's quote, the last firm quote before the halt, is the optimistic
+    /// one, and `adverse` holds the worst firm quotes seen after entry for the conservative one; neither is the exit
+    /// that would have happened, since no quote after the halt says where trading resumed.
+    HaltedThroughClose {
         probed_at: DateTime<Utc>,
         signal: HaltSignal,
+        adverse: Adverse,
     },
+}
+
+/// The worst firm quotes a name showed after a read: its lowest bid, where a sale exits, and its highest ask, where a
+/// purchase exits; a side no firm quote showed is unmeasured. Read to the whole second, so a quote in the read's own
+/// second before it may count, which only widens the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Adverse {
+    lowest_bid: Option<Price>,
+    highest_ask: Option<Price>,
+}
+
+impl Adverse {
+    pub fn new(lowest_bid: Option<Price>, highest_ask: Option<Price>) -> Self {
+        Self {
+            lowest_bid,
+            highest_ask,
+        }
+    }
+
+    /// The worst price an exit on `side` saw: the lowest bid for a sale, the highest ask for a purchase.
+    pub fn worst(self, side: Side) -> Option<Price> {
+        match side {
+            Side::Sell => self.lowest_bid,
+            Side::Buy => self.highest_ask,
+        }
+    }
+
+    fn seen(self, bid: Price, ask: Price) -> Self {
+        Self {
+            lowest_bid: Some(self.lowest_bid.map_or(bid, |low| low.min(bid))),
+            highest_ask: Some(self.highest_ask.map_or(ask, |high| high.max(ask))),
+        }
+    }
 }
 
 impl std::fmt::Display for ExitCause {
@@ -223,9 +259,11 @@ impl std::fmt::Display for ExitCause {
                 "after_halt({signal}, probed_at={})",
                 probed_at.to_rfc3339()
             ),
-            Self::AtClose { probed_at, signal } => write!(
+            Self::HaltedThroughClose {
+                probed_at, signal, ..
+            } => write!(
                 formatter,
-                "at_close({signal}, probed_at={})",
+                "halted_through_close({signal}, probed_at={})",
                 probed_at.to_rfc3339()
             ),
         }
@@ -454,6 +492,8 @@ struct Waiting {
     index: Option<i64>,
     last_seen: DateTime<Utc>,
     halted: Option<HaltSignal>,
+    /// The worst firm quotes seen since the read, kept while the probe waits.
+    adverse: Adverse,
 }
 
 impl Waiting {
@@ -556,6 +596,13 @@ pub struct Labeler {
     closed: bool,
     /// Per name, the tracked numbers of labels whose resting windows a print may still fall in.
     resting_open: BTreeMap<Symbol, VecDeque<usize>>,
+    /// Per name, each whole second's lowest firm bid and highest firm ask over the longest horizon back, from which a
+    /// waiting probe's worst quotes since its read start.
+    extremes: BTreeMap<Symbol, VecDeque<(i64, Price, Price)>>,
+    /// The longest horizon's seconds, past which `extremes` is pruned.
+    longest: i64,
+    /// Per name, the firm quote in force when a quote condition paused it.
+    before_halt: BTreeMap<Symbol, StandingQuote>,
     /// The latest instant tracked or observed, before which a read would see later quotes and miss prints.
     through: Option<DateTime<Utc>>,
     /// Each name's latest firm quote or print, against which a silence is measured.
@@ -595,6 +642,14 @@ impl Labeler {
             closing: BTreeSet::new(),
             closed: false,
             resting_open: BTreeMap::new(),
+            extremes: BTreeMap::new(),
+            longest: horizons
+                .0
+                .iter()
+                .map(|seconds| i64::from(seconds.get()))
+                .max()
+                .unwrap_or(0),
+            before_halt: BTreeMap::new(),
             through: None,
             last_seen: BTreeMap::new(),
             halted: BTreeMap::new(),
@@ -679,7 +734,9 @@ impl Labeler {
                 let symbol = update.symbol();
                 let touched = match update.sides() {
                     QuoteSides::TwoSided(sides) => {
-                        self.quotes.insert(symbol.clone(), sides.standing(known_at));
+                        let standing = sides.standing(known_at);
+                        self.extreme(symbol, known_at, standing.bid(), standing.ask());
+                        self.quotes.insert(symbol.clone(), standing);
                         true
                     }
                     QuoteSides::OneSided | QuoteSides::Crossed(_) => false,
@@ -689,6 +746,7 @@ impl Labeler {
                     && halt.ended_by_firm_quote(known_at)
                 {
                     self.halted.remove(symbol);
+                    self.before_halt.remove(symbol);
                     self.ended(symbol, halt.since(), known_at);
                 }
                 self.silence(symbol, known_at);
@@ -714,7 +772,13 @@ impl Labeler {
                 let known_at = update.known_at();
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
-                // A halt already open keeps the instant it opened at.
+                // A halt already open keeps the instant it opened at, and the firm quote in force when it did.
+                if !self.halted.contains_key(update.symbol())
+                    && let Some(quote) = self.quotes.get(update.symbol())
+                {
+                    self.before_halt
+                        .insert(update.symbol().clone(), quote.clone());
+                }
                 let since = self
                     .halted
                     .get(update.symbol())
@@ -742,6 +806,25 @@ impl Labeler {
 
     fn advance(&mut self, instant: DateTime<Utc>) {
         self.through = self.through.max(Some(instant));
+    }
+
+    /// Folds a firm quote into `symbol`'s second, dropping seconds past the longest horizon.
+    fn extreme(&mut self, symbol: &Symbol, known_at: DateTime<Utc>, bid: Price, ask: Price) {
+        let second = known_at.timestamp();
+        let seconds = self.extremes.entry(symbol.clone()).or_default();
+        match seconds.back_mut() {
+            Some((last, low, high)) if *last == second => {
+                *low = (*low).min(bid);
+                *high = (*high).max(ask);
+            }
+            Some(_) | None => seconds.push_back((second, bid, ask)),
+        }
+        while seconds
+            .front()
+            .is_some_and(|(first, ..)| *first < second - self.longest - 1)
+        {
+            seconds.pop_front();
+        }
     }
 
     fn ended(&mut self, symbol: &Symbol, since: DateTime<Utc>, until: DateTime<Utc>) {
@@ -786,10 +869,11 @@ impl Labeler {
             .last_seen
             .get(symbol)
             .is_some_and(|last| *last < to && self.rule.silent(*last, to));
-        open || silent || self
-            .spans
-            .get(symbol)
-            .is_some_and(|spans| spans.iter().any(|(start, end)| *start < to && *end > from))
+        open || silent
+            || self
+                .spans
+                .get(symbol)
+                .is_some_and(|spans| spans.iter().any(|(start, end)| *start < to && *end > from))
     }
 
     /// Settles the probes of `symbol` waiting on an event at `known_at`: one not halted whose silence ran short of the
@@ -808,6 +892,10 @@ impl Labeler {
         let free = !self.halted.contains_key(symbol);
         let mut still = Vec::new();
         for mut probe in waiting {
+            if touched {
+                let quote = &self.quotes[symbol];
+                probe.adverse = probe.adverse.seen(quote.bid(), quote.ask());
+            }
             let halted = probe.halted.or_else(|| {
                 self.rule
                     .silent(probe.last_seen, known_at)
@@ -885,6 +973,8 @@ impl Labeler {
             resting_open,
             last_seen,
             halted,
+            extremes,
+            before_halt,
             waiting,
             rule,
             ..
@@ -942,6 +1032,20 @@ impl Labeler {
                                 halted: halted
                                     .contains_key(&read.symbol)
                                     .then_some(HaltSignal::Condition),
+                                adverse: extremes.get(&read.symbol).map_or_else(
+                                    Adverse::default,
+                                    |seconds| {
+                                        seconds
+                                            .iter()
+                                            .rev()
+                                            .take_while(|(second, ..)| {
+                                                *second >= read.at.timestamp()
+                                            })
+                                            .fold(Adverse::default(), |adverse, (_, low, high)| {
+                                                adverse.seen(*low, *high)
+                                            })
+                                    },
+                                ),
                             });
                         *resolved += 1;
                         continue;
@@ -973,8 +1077,8 @@ impl Labeler {
         }
         if due(*last_read) {
             // A probe still waiting at the last read exits at the quote in force at it unless a halt, or a silence
-            // through the last read, holds it; a held one is booked at the last read at the name's last firm quote,
-            // since dropping it would keep only the trades a halt let out.
+            // through the last read, holds it; a held one is labeled at the last firm quote before its halt and
+            // booked unexited, since dropping it would keep only the trades a halt let out.
             for probe in std::mem::take(waiting).into_values().flatten() {
                 let halted = probe.halted.or_else(|| {
                     rule.silent(probe.last_seen, *last_read)
@@ -983,14 +1087,22 @@ impl Labeler {
                 emit(match halted {
                     None => probe.at_probe(),
                     Some(signal) => {
+                        // A silence held no firm quote, so the probe's is the last before it; a pause may have.
+                        let before = match signal {
+                            HaltSignal::Condition => {
+                                before_halt.get(&probe.read.symbol).unwrap_or(&probe.quote)
+                            }
+                            HaltSignal::QuoteGap => &probe.quote,
+                        };
                         let label = HorizonLabel::new(
                             &probe.read.touch,
-                            &quotes[&probe.read.symbol],
+                            before,
                             probe.read.index.zip(index_mid),
                         );
-                        let cause = ExitCause::AtClose {
+                        let cause = ExitCause::HaltedThroughClose {
                             probed_at: probe.probed_at,
                             signal,
+                            adverse: probe.adverse,
                         };
                         probe.with_cause(cause, *last_read, label)
                     }
@@ -1537,14 +1649,16 @@ mod tests {
             five("BBB").label().unwrap().exit(),
             ExitQuote::new(cents(2100), cents(2102)).unwrap()
         );
-        // CCC's silence runs through the last read, so it is booked there at its last firm quote.
+        // CCC's silence runs through the last read, so it is labeled there at its last firm quote before the silence,
+        // with the worst quotes seen since its read, its one quote in the read's own second.
         assert_eq!(
             (five("CCC").exit_at(), five("CCC").cause()),
             (
                 instant(23_399_000),
-                ExitCause::AtClose {
+                ExitCause::HaltedThroughClose {
                     probed_at: instant(5_500),
                     signal: HaltSignal::QuoteGap,
+                    adverse: Adverse::new(Some(cents(3000)), Some(cents(3002))),
                 }
             )
         );
