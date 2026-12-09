@@ -7,6 +7,7 @@ pub mod corporate_actions;
 pub mod industry;
 pub mod order_book;
 pub mod quote_bars;
+pub mod quote_conditions;
 pub mod record;
 pub mod refusal;
 pub mod restatements;

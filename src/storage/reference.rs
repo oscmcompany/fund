@@ -23,6 +23,9 @@ use crate::common::market::corporate_actions::{
     ActionId, BoundaryChange, BoundaryKind, SeriesBoundary, Split,
 };
 use crate::common::market::industry::{AccessionNumber, FiledIndustryCode};
+use crate::common::market::quote_conditions::{
+    ListedKind, ListedName, ListedQuoteCondition, QuoteConditionTable, UnknownQuoteCondition, check,
+};
 use crate::common::market::security_details::{
     CentralIndexKey, DetailsSnapshot, IndustryCode, MarketIdentifierCode, SecurityDetails,
     SecurityType,
@@ -224,6 +227,143 @@ pub fn decode_conditions(
     Ok((TradeConditions::new(rules), provenance))
 }
 
+fn quote_conditions_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("code", DataType::UInt16, false),
+        Field::new("retired", DataType::Boolean, false),
+        Field::new("kind", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("consolidated_tape_letter", DataType::Utf8, true),
+        Field::new("unlisted_trading_letter", DataType::Utf8, true),
+    ])
+}
+
+/// The bbo quote conditions table's file for `key`, rows in code order with a retired row after its current one.
+pub fn encode_quote_conditions(
+    key: &ReferenceKey,
+    table: &QuoteConditionTable,
+    provenance: &Provenance,
+) -> Result<Vec<u8>, ReferenceRefusal> {
+    snapshot_provider(key, ReferenceTable::QuoteConditions, provenance)?;
+    let mut codes = UInt16Builder::new();
+    let mut retired = BooleanBuilder::new();
+    let mut texts: [StringBuilder; 2] = std::array::from_fn(|_| StringBuilder::new());
+    let mut letters: [StringBuilder; 2] = std::array::from_fn(|_| StringBuilder::new());
+    for row in table.rows() {
+        codes.append_value(row.code());
+        retired.append_value(row.retired());
+        texts[0].append_value(<&str>::from(row.kind()));
+        texts[1].append_value(row.name().as_str());
+        for (builder, letter) in letters.iter_mut().zip([
+            row.consolidated_tape_letter(),
+            row.unlisted_trading_letter(),
+        ]) {
+            builder.append_option(letter.map(|letter| String::from(letter.get())));
+        }
+    }
+    let [kind, name] = texts.map(|mut builder| Arc::new(builder.finish()) as ArrayRef);
+    let [consolidated_tape, unlisted_trading] =
+        letters.map(|mut builder| Arc::new(builder.finish()) as ArrayRef);
+    parquet::write(
+        quote_conditions_schema(),
+        vec![
+            Arc::new(codes.finish()),
+            Arc::new(retired.finish()),
+            kind,
+            name,
+            consolidated_tape,
+            unlisted_trading,
+        ],
+        LAYOUT_VERSION,
+        provenance.metadata(),
+    )
+    .map_err(ReferenceRefusal::Parquet)
+}
+
+/// The bbo quote conditions table a file written by `encode_quote_conditions` under `key` holds, with its provenance.
+pub fn decode_quote_conditions(
+    key: &ReferenceKey,
+    bytes: Vec<u8>,
+) -> Result<(QuoteConditionTable, Provenance), ReferenceRefusal> {
+    table_provider(key, ReferenceTable::QuoteConditions)?;
+    let (batches, entries) = parquet::read(bytes, &quote_conditions_schema(), LAYOUT_VERSION)?;
+    let provenance = provenance_from(&entries).map_err(|name| ReadRefusal::Metadata { name })?;
+    snapshot_provider(key, ReferenceTable::QuoteConditions, &provenance)?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let codes = parquet::downcast::<UInt16Array>(batch.column(0))?;
+        let retired = parquet::downcast::<BooleanArray>(batch.column(1))?;
+        let kinds = parquet::downcast::<StringArray>(batch.column(2))?;
+        let names = parquet::downcast::<StringArray>(batch.column(3))?;
+        let letters = [
+            parquet::column::<StringArray>(&batch, 4)?,
+            parquet::column::<StringArray>(&batch, 5)?,
+        ];
+        for row in 0..batch.num_rows() {
+            let code = codes.value(row);
+            let unparsable = |column: &str, raw: String| ReferenceRefusal::Row {
+                index: row,
+                cause: RowCause::Unparsable {
+                    column: format!("{column} of quote condition {code}"),
+                    raw,
+                },
+            };
+            let letter = |array: &parquet::Column<'_, StringArray>| match array.is_valid(row) {
+                false => Ok(None),
+                true => ConditionLetter::new(array.value(row))
+                    .map(Some)
+                    .map_err(|refusal| unparsable(array.name(), refusal.raw)),
+            };
+            let kind = kinds
+                .value(row)
+                .parse::<ListedKind>()
+                .map_err(|_| unparsable("kind", kinds.value(row).to_string()))?;
+            rows.push(ListedQuoteCondition::new(
+                code,
+                retired.value(row),
+                kind,
+                ListedName::new(names.value(row)),
+                letter(&letters[0])?,
+                letter(&letters[1])?,
+            ));
+        }
+    }
+    let table =
+        QuoteConditionTable::new(rows).map_err(|duplicate| ReferenceRefusal::Duplicate {
+            code: duplicate.code,
+        })?;
+    Ok((table, provenance))
+}
+
+/// Massive's bbo quote conditions snapshot taken on `as_of`, parsed from the same listing as `conditions_key`'s.
+pub fn quote_conditions_key(as_of: SessionDate) -> ReferenceKey {
+    ReferenceKey::new(Provider::Massive, ReferenceTable::QuoteConditions, as_of)
+}
+
+/// The newest bbo quote conditions snapshot in the archive, checked against `QuoteCondition` so a code it does not
+/// name stops the read.
+pub async fn latest_quote_conditions(
+    archive: &Bucket,
+) -> Result<(ReferenceKey, QuoteConditionTable), SnapshotError> {
+    let latest = latest_snapshot(
+        archive,
+        Provider::Massive,
+        ReferenceTable::QuoteConditions,
+        None,
+    )
+    .await
+    .map_err(SnapshotError::Bucket)?
+    .ok_or(SnapshotError::Absent)?;
+    let bytes = archive
+        .get(&Key::from(latest))
+        .await
+        .map_err(SnapshotError::Bucket)?
+        .ok_or(SnapshotError::Vanished { key: latest })?;
+    let (table, _) = decode_quote_conditions(&latest, bytes).map_err(SnapshotError::Decode)?;
+    check(&table).map_err(SnapshotError::UnknownQuoteCondition)?;
+    Ok((latest, table))
+}
+
 /// Massive's conditions snapshot taken on `as_of`.
 pub fn conditions_key(as_of: SessionDate) -> ReferenceKey {
     ReferenceKey::new(Provider::Massive, ReferenceTable::Conditions, as_of)
@@ -265,6 +405,8 @@ pub enum SnapshotError {
     Vanished { key: ReferenceKey },
     #[error("the conditions table did not read: {0:?}")]
     Decode(ReferenceRefusal),
+    #[error("{0}")]
+    UnknownQuoteCondition(UnknownQuoteCondition),
 }
 
 /// The newest conditions snapshot the archive holds, with its key.
@@ -895,6 +1037,7 @@ mod tests {
         for table in ReferenceTable::iter() {
             let schema = match table {
                 ReferenceTable::Conditions => Some(conditions_schema()),
+                ReferenceTable::QuoteConditions => Some(quote_conditions_schema()),
                 ReferenceTable::SecurityDetails => Some(security_details_schema()),
                 ReferenceTable::Splits => Some(splits_schema()),
                 ReferenceTable::SeriesBoundaries => Some(series_boundaries_schema()),
@@ -1021,6 +1164,82 @@ mod tests {
             Err(ReferenceRefusal::NotTheTable {
                 named: ReferenceTable::SecurityDetails,
                 expected: ReferenceTable::Conditions,
+            })
+        );
+    }
+
+    /// The bbo table reads back row for row, a retired row beside the current one of its code included, and only from
+    /// its own table.
+    #[test]
+    fn test_quote_conditions_read_back_exactly_and_only_from_their_table() {
+        let row = |code, retired, kind, name: &str, cta: Option<char>, utp: Option<char>| {
+            crate::common::market::quote_conditions::ListedQuoteCondition::new(
+                code,
+                retired,
+                kind,
+                ListedName::new(name),
+                cta.map(ConditionLetter::of),
+                utp.map(ConditionLetter::of),
+            )
+        };
+        let table = QuoteConditionTable::new(vec![
+            row(
+                1,
+                false,
+                ListedKind::QuoteCondition,
+                "Regular Two-Sided Open",
+                Some('R'),
+                Some('R'),
+            ),
+            row(
+                30,
+                true,
+                ListedKind::QuoteCondition,
+                "Equipment Changeover",
+                Some('X'),
+                Some('X'),
+            ),
+            row(
+                30,
+                false,
+                ListedKind::QuoteCondition,
+                "In View Of Common",
+                Some('V'),
+                Some('V'),
+            ),
+            row(
+                82,
+                false,
+                ListedKind::SipGeneratedFlag,
+                "SIP Generated",
+                None,
+                Some('E'),
+            ),
+        ])
+        .unwrap();
+        let provenance = Provenance::new(
+            Subscription::StocksStarter,
+            "2026-12-08T18:00:00Z".parse().unwrap(),
+            RunId::new(Uuid::from_u128(3)),
+            None,
+        );
+        let written =
+            encode_quote_conditions(&key(ReferenceTable::QuoteConditions), &table, &provenance)
+                .unwrap();
+        let (read, read_provenance) =
+            decode_quote_conditions(&key(ReferenceTable::QuoteConditions), written).unwrap();
+        assert_eq!((&read, &read_provenance), (&table, &provenance));
+        let codes: Vec<(u16, bool)> = read
+            .rows()
+            .iter()
+            .map(|row| (row.code(), row.retired()))
+            .collect();
+        assert_eq!(codes, [(1, false), (30, false), (30, true), (82, false)]);
+        assert_eq!(
+            encode_quote_conditions(&key(ReferenceTable::Conditions), &table, &provenance),
+            Err(ReferenceRefusal::NotTheTable {
+                named: ReferenceTable::Conditions,
+                expected: ReferenceTable::QuoteConditions,
             })
         );
     }
