@@ -394,8 +394,8 @@ impl Optimistic {
     }
 }
 
-/// A trade comparison read at the conservative side of its bracket, the candidate at its conservative bound (a short on
-/// an unknown borrow refused, a position a halt held through the close out at its worst firm quote) and the baseline
+/// A trade comparison read at the conservative side of its bracket, the candidate at its conservative bound (each
+/// name-session of unknown borrow in the state that nets less, a position a halt held through the close out at its worst firm quote) and the baseline
 /// at its optimistic one, with the optimistic side beside it, so a reading that leans on either shows the lean.
 #[derive(Debug)]
 pub struct TradeComparison {
@@ -677,6 +677,18 @@ pub fn compare_trades(
                 .map_err(CompareTradesError::Experiment)?;
         }
     }
+    // The bracket bounds each trade exactly only where the ledger's room bound none of them, at either bound.
+    let exact = [
+        &candidate_booked,
+        &baseline_optimistic,
+        &candidate_optimistic,
+        &baseline_conservative,
+    ]
+    .iter()
+    .all(|booked| !booked.room_bound());
+    let outputs = outputs
+        .metric("bracket_exact", f64::from(u8::from(exact)))
+        .map_err(CompareTradesError::Experiment)?;
     let outputs = outputs
         .checks(checks.clone())
         .and_then(|outputs| outputs.coarsening(TRADE_DIFFERENCE, coarsening.clone()))
@@ -1932,6 +1944,7 @@ pub(crate) mod tests {
         assert_eq!(metrics["baseline_trades_taken"], 1.0);
         assert_eq!(metrics["candidate_trades_refused"], 0.0);
         assert_eq!(metrics["candidate_trades_refused_optimistic"], 0.0);
+        assert_eq!(metrics["bracket_exact"], 1.0);
         // Each arm's booked trades are written at each bound into the notes, headed by the comparison's settings.
         let notes = study.notes();
         let mut written: Vec<String> = std::fs::read_dir(&notes)
@@ -1971,6 +1984,49 @@ pub(crate) mod tests {
         assert_eq!((coarsening.measured(), coarsening.undefined()), (2, 0));
         assert!((coarsening.mean() - (0.00225 - 0.00025) / 2.0).abs() < 1e-15);
         assert_eq!(ran.fingerprints(), [dataset.fingerprint().unwrap().clone()]);
+    }
+
+    /// A trade a cap trims makes the bracket inexact: an unknown borrow's state was chosen on its name-session alone,
+    /// so where room binds in the arm the choice may not be the worse or the better for it.
+    #[test]
+    fn test_a_trade_trimmed_for_room_journals_the_bracket_inexact() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        // 200 shares near $50 is $10,000 against the $5,000 per-name cap.
+        compare_trades(
+            &mut study,
+            trade_arm(
+                "candidate_trades",
+                vec![round_trip("AAA", 200.0, 50.51, 0, 0)],
+            ),
+            trade_arm(
+                "baseline_trades",
+                vec![round_trip("BBB", 10.0, 50.51, 0, 10)],
+            ),
+            &terms(),
+            &calendar_between(0, 2),
+            &snapshot_borrows(),
+            &fit_sessions(),
+            &benchmark,
+        )
+        .unwrap();
+        let ran = journaled(&directory);
+        let metrics: BTreeMap<&str, f64> = ran
+            .metrics()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.value()))
+            .collect();
+        assert_eq!(metrics["bracket_exact"], 0.0);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// A losing short on an unknown borrow on each arm keeps the bracket ordered: the conservative difference takes
