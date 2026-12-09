@@ -195,8 +195,7 @@ impl Monoid for ModeledFees {
     }
 }
 
-/// Where a session's fees came from; the paper account charges none, so they are modeled, not charged, until live keys,
-/// when task 20 adds fees charged as the broker's activities report them.
+/// Where a session's fees came from; the paper account charges none, so they are modeled, not charged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fees {
@@ -365,10 +364,6 @@ pub struct CoverageRead {
 impl CoverageRead {
     pub fn new(coverage: Coverage, source: CoverageSource) -> Self {
         Self { coverage, source }
-    }
-
-    pub fn coverage(&self) -> Coverage {
-        self.coverage
     }
 }
 

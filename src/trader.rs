@@ -1306,6 +1306,39 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// Only an opening or a decision stamped strictly before the start resumes the session; another earlier record,
+    /// or a line that does not read, leaves it whole.
+    #[test]
+    fn test_only_an_earlier_opening_or_decision_resumes_the_session() {
+        let started = at("15:00:00");
+        let line = |timestamp: &str, event_type: &str| {
+            crate::common::journal::read_one(
+                1,
+                &format!(
+                    r#"{{"schema_version":1,"run_id":"00000000-0000-0000-0000-000000000001","sequence":1,"timestamp":"{timestamp}","event_type":"{event_type}","payload":{{}}}}"#
+                ),
+            )
+        };
+        let unread = crate::common::journal::read_one(1, r#"{"schema_version":1,"run"#);
+        let earlier_other = line("2026-10-07T14:00:00Z", "configuration_resolved");
+        assert!(matches!(earlier_other, ReadLine::Read(_)));
+        assert_eq!(
+            coverage(&[earlier_other, unread], started),
+            Coverage::Session
+        );
+        assert_eq!(
+            coverage(&[line("2026-10-07T15:00:00Z", "target_decided")], started),
+            Coverage::Session
+        );
+        assert_eq!(
+            coverage(
+                &[line("2026-10-07T14:59:59.999999Z", "target_decided")],
+                started
+            ),
+            Coverage::ResumedAt(started)
+        );
+    }
+
     /// When the journal does not read, a run resumes only when a fill since the open came before it started.
     #[test]
     fn test_a_run_falls_back_to_an_earlier_fill_when_the_journal_is_unread() {
