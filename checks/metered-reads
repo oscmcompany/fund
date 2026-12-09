@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Fails when anything but a study's tape could read the ticks family's rows, which Glacier Instant Retrieval bills per
+# byte: a billed read (`get_range_billed`, `ticks::fetch`) in Rust outside `src/storage` and `src/laboratory/tape`, or
+# a view naming the family anywhere but in `held_sessions`, which lists files without reading them.
+# Exits 0 when none is found, 3 when any is, and 1 when the check could not be made. Checks the repository given as the
+# argument, or the one holding this script.
+set -euo pipefail
+export LC_ALL=C
+
+repository="${1:-$(dirname "${BASH_SOURCE[0]}")/..}"
+billed='get_range_billed|ticks::fetch\b|ticks::\{[^}]*\bfetch\b'
+readers='^src/storage(\.rs|/ticks\.rs|/ticks/)|^src/laboratory/tape(\.rs|/)'
+
+listing="$(mktemp)"
+trap 'rm -f "${listing}"' EXIT
+# The check's own test holds its failing fixtures as strings.
+if ! git -C "${repository}" ls-files -z -- '*.rs' 'views.sql' ':!tests/test_check_metered_reads.rs' >"${listing}"; then
+  echo "Error: could not list the files git tracks in ${repository}" >&2
+  exit 1
+fi
+found=()
+while IFS= read -r -d '' path; do
+  file="${repository}/${path}"
+  if [[ ! -r "${file}" ]]; then
+    echo "Error: could not read ${path}" >&2
+    exit 1
+  fi
+  case "${path}" in
+    views.sql)
+      while IFS= read -r line; do
+        found+=("${path}: ${line}")
+      done < <(grep -nE 'parsed/ticks' "${file}" | grep -vE 'held_sessions\(' || true)
+      ;;
+    *)
+      if [[ ! "${path}" =~ ${readers} ]]; then
+        while IFS= read -r line; do
+          found+=("${path}: ${line}")
+        done < <(grep -nE "${billed}" "${file}" || true)
+      fi
+      ;;
+  esac
+done <"${listing}"
+if ((${#found[@]} > 0)); then
+  echo "Error: the ticks family's rows are read outside a study's tape:" >&2
+  printf '%s\n' "${found[@]}" >&2
+  exit 3
+fi
+echo "Only a study's tape reads the ticks family's rows"

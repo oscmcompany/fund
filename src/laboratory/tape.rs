@@ -30,7 +30,7 @@ use crate::common::market::trade_bars::{
     ConditionCode, ConditionLetter, Eligibility, Tape, TradeConditions,
 };
 use crate::common::market::{Price, Shares, Symbol};
-use crate::common::storage::{ObjectKey, TickKey, TickKind, TickProvider};
+use crate::common::storage::{ObjectKey, ScratchTicksKey, TickKind, TickProvider};
 use crate::common::time::calendar::TradingSession;
 use crate::storage::{Bucket, BucketError};
 
@@ -438,7 +438,7 @@ pub async fn session_tape(
     conditions: &TapeConditions,
 ) -> Result<SessionTape, TapeRefusal> {
     let read = async |kind| {
-        let key = TickKey::new(kind, provider, session.date());
+        let key = ScratchTicksKey::new(kind, provider, session.date());
         let file = scratch
             .get(&key)
             .await?

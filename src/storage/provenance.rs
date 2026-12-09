@@ -6,6 +6,9 @@ use chrono::{DateTime, Utc};
 
 use super::parquet;
 
+use std::collections::HashMap;
+
+use crate::common::heal::FoldVersion;
 use crate::common::journal::{Commit, RunId};
 use crate::common::storage::Provider;
 
@@ -20,6 +23,8 @@ pub(crate) enum MetadataEntry {
     RunId,
     #[strum(serialize = "fund.commit")]
     Commit,
+    #[strum(serialize = "fund.fold_version")]
+    FoldVersion,
 }
 
 /// The account a fetch was made under, which a provider's key alone does not say.
@@ -62,6 +67,8 @@ pub struct Provenance {
     fetched_at: DateTime<Utc>,
     run_id: RunId,
     commit: Option<Commit>,
+    /// The fold that derived the rows, on a parsed object a leg may derive again; absent on everything else.
+    fold: Option<FoldVersion>,
 }
 
 impl Provenance {
@@ -76,7 +83,17 @@ impl Provenance {
             fetched_at,
             run_id,
             commit,
+            fold: None,
         }
+    }
+
+    /// The same provenance stamped as derived by `fold`.
+    pub fn folded(self, fold: Option<FoldVersion>) -> Self {
+        Self { fold, ..self }
+    }
+
+    pub fn fold(&self) -> Option<FoldVersion> {
+        self.fold
     }
 
     pub fn subscription(&self) -> Subscription {
@@ -114,6 +131,21 @@ impl Provenance {
                 self.commit.as_ref().map(Commit::to_string),
             ),
         ]
+        .into_iter()
+        // Written only when stamped, so a layout that folds nothing keeps the metadata it always had.
+        .chain(
+            self.fold
+                .map(|fold| (MetadataEntry::FoldVersion, Some(fold.to_string()))),
+        )
+        .collect()
+    }
+
+    /// The entries as an S3 object's metadata, an absent value left out.
+    pub(crate) fn object_metadata(&self) -> HashMap<String, String> {
+        self.entries()
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (<&str>::from(name).to_string(), value)))
+            .collect()
     }
 
     /// The entries as a Parquet file's key-value metadata.
@@ -146,6 +178,10 @@ pub(crate) fn provenance_from(entries: &[KeyValue]) -> Result<Provenance, &'stat
             .map(|raw| Commit::new(&raw))
             .transpose()
             .map_err(|_| name(MetadataEntry::Commit))?,
+        fold: value(MetadataEntry::FoldVersion)
+            .map(|raw| raw.parse())
+            .transpose()
+            .map_err(|_| name(MetadataEntry::FoldVersion))?,
     })
 }
 
@@ -204,13 +240,40 @@ mod tests {
         );
     }
 
+    /// A fold is stamped under its own name after the others, and only when there is one.
+    #[test]
+    fn test_a_fold_is_stamped_only_on_a_folded_provenance() {
+        let folded = provenance(Subscription::AlgoTraderPlus)
+            .folded(Some(crate::common::heal::FoldVersion::FIRST));
+        assert_eq!(
+            folded.object_metadata().get("fund.fold_version"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(
+            folded
+                .metadata()
+                .last()
+                .map(|entry| (entry.key.clone(), entry.value.clone())),
+            Some(("fund.fold_version".to_string(), Some("1".to_string())))
+        );
+        assert!(
+            !provenance(Subscription::AlgoTraderPlus)
+                .object_metadata()
+                .contains_key("fund.fold_version")
+        );
+    }
+
     proptest! {
         /// Every provenance reads back from the metadata it writes, whichever entries it leaves out.
         #[test]
         fn property_provenance_round_trips(
             provenance in prop::sample::select(<Subscription as strum::IntoEnumIterator>::iter().collect::<Vec<_>>())
                 .prop_flat_map(any_provenance),
+            fold in prop::option::of(1_u16..).prop_map(|fold| {
+                fold.map(|fold| crate::common::heal::FoldVersion::new(std::num::NonZeroU16::new(fold).unwrap()))
+            }),
         ) {
+            let provenance = provenance.folded(fold);
             prop_assert_eq!(provenance_from(&provenance.metadata()), Ok(provenance));
         }
     }

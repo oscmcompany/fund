@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use chrono::{DateTime, TimeZone, Utc};
 use strum::IntoEnumIterator;
 use tokio::sync::mpsc::{self, Sender};
@@ -16,10 +17,11 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::common::heal::{
-    Coverage, CoverageRefusal, Held, KeepsRefusal, Lapse, Leg, PartitionFailureKind, SeriesListing,
-    SessionOutcome, WindowRefusal, alpaca_borrow_flags, alpaca_quotes, alpaca_series_boundaries,
-    alpaca_trades, fetched_range, lapsed, massive_security_details, massive_splits,
-    massive_traded_symbols, owed, sec_filed_industry_codes, window,
+    Coverage, CoverageRefusal, FoldVersion, Held, KeepsRefusal, Lapse, Leg, PartitionFailureKind,
+    SeriesListing, SessionOutcome, WindowRefusal, alpaca_borrow_flags, alpaca_quotes,
+    alpaca_series_boundaries, alpaca_ticks, alpaca_trades, fetched_range, lapsed,
+    massive_security_details, massive_splits, massive_traded_symbols, owed_by_cause,
+    sec_filed_industry_codes, window,
 };
 use crate::common::journal::{
     ArchiveSurveyed, ConditionsWritten, ConfigurationResolved, FoldCount, HealFinished,
@@ -39,10 +41,13 @@ use crate::common::market::trade_bars::{TradeConditions, TradeFold};
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::parameter::{Parameter, ParameterRefusal, at_most, record};
-use crate::common::storage::{Key, Provider, ReferenceKey, ReferenceTable, SeriesPrefix};
+use crate::common::storage::{
+    Key, Provider, ReferenceKey, ReferenceTable, SeriesPrefix, TickKind, TickProvider,
+};
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::time::{SessionDate, SessionRange};
 use crate::ingest::alpaca::corporate_actions::SeriesBoundaries;
+use crate::ingest::alpaca::ticks::{CleanRefusal, quote_ticks, trade_ticks};
 use crate::ingest::alpaca::{
     Alpaca, AlpacaQuoteOutcome, AlpacaTradeOutcome, Page, invalid_symbol, tape_of,
 };
@@ -62,6 +67,7 @@ use crate::storage::reference::{
     encode_quote_conditions, encode_security_details, encode_series_boundaries, encode_splits,
     latest_conditions, latest_quote_conditions, latest_snapshot, quote_conditions_key,
 };
+use crate::storage::ticks::{MinuteStage, TicksError, quote_batch, store_minutes, trade_batch};
 use crate::storage::{self, Bucket, BucketError};
 use crate::storage::{quote_bars, trade_bars};
 
@@ -147,6 +153,9 @@ pub enum HealError {
     Keeps { leg: Leg, refusal: KeepsRefusal },
     #[error("{0}")]
     List(BucketError),
+    /// A held session's fold version could not be read from its metadata.
+    #[error("reading a fold stamp failed: {0}")]
+    Stamp(BucketError),
     /// A series spans sessions the fetched calendar does not reach.
     #[error("the {series} series: {refusal}")]
     Coverage {
@@ -189,6 +198,10 @@ pub enum PartitionFailure {
     Fold(QuoteFoldRefusal),
     #[error("{0}")]
     Tee(TeeError),
+    #[error("cleaning the ticks failed: {0}")]
+    Clean(CleanRefusal),
+    #[error("writing the ticks failed: {0}")]
+    Ticks(TicksError),
     /// The listing answers only for now, and could no longer be dated by `session` when it arrived.
     #[error("{session}'s listing lapsed: {lapse}")]
     Lapsed { session: SessionDate, lapse: Lapse },
@@ -212,6 +225,8 @@ impl PartitionFailure {
             Self::Unconfigured(_) => PartitionFailureKind::Unconfigured,
             Self::Fold(_) => PartitionFailureKind::Fold,
             Self::Tee(_) => PartitionFailureKind::Tee,
+            Self::Clean(_) => PartitionFailureKind::Clean,
+            Self::Ticks(_) => PartitionFailureKind::Ticks,
             Self::Journal(_) => PartitionFailureKind::Journal,
             Self::Lapsed { .. } => PartitionFailureKind::Lapsed,
         }
@@ -286,6 +301,14 @@ impl Clients {
         async |key: &Key, body| self.archive.put(key, body).await
     }
 
+    /// Writes one parsed object to the archive with `provenance` in its metadata, where a later run reads its fold.
+    fn publish<'a>(
+        &'a self,
+        provenance: &'a Provenance,
+    ) -> impl AsyncFn(&Key, Vec<u8>) -> Result<(), BucketError> + 'a {
+        async move |key: &Key, body| self.archive.publish(key, body, provenance).await
+    }
+
     /// Stores a snapshot's response bodies as served under its raw key, first deleting the parsed snapshot so one that
     /// fails before it is published again reads as owed, and adding each key it deletes to `deleted`.
     fn store(
@@ -324,6 +347,7 @@ pub async fn run(
         window(&calendar, today, parameters.lookback_sessions).map_err(HealError::Window)?;
     let mut outcomes = BTreeMap::new();
     let mut unrecognized = BTreeMap::new();
+    let mut causes = BTreeMap::new();
     for leg in Leg::iter() {
         let mut paths = Vec::new();
         for key in leg.keys(today) {
@@ -343,9 +367,13 @@ pub async fn run(
         let kept = leg
             .keeps(&window, &calendar)
             .map_err(|refusal| HealError::Keeps { leg, refusal })?;
+        let stamped = stamps(&clients.archive, leg, &kept, held.sessions())
+            .await
+            .map_err(HealError::Stamp)?;
+        let owed = owed_by_cause(&kept, held.sessions(), &stamped, leg.fold_version());
         let sessions = heal_leg(
             leg,
-            owed(&kept, held.sessions()),
+            owed.keys().copied().collect::<Vec<_>>(),
             deadline,
             journal,
             async |session, journal: &mut Journal, deleted: &mut Vec<Key>| {
@@ -357,8 +385,27 @@ pub async fn run(
         )
         .await?;
         outcomes.insert(leg, sessions);
+        causes.insert(leg, owed);
     }
-    Ok(HealFinished::new(window, outcomes, unrecognized))
+    Ok(HealFinished::new(window, outcomes, unrecognized, causes))
+}
+
+/// The fold version each held session of `kept` is stamped with, read from metadata alone; empty for a leg whose
+/// objects are never refolded.
+async fn stamps(
+    archive: &Bucket,
+    leg: Leg,
+    kept: &[SessionDate],
+    held: &BTreeSet<SessionDate>,
+) -> Result<BTreeMap<SessionDate, Option<FoldVersion>>, BucketError> {
+    let mut stamped = BTreeMap::new();
+    for session in kept.iter().filter(|session| held.contains(session)) {
+        if let Some(key) = leg.stamped_key(*session) {
+            let stored = archive.stored(&key).await?;
+            stamped.insert(*session, stored.and_then(|stored| stored.fold_version()));
+        }
+    }
+    Ok(stamped)
 }
 
 /// Measures every dated series of market data, raw and parsed, against the trading calendar from its first session,
@@ -376,6 +423,7 @@ pub async fn survey(clients: &Clients, today: SessionDate) -> Result<ArchiveSurv
             BTreeMap::new(),
             BTreeMap::new(),
             listing.unrecognized(),
+            listing.sparse(),
         ));
     };
     let calendar = clients
@@ -398,6 +446,7 @@ pub async fn survey(clients: &Clients, today: SessionDate) -> Result<ArchiveSurv
         coverage,
         listing.raw_uncovered(),
         listing.unrecognized(),
+        listing.sparse(),
     ))
 }
 
@@ -1090,10 +1139,14 @@ async fn write_quotes(
     let mut one_sided = 0_u64;
     let mut restatements = Restatements::default();
     let mut restated = 0_u64;
+    let ticks = TickStage::start(TickKind::Quotes, |body| {
+        quote_ticks(body).map(|ticks| quote_batch(&ticks))
+    });
     let (unanswered, provenance) = per_symbol_raw(
         &clients.archive,
         alpaca_quotes(session).into(),
         deleted,
+        &ticks,
         Key::RawQuotes {
             provider: Provider::Alpaca,
             session,
@@ -1129,20 +1182,24 @@ async fn write_quotes(
     )
     .await?;
     let (minutes, counts) = fold.finish();
+    let provenance = provenance.folded(Leg::AlpacaQuotes.fold_version());
+    let cleaned = ticks.store(&clients.archive, session, &provenance).await?;
     let minute_bars = publish_ticks(
-        clients.put(),
+        clients.publish(&provenance),
         minutes,
         |interval| alpaca_quotes(session).at_interval(interval),
         &provenance,
         quote_bars::encode,
     )
     .await?;
-    tracing::info!(%session, quotes = counts.accepted(), out_of_order = counts.out_of_order(), one_sided, restated, "Alpaca quotes folded");
+    tracing::info!(%session, quotes = counts.accepted(), out_of_order = counts.out_of_order(), one_sided, restated, cleaned, "Alpaca quotes folded");
+    let mut folded = quotes_folded(counts, one_sided, restated);
+    folded.insert(FoldCount::Cleaned, cleaned);
     Ok(Written {
         rows: minute_bars,
         refused: refused_by_cause(&refused),
         unanswered,
-        folded: quotes_folded(counts, one_sided, restated),
+        folded,
     })
 }
 
@@ -1217,10 +1274,14 @@ async fn write_trades(
     let conditions = trade_conditions(clients, journal, deleted).await?;
     let mut fold = TradeFold::new(session, conditions);
     let mut refused = Vec::new();
+    let ticks = TickStage::start(TickKind::Trades, |body| {
+        trade_ticks(body).map(|ticks| trade_batch(&ticks))
+    });
     let (unanswered, provenance) = per_symbol_raw(
         &clients.archive,
         alpaca_trades(session).into(),
         deleted,
+        &ticks,
         Key::RawTrades {
             provider: Provider::Alpaca,
             session,
@@ -1245,8 +1306,10 @@ async fn write_trades(
     )
     .await?;
     let (minutes, counts) = fold.finish();
+    let provenance = provenance.folded(Leg::AlpacaTrades.fold_version());
+    let cleaned = ticks.store(&clients.archive, session, &provenance).await?;
     let minute_bars = publish_ticks(
-        clients.put(),
+        clients.publish(&provenance),
         minutes,
         |interval| alpaca_trades(session).at_interval(interval),
         &provenance,
@@ -1254,11 +1317,13 @@ async fn write_trades(
     )
     .await?;
     tracing::info!(%session, folded = counts.folded(), withdrawn = counts.withdrawn(), unresolved = counts.unresolved().total(), unresolved_by_cause = %counts.unresolved(), unsized_prints = counts.unsized_prints(), "Alpaca trades folded");
+    let mut folded = trades_folded(&counts);
+    folded.insert(FoldCount::Cleaned, cleaned);
     Ok(Written {
         rows: minute_bars,
         refused: refused_by_cause(&refused),
         unanswered,
-        folded: trades_folded(&counts),
+        folded,
     })
 }
 
@@ -1345,11 +1410,13 @@ async fn write_conditions(
 /// so nothing folded from the pages is published without them; a failed fetch abandons the upload. The object is
 /// stamped when its upload opens, since S3 fixes its metadata there. `held_by` is deleted first and added to `deleted`
 /// once that succeeds, so a session that fails after its new raw object is written reads as owed rather than held.
+/// Every page is handed to `ticks` as it is stored.
 #[allow(clippy::too_many_arguments)]
 async fn per_symbol_raw<Fetch, Pending, Row>(
     archive: &Bucket,
     held_by: Key,
     deleted: &mut Vec<Key>,
+    ticks: &TickStage,
     key: Key,
     (subscription, journal): (Subscription, &Journal),
     symbols: &[Symbol],
@@ -1372,7 +1439,10 @@ where
         symbols,
         concurrency,
         fetch,
-        async |body: Vec<u8>| writer.push_line(&body).await,
+        async |body: Vec<u8>| {
+            ticks.page(&body);
+            writer.push_line(&body).await
+        },
         each,
         || fetched_now(subscription, journal),
     )
@@ -1386,6 +1456,76 @@ where
             writer.abort().await;
             Err(failure)
         }
+    }
+}
+
+/// A session's pages cast into ticks and staged by minute on a thread of their own, so the fetch never waits on the
+/// clean; the first page that fails to cast or stage is kept and every later page dropped.
+struct TickStage {
+    kind: TickKind,
+    pages: std::sync::mpsc::SyncSender<Vec<u8>>,
+    staging: std::thread::JoinHandle<Result<MinuteStage, PartitionFailure>>,
+}
+
+/// Pages a stage holds unread before `page` blocks the fetch.
+const STAGED_PAGES: usize = 256;
+
+impl TickStage {
+    fn start(
+        kind: TickKind,
+        cast: impl Fn(&[u8]) -> Result<RecordBatch, CleanRefusal> + Send + 'static,
+    ) -> Self {
+        let (pages, received) = std::sync::mpsc::sync_channel::<Vec<u8>>(STAGED_PAGES);
+        let staging = std::thread::spawn(move || {
+            let mut stage = MinuteStage::new(kind, TickProvider::Alpaca);
+            let mut failure = None;
+            for body in received {
+                if failure.is_some() {
+                    continue;
+                }
+                let staged = cast(&body)
+                    .map_err(PartitionFailure::Clean)
+                    .and_then(|batch| stage.push(&batch).map_err(PartitionFailure::Ticks));
+                failure = staged.err();
+            }
+            match failure {
+                Some(failure) => Err(failure),
+                None => Ok(stage),
+            }
+        });
+        Self {
+            kind,
+            pages,
+            staging,
+        }
+    }
+
+    /// Hands a stored page to the stage; a send to a stage that has stopped is dropped, its failure kept for `store`.
+    fn page(&self, body: &[u8]) {
+        let _ = self.pages.send(body.to_vec());
+    }
+
+    /// Writes every staged minute as the session's ticks file, returning how many rows it holds.
+    async fn store(
+        self,
+        archive: &Bucket,
+        session: SessionDate,
+        provenance: &Provenance,
+    ) -> Result<u64, PartitionFailure> {
+        let Self {
+            kind,
+            pages,
+            staging,
+        } = self;
+        drop(pages);
+        let stage = tokio::task::spawn_blocking(move || staging.join())
+            .await
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        let (_, rows) = store_minutes(archive, alpaca_ticks(kind, session), provenance, stage)
+            .await
+            .map_err(PartitionFailure::Ticks)?;
+        Ok(rows)
     }
 }
 
@@ -2878,10 +3018,14 @@ mod tests {
         let mut deleted = Vec::new();
         let (journal, directory) = temporary_journal();
         let started = Utc::now();
+        let ticks = TickStage::start(TickKind::Quotes, |body| {
+            quote_ticks(body).map(|ticks| quote_batch(&ticks))
+        });
         let (unanswered, folded) = per_symbol_raw(
             &profile,
             held_by.clone(),
             &mut deleted,
+            &ticks,
             key.clone(),
             (Subscription::AlgoTraderPlus, &journal),
             &symbols,

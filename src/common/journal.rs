@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::common::book::{Book, Cash, Position};
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
-    Coverage, Leg, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
+    Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
 };
 use crate::common::laboratory::experiment::{DatasetRead, ExperimentRan};
 use crate::common::laboratory::verdict::{QuestionDeclared, VerdictReached};
@@ -367,6 +367,8 @@ pub enum FoldCount {
     UnsizedPrints,
     Unresolved,
     Late,
+    /// Rows cast into the session's ticks file, every row the vendor served.
+    Cleaned,
 }
 
 /// Every count of a quote fold, with the one-sided quotes and the restatements left out before it.
@@ -457,6 +459,9 @@ pub struct HealFinished {
     window: Window,
     outcomes: BTreeMap<Leg, BTreeMap<SessionDate, SessionOutcome>>,
     unrecognized: BTreeMap<Leg, BTreeMap<String, Unrecognized>>,
+    /// Why each owed session was owed; empty on a line journaled before causes were recorded.
+    #[serde(default)]
+    owed: BTreeMap<Leg, BTreeMap<SessionDate, Owed>>,
 }
 
 impl HealFinished {
@@ -464,12 +469,18 @@ impl HealFinished {
         window: Window,
         outcomes: BTreeMap<Leg, BTreeMap<SessionDate, SessionOutcome>>,
         unrecognized: BTreeMap<Leg, BTreeMap<String, Unrecognized>>,
+        owed: BTreeMap<Leg, BTreeMap<SessionDate, Owed>>,
     ) -> Self {
         Self {
             window,
             outcomes,
             unrecognized,
+            owed,
         }
+    }
+
+    pub fn owed(&self) -> &BTreeMap<Leg, BTreeMap<SessionDate, Owed>> {
+        &self.owed
     }
 
     pub fn window(&self) -> &Window {
@@ -488,6 +499,10 @@ pub struct ArchiveSurveyed {
     series: BTreeMap<String, Coverage>,
     raw_uncovered: BTreeMap<String, Vec<SessionDate>>,
     unrecognized: u64,
+    /// How many sessions each series sparse by design holds, never measured against the calendar; empty on a line
+    /// journaled before such series were set apart.
+    #[serde(default)]
+    sparse: BTreeMap<String, u64>,
 }
 
 impl ArchiveSurveyed {
@@ -495,12 +510,18 @@ impl ArchiveSurveyed {
         series: BTreeMap<String, Coverage>,
         raw_uncovered: BTreeMap<String, Vec<SessionDate>>,
         unrecognized: u64,
+        sparse: BTreeMap<String, u64>,
     ) -> Self {
         Self {
             series,
             raw_uncovered,
             unrecognized,
+            sparse,
         }
+    }
+
+    pub fn sparse(&self) -> &BTreeMap<String, u64> {
+        &self.sparse
     }
 
     pub fn series(&self) -> &BTreeMap<String, Coverage> {
@@ -887,6 +908,18 @@ mod tests {
                 Leg::AlpacaQuotes,
                 BTreeMap::from([("data/stray.parquet".to_string(), Unrecognized::NotAKey)]),
             )]),
+            BTreeMap::from([(
+                Leg::MassiveSplits,
+                BTreeMap::from([
+                    (session.plus_calendar_days(-1), Owed::Absent),
+                    (
+                        session,
+                        Owed::Older {
+                            stamped: crate::common::heal::FoldVersion::FIRST,
+                        },
+                    ),
+                ]),
+            )]),
         );
         let raw_path =
             "data/equity/stage=raw/trades/provider=massive/year=2026/month=09/day=29/data.csv.gz";
@@ -940,7 +973,9 @@ mod tests {
                     r#""outcomes":{"massive_splits":{"2026-09-28":{"outcome":"unreached"},"#,
                     r#""2026-09-29":{"outcome":"failed","failure":"fetch","#,
                     r#""cause":"refused with 403"}}},"#,
-                    r#""unrecognized":{"alpaca_quotes":{"data/stray.parquet":"not_a_key"}}}}"#,
+                    r#""unrecognized":{"alpaca_quotes":{"data/stray.parquet":"not_a_key"}},"#,
+                    r#""owed":{"massive_splits":{"2026-09-28":{"cause":"absent"},"#,
+                    r#""2026-09-29":{"cause":"older","stamped":1}}}}}"#,
                 )
             )
         );
@@ -973,7 +1008,8 @@ mod tests {
                 json
             })
             .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
+        assert_eq!(names[11], r#""cleaned""#);
         assert_eq!(
             names[..4],
             [
@@ -1541,14 +1577,23 @@ mod tests {
         }
     }
 
-    /// The survey's wire format reads back to itself: one series with one gap and nothing off the calendar, and one
-    /// raw series missing a session its parsed counterpart holds.
+    /// The survey's wire format reads back to itself: one series with one gap and nothing off the calendar, one raw
+    /// series missing a session its parsed counterpart holds, and one sparse series; a line journaled before sparse
+    /// series were set apart still reads, with none.
     #[test]
     fn test_an_archive_survey_encodes_to_its_wire_format() {
-        let line = r#"{"event_type":"archive_surveyed","payload":{"series":{"data/equity/stage=parsed/bars/provider=alpaca/origin=vendor/interval=one_minute/":{"first":"2026-09-28","last":"2026-10-09","held":9,"gaps":["2026-10-01"],"off_calendar":[]}},"raw_uncovered":{"data/equity/stage=raw/trades/provider=alpaca/":["2026-09-24"]},"unrecognized":2}}"#;
-        let observation: Observation = serde_json::from_str(line).unwrap();
+        let before = r#"{"event_type":"archive_surveyed","payload":{"series":{"data/equity/stage=parsed/bars/provider=alpaca/origin=vendor/interval=one_minute/":{"first":"2026-09-28","last":"2026-10-09","held":9,"gaps":["2026-10-01"],"off_calendar":[]}},"raw_uncovered":{"data/equity/stage=raw/trades/provider=alpaca/":["2026-09-24"]},"unrecognized":2"#;
+        let line = format!(
+            r#"{before},"sparse":{{"data/equity/stage=parsed/ticks/kind=quotes/provider=massive/":3}}}}}}"#
+        );
+        let observation: Observation = serde_json::from_str(&line).unwrap();
         assert_eq!(observation.event_type(), "archive_surveyed");
         assert_eq!(serde_json::to_string(&observation).unwrap(), line);
+        let earlier: Observation = serde_json::from_str(&format!("{before}}}}}")).unwrap();
+        assert_eq!(
+            serde_json::to_string(&earlier).unwrap(),
+            format!(r#"{before},"sparse":{{}}}}}}"#)
+        );
     }
 
     #[test]
@@ -1922,14 +1967,36 @@ mod tests {
                     0..3
                 ),
                 prop::collection::btree_map(
-                    leg,
+                    leg.clone(),
                     prop::collection::btree_map(".{0,20}", stray, 0..3),
                     0..3
                 ),
+                prop::collection::btree_map(
+                    leg,
+                    prop::collection::btree_map(
+                        any_session(),
+                        prop_oneof![
+                            Just(Owed::Absent),
+                            Just(Owed::Unstamped),
+                            (1_u16..).prop_map(|stamped| Owed::Older {
+                                stamped: crate::common::heal::FoldVersion::new(
+                                    std::num::NonZeroU16::new(stamped).unwrap()
+                                )
+                            }),
+                        ],
+                        0..3
+                    ),
+                    0..3
+                ),
             )
-                .prop_map(|(window, outcomes, unrecognized)| {
+                .prop_map(|(window, outcomes, unrecognized, owed)| {
                     let window = Window::new(window.into_iter().collect::<Vec<_>>()).unwrap();
-                    Observation::HealFinished(HealFinished::new(window, outcomes, unrecognized))
+                    Observation::HealFinished(HealFinished::new(
+                        window,
+                        outcomes,
+                        unrecognized,
+                        owed,
+                    ))
                 }),
             any_bar_built().prop_map(Observation::BarBuilt),
         ]

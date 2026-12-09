@@ -1480,7 +1480,7 @@ fn test_a_conditioned_grant_leaves_the_operation_ungranted() {
 fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
     use fund::common::storage::{
         JournalKey, Key, LogsKey, Provider, QuotesKey, ReferenceKey, ReferenceTable, Service,
-        StorageClass, TickKind, TickProvider, TradesKey,
+        StorageClass, TickKind, TickProvider, TicksKey, TradesKey,
     };
     use fund::common::{market::record::BarInterval, time::SessionDate};
 
@@ -1557,11 +1557,7 @@ fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
     }
     for kind in TickKind::iter() {
         for provider in TickProvider::iter() {
-            keys.push(Key::Ticks {
-                kind,
-                provider,
-                session,
-            });
+            keys.push(Key::Ticks(TicksKey::new(kind, provider, session)));
         }
     }
     // No wildcard, so a new variant fails to compile here; the set proves every variant above was built.
@@ -1574,7 +1570,7 @@ fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
             Key::RawQuotes { .. } => "raw_quotes",
             Key::RawTrades { .. } => "raw_trades",
             Key::RawReference(..) => "raw_reference",
-            Key::Ticks { .. } => "ticks",
+            Key::Ticks(..) => "ticks",
             Key::Journal(..) => "journal",
             Key::Logs(..) => "logs",
         })

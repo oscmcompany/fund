@@ -505,7 +505,7 @@ fn test_every_archive_series_the_nightly_writes_has_a_view() {
             Key::RawQuotes { .. }
             | Key::RawTrades { .. }
             | Key::RawReference(..)
-            | Key::Ticks { .. } => Vec::new(),
+            | Key::Ticks(..) => Vec::new(),
             Key::Reference(..) | Key::Journal(..) | Key::Logs(..) => vec![key],
         };
         for key in written {

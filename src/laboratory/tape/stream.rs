@@ -23,7 +23,7 @@ use super::{
 use crate::common::fold::event::PrintUpdate;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::Symbol;
-use crate::common::storage::{EntityTag, ObjectKey, TickKey, TickKind, TickProvider};
+use crate::common::storage::{EntityTag, ObjectKey, ScratchTicksKey, TickKind, TickProvider};
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::depth::Refusals;
 use crate::storage::Bucket;
@@ -32,7 +32,7 @@ use crate::storage::Bucket;
 enum TickFile {
     Stored {
         scratch: Bucket,
-        key: TickKey,
+        key: ScratchTicksKey,
         tag: EntityTag,
         length: u64,
     },
@@ -53,7 +53,7 @@ fn offset(position: u64) -> usize {
 
 impl TickFile {
     /// The version under `key` in `scratch` now, which every later read is refused unless it still finds.
-    async fn stored(scratch: &Bucket, key: TickKey) -> Result<Self, TapeRefusal> {
+    async fn stored(scratch: &Bucket, key: ScratchTicksKey) -> Result<Self, TapeRefusal> {
         let (length, tag) = scratch
             .extent(&key)
             .await?
@@ -501,7 +501,12 @@ impl TapeStream {
         conditions: &TapeConditions,
         contents: TapeContents,
     ) -> Result<Self, TapeRefusal> {
-        let file = |kind| TickFile::stored(scratch, TickKey::new(kind, provider, session.date()));
+        let file = |kind| {
+            TickFile::stored(
+                scratch,
+                ScratchTicksKey::new(kind, provider, session.date()),
+            )
+        };
         let quotes = file(TickKind::Quotes).await?;
         let trades = match contents {
             TapeContents::Complete => Some(file(TickKind::Trades).await?),

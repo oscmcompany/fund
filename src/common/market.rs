@@ -13,6 +13,7 @@ pub mod refusal;
 pub mod restatements;
 pub mod security_details;
 pub mod state;
+pub mod ticks;
 pub mod trade_bars;
 
 use chrono::{DateTime, Utc};

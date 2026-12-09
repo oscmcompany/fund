@@ -2,14 +2,15 @@
 //! A missed night and a week's outage heal by the same difference, so nothing remembers what failed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::market::record::BarInterval;
 use crate::common::storage::{
-    Key, KeyRefusal, Provider, QuotesKey, ReferenceKey, ReferenceTable, TickKind, TradesKey,
+    Key, KeyRefusal, Provider, QuotesKey, ReferenceKey, ReferenceTable, TickKind, TickProvider,
+    TicksKey, TradesKey,
 };
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::time::{SessionDate, SessionRange};
@@ -61,6 +62,7 @@ impl Leg {
                     provider: Provider::Alpaca,
                     session,
                 },
+                alpaca_ticks(TickKind::Quotes, session).into(),
             ],
             Self::AlpacaTrades => vec![
                 alpaca_trades(session).into(),
@@ -68,6 +70,7 @@ impl Leg {
                     provider: Provider::Alpaca,
                     session,
                 },
+                alpaca_ticks(TickKind::Trades, session).into(),
             ],
             Self::MassiveSecurityDetails => snapshot(massive_security_details(session)),
             Self::SecFiledIndustryCodes => snapshot(sec_filed_industry_codes(session)),
@@ -98,11 +101,109 @@ impl Leg {
             }
         }
     }
+
+    /// The fold version this build derives the leg's parsed objects with, stamped on each; `None` for a leg whose
+    /// parsed objects are never rederived, as a snapshot is a fetch of the day it ran and a refetch would describe now.
+    pub fn fold_version(self) -> Option<FoldVersion> {
+        match self {
+            Self::AlpacaQuotes | Self::AlpacaTrades => Some(FoldVersion::FIRST),
+            Self::AlpacaBorrowFlags
+            | Self::MassiveTradedSymbols
+            | Self::MassiveSecurityDetails
+            | Self::SecFiledIndustryCodes
+            | Self::MassiveSplits
+            | Self::AlpacaSeriesBoundaries => None,
+        }
+    }
+
+    /// The key whose metadata carries a session's fold version: the one written last, so it is present only once the
+    /// session's other keys are.
+    pub fn stamped_key(self, session: SessionDate) -> Option<Key> {
+        match self.fold_version() {
+            Some(_) => self.keys(session).into_iter().next(),
+            None => None,
+        }
+    }
+}
+
+/// Which revision of the code deriving a leg's parsed objects from the vendor's bytes wrote them; raised by hand
+/// whenever a change would derive other rows from the same bytes, so every session stamped before it is owed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FoldVersion(NonZeroU16);
+
+impl FoldVersion {
+    pub const FIRST: Self = Self(NonZeroU16::MIN);
+
+    pub fn new(version: NonZeroU16) -> Self {
+        Self(version)
+    }
+}
+
+impl std::fmt::Display for FoldVersion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::str::FromStr for FoldVersion {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse().map(Self)
+    }
+}
+
+/// Why a session of a leg's window is owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum Owed {
+    /// Some key the session is held by is missing.
+    Absent,
+    /// Held, but written before fold versions were stamped.
+    Unstamped,
+    /// Held, but derived by an older fold than this build's.
+    Older { stamped: FoldVersion },
+}
+
+/// Why a held session stamped `stamped` is owed again under `built`, or `None` when it stands; a newer stamp stands,
+/// so a build behind the one that wrote it never rewrites it.
+pub fn refold(stamped: Option<FoldVersion>, built: FoldVersion) -> Option<Owed> {
+    match stamped {
+        None => Some(Owed::Unstamped),
+        Some(stamped) if stamped < built => Some(Owed::Older { stamped }),
+        Some(_) => None,
+    }
+}
+
+/// The sessions of `kept` a leg owes with each one's cause, oldest first: those `held` lacks, and those it holds that
+/// `refold` owes again under `built`, reading a session `stamped` lacks as unstamped.
+pub fn owed_by_cause(
+    kept: &[SessionDate],
+    held: &BTreeSet<SessionDate>,
+    stamped: &BTreeMap<SessionDate, Option<FoldVersion>>,
+    built: Option<FoldVersion>,
+) -> BTreeMap<SessionDate, Owed> {
+    kept.iter()
+        .filter_map(|session| {
+            let owed = match (held.contains(session), built) {
+                (false, _) => Some(Owed::Absent),
+                (true, None) => None,
+                (true, Some(built)) => refold(stamped.get(session).copied().flatten(), built),
+            };
+            owed.map(|owed| (*session, owed))
+        })
+        .collect()
 }
 
 /// A reference snapshot and the raw responses fetched for it.
 fn snapshot(key: ReferenceKey) -> Vec<Key> {
     vec![key.into(), Key::RawReference(key)]
+}
+
+/// Alpaca's ticks of `kind`, cleaned from the pages the leg fetches.
+pub fn alpaca_ticks(kind: TickKind, session: SessionDate) -> TicksKey {
+    TicksKey::new(kind, TickProvider::Alpaca, session)
 }
 
 /// Alpaca's daily quote bars; the leg writes the series' other intervals beside them.
@@ -248,6 +349,10 @@ pub enum PartitionFailureKind {
     /// A listing that answers only for now was fetched after the next session opened, so it no longer describes the
     /// close it would be dated by.
     Lapsed,
+    /// A fetched page did not cast into ticks.
+    Clean,
+    /// The cast ticks could not be staged or written.
+    Ticks,
 }
 
 /// How one owed session ended.
@@ -435,11 +540,28 @@ pub enum CoverageRefusal {
     CalendarShort { range: SessionRange },
 }
 
+/// Whether a dated series of `key`'s family is meant to hold every trading session from its first: the ticks family
+/// holds only the sessions cleaned so far until its backfill, so its gaps are not breaks.
+pub fn whole_by_design(key: &Key) -> bool {
+    match key {
+        Key::Ticks(_) => false,
+        Key::Quotes(_)
+        | Key::Trades(_)
+        | Key::Reference(_)
+        | Key::RawQuotes { .. }
+        | Key::RawTrades { .. }
+        | Key::RawReference(_)
+        | Key::Journal(_)
+        | Key::Logs(_) => true,
+    }
+}
+
 /// The market-data archive's paths grouped by dated series, reference snapshots set aside and anything not a key
-/// counted.
+/// counted; a series sparse by design is counted apart from those measured against the calendar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeriesListing {
     series: BTreeMap<String, BTreeSet<SessionDate>>,
+    sparse: BTreeMap<String, BTreeSet<SessionDate>>,
     parsed_by_raw: BTreeMap<String, BTreeSet<SessionDate>>,
     unrecognized: u64,
 }
@@ -447,6 +569,7 @@ pub struct SeriesListing {
 impl SeriesListing {
     pub fn of<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
         let mut series: BTreeMap<String, BTreeSet<SessionDate>> = BTreeMap::new();
+        let mut sparse: BTreeMap<String, BTreeSet<SessionDate>> = BTreeMap::new();
         let mut parsed_by_raw: BTreeMap<String, BTreeSet<SessionDate>> = BTreeMap::new();
         let mut unrecognized = 0_u64;
         for path in paths {
@@ -467,21 +590,15 @@ impl SeriesListing {
                     provider: parsed.provider(),
                     session: parsed.session(),
                 }),
-                Key::Ticks {
-                    kind: TickKind::Quotes,
-                    provider,
-                    session,
-                } => Some(Key::RawQuotes {
-                    provider: provider.provider(),
-                    session: *session,
-                }),
-                Key::Ticks {
-                    kind: TickKind::Trades,
-                    provider,
-                    session,
-                } => Some(Key::RawTrades {
-                    provider: provider.provider(),
-                    session: *session,
+                Key::Ticks(ticks) => Some(match ticks.kind() {
+                    TickKind::Quotes => Key::RawQuotes {
+                        provider: ticks.provider().provider(),
+                        session: ticks.session(),
+                    },
+                    TickKind::Trades => Key::RawTrades {
+                        provider: ticks.provider().provider(),
+                        session: ticks.session(),
+                    },
                 }),
                 Key::RawQuotes { .. } | Key::RawTrades { .. } | Key::Journal(_) | Key::Logs(_) => {
                     None
@@ -493,20 +610,33 @@ impl SeriesListing {
                     .or_default()
                     .insert(raw.session());
             }
-            series
-                .entry(key.series().to_string())
-                .or_default()
-                .insert(key.session());
+            match whole_by_design(&key) {
+                true => &mut series,
+                false => &mut sparse,
+            }
+            .entry(key.series().to_string())
+            .or_default()
+            .insert(key.session());
         }
         Self {
             series,
+            sparse,
             parsed_by_raw,
             unrecognized,
         }
     }
 
+    /// Every series meant to be whole, with the sessions it holds.
     pub fn series(&self) -> &BTreeMap<String, BTreeSet<SessionDate>> {
         &self.series
+    }
+
+    /// How many sessions each series sparse by design holds.
+    pub fn sparse(&self) -> BTreeMap<String, u64> {
+        self.sparse
+            .iter()
+            .map(|(series, held)| (series.clone(), held.len() as u64))
+            .collect()
     }
 
     /// Each raw series' missing sessions that a parsed series of its family and provider holds, at any interval or as
@@ -638,7 +768,7 @@ mod tests {
                 Key::RawQuotes { provider, .. } | Key::RawTrades { provider, .. } => {
                     Some((leg, provider))
                 }
-                Key::Ticks { provider, .. } => Some((leg, provider.provider())),
+                Key::Ticks(ticks) => Some((leg, ticks.provider().provider())),
                 Key::Reference(..) | Key::RawReference(..) | Key::Journal(..) | Key::Logs(..) => {
                     None
                 }
@@ -649,9 +779,142 @@ mod tests {
             vec![
                 (Leg::AlpacaQuotes, Provider::Alpaca),
                 (Leg::AlpacaQuotes, Provider::Alpaca),
+                (Leg::AlpacaQuotes, Provider::Alpaca),
+                (Leg::AlpacaTrades, Provider::Alpaca),
                 (Leg::AlpacaTrades, Provider::Alpaca),
                 (Leg::AlpacaTrades, Provider::Alpaca),
             ]
+        );
+    }
+
+    /// A tick leg holds a session only once its cleaned ticks are written, so a session the clean missed is owed.
+    #[test]
+    fn test_a_tick_leg_is_held_by_its_bars_raw_pages_and_ticks() {
+        let paths = |leg: Leg| -> Vec<String> {
+            leg.keys(date("2026-12-04")).iter().map(Key::path).collect()
+        };
+        assert_eq!(
+            paths(Leg::AlpacaQuotes),
+            [
+                "data/equity/stage=parsed/quotes/provider=alpaca/interval=one_day/year=2026/month=12/day=04/data.parquet",
+                "data/equity/stage=raw/quotes/provider=alpaca/year=2026/month=12/day=04/data.jsonl.gz",
+                "data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/year=2026/month=12/day=04/data.parquet",
+            ]
+        );
+        assert_eq!(
+            paths(Leg::AlpacaTrades),
+            [
+                "data/equity/stage=parsed/trades/provider=alpaca/interval=one_day/year=2026/month=12/day=04/data.parquet",
+                "data/equity/stage=raw/trades/provider=alpaca/year=2026/month=12/day=04/data.jsonl.gz",
+                "data/equity/stage=parsed/ticks/kind=trades/provider=alpaca/year=2026/month=12/day=04/data.parquet",
+            ]
+        );
+    }
+
+    /// Only the tick legs are refolded, each stamped on its daily bars; a snapshot is never refetched for a fold.
+    #[test]
+    fn test_only_the_tick_legs_carry_a_fold_version_on_their_daily_bars() {
+        let session = date("2026-12-04");
+        let stamped: Vec<(Leg, Option<String>)> = Leg::iter()
+            .map(|leg| (leg, leg.stamped_key(session).map(|key| key.path())))
+            .filter(|(_, path)| path.is_some())
+            .collect();
+        assert_eq!(
+            stamped,
+            [
+                (
+                    Leg::AlpacaQuotes,
+                    Some("data/equity/stage=parsed/quotes/provider=alpaca/interval=one_day/year=2026/month=12/day=04/data.parquet".to_string())
+                ),
+                (
+                    Leg::AlpacaTrades,
+                    Some("data/equity/stage=parsed/trades/provider=alpaca/interval=one_day/year=2026/month=12/day=04/data.parquet".to_string())
+                ),
+            ]
+        );
+        assert_eq!(
+            Leg::AlpacaQuotes
+                .fold_version()
+                .map(|version| version.to_string()),
+            Some("1".to_string())
+        );
+    }
+
+    fn version(raw: u16) -> FoldVersion {
+        FoldVersion::new(NonZeroU16::new(raw).unwrap())
+    }
+
+    /// A held session is owed again when unstamped or stamped by an older fold, and stands when current or newer.
+    #[test]
+    fn test_an_older_or_unstamped_fold_is_owed_and_a_newer_one_stands() {
+        let kept = [
+            "2026-12-01",
+            "2026-12-02",
+            "2026-12-03",
+            "2026-12-04",
+            "2026-12-07",
+        ]
+        .map(date);
+        let held: BTreeSet<SessionDate> = ["2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07"]
+            .map(date)
+            .into();
+        let stamped = BTreeMap::from([
+            (date("2026-12-03"), Some(version(1))),
+            (date("2026-12-04"), Some(version(2))),
+            (date("2026-12-07"), Some(version(3))),
+        ]);
+        assert_eq!(
+            owed_by_cause(&kept, &held, &stamped, Some(version(2))),
+            BTreeMap::from([
+                (date("2026-12-01"), Owed::Absent),
+                (date("2026-12-02"), Owed::Unstamped),
+                (
+                    date("2026-12-03"),
+                    Owed::Older {
+                        stamped: version(1)
+                    }
+                ),
+            ])
+        );
+        assert_eq!(
+            owed_by_cause(&kept, &held, &BTreeMap::new(), None),
+            BTreeMap::from([(date("2026-12-01"), Owed::Absent)])
+        );
+    }
+
+    /// The fold version reads back from the text it is stamped as.
+    #[test]
+    fn test_a_fold_version_round_trips_its_stamp() {
+        assert_eq!("7".parse::<FoldVersion>(), Ok(version(7)));
+        assert!("0".parse::<FoldVersion>().is_err());
+        assert_eq!(
+            serde_json::to_string(&Owed::Older {
+                stamped: version(2)
+            })
+            .unwrap(),
+            r#"{"cause":"older","stamped":2}"#
+        );
+    }
+
+    /// The ticks family is counted apart and never measured against the calendar, while its raw series still is.
+    #[test]
+    fn test_the_ticks_family_is_sparse_by_design() {
+        let ticks = "data/equity/stage=parsed/ticks/kind=trades/provider=massive/";
+        let raw = "data/equity/stage=raw/trades/provider=massive/";
+        let listing = SeriesListing::of([
+            &format!("{ticks}year=2026/month=01/day=05/data.parquet") as &str,
+            &format!("{ticks}year=2026/month=03/day=10/data.parquet"),
+            &format!("{raw}year=2026/month=03/day=10/data.csv.gz"),
+        ]);
+        assert_eq!(listing.series().keys().collect::<Vec<_>>(), [raw]);
+        assert_eq!(listing.sparse(), BTreeMap::from([(ticks.to_string(), 2)]));
+        assert_eq!(
+            listing.raw_uncovered(),
+            BTreeMap::from([(raw.to_string(), vec![date("2026-01-05")])])
+        );
+        assert_eq!(
+            listing.reach(date("2026-12-04")).map(|reach| reach.first()),
+            Some(date("2026-03-10"))
         );
     }
 
@@ -911,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_tick_session_is_held_only_beside_its_raw_pages() {
+    fn test_a_tick_session_is_held_only_beside_its_raw_pages_and_ticks() {
         let parsed = |day: &str| {
             format!(
                 "data/equity/stage=parsed/quotes/provider=alpaca/interval=one_day/year=2026/month=10/day={day}/data.parquet"
@@ -922,9 +1185,22 @@ mod tests {
                 "data/equity/stage=raw/quotes/provider=alpaca/year=2026/month=10/day={day}/data.jsonl.gz"
             )
         };
+        let ticks = |day: &str| {
+            format!(
+                "data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/year=2026/month=10/day={day}/data.parquet"
+            )
+        };
         let held = Held::of(
             Leg::AlpacaQuotes,
-            [parsed("05"), raw("05"), parsed("06"), raw("07")],
+            [
+                parsed("05"),
+                raw("05"),
+                ticks("05"),
+                parsed("06"),
+                raw("07"),
+                parsed("08"),
+                raw("08"),
+            ],
         );
         assert_eq!(held.sessions(), &BTreeSet::from([date("2026-10-05")]));
         assert!(held.unrecognized().is_empty());
@@ -1013,6 +1289,8 @@ mod tests {
                 r#""tee""#,
                 r#""journal""#,
                 r#""lapsed""#,
+                r#""clean""#,
+                r#""ticks""#,
             ]
         );
     }
@@ -1092,8 +1370,10 @@ mod tests {
                 "data/equity/stage=raw/reference/provider=alpaca/table=series_boundaries/",
                 "data/equity/stage=parsed/quotes/provider=alpaca/interval=one_day/",
                 "data/equity/stage=raw/quotes/provider=alpaca/",
+                "data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/",
                 "data/equity/stage=parsed/trades/provider=alpaca/interval=one_day/",
                 "data/equity/stage=raw/trades/provider=alpaca/",
+                "data/equity/stage=parsed/ticks/kind=trades/provider=alpaca/",
             ]
         );
     }
