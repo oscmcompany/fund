@@ -568,9 +568,20 @@ impl TapeStream {
         self.tally().1
     }
 
-    /// Per name, the quotes so far whose conditions withdrew them as its touch.
-    pub fn unfirm(&self) -> &std::collections::BTreeMap<Symbol, u64> {
-        &self.quotes.noted.unfirm
+    /// Per name and cause, the quotes so far whose conditions withdrew them as its touch.
+    pub fn withdrawn(&self) -> &std::collections::BTreeMap<(Symbol, super::Withdrawn), u64> {
+        &self.quotes.noted.withdrawn
+    }
+
+    /// Per name and cause, the rows of quotes and prints refused so far once stamped.
+    pub fn refused_by_cause(&self) -> std::collections::BTreeMap<(Symbol, &'static str), u64> {
+        let trades = self
+            .trades
+            .as_ref()
+            .map_or_else(std::collections::BTreeMap::new, |trades| {
+                trades.noted.refused_by.clone()
+            });
+        super::summed(&self.quotes.noted.refused_by, &trades)
     }
 
     fn tally(&self) -> (Refusals<RowRefusal>, StampRepairs) {

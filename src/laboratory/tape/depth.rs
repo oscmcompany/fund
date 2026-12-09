@@ -153,7 +153,8 @@ impl SessionTape {
             refused: self.refused.then(depth.refused),
             repaired: self.repaired,
             features: FeatureSet::WithDepth,
-            unfirm: self.unfirm,
+            refused_by: self.refused_by,
+            withdrawn: self.withdrawn,
         }
     }
 }

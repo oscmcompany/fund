@@ -82,7 +82,8 @@ fn parquet(error: impl std::fmt::Display) -> TapeRefusal {
 }
 
 /// Why a member's row was not read as an event, with the row's values at fault.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum RowRefusal {
     #[error("a row of {symbol} has no SIP stamp")]
     NoSipStamp { symbol: Symbol },
@@ -211,6 +212,33 @@ impl StampRepairs {
     }
 }
 
+/// Why a quote read was not taken as its name's touch though its row was read: a condition withdrew it, or no
+/// condition made it firm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Withdrawn {
+    NotFirm(QuoteCondition),
+    Unqualified,
+}
+
+impl RowRefusal {
+    /// The name the refused row was of.
+    pub fn symbol(&self) -> &Symbol {
+        match self {
+            Self::NoSipStamp { symbol }
+            | Self::NoSize { symbol, .. }
+            | Self::NoPrice { symbol, .. }
+            | Self::NoShares { symbol, .. }
+            | Self::Condition { symbol, .. }
+            | Self::NoQuoteCondition { symbol, .. }
+            | Self::QuoteCondition { symbol, .. }
+            | Self::Tape { symbol, .. }
+            | Self::DepthPrice { symbol, .. }
+            | Self::DepthLevels { symbol, .. }
+            | Self::DepthState { symbol, .. } => symbol,
+        }
+    }
+}
+
 /// What reading one kind of tick noted: rows refused for want of a SIP stamp, rows refused once stamped, and the
 /// stamps repaired; a tape tallies the quotes' before the trades', each with its unstamped rows first.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -218,8 +246,30 @@ struct Noted {
     unstamped: Refusals<RowRefusal>,
     refused: Refusals<RowRefusal>,
     repaired: StampRepairs,
-    /// Per name, the quotes read and not taken as its touch because their conditions withdrew them.
-    unfirm: BTreeMap<Symbol, u64>,
+    /// Per name and cause, the rows refused once stamped.
+    refused_by: BTreeMap<(Symbol, &'static str), u64>,
+    /// Per name and cause, the quotes read and not taken as its touch.
+    withdrawn: BTreeMap<(Symbol, Withdrawn), u64>,
+}
+
+impl Noted {
+    /// Notes a row refused once stamped, counted under its name and cause beside the first refusal kept.
+    fn refuse(&mut self, refusal: RowRefusal) {
+        *self
+            .refused_by
+            .entry((refusal.symbol().clone(), <&'static str>::from(&refusal)))
+            .or_insert(0) += 1;
+        self.refused.note(refusal);
+    }
+}
+
+/// Two tallies keyed alike, summed.
+fn summed<K: Ord + Clone>(left: &BTreeMap<K, u64>, right: &BTreeMap<K, u64>) -> BTreeMap<K, u64> {
+    let mut sum = left.clone();
+    for (key, count) in right {
+        *sum.entry(key.clone()).or_insert(0) += count;
+    }
+    sum
 }
 
 /// The refusals and repairs of `quotes` then `trades`.
@@ -270,7 +320,8 @@ pub struct SessionTape {
     repaired: StampRepairs,
     /// With depth once a depth stream is merged in or a book is among the events, so no tape holds a book without it.
     features: FeatureSet,
-    unfirm: BTreeMap<Symbol, u64>,
+    refused_by: BTreeMap<(Symbol, &'static str), u64>,
+    withdrawn: BTreeMap<(Symbol, Withdrawn), u64>,
 }
 
 impl SessionTape {
@@ -300,7 +351,8 @@ impl SessionTape {
                 refused: Refusals::default(),
                 repaired: StampRepairs::default(),
                 features,
-                unfirm: BTreeMap::new(),
+                refused_by: BTreeMap::new(),
+                withdrawn: BTreeMap::new(),
             }),
             Some(
                 FoldEvent::Quote(_)
@@ -346,20 +398,27 @@ impl SessionTape {
         &self.repaired
     }
 
-    /// Per name, the quotes whose conditions withdrew them as its touch, which updated nothing.
-    pub fn unfirm(&self) -> &BTreeMap<Symbol, u64> {
-        &self.unfirm
+    /// Per name and cause, the rows of quotes and prints refused once stamped.
+    pub fn refused_by_cause(&self) -> &BTreeMap<(Symbol, &'static str), u64> {
+        &self.refused_by
+    }
+
+    /// Per name and cause, the quotes whose conditions withdrew them as its touch, which updated nothing.
+    pub fn withdrawn(&self) -> &BTreeMap<(Symbol, Withdrawn), u64> {
+        &self.withdrawn
     }
 
     fn tallied(events: Vec<FoldEvent>, quotes: Noted, trades: Noted) -> Self {
-        let unfirm = quotes.unfirm.clone();
+        let refused_by = summed(&quotes.refused_by, &trades.refused_by);
+        let withdrawn = quotes.withdrawn.clone();
         let (refused, repaired) = tallied(quotes, trades);
         Self {
             events,
             refused,
             repaired,
             features: FeatureSet::WithoutDepth,
-            unfirm,
+            refused_by,
+            withdrawn,
         }
     }
 }
@@ -736,7 +795,7 @@ fn quote_rows(
             Ok(class) => class,
             Err(unread) => {
                 let (symbol, known_at) = (stamped.symbol.clone(), stamped.known_at);
-                noted.refused.note(match unread {
+                noted.refuse(match unread {
                     UnreadQuote::Absent => RowRefusal::NoQuoteCondition { symbol, known_at },
                     UnreadQuote::Code(spelled) | UnreadQuote::Letter(spelled) => {
                         RowRefusal::QuoteCondition {
@@ -811,7 +870,7 @@ fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteEvent> {
                         noted.repaired.note(repaired);
                     }
                 }
-                Err(refusal) => noted.refused.note(refusal),
+                Err(refusal) => noted.refuse(refusal),
             },
             QuoteClass::Halt(halt) => {
                 events.push(QuoteEvent::Halt(HaltUpdate::new(
@@ -820,8 +879,17 @@ fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteEvent> {
                     halt,
                 )));
             }
-            QuoteClass::NotFirm(_) | QuoteClass::Unqualified => {
-                *noted.unfirm.entry(row.symbol).or_insert(0) += 1;
+            QuoteClass::NotFirm(condition) => {
+                *noted
+                    .withdrawn
+                    .entry((row.symbol, Withdrawn::NotFirm(condition)))
+                    .or_insert(0) += 1;
+            }
+            QuoteClass::Unqualified => {
+                *noted
+                    .withdrawn
+                    .entry((row.symbol, Withdrawn::Unqualified))
+                    .or_insert(0) += 1;
             }
         }
     }
@@ -999,7 +1067,7 @@ fn print_rows(
                     noted.repaired.note(repaired);
                 }
             }
-            Err(refusal) => noted.refused.note(refusal),
+            Err(refusal) => noted.refuse(refusal),
         }
     }
     Ok(prints)
@@ -1464,6 +1532,14 @@ pub(crate) mod tests {
         // Z spells nothing on tape C, C nothing on tape A, D is no tape, and an empty list is no condition.
         assert_eq!(tape.refused().count(), 4);
         assert_eq!(
+            tape.refused_by_cause(),
+            &BTreeMap::from([
+                ((symbol("BBB"), "no_quote_condition"), 1),
+                ((symbol("BBB"), "quote_condition"), 2),
+                ((symbol("BBB"), "tape"), 1),
+            ])
+        );
+        assert_eq!(
             tape.refused().first(),
             Some(&RowRefusal::QuoteCondition {
                 symbol: symbol("BBB"),
@@ -1544,8 +1620,28 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            tape.unfirm(),
-            &BTreeMap::from([(symbol("AAA"), 2), (symbol("BBB"), 1)])
+            tape.withdrawn(),
+            &BTreeMap::from([
+                (
+                    (
+                        symbol("AAA"),
+                        Withdrawn::NotFirm(QuoteCondition::TradingRangeIndication)
+                    ),
+                    1
+                ),
+                (
+                    (symbol("AAA"), Withdrawn::NotFirm(QuoteCondition::NonFirm)),
+                    1
+                ),
+                ((symbol("BBB"), Withdrawn::Unqualified), 1),
+            ])
+        );
+        assert_eq!(
+            tape.refused_by_cause(),
+            &BTreeMap::from([
+                ((symbol("AAA"), "quote_condition"), 1),
+                ((symbol("BBB"), "no_quote_condition"), 1),
+            ])
         );
         // The unknown code and the null conditions are refused, a null guessed neither touch nor withdrawn.
         assert_eq!(tape.refused().count(), 2);
