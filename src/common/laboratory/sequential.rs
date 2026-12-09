@@ -328,7 +328,7 @@ mod tests {
                 assert_eq!(sessions, 20);
                 assert!((upper - (-0.003 + 2.093 * 0.001 * (1.0_f64 / 19.0).sqrt())).abs() < 1e-5);
             }
-            other => panic!("{other:?}"),
+            other @ (Futility::TooFew { .. } | Futility::Open { .. }) => panic!("{other:?}"),
         }
         // The same readings against a bar below the bound stay open.
         assert!(matches!(
@@ -399,7 +399,7 @@ mod tests {
                 assert_eq!(stopped, session(19));
                 assert_eq!(sessions, 20);
             }
-            other => panic!("{other:?}"),
+            other @ (Some(Stop::Succeeded { .. }) | None) => panic!("{other:?}"),
         }
     }
 

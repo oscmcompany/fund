@@ -176,6 +176,10 @@ pub enum TradeShape {
 }
 
 impl Trade {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the round trip, validated together"
+    )]
     pub fn new(
         symbol: Symbol,
         side: Side,
@@ -485,7 +489,7 @@ impl Booked {
                         String::new(),
                         String::new(),
                         String::new(),
-                        <&str>::from(cause),
+                        cause.into(),
                         cause.to_string(),
                     ),
                 };
@@ -1438,7 +1442,9 @@ mod tests {
         .unwrap();
         assert_eq!(optimistic.counts(), (2, 0, 0));
         assert_eq!(
-            BorrowBound::iter().map(<&str>::from).collect::<Vec<_>>(),
+            BorrowBound::iter()
+                .map(|bound| -> &'static str { bound.into() })
+                .collect::<Vec<_>>(),
             ["conservative", "optimistic"]
         );
         assert_eq!(

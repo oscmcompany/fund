@@ -166,7 +166,7 @@ fn test_every_reference_view_reads_known_at_from_the_fetch_or_the_vendors_public
         .map(|table| table.to_string())
         .collect();
     assert_eq!(unviewed, vec!["traded_symbols".to_string()]);
-    assert_eq!(viewed.len(), 6, "{viewed:?}");
+    assert_eq!(viewed.len(), 7, "{viewed:?}");
     for (view, table, provider) in views {
         let archive = scratch();
         snapshot(&archive, table, provider, as_of(), Some(FETCHED_AT));
@@ -201,7 +201,7 @@ fn test_a_snapshot_without_its_fetch_instant_is_refused() {
 #[test]
 fn test_a_snapshot_without_its_fetch_instant_is_refused_whatever_the_query_selects() {
     let views = reference_views();
-    assert_eq!(views.len(), 6, "{views:?}");
+    assert_eq!(views.len(), 7, "{views:?}");
     for (view, table, provider) in views {
         let archive = scratch();
         snapshot(&archive, table, provider, as_of(), None);

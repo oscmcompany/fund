@@ -346,7 +346,7 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
             "(TIMESTAMP_NS '2025-06-16 13:30:00' + to_seconds(2 * step))::TIMESTAMP_NS AS sip_timestamp,
         NULL::TIMESTAMP_NS AS participant_timestamp,
         (100 + 0.001 * step - 0.01)::DECIMAL(18, 6) AS bid_price, (100 + 0.001 * step + 0.01)::DECIMAL(18, 6) AS ask_price,
-        100::DECIMAL(20, 6) AS bid_size, 200::DECIMAL(20, 6) AS ask_size",
+        100::DECIMAL(20, 6) AS bid_size, 200::DECIMAL(20, 6) AS ask_size, '1,81' AS conditions",
             "TIMESTAMP_NS '2025-06-16 13:30:01' + to_seconds(3 * step) AS sip_timestamp,
         100 + 0.0015 * step AS price, 100.0 AS size, '' AS conditions, NULL::VARCHAR AS correction,
         CASE WHEN step % 2 = 0 THEN '4' ELSE '11' END AS exchange",
@@ -419,9 +419,9 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         ) => "",
         (Probes::Spike, TickProvider::Massive) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL::TIMESTAMP_NS, 100.99::DECIMAL(18, 6),
-        101.01::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)
+        101.01::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6), '1,81'
         UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', NULL::TIMESTAMP_NS, 99.00::DECIMAL(18, 6),
-        99.02::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)"
+        99.02::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6), '1,81'"
         }
         (Probes::Spike, TickProvider::Alpaca) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01', 100.99::DECIMAL(18, 6), 100::DECIMAL(20, 6),
@@ -431,7 +431,7 @@ fn fixture(directory: &Path, provider: TickProvider, probes: Probes) -> String {
         }
         (Probes::Nanosecond, TickProvider::Massive) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01.000000500', NULL::TIMESTAMP_NS,
-        100.49::DECIMAL(18, 6), 100.51::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6)"
+        100.49::DECIMAL(18, 6), 100.51::DECIMAL(18, 6), 100::DECIMAL(20, 6), 200::DECIMAL(20, 6), '1,81'"
         }
         (Probes::Nanosecond, TickProvider::Alpaca) => {
             "UNION ALL SELECT 'AAA', TIMESTAMP_NS '2025-06-16 13:50:01.000000500', 100.49::DECIMAL(18, 6),

@@ -1131,7 +1131,8 @@ mod tests {
     #[test]
     fn test_quote_conditions_keep_every_bbo_row_and_no_trade_row() {
         let table = parse_quote_conditions(CONDITIONS.as_bytes()).unwrap();
-        let rows: Vec<(u16, ListedKind, &str, Option<char>, Option<char>)> = table
+        type Listed<'a> = (u16, ListedKind, &'a str, Option<char>, Option<char>);
+        let rows: Vec<Listed> = table
             .rows()
             .iter()
             .map(|row| {

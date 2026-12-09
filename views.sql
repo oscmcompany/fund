@@ -245,6 +245,10 @@ SELECT * FROM preferred(
 CREATE OR REPLACE VIEW trade_conditions AS
 SELECT * FROM snapshots('data/equity/stage=parsed/reference/provider=massive/table=conditions/');
 
+-- Each snapshot of the bbo quote conditions, parsed from the same listing as the trade conditions.
+CREATE OR REPLACE VIEW quote_conditions AS
+SELECT * FROM snapshots('data/equity/stage=parsed/reference/provider=massive/table=quote_conditions/');
+
 -- Each quarterly snapshot of every symbol's details as Massive held them on `as_of`.
 CREATE OR REPLACE VIEW security_details AS
 SELECT * FROM snapshots('data/equity/stage=parsed/reference/provider=massive/table=security_details/');
