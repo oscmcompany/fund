@@ -161,8 +161,32 @@ pub enum HaltRule {
     /// Conditions alone; a pause no resumption code closes ends at the first firm quote after a print of the name or
     /// `unresumed_pause` into it.
     Conditions { unresumed_pause: TimeDelta },
-    /// Conditions and a silence of `gap`, which also bounds a pause no resumption code closes.
-    QuoteGap { gap: TimeDelta },
+    /// Conditions and a silence of the gap, which also bounds a pause no resumption code closes.
+    QuoteGap(QuoteGap),
+}
+
+/// How long a name must go without a firm quote or a print to read as halted, positive by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuoteGap(TimeDelta);
+
+/// Why a quote gap was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QuoteGapRefusal {
+    #[error("a quote gap must be positive, not {gap}")]
+    NotPositive { gap: TimeDelta },
+}
+
+impl QuoteGap {
+    pub fn new(gap: TimeDelta) -> Result<Self, QuoteGapRefusal> {
+        match gap > TimeDelta::zero() {
+            true => Ok(Self(gap)),
+            false => Err(QuoteGapRefusal::NotPositive { gap }),
+        }
+    }
+
+    pub fn span(self) -> TimeDelta {
+        self.0
+    }
 }
 
 impl HaltRule {
@@ -173,8 +197,11 @@ impl HaltRule {
                 "conditions_unresumed_pause_seconds={}",
                 unresumed_pause.num_seconds()
             ),
-            Self::QuoteGap { gap } => {
-                format!("conditions_and_quote_gap_seconds={}", gap.num_seconds())
+            Self::QuoteGap(gap) => {
+                format!(
+                    "conditions_and_quote_gap_seconds={}",
+                    gap.span().num_seconds()
+                )
             }
         }
     }
@@ -183,7 +210,7 @@ impl HaltRule {
     fn unresumed_pause(self) -> TimeDelta {
         match self {
             Self::Conditions { unresumed_pause } => unresumed_pause,
-            Self::QuoteGap { gap } => gap,
+            Self::QuoteGap(gap) => gap.span(),
         }
     }
 
@@ -191,7 +218,7 @@ impl HaltRule {
     fn silent(self, last_seen: DateTime<Utc>, until: DateTime<Utc>) -> bool {
         match self {
             Self::Conditions { .. } => false,
-            Self::QuoteGap { gap } => until - last_seen >= gap,
+            Self::QuoteGap(gap) => until - last_seen >= gap.span(),
         }
     }
 }
@@ -878,7 +905,7 @@ impl Labeler {
         }
         let open = match self.rule {
             HaltRule::Conditions { .. } => false,
-            HaltRule::QuoteGap { .. } => self.last_seen.get(symbol).is_some_and(|last| *last < to),
+            HaltRule::QuoteGap(_) => self.last_seen.get(symbol).is_some_and(|last| *last < to),
         };
         if open {
             self.undecided
@@ -1682,14 +1709,33 @@ mod tests {
         );
     }
 
+    /// A quote gap is positive: zero and a negative span are refused with the gap they named, a second is taken.
+    #[test]
+    fn test_a_quote_gap_refuses_a_non_positive_span() {
+        assert_eq!(
+            QuoteGap::new(TimeDelta::zero()),
+            Err(QuoteGapRefusal::NotPositive {
+                gap: TimeDelta::zero()
+            })
+        );
+        assert_eq!(
+            QuoteGap::new(TimeDelta::seconds(-1)),
+            Err(QuoteGapRefusal::NotPositive {
+                gap: TimeDelta::seconds(-1)
+            })
+        );
+        assert_eq!(
+            QuoteGap::new(TimeDelta::seconds(1)).map(QuoteGap::span),
+            Ok(TimeDelta::seconds(1))
+        );
+    }
+
     fn gapped(resting: u32) -> Labeler {
         Labeler::new(
             &ForwardHorizons::from_seconds([seconds(5)].into()),
             RestingWindow::from_seconds(seconds(resting)),
             &session(),
-            HaltRule::QuoteGap {
-                gap: TimeDelta::seconds(60),
-            },
+            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()),
         )
     }
 
@@ -1781,9 +1827,7 @@ mod tests {
             &ForwardHorizons::from_seconds([seconds(5)].into()),
             RestingWindow::from_seconds(seconds(60)),
             &session(),
-            HaltRule::QuoteGap {
-                gap: TimeDelta::seconds(60),
-            },
+            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()),
         );
         let mut labels = Vec::new();
         for event in [
@@ -1856,10 +1900,7 @@ mod tests {
             [false, true, true, true]
         );
         assert_eq!(
-            HaltRule::QuoteGap {
-                gap: TimeDelta::seconds(60)
-            }
-            .setting(),
+            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()).setting(),
             "conditions_and_quote_gap_seconds=60"
         );
         assert_eq!(
