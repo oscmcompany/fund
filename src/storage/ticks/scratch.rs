@@ -11,6 +11,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, TimeUnit};
 
 use super::{StoredFooter, TicksError, schema};
+use crate::common::journal::Unverified;
 use crate::common::market::ticks::Millionths;
 use crate::common::storage::{TickKind, TickProvider};
 
@@ -127,7 +128,7 @@ pub enum Found {
     /// The family's file counts the scratch file's rows, so it stands and is journaled with them.
     Verified { rows: u64 },
     /// The family's file is unreadable or counts other rows, so it is deleted and copied again.
-    Unverified { reason: String },
+    Unverified(Unverified),
     /// The scratch file's footer gives no count to check against, so the family's file is left as it is.
     Unverifiable { reason: String },
 }
@@ -149,14 +150,13 @@ pub fn verify_found(archived: &StoredFooter, scratch: &StoredFooter) -> Found {
     };
     match archived {
         StoredFooter::Rows(archived) if *archived == counted => Found::Verified { rows },
-        StoredFooter::Rows(archived) => Found::Unverified {
-            reason: format!(
-                "the family's file counts {archived} rows and the scratch file {counted}"
-            ),
-        },
-        StoredFooter::Unreadable { reason } => Found::Unverified {
-            reason: format!("the family's file {reason}"),
-        },
+        StoredFooter::Rows(archived) => Found::Unverified(Unverified::FooterMismatch {
+            archived: *archived,
+            scratch: rows,
+        }),
+        StoredFooter::Unreadable { reason } => Found::Unverified(Unverified::UnreadableFooter {
+            reason: reason.clone(),
+        }),
     }
 }
 
@@ -254,19 +254,26 @@ mod tests {
             verify_found(&StoredFooter::Rows(12), &StoredFooter::Rows(12)),
             Found::Verified { rows: 12 }
         );
-        for archived in [
-            StoredFooter::Rows(11),
-            StoredFooter::Rows(-12),
-            unreadable(),
-        ] {
-            assert!(
-                matches!(
-                    verify_found(&archived, &StoredFooter::Rows(12)),
-                    Found::Unverified { .. }
-                ),
-                "{archived:?}"
-            );
-        }
+        assert_eq!(
+            verify_found(&StoredFooter::Rows(11), &StoredFooter::Rows(12)),
+            Found::Unverified(Unverified::FooterMismatch {
+                archived: 11,
+                scratch: 12
+            })
+        );
+        assert_eq!(
+            verify_found(&StoredFooter::Rows(-12), &StoredFooter::Rows(12)),
+            Found::Unverified(Unverified::FooterMismatch {
+                archived: -12,
+                scratch: 12
+            })
+        );
+        assert_eq!(
+            verify_found(&unreadable(), &StoredFooter::Rows(12)),
+            Found::Unverified(Unverified::UnreadableFooter {
+                reason: "does not end as Parquet".to_string()
+            })
+        );
         for scratch in [unreadable(), StoredFooter::Rows(-1)] {
             assert!(
                 matches!(

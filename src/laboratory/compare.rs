@@ -966,6 +966,7 @@ pub(crate) mod tests {
                         | Observation::ConditionsWritten(_)
                         | Observation::TicksCopied(_)
                         | Observation::TicksFound(_)
+                        | Observation::TicksDeleted(_)
                         | Observation::HealFinished(_)
                         | Observation::ArchiveSurveyed(_)
                         | Observation::ViewsChecked(_)

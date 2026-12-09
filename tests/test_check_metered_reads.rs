@@ -124,6 +124,23 @@ fn test_a_multiline_or_glob_import_of_fetch_fails() {
     assert_eq!(code, 0, "{output}");
 }
 
+/// A footer read is allowed to the one-time copy alone: the copy may call `stored_footer` but nothing else billed, and
+/// any other caller of it is caught.
+#[test]
+fn test_only_the_copy_reads_a_footer() {
+    let footer = "let footer = stored_footer(archive, &key).await?;\n";
+    let (code, output) = check(&[("src/bin/copy_scratch_ticks.rs", footer)]);
+    assert_eq!(code, 0, "{output}");
+    let (code, output) = check(&[("src/heal.rs", footer)]);
+    assert_eq!(code, 3, "{output}");
+    assert!(output.contains("src/heal.rs: 1:"), "{output}");
+    let (code, output) = check(&[(
+        "src/bin/copy_scratch_ticks.rs",
+        "archive.get_range_billed(&key, &tag, 0..8)\n",
+    )]);
+    assert_eq!(code, 3, "{output}");
+}
+
 #[test]
 fn test_a_view_reading_the_familys_rows_fails() {
     let view = "SELECT * FROM sessions('archive_bucket', 'data/equity/stage=parsed/ticks/kind=quotes/provider=alpaca/');\n";

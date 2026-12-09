@@ -217,6 +217,7 @@ pub enum Observation {
     ConditionsWritten(ConditionsWritten),
     TicksCopied(TicksCopied),
     TicksFound(TicksFound),
+    TicksDeleted(TicksDeleted),
     HealFinished(HealFinished),
     ArchiveSurveyed(ArchiveSurveyed),
     ViewsChecked(ViewsChecked),
@@ -509,6 +510,38 @@ impl TicksFound {
             rows,
             run_id,
             fetched_at,
+        }
+    }
+}
+
+/// Why a session of the ticks family failed its check against the scratch file it was copied from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum Unverified {
+    /// The family's footer counts other rows than the scratch file's.
+    FooterMismatch { archived: i64, scratch: u64 },
+    /// The family's footer could not be read as Parquet.
+    UnreadableFooter { reason: String },
+}
+
+/// A session of the ticks family the copy is about to delete and copy again, journaled before the delete is sent so
+/// the record stands even when the delete fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicksDeleted {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+    #[serde(flatten)]
+    cause: Unverified,
+}
+
+impl TicksDeleted {
+    pub fn new(key: TicksKey, cause: Unverified) -> Self {
+        Self {
+            kind: key.kind(),
+            provider: key.provider(),
+            session: key.session(),
+            cause,
         }
     }
 }
@@ -1683,6 +1716,35 @@ mod tests {
         assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), found);
     }
 
+    /// A deletion is journaled with its key and its typed cause, both counts or the footer's reason.
+    #[test]
+    fn test_a_deletion_encodes_to_its_wire_format() {
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        let key = TicksKey::new(TickKind::Quotes, TickProvider::Massive, session);
+        for (cause, payload) in [
+            (
+                Unverified::FooterMismatch {
+                    archived: 11,
+                    scratch: 12,
+                },
+                r#""cause":"footer_mismatch","archived":11,"scratch":12"#,
+            ),
+            (
+                Unverified::UnreadableFooter {
+                    reason: "does not end as Parquet".to_string(),
+                },
+                r#""cause":"unreadable_footer","reason":"does not end as Parquet""#,
+            ),
+        ] {
+            let deleted = Observation::TicksDeleted(TicksDeleted::new(key, cause));
+            let line = format!(
+                r#"{{"event_type":"ticks_deleted","payload":{{"kind":"quotes","provider":"massive","session":"2026-01-05",{payload}}}}}"#
+            );
+            assert_eq!(serde_json::to_string(&deleted).unwrap(), line);
+            assert_eq!(serde_json::from_str::<Observation>(&line).unwrap(), deleted);
+        }
+    }
+
     /// The tick enums' serde names are the strum names their paths spell.
     #[test]
     fn test_serde_and_strum_agree_on_every_tick_kind_and_provider() {
@@ -2117,6 +2179,24 @@ mod tests {
                         rows,
                         run.map(|run| RunId::new(uuid::Uuid::from_u128(run))),
                         seconds.map(|seconds| DateTime::from_timestamp(seconds, 0).unwrap()),
+                    ))
+                }),
+            (
+                prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                any_session(),
+                any::<i64>(),
+                any::<u64>(),
+                ".{0,12}",
+                any::<bool>(),
+            )
+                .prop_map(|(kind, session, archived, scratch, reason, mismatched)| {
+                    let cause = match mismatched {
+                        true => Unverified::FooterMismatch { archived, scratch },
+                        false => Unverified::UnreadableFooter { reason },
+                    };
+                    Observation::TicksDeleted(TicksDeleted::new(
+                        TicksKey::new(kind, TickProvider::Alpaca, session),
+                        cause,
                     ))
                 }),
             (

@@ -1173,6 +1173,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// The part length, the seal threshold and the staging cap, written out in bytes and rows.
+    #[test]
+    fn test_the_size_constants_are_the_declared_amounts() {
+        assert_eq!(PART_LENGTH, 67_108_864);
+        assert_eq!(SEAL_ROWS, 8_388_608);
+        assert_eq!(STAGED_BYTES_CAP, 25_769_803_776);
+    }
+
+    /// Chunks are compressed with zstd, where a default writer would compress nothing.
+    #[test]
+    fn test_chunks_are_compressed_with_zstd() {
+        let column = parquet::schema::types::ColumnPath::from("price");
+        assert_eq!(
+            chunk_properties().compression(&column),
+            Compression::ZSTD(ZstdLevel::default())
+        );
+    }
+
     /// A tally that differs is refused by the rows first, then by the first column whose sums differ, both named.
     #[test]
     fn test_a_tally_that_differs_is_refused_with_both_numbers() {

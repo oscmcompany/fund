@@ -11,7 +11,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tracing::Instrument;
 
 use fund::common::heal::{FoldVersion, Leg};
-use fund::common::journal::{Observation, TicksCopied, TicksFound};
+use fund::common::journal::{Observation, TicksCopied, TicksDeleted, TicksFound};
 use fund::common::market::ticks::RefusedCasts;
 use fund::common::storage::{
     Host, Key, ObjectKey, ScratchTicksKey, SeriesPrefix, Service, TickKind, TickProvider, TicksKey,
@@ -265,12 +265,20 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
                         refused.insert(path, reason);
                         continue;
                     }
-                    Found::Unverified { reason } => {
+                    Found::Unverified(cause) => {
                         tracing::warn!(
                             path,
-                            reason,
+                            ?cause,
                             "Found session unverified; deleting and copying again"
                         );
+                        // Journaled before the delete is sent, so a delete that fails and is retried is still recorded.
+                        let deleted = TicksDeleted::new(key.archived(), cause);
+                        if let Err(error) =
+                            journal.append(Utc::now(), Observation::TicksDeleted(deleted))
+                        {
+                            tracing::error!(path, %error, "Deletion not journaled; stopping");
+                            return None;
+                        }
                         if let Err(error) = archive.delete(&Key::from(key.archived())).await {
                             refused.insert(path, CopyRefusal::Bucket(error).to_string());
                             continue;
