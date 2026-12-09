@@ -198,32 +198,34 @@ impl BettingSequence {
     }
 }
 
-/// The stop a sequential read took, at the session it was taken on.
+/// The futility stop, which kills the arm and ends the read at the session it was taken on.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Stop {
-    Futile {
-        session: SessionDate,
-        upper: f64,
-        sessions: u64,
-    },
-    /// Declared and journaled, and not yet used to admit until a read is long enough.
-    Succeeded {
-        session: SessionDate,
-        lower: f64,
-        sessions: u64,
-    },
+pub struct Killed {
+    pub session: SessionDate,
+    pub upper: f64,
+    pub sessions: u64,
 }
 
-/// One session of a sequential read: the futility read of the paired differences and their betting lower bound.
+/// The first session the success stop held; declared and journaled, never yet used to admit, so the read goes on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Succeeded {
+    pub session: SessionDate,
+    pub lower: f64,
+    pub sessions: u64,
+}
+
+/// One session of a sequential read: the futility read of the paired differences, their betting lower bound, and
+/// whether the success stop held there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Step {
     pub session: SessionDate,
     pub futility: Futility,
     pub lower: f64,
+    pub succeeded: bool,
 }
 
-/// A difference below the success stop's declared floor, or not finite, which breaks the bound its bets rely on: the
-/// session, the difference read and the floor.
+/// A difference below the success stop's declared floor, which breaks the bound its bets rely on: the session, the
+/// difference read and the floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Breach {
     pub session: SessionDate,
@@ -239,21 +241,25 @@ pub enum SuccessStop {
     Off(Breach),
 }
 
-/// A sequential read over sessions in declared order, with the first stop it took and whether the success stop was
-/// switched off.
+/// A sequential read over sessions in declared order: each session read, the futility stop if it killed the arm, the
+/// first session the success stop held, whether a breach switched the success stop off, and every session whose
+/// difference was not finite, which neither stop read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequentialRead {
     pub steps: Vec<Step>,
-    pub stop: Option<Stop>,
+    pub killed: Option<Killed>,
+    pub succeeded: Option<Succeeded>,
     pub success: SuccessStop,
+    pub unmeasured: Vec<(SessionDate, f64)>,
 }
 
 /// Reads `sessions` in their declared order: the paired `differences` (candidate less baseline) recomputed after
 /// each against `bar` at `haircut` for the futility stop, and the same differences as a betting sequence against the
-/// same bar for the success stop, each bet bounded by the declared `difference_floor`, stopping at the first futility
-/// or success. A difference has no bound of its own, since the baseline may gain, so one below the floor (or not
-/// finite) switches the success stop off for the rest of the read rather than aborting it; the futility stop reads
-/// on. A session without a difference is skipped.
+/// same bar for the success stop, each bet bounded by the declared `difference_floor`. Futility ends the read; the
+/// success stop only annotates its step, so the read goes on to the end or to futility. A difference has no bound of
+/// its own, since the baseline may gain, so one below the floor switches the success stop off for the rest of the
+/// read; one that is not finite could not be measured and is listed, read by neither stop. A session without a
+/// difference is skipped.
 pub fn read_in_order(
     sessions: &[SessionDate],
     differences: &BTreeMap<SessionDate, Option<f64>>,
@@ -263,61 +269,76 @@ pub fn read_in_order(
 ) -> SequentialRead {
     let mut betting = BettingSequence::new(difference_floor, haircut);
     let mut success = SuccessStop::Armed;
+    let mut succeeded = None;
+    let mut unmeasured = Vec::new();
     let mut measured = Vec::new();
     let mut steps = Vec::new();
     for &session in sessions {
-        if let Some(difference) = differences.get(&session).copied().flatten() {
-            if difference.is_finite() {
+        match differences.get(&session).copied().flatten() {
+            Some(difference) if !difference.is_finite() => unmeasured.push((session, difference)),
+            Some(difference) => {
                 measured.push(difference);
+                // Once off, the sequence reads nothing more, so its bound stays where the breach found it.
+                match success {
+                    SuccessStop::Armed => match betting.read(session, difference, difference_floor)
+                    {
+                        Ok(_) => {}
+                        Err(
+                            BettingRefusal::BelowFloor { .. } | BettingRefusal::NotFinite { .. },
+                        ) => {
+                            success = SuccessStop::Off(Breach {
+                                session,
+                                difference,
+                                floor: difference_floor.fraction(),
+                            });
+                        }
+                    },
+                    SuccessStop::Off(_) => {}
+                }
             }
-            // Once off, the sequence reads nothing more, so its bound stays where the breach found it.
-            match success {
-                SuccessStop::Armed => match betting.read(session, difference, difference_floor) {
-                    Ok(_) => {}
-                    Err(BettingRefusal::BelowFloor { .. } | BettingRefusal::NotFinite { .. }) => {
-                        success = SuccessStop::Off(Breach {
-                            session,
-                            difference,
-                            floor: difference_floor.fraction(),
-                        });
-                    }
-                },
-                SuccessStop::Off(_) => {}
-            }
+            None => {}
         }
         let read = futility(&measured, bar, haircut);
+        let holds = match success {
+            SuccessStop::Armed => betting.succeeded(bar),
+            SuccessStop::Off(_) => false,
+        };
+        if holds && succeeded.is_none() {
+            succeeded = Some(Succeeded {
+                session,
+                lower: betting.lower_bound(),
+                sessions: betting.sessions(),
+            });
+        }
         steps.push(Step {
             session,
             futility: read,
             lower: betting.lower_bound(),
+            succeeded: holds,
         });
-        let stop = match (read, success) {
-            (Futility::Futile { upper, sessions }, _) => Some(Stop::Futile {
-                session,
-                upper,
-                sessions,
-            }),
-            (Futility::TooFew { .. } | Futility::Open { .. }, SuccessStop::Armed) => {
-                betting.succeeded(bar).then(|| Stop::Succeeded {
-                    session,
-                    lower: betting.lower_bound(),
-                    sessions: betting.sessions(),
-                })
+        match read {
+            Futility::Futile { upper, sessions } => {
+                return SequentialRead {
+                    steps,
+                    killed: Some(Killed {
+                        session,
+                        upper,
+                        sessions,
+                    }),
+                    succeeded,
+                    success,
+                    unmeasured,
+                };
             }
-            (Futility::TooFew { .. } | Futility::Open { .. }, SuccessStop::Off(_)) => None,
-        };
-        if stop.is_some() {
-            return SequentialRead {
-                steps,
-                stop,
-                success,
-            };
+            Futility::TooFew { .. } | Futility::Open { .. } => {}
         }
     }
     SequentialRead {
         steps,
-        stop: None,
+        killed: None,
+        succeeded,
         success,
+        unmeasured,
     }
 }
 
@@ -439,8 +460,8 @@ mod tests {
             LossFloor::new(0.02).unwrap(),
         );
         assert_eq!(read.steps.len(), 20);
-        match read.stop {
-            Some(Stop::Futile {
+        match read.killed {
+            Some(Killed {
                 session: stopped,
                 sessions,
                 ..
@@ -448,7 +469,7 @@ mod tests {
                 assert_eq!(stopped, session(19));
                 assert_eq!(sessions, 20);
             }
-            other @ (Some(Stop::Succeeded { .. }) | None) => panic!("{other:?}"),
+            None => panic!("{read:?}"),
         }
     }
 
@@ -475,21 +496,17 @@ mod tests {
                 haircut(),
                 LossFloor::new(0.02).unwrap(),
             )
-            .stop
+            .killed
         };
         for seed in 0..50 {
             match read(-0.002, seed) {
-                Some(Stop::Futile { sessions, .. }) => {
+                Some(Killed { sessions, .. }) => {
                     assert!(sessions >= QUOTED_BLOCKS, "{seed}: {sessions}")
                 }
-                other @ (Some(Stop::Succeeded { .. }) | None) => panic!("{seed}: {other:?}"),
+                None => panic!("{seed}: not killed"),
             }
-            match read(0.002, seed) {
-                Some(Stop::Futile {
-                    sessions, upper, ..
-                }) => panic!("{seed}: killed at {sessions} with {upper}"),
-                Some(Stop::Succeeded { .. }) | None => {}
-            }
+            let above = read(0.002, seed);
+            assert_eq!(above, None, "{seed}: killed above the bar");
         }
     }
 
@@ -514,15 +531,11 @@ mod tests {
         let floor = LossFloor::new(0.02).unwrap();
         // Unbroken, the steady gain crosses: the run would have succeeded.
         let crossed = read_in_order(&sessions, &steady(None), 0.0, haircut(), floor);
-        assert!(
-            matches!(crossed.stop, Some(Stop::Succeeded { .. })),
-            "{:?}",
-            crossed.stop
-        );
+        assert!(crossed.succeeded.is_some(), "{:?}", crossed.succeeded);
         assert_eq!(crossed.success, SuccessStop::Armed);
         // One session the baseline outgained the candidate by 3%, below the 2% floor: no success afterwards.
         let breached = read_in_order(&sessions, &steady(Some(-0.03)), 0.0, haircut(), floor);
-        assert_eq!(breached.stop, None);
+        assert_eq!((breached.succeeded, breached.killed), (None, None));
         assert_eq!(breached.steps.len(), 200);
         // The bound read after the breach stays at the domain's floor rather than climbing on the sessions after it.
         assert_eq!(breached.steps[199].lower, -0.02);
@@ -540,11 +553,68 @@ mod tests {
             dead.insert(*session, Some(if index % 2 == 0 { -0.002 } else { -0.004 }));
         }
         let killed = read_in_order(&sessions, &dead, 0.0, haircut(), floor);
-        assert!(
-            matches!(killed.stop, Some(Stop::Futile { .. })),
-            "{:?}",
-            killed.stop
+        assert!(killed.killed.is_some(), "{:?}", killed.killed);
+    }
+
+    /// The success stop annotates the session it first holds on and the read goes on past it, every later session
+    /// read and annotated, so a stop that admits nothing truncates nothing.
+    #[test]
+    fn test_a_success_stop_annotates_its_step_and_the_read_goes_on() {
+        let sessions: Vec<SessionDate> = (0..200).map(session).collect();
+        let differences: BTreeMap<_, _> = sessions
+            .iter()
+            .map(|session| (*session, Some(0.005)))
+            .collect();
+        let read = read_in_order(
+            &sessions,
+            &differences,
+            0.0,
+            haircut(),
+            LossFloor::new(0.02).unwrap(),
         );
+        assert_eq!(read.steps.len(), 200);
+        let first = read.succeeded.expect("a steady gain crosses");
+        let annotated: Vec<SessionDate> = read
+            .steps
+            .iter()
+            .filter(|step| step.succeeded)
+            .map(|step| step.session)
+            .collect();
+        assert_eq!(annotated.first(), Some(&first.session));
+        assert_eq!(annotated.last(), Some(&session(199)));
+        assert_eq!(read.killed, None);
+    }
+
+    /// A difference that is not finite could not be measured: it is listed with its session and read by neither stop,
+    /// and does not switch the success stop off.
+    #[test]
+    fn test_a_non_finite_difference_is_listed_and_read_by_neither_stop() {
+        let sessions: Vec<SessionDate> = (0..200).map(session).collect();
+        let mut differences: BTreeMap<_, _> = sessions
+            .iter()
+            .map(|session| (*session, Some(0.005)))
+            .collect();
+        differences.insert(session(3), Some(f64::NAN));
+        differences.insert(session(7), Some(f64::INFINITY));
+        let read = read_in_order(
+            &sessions,
+            &differences,
+            0.0,
+            haircut(),
+            LossFloor::new(0.02).unwrap(),
+        );
+        assert_eq!(read.success, SuccessStop::Armed);
+        assert_eq!(
+            read.unmeasured
+                .iter()
+                .map(|(session, _)| *session)
+                .collect::<Vec<_>>(),
+            [session(3), session(7)]
+        );
+        assert!(read.unmeasured[0].1.is_nan());
+        assert_eq!(read.unmeasured[1].1, f64::INFINITY);
+        assert!(read.succeeded.is_some());
+        assert_eq!(read.steps.len(), 200);
     }
 
     proptest! {
