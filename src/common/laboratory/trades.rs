@@ -318,13 +318,20 @@ impl Trade {
     }
 
     /// The price the round trip is booked out at under `bound`: the walked exit, or, for a position a halt held
-    /// through the close, the last firm quote before the halt at the optimistic bound and the worst firm quote on the
-    /// exit's side after entry at the conservative one, the entry price where no such quote was seen.
+    /// through the close, the last firm quote before the halt at the optimistic bound and at the conservative one the
+    /// worse of that and the worst firm quote on the exit's side since the read, the entry price where none was seen,
+    /// so the conservative bound never books better than the optimistic one.
     pub fn exit_price(&self, bound: BracketBound) -> Price {
         match (self.exit_cause, bound) {
-            (ExitCause::HaltedThroughClose { adverse, .. }, BracketBound::Conservative) => adverse
-                .worst(exit_side(self.side))
-                .unwrap_or(self.entered.price()),
+            (ExitCause::HaltedThroughClose { adverse, .. }, BracketBound::Conservative) => {
+                let worst = adverse
+                    .worst(exit_side(self.side))
+                    .unwrap_or(self.entered.price());
+                match self.side {
+                    Side::Buy => worst.min(self.exit),
+                    Side::Sell => worst.max(self.exit),
+                }
+            }
             (ExitCause::HaltedThroughClose { .. }, BracketBound::Optimistic)
             | (ExitCause::Horizon | ExitCause::AfterHalt { .. }, _) => self.exit,
         }
@@ -545,7 +552,7 @@ impl Booked {
     }
 
     /// The taken trades a halt held through the close, and the entry notional of those no firm quote on their exit
-    /// side followed.
+    /// side followed since the read.
     pub fn unexited(&self) -> Unexited {
         self.bookings
             .iter()
@@ -685,7 +692,7 @@ fn exit_side(side: Side) -> Side {
 }
 
 /// The trades a halt held through the close, and the entry notional of those whose exit side showed no firm quote
-/// after entry, which the conservative bound books at the entry price and is wholly at risk.
+/// since the read, which is wholly at risk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Unexited {
     pub trades: u64,
@@ -1768,13 +1775,13 @@ mod tests {
     }
 
     /// A position a halt held through the close books at the last firm quote before the halt at the optimistic bound
-    /// and at the worst firm bid after entry at the conservative one, or at its entry price with its notional counted
-    /// at risk where no bid followed.
+    /// and at the worst firm bid since the read at the conservative one, or at its entry price with its notional
+    /// counted at risk where no bid followed, never above the optimistic exit.
     #[test]
     fn test_a_position_halted_through_the_close_is_booked_at_both_bounds() {
         use crate::common::laboratory::forward::{Adverse, HaltSignal};
-        let halted = |adverse: Adverse| {
-            let walked = trade("AAA", Side::Buy, 90.0, 50.0, 50.51, 2, 0);
+        let halted_at = |side: Side, exit: f64, adverse: Adverse| {
+            let walked = trade("AAA", side, 90.0, 50.0, exit, 2, 0);
             Trade::new(
                 walked.symbol().clone(),
                 walked.side(),
@@ -1791,6 +1798,7 @@ mod tests {
             )
             .unwrap()
         };
+        let halted = |adverse: Adverse| halted_at(Side::Buy, 50.51, adverse);
         let quoted = halted(Adverse::new(Some(price(49.01)), Some(price(51.0))));
         assert_eq!(quoted.exit_price(BracketBound::Optimistic), price(50.51));
         assert_eq!(quoted.exit_price(BracketBound::Conservative), price(49.01));
@@ -1829,6 +1837,18 @@ mod tests {
                 unquoted_notional: DollarVolume::from_units(90 * 50_010_000 * 1_000_000)
             }
         );
+        // The conservative bound never books better than the optimistic one: a buy whose last quote before the halt
+        // sits below both its entry and every later bid, and a short whose sits above every later ask.
+        let below = |adverse: Adverse| {
+            halted_at(Side::Buy, 49.5, adverse).exit_price(BracketBound::Conservative)
+        };
+        assert_eq!(below(Adverse::new(None, None)), price(49.5));
+        assert_eq!(below(Adverse::new(Some(price(49.8)), None)), price(49.5));
+        let short = halted_at(Side::Sell, 50.7, Adverse::new(None, Some(price(50.3))));
+        assert_eq!(short.exit_price(BracketBound::Optimistic), price(50.7));
+        assert_eq!(short.exit_price(BracketBound::Conservative), price(50.7));
+        let squeezed = halted_at(Side::Sell, 50.7, Adverse::new(None, Some(price(51.2))));
+        assert_eq!(squeezed.exit_price(BracketBound::Conservative), price(51.2));
     }
 
     #[test]

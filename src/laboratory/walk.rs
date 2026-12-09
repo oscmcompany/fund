@@ -2644,7 +2644,7 @@ mod tests {
                 .iter()
                 .map(|trade| (trade.exited_at(), trade.exit(), trade.exit_cause()))
                 .collect::<Vec<_>>(),
-            // Labeled at the quote in force when the pause began, the firm quote inside it the worst bid after entry.
+            // Labeled at the quote in force when the pause began, the firm quote inside it the worst bid since the read.
             [(
                 trading.hours().1 - chrono::TimeDelta::seconds(1),
                 price(1_000),

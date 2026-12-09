@@ -222,8 +222,8 @@ pub struct Step {
     pub lower: f64,
 }
 
-/// A difference below the success stop's declared floor, which breaks the bound its bets rely on: the session, the
-/// difference read and the floor it fell below.
+/// A difference below the success stop's declared floor, or not finite, which breaks the bound its bets rely on: the
+/// session, the difference read and the floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Breach {
     pub session: SessionDate,
@@ -270,18 +270,19 @@ pub fn read_in_order(
             if difference.is_finite() {
                 measured.push(difference);
             }
-            match (success, betting.read(session, difference, difference_floor)) {
-                (SuccessStop::Armed, Ok(_)) | (SuccessStop::Off(_), _) => {}
-                (
-                    SuccessStop::Armed,
-                    Err(BettingRefusal::BelowFloor { .. } | BettingRefusal::NotFinite { .. }),
-                ) => {
-                    success = SuccessStop::Off(Breach {
-                        session,
-                        difference,
-                        floor: difference_floor.fraction(),
-                    });
-                }
+            // Once off, the sequence reads nothing more, so its bound stays where the breach found it.
+            match success {
+                SuccessStop::Armed => match betting.read(session, difference, difference_floor) {
+                    Ok(_) => {}
+                    Err(BettingRefusal::BelowFloor { .. } | BettingRefusal::NotFinite { .. }) => {
+                        success = SuccessStop::Off(Breach {
+                            session,
+                            difference,
+                            floor: difference_floor.fraction(),
+                        });
+                    }
+                },
+                SuccessStop::Off(_) => {}
             }
         }
         let read = futility(&measured, bar, haircut);
@@ -523,6 +524,8 @@ mod tests {
         let breached = read_in_order(&sessions, &steady(Some(-0.03)), 0.0, haircut(), floor);
         assert_eq!(breached.stop, None);
         assert_eq!(breached.steps.len(), 200);
+        // The bound read after the breach stays at the domain's floor rather than climbing on the sessions after it.
+        assert_eq!(breached.steps[199].lower, -0.02);
         assert_eq!(
             breached.success,
             SuccessStop::Off(Breach {

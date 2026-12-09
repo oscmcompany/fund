@@ -208,7 +208,7 @@ pub enum ExitCause {
     },
     /// The probe at `probed_at` fell in a halt no firm quote ended by the last read, so the position never exited and
     /// is booked unexited between two bounds: the label's quote, the last firm quote before the halt, is the optimistic
-    /// one, and `adverse` holds the worst firm quotes seen after entry for the conservative one; neither is the exit
+    /// one, and `adverse` holds the worst firm quotes seen since the read for the conservative one; neither is the exit
     /// that would have happened, since no quote after the halt says where trading resumed.
     HaltedThroughClose {
         probed_at: DateTime<Utc>,
