@@ -1,0 +1,500 @@
+//! The trading half of the viability equation in one place, each term a type with its producer named: the floor the
+//! cost model's error sets, the threshold admissions cleared, the admitted trades and the net per session against the
+//! iso-line. The economics half's inputs (fees, hurdle, data costs, capital) live in the launch Doc, not here.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+use serde::{Deserialize, Serialize};
+
+use crate::common::book::Cash;
+use crate::common::cost::PerShare;
+use crate::common::cost::admission::{Admitted, Threshold};
+use crate::common::cost::fees::ChargeRefusal;
+use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
+use crate::common::market::{DollarVolume, Shares, Symbol};
+use crate::common::monoid::Monoid;
+use crate::common::time::SessionDate;
+
+/// The least and greatest floor among the candidates a session priced; producer: `PricedCost::floor`, the cost model's
+/// error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloorSpan {
+    least: PerShare,
+    most: PerShare,
+    candidates: NonZeroU64,
+}
+
+impl FloorSpan {
+    pub fn of(floor: PerShare) -> Self {
+        Self {
+            least: floor,
+            most: floor,
+            candidates: NonZeroU64::MIN,
+        }
+    }
+
+    pub fn least(self) -> PerShare {
+        self.least
+    }
+
+    pub fn most(self) -> PerShare {
+        self.most
+    }
+
+    pub fn candidates(self) -> NonZeroU64 {
+        self.candidates
+    }
+
+    fn widen(self, other: Self) -> Self {
+        Self {
+            least: self.least.min(other.least),
+            most: self.most.max(other.most),
+            candidates: self.candidates.saturating_add(other.candidates.get()),
+        }
+    }
+}
+
+/// What a session's decisions priced and admitted, folded decision by decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViabilityTally {
+    /// `None` until a candidate is priced.
+    floor: Option<FloorSpan>,
+    /// The loosest bar an admission cleared; producer: `Admitted::bar`. `None` until one is admitted.
+    threshold: Option<Threshold>,
+    /// Producer: each `Want::Enter` the live decide returned.
+    admitted: u64,
+    /// The admitted entries' net per share times their shares, in `Cash` units.
+    expected: Cash,
+}
+
+impl ViabilityTally {
+    /// A candidate priced and refused at its floor.
+    pub fn priced(floor: PerShare) -> Self {
+        Self {
+            floor: Some(FloorSpan::of(floor)),
+            ..Self::default()
+        }
+    }
+
+    /// A candidate admitted and entered at `shares`.
+    pub fn admitted(admitted: &Admitted, shares: Shares) -> Self {
+        Self {
+            floor: Some(FloorSpan::of(admitted.floor())),
+            threshold: Some(admitted.bar()),
+            admitted: 1,
+            expected: Cash::from_units(
+                i128::from(admitted.net().millionths()) * i128::from(shares.units()),
+            ),
+        }
+    }
+
+    pub fn floor(&self) -> Option<FloorSpan> {
+        self.floor
+    }
+
+    pub fn threshold(&self) -> Option<Threshold> {
+        self.threshold
+    }
+
+    pub fn admitted_count(&self) -> u64 {
+        self.admitted
+    }
+
+    pub fn expected(&self) -> Cash {
+        self.expected
+    }
+}
+
+impl Monoid for ViabilityTally {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn combine(self, other: Self) -> Self {
+        let floor = match (self.floor, other.floor) {
+            (Some(left), Some(right)) => Some(left.widen(right)),
+            (Some(span), None) | (None, Some(span)) => Some(span),
+            (None, None) => None,
+        };
+        let threshold = match (self.threshold, other.threshold) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(bar), None) | (None, Some(bar)) => Some(bar),
+            (None, None) => None,
+        };
+        Self {
+            floor,
+            threshold,
+            admitted: self.admitted.saturating_add(other.admitted),
+            expected: Cash::from_units(self.expected.units() + other.expected.units()),
+        }
+    }
+}
+
+/// The fees a session's fills would have paid under the cost model's regime, priced per fill since the paper account
+/// charges none, with the count of fills the regime refused to price.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeledFees {
+    total: Cash,
+    unpriced: u64,
+}
+
+impl ModeledFees {
+    /// One fill of `shares` charged `fee` a share, or refused its price; a rebate is not credited.
+    pub fn of(fee: Result<PerShare, ChargeRefusal>, shares: Shares) -> Self {
+        match fee {
+            Ok(fee) => Self {
+                total: Cash::from_units(
+                    i128::from(fee.millionths().max(0)) * i128::from(shares.units()),
+                ),
+                unpriced: 0,
+            },
+            Err(_) => Self {
+                total: Cash::default(),
+                unpriced: 1,
+            },
+        }
+    }
+
+    pub fn total(&self) -> Cash {
+        self.total
+    }
+
+    pub fn unpriced(&self) -> u64 {
+        self.unpriced
+    }
+}
+
+impl Monoid for ModeledFees {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            total: Cash::from_units(self.total.units() + other.total.units()),
+            unpriced: self.unpriced.saturating_add(other.unpriced),
+        }
+    }
+}
+
+/// Where a session's fees came from; the paper account charges none, so they are modeled, not charged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fees {
+    Modeled(ModeledFees),
+}
+
+impl Fees {
+    fn total(self) -> Cash {
+        match self {
+            Self::Modeled(modeled) => modeled.total,
+        }
+    }
+}
+
+/// The line of equal net per session: trades a session times net per trade equals the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsoLine {
+    target: Cash,
+    trade_size: DollarVolume,
+}
+
+/// Why an iso-line was refused, with the input that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IsoLineRefusal {
+    #[error("a target of {} units is not positive", .target.units())]
+    NoTarget { target: Cash },
+    #[error("a trade size of nothing earns nothing")]
+    NoTradeSize,
+}
+
+/// How many trades at a session's net per trade reach the target, or why none do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    Trades(u64),
+    Never { net_per_trade: Cash },
+}
+
+impl IsoLine {
+    pub fn new(target: Cash, trade_size: DollarVolume) -> Result<Self, IsoLineRefusal> {
+        if target.units() <= 0 {
+            return Err(IsoLineRefusal::NoTarget { target });
+        }
+        if trade_size.units() == 0 {
+            return Err(IsoLineRefusal::NoTradeSize);
+        }
+        Ok(Self { target, trade_size })
+    }
+
+    /// The line whose target is `DAILY_RETURN_TARGET_HUNDREDTHS` of `capital`, rounded up.
+    pub fn of_capital(capital: Cash, trade_size: DollarVolume) -> Result<Self, IsoLineRefusal> {
+        let scaled = capital.units() * i128::from(DAILY_RETURN_TARGET_HUNDREDTHS);
+        Self::new(
+            Cash::from_units(-(-scaled).div_euclid(1_000_000)),
+            trade_size,
+        )
+    }
+
+    pub fn target(&self) -> Cash {
+        self.target
+    }
+
+    pub fn trade_size(&self) -> DollarVolume {
+        self.trade_size
+    }
+
+    /// What each of `trades` must net, in hundredths of a basis point of the trade size, rounded up and saturating.
+    pub fn required(&self, trades: NonZeroU64) -> u64 {
+        let target = u128::try_from(self.target.units()).expect("a target is positive");
+        let over = self.trade_size.units().saturating_mul(u128::from(trades.get()));
+        u64::try_from(target.saturating_mul(1_000_000).div_ceil(over)).unwrap_or(u64::MAX)
+    }
+
+    /// The trades at `net_per_trade` that reach the target, rounded up and saturating; never at a net of nothing.
+    pub fn reach(&self, net_per_trade: Cash) -> Reach {
+        match u128::try_from(net_per_trade.units()) {
+            Ok(net) if net > 0 => {
+                let target = u128::try_from(self.target.units()).expect("a target is positive");
+                Reach::Trades(u64::try_from(target.div_ceil(net)).unwrap_or(u64::MAX))
+            }
+            Ok(_) | Err(_) => Reach::Never { net_per_trade },
+        }
+    }
+}
+
+/// A participation cap in parts per million of a name's volume, from one part to all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participation(u32);
+
+/// A participation past the whole volume, with the parts offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{parts} parts per million is not between one and a million")]
+pub struct ParticipationRefusal {
+    parts: u32,
+}
+
+impl Participation {
+    pub fn new(parts: u32) -> Result<Self, ParticipationRefusal> {
+        match (1..=1_000_000).contains(&parts) {
+            true => Ok(Self(parts)),
+            false => Err(ParticipationRefusal { parts }),
+        }
+    }
+}
+
+/// What a session could have traded per name under a participation cap; a typed input a later slice measures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capacity {
+    participation: Participation,
+    per_name: BTreeMap<Symbol, DollarVolume>,
+}
+
+impl Capacity {
+    pub fn new(participation: Participation, per_name: BTreeMap<Symbol, DollarVolume>) -> Self {
+        Self {
+            participation,
+            per_name,
+        }
+    }
+}
+
+/// One session's viability reading, journaled at its close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViabilityRead {
+    session: SessionDate,
+    tally: ViabilityTally,
+    /// The book's worth at the close less at the open.
+    gross: Cash,
+    fees: Fees,
+    /// `gross` less the fees, the net per session the target is read against.
+    net: Cash,
+    iso_line: IsoLine,
+    /// `None` when nothing was admitted, so there is no net per trade.
+    reach: Option<Reach>,
+    /// `None` until capacity is measured.
+    capacity: Option<Capacity>,
+}
+
+impl ViabilityRead {
+    pub fn new(
+        session: SessionDate,
+        tally: ViabilityTally,
+        gross: Cash,
+        fees: Fees,
+        iso_line: IsoLine,
+        capacity: Option<Capacity>,
+    ) -> Self {
+        let net = Cash::from_units(gross.units() - fees.total().units());
+        let reach = i128::try_from(tally.admitted)
+            .ok()
+            .filter(|admitted| *admitted > 0)
+            .map(|admitted| iso_line.reach(Cash::from_units(net.units().div_euclid(admitted))));
+        Self {
+            session,
+            tally,
+            gross,
+            fees,
+            net,
+            iso_line,
+            reach,
+            capacity,
+        }
+    }
+
+    pub fn tally(&self) -> &ViabilityTally {
+        &self.tally
+    }
+
+    pub fn net(&self) -> Cash {
+        self.net
+    }
+
+    pub fn reach(&self) -> Option<Reach> {
+        self.reach
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::common::monoid::laws;
+
+    fn cash(units: i128) -> Cash {
+        Cash::from_units(units)
+    }
+
+    fn per_share(millionths: i64) -> PerShare {
+        PerShare::from_millionths(millionths).unwrap()
+    }
+
+    /// Built field by field rather than through `combine`, so the law test does not lean on what it checks.
+    fn any_tally() -> impl Strategy<Value = ViabilityTally> {
+        (
+            prop::option::of((0i64..10_000, 0i64..10_000, 1u64..100)),
+            prop::option::of(-1_000i32..5_000),
+            0u64..100,
+            -1_000_000i128..1_000_000,
+        )
+            .prop_map(|(floor, threshold, admitted, expected)| ViabilityTally {
+                floor: floor.map(|(low, high, candidates)| FloorSpan {
+                    least: per_share(low.min(high)),
+                    most: per_share(low.max(high)),
+                    candidates: NonZeroU64::new(candidates).unwrap(),
+                }),
+                threshold: threshold.map(Threshold::from_hundredths),
+                admitted,
+                expected: cash(expected),
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn property_a_tally_is_a_commutative_monoid(
+            first in any_tally(),
+            second in any_tally(),
+            third in any_tally(),
+        ) {
+            laws::check(first, second, third)?;
+        }
+
+        #[test]
+        fn property_modeled_fees_are_a_commutative_monoid(
+            fees in prop::collection::vec((prop::option::of(-100i64..10_000), 0u64..1_000_000_000), 3),
+        ) {
+            let [first, second, third] = [0, 1, 2].map(|index| {
+                let (fee, shares) = fees[index];
+                ModeledFees::of(
+                    fee.map(per_share).ok_or(ChargeRefusal::CapBelowDollar { price: crate::common::market::Price::from_ticks(1).unwrap() }),
+                    Shares::from_units(shares),
+                )
+            });
+            laws::check(first, second, third)?;
+        }
+    }
+
+    /// Two refusals at floors of 300 and 500 and an admission at 400 span 300 to 500 over three candidates, the threshold
+    /// is the admission's bar, and nothing refused counts as admitted.
+    #[test]
+    fn test_a_tally_reads_the_floor_span_and_the_loosest_bar() {
+        let tally = [
+            ViabilityTally::priced(per_share(300)),
+            ViabilityTally::priced(per_share(500)),
+            ViabilityTally {
+                floor: Some(FloorSpan::of(per_share(400))),
+                threshold: Some(Threshold::from_hundredths(60)),
+                admitted: 1,
+                expected: cash(3_000_000),
+            },
+            ViabilityTally {
+                floor: Some(FloorSpan::of(per_share(400))),
+                threshold: Some(Threshold::from_hundredths(20)),
+                admitted: 1,
+                expected: cash(1_000_000),
+            },
+        ]
+        .into_iter()
+        .fold(ViabilityTally::empty(), Monoid::combine);
+        let floor = tally.floor().unwrap();
+        assert_eq!(
+            (floor.least(), floor.most(), floor.candidates().get()),
+            (per_share(300), per_share(500), 4)
+        );
+        assert_eq!(tally.threshold(), Some(Threshold::from_hundredths(20)));
+        assert_eq!((tally.admitted_count(), tally.expected()), (2, cash(4_000_000)));
+    }
+
+    /// Eight hundredths of a basis point of $20,000 is $16; at $500 a trade that is 320 basis points across the trades,
+    /// so two trades need 160 each, and a net of $5 a trade takes four trades to pass $16.
+    #[test]
+    fn test_the_iso_line_reads_the_target_as_trades_or_net_per_trade() {
+        let dollars = |whole: i128| whole * 1_000_000_000_000;
+        let line = IsoLine::of_capital(
+            cash(dollars(20_000)),
+            DollarVolume::from_units(500 * 1_000_000_000_000),
+        )
+        .unwrap();
+        assert_eq!(line.target(), cash(dollars(16)));
+        assert_eq!(line.required(NonZeroU64::new(2).unwrap()), 16_000);
+        assert_eq!(line.required(NonZeroU64::new(3).unwrap()), 10_667);
+        assert_eq!(line.reach(cash(dollars(5))), Reach::Trades(4));
+        assert_eq!(line.reach(cash(dollars(16))), Reach::Trades(1));
+        assert_eq!(
+            line.reach(cash(0)),
+            Reach::Never {
+                net_per_trade: cash(0)
+            }
+        );
+        assert_eq!(
+            IsoLine::new(cash(0), DollarVolume::from_units(1)),
+            Err(IsoLineRefusal::NoTarget { target: cash(0) })
+        );
+        assert_eq!(
+            IsoLine::new(cash(1), DollarVolume::from_units(0)),
+            Err(IsoLineRefusal::NoTradeSize)
+        );
+    }
+
+    /// A gross of 30 less modeled fees of 6 nets 24, which over two admitted trades is 12 a trade, two trades to a
+    /// target of 20; with nothing admitted the reach is unmeasured.
+    #[test]
+    fn test_a_reading_nets_the_modeled_fees_and_reads_the_reach() {
+        let line = IsoLine::new(cash(20), DollarVolume::from_units(100)).unwrap();
+        let fees = Fees::Modeled(ModeledFees::of(Ok(per_share(3)), Shares::from_units(2)));
+        let two = ViabilityTally {
+            admitted: 2,
+            ..ViabilityTally::default()
+        };
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let reading = ViabilityRead::new(session, two, cash(30), fees, line, None);
+        assert_eq!((reading.net(), reading.reach()), (cash(24), Some(Reach::Trades(2))));
+        let none = ViabilityRead::new(session, ViabilityTally::default(), cash(30), fees, line, None);
+        assert_eq!(none.reach(), None);
+        let written = serde_json::to_string(&reading).unwrap();
+        assert!(written.contains("\"modeled\""), "{written}");
+        assert_eq!(serde_json::from_str::<ViabilityRead>(&written).unwrap(), reading);
+    }
+}

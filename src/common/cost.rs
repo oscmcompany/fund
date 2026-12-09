@@ -17,8 +17,23 @@ const MAXIMUM_PER_SHARE: i64 = MAXIMUM_PRICE_TICKS;
 
 /// A signed amount of money per share in millionths of a dollar (`PRICE_SCALE`): a cost when charged, an edge when
 /// earned, and a credit when negative.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
 pub struct PerShare(i64);
+
+impl TryFrom<i64> for PerShare {
+    type Error = PerShareRefusal;
+
+    fn try_from(millionths: i64) -> Result<Self, Self::Error> {
+        Self::from_millionths(millionths)
+    }
+}
+
+impl From<PerShare> for i64 {
+    fn from(amount: PerShare) -> Self {
+        amount.0
+    }
+}
 
 /// An amount per share refused for lying beyond ten million dollars either side of zero, with the amount offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

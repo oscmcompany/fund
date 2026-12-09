@@ -24,8 +24,11 @@ pub const MINIMUM_SESSIONS: usize = 60;
 /// How far a result's Sharpe must clear the index's over the same sessions.
 pub const SHARPE_MARGIN_OVER_INDEX: f64 = 2.0;
 
+/// The mean daily net return on capital a result must reach, in hundredths of a basis point.
+pub const DAILY_RETURN_TARGET_HUNDREDTHS: i64 = 800;
+
 /// The mean daily net return on capital a result must reach, in basis points.
-pub const DAILY_RETURN_TARGET_BASIS_POINTS: f64 = 8.0;
+pub const DAILY_RETURN_TARGET_BASIS_POINTS: f64 = DAILY_RETURN_TARGET_HUNDREDTHS as f64 / 100.0;
 
 /// An annualized Sharpe ratio with the sessions it was read over and how many of the result's sessions had no reading.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
