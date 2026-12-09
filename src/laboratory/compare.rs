@@ -76,11 +76,10 @@ impl<S, L> Arm<S, L> {
     /// settings in the journal; `leg` names the series the study built it for, which a comparison holds it to.
     pub fn new(
         payload: S,
-        leg: L,
+        _leg: L,
         kind: &str,
         parameters: &Parameters,
     ) -> Result<Self, ExperimentRefusal> {
-        let _ = leg;
         let settings: Vec<String> = parameters
             .settings()
             .iter()

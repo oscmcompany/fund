@@ -721,7 +721,7 @@ impl<'a> WalkState<'a> {
         let halted = labeler.halted(read.symbol(), read.at());
         let mut decisions = Vec::new();
         for (arm_index, arm) in self.arms.iter().enumerate() {
-            if halted && touch.is_some() {
+            if halted {
                 self.tally_refusal(&arm.name, WalkDecisionRefusal::Halted);
                 continue;
             }
@@ -2576,6 +2576,77 @@ mod tests {
             )])
         );
         assert_eq!(paused.spanning(), 4);
+    }
+
+    /// A read on a halted name with no standing touch is tallied halted, not untouched: the halt is why it has none.
+    #[test]
+    fn test_walk_tallies_a_halted_read_without_a_touch_as_halted() {
+        let trading = session();
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let threshold = Threshold::from_hundredths(1_000);
+        let arm = WalkArm::new(
+            Name::new("cross").unwrap(),
+            ridge_model(),
+            cost_model(),
+            Thresholds::new(vec![threshold]).unwrap(),
+            thirty,
+            EntryRule::Cross,
+            ArmSizing::new(
+                Sizing::new(
+                    DollarVolume::of(price(1_002), Shares::whole(10).unwrap()),
+                    DepthCap::Uncapped,
+                )
+                .unwrap(),
+                EntryCap::Unlimited,
+                PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
+            ),
+        );
+        let events = vec![
+            quote("SPY", 0, 50_000, 50_002, 100),
+            print("SPY", 0, 50_001, 100),
+            sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
+            FoldEvent::Halt(crate::common::fold::event::HaltUpdate::new(
+                symbol("AAA"),
+                instant(10),
+                Halt::Paused,
+            )),
+            // The crossed quote lands before the first quote's read, which so holds no standing touch.
+            sided_quote("AAA", 50, 1_000, 1_002, 900, 100),
+            sided_quote("AAA", 50, 1_010, 1_000, 900, 100),
+            FoldEvent::Clock(trading.hours().1),
+        ];
+        let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+        let mut label_writer = new_label_writer();
+        let walked = walk(
+            &trading,
+            &SessionTape::from_events(events).unwrap(),
+            PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(0, 385),
+                thirty,
+                KnownAtSource::SipStamp,
+            ),
+            members(&trading, market_set(&["AAA"])),
+            &ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()])),
+            RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
+            &[arm],
+            &SampleDesign::new(
+                SampleSeed::new(1),
+                SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+                InclusionRate::ALL,
+            ),
+            &mut sample_writer,
+            &mut label_writer,
+            HALTS,
+        )
+        .unwrap();
+        assert_eq!(
+            walked.refused().counts(),
+            &BTreeMap::from([(
+                (Name::new("cross").unwrap(), WalkDecisionRefusal::Halted),
+                NonZeroU64::new(1).unwrap()
+            )])
+        );
     }
 
     #[test]
