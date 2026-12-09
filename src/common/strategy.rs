@@ -264,13 +264,15 @@ impl Decided {
 
 /// `wanted` held no larger than `held` on the same side, and flat on the other.
 fn capped_to(held: Position, wanted: Holding) -> Holding {
-    let same_side = matches!(
-        (held.units().cmp(&0), wanted.position().units().cmp(&0)),
-        (Ordering::Greater, Ordering::Greater) | (Ordering::Less, Ordering::Less)
-    );
-    match same_side {
-        true => wanted.capped(held.units().unsigned_abs()),
-        false => Holding::Long(Shares::default()),
+    match (held.units().cmp(&0), wanted.position().units().cmp(&0)) {
+        (Ordering::Greater, Ordering::Greater) | (Ordering::Less, Ordering::Less) => {
+            wanted.capped(held.units().unsigned_abs())
+        }
+        (Ordering::Greater, Ordering::Less | Ordering::Equal)
+        | (Ordering::Less, Ordering::Greater | Ordering::Equal)
+        | (Ordering::Equal, Ordering::Less | Ordering::Equal | Ordering::Greater) => {
+            Holding::Long(Shares::default())
+        }
     }
 }
 
