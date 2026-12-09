@@ -617,6 +617,7 @@ pub fn compare_trades(
             ("trades_trimmed", trimmed as f64),
             ("trades_refused", refused as f64),
             ("net_return", booked.net_return()),
+            ("net_return_exit_capped", booked.exit_capped_net_return()),
         ] {
             outputs = outputs
                 .metric(format!("{side}_{metric}"), value)

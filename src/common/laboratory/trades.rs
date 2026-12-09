@@ -156,6 +156,15 @@ pub struct Trade {
     exited_at: DateTime<Utc>,
     exit: Price,
     exit_cause: ExitCause,
+    exit_size: ExitSize,
+}
+
+/// What the exit quote displayed against a trade's walked size on the exit's side: enough for the whole, or fewer
+/// shares, the round trip still booked at its walked size with a pro rata net at the exitable shares read beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitSize {
+    Whole,
+    Capped { exitable: Shares },
 }
 
 /// Why a trade is not a round trip, with the instants or shares at fault.
@@ -215,7 +224,24 @@ impl Trade {
             exited_at,
             exit,
             exit_cause,
+            exit_size: ExitSize::Whole,
         })
+    }
+
+    /// This trade with its exit quote displaying `displayed` shares on the exit's side, capped where that is fewer
+    /// than its walked shares.
+    pub fn capped(self, displayed: Shares) -> Self {
+        let exit_size = match displayed.units() < self.shares.units() {
+            true => ExitSize::Capped {
+                exitable: displayed,
+            },
+            false => ExitSize::Whole,
+        };
+        Self { exit_size, ..self }
+    }
+
+    pub fn exit_size(&self) -> ExitSize {
+        self.exit_size
     }
 
     pub fn symbol(&self) -> &Symbol {
@@ -464,6 +490,22 @@ impl Booked {
             / self.opening.units() as f64
     }
 
+    /// The whole-period return on the opening equity with each capped trade's net taken at its exitable shares, read
+    /// beside `net_return`, which books every trade at its walked size.
+    pub fn exit_capped_net_return(&self) -> f64 {
+        let capped: i128 = self
+            .bookings
+            .iter()
+            .filter_map(|booking| match &booking.outcome {
+                Outcome::Taken { shares, net, .. } => {
+                    Some(exitable_net(booking.trade.exit_size, *shares, *net).units())
+                }
+                Outcome::Refused { .. } => None,
+            })
+            .sum();
+        capped as f64 / self.opening.units() as f64
+    }
+
     /// Every proposal and what the ledger did with it, one tab-separated line each under `LEDGER_COLUMNS` in the
     /// order the arm asked, so an audit reads the ledger rather than the proposals.
     pub fn ledger_rows(&self) -> Vec<String> {
@@ -471,7 +513,8 @@ impl Booked {
             .iter()
             .map(|booking| {
                 let trade = &booking.trade;
-                let (outcome, taken, trimmed, net, refusal, detail) = match &booking.outcome {
+                let (outcome, taken, trimmed, net, capped, refusal, detail) = match &booking.outcome
+                {
                     Outcome::Taken {
                         shares,
                         trimmed,
@@ -481,6 +524,9 @@ impl Booked {
                         shares.units().to_string(),
                         trimmed.map_or_else(String::new, |trimmed| format!("{trimmed:?}")),
                         net.units().to_string(),
+                        exitable_net(trade.exit_size, *shares, *net)
+                            .units()
+                            .to_string(),
                         "",
                         String::new(),
                     ),
@@ -489,9 +535,14 @@ impl Booked {
                         String::new(),
                         String::new(),
                         String::new(),
+                        String::new(),
                         cause.into(),
                         cause.to_string(),
                     ),
+                };
+                let exitable = match trade.exit_size {
+                    ExitSize::Whole => trade.shares,
+                    ExitSize::Capped { exitable } => exitable,
                 };
                 [
                     trade.symbol.as_str().to_string(),
@@ -503,10 +554,12 @@ impl Booked {
                     trade.exit.ticks().to_string(),
                     trade.exit_cause.to_string(),
                     trade.shares.units().to_string(),
+                    exitable.units().to_string(),
                     outcome.to_string(),
                     taken,
                     trimmed,
                     net,
+                    capped,
                     refusal.to_string(),
                     detail,
                     self.bound.to_string(),
@@ -518,7 +571,19 @@ impl Booked {
 }
 
 /// The header of `Booked::ledger_rows`: prices in ticks, shares in millionths and the net in cash units.
-pub const LEDGER_COLUMNS: &str = "symbol\tside\tentered_at\tentry_ticks\tentry_how\texited_at\texit_ticks\texit_cause\tasked_units\toutcome\ttaken_units\ttrimmed\tnet_units\trefusal\trefusal_detail\tborrow_bound";
+pub const LEDGER_COLUMNS: &str = "symbol\tside\tentered_at\tentry_ticks\tentry_how\texited_at\texit_ticks\texit_cause\tasked_units\texitable_units\toutcome\ttaken_units\ttrimmed\tnet_units\texit_capped_net_units\trefusal\trefusal_detail\tborrow_bound";
+
+/// A taken trade's net pro rata at the shares its exit quote displayed, rounded toward zero; the whole net where the
+/// exit could take every share taken.
+fn exitable_net(size: ExitSize, taken: Shares, net: Cash) -> Cash {
+    match size {
+        ExitSize::Whole => net,
+        ExitSize::Capped { exitable } => {
+            let exitable = exitable.units().min(taken.units());
+            Cash::from_units(net.units() * i128::from(exitable) / i128::from(taken.units().max(1)))
+        }
+    }
+}
 
 /// The liquidity an entry's fee is charged at: a fill that rested added liquidity, and one that crossed, at entry
 /// or at the window's end, removed it.
@@ -1485,12 +1550,77 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(LEDGER_COLUMNS.split('\t').count(), 16);
+        assert_eq!(LEDGER_COLUMNS.split('\t').count(), 18);
         assert_eq!(
             booked.ledger_rows(),
             [
-                "AAA\tsell\t2026-03-02T15:00:00+00:00\t49990000\tCrossed\t2026-03-02T15:05:00+00:00\t49990000\thorizon\t10000000\ttaken\t10000000\t\t0\t\t\tconservative",
-                "AAA\tbuy\t2026-03-02T15:01:00+00:00\t50010000\tCrossed\t2026-03-02T15:06:00+00:00\t50010000\thorizon\t5000000\trefused\t\t\t\topposes_holding\tthe book holds -10000000 units of the name on the other side\tconservative",
+                "AAA\tsell\t2026-03-02T15:00:00+00:00\t49990000\tCrossed\t2026-03-02T15:05:00+00:00\t49990000\thorizon\t10000000\t10000000\ttaken\t10000000\t\t0\t0\t\t\tconservative",
+                "AAA\tbuy\t2026-03-02T15:01:00+00:00\t50010000\tCrossed\t2026-03-02T15:06:00+00:00\t50010000\thorizon\t5000000\t5000000\trefused\t\t\t\t\topposes_holding\tthe book holds -10000000 units of the name on the other side\tconservative",
+            ]
+        );
+    }
+
+    /// A trade whose exit quote displayed fewer shares is booked at its walked size, the size the entry chose without
+    /// reading the exit, with its net at the exitable shares read beside it pro rata.
+    #[test]
+    fn test_a_capped_exit_books_the_walked_size_and_reads_the_exitable_net_beside_it() {
+        // Buy 90 at the $50.01 ask, sell at $50.51: $45 walked; the exit displayed 30 shares, so $15 exitable.
+        let walked = trade("AAA", Side::Buy, 90.0, 50.0, 50.51, 2, 0);
+        let capped = walked.clone().capped(Shares::whole(30).unwrap());
+        assert_eq!(
+            capped.exit_size(),
+            ExitSize::Capped {
+                exitable: Shares::whole(30).unwrap()
+            }
+        );
+        assert_eq!(
+            walked
+                .clone()
+                .capped(Shares::whole(90).unwrap())
+                .exit_size(),
+            ExitSize::Whole
+        );
+        let booked = book(
+            &terms(free()),
+            &calendar(),
+            &borrows(&[]),
+            &sessions(&[2]),
+            vec![capped],
+        )
+        .unwrap();
+        assert!((booked.net_return() - 45.0 / 20_000.0).abs() < 1e-15);
+        assert!((booked.exit_capped_net_return() - 15.0 / 20_000.0).abs() < 1e-15);
+        let row = &booked.ledger_rows()[0];
+        let fields: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            (fields[8], fields[9], fields[13], fields[14]),
+            ("90000000", "30000000", "45000000000000", "15000000000000")
+        );
+    }
+
+    /// Each session reads the latest snapshot dated before it and never a later one, however many are held.
+    #[test]
+    fn test_a_session_reads_the_snapshot_before_it_and_never_a_later_one() {
+        let held = Borrows::new(
+            BTreeMap::from([
+                (
+                    session(2),
+                    BTreeMap::from([(symbol("AAA"), Borrow::Available)]),
+                ),
+                (
+                    session(4),
+                    BTreeMap::from([(symbol("AAA"), Borrow::Unavailable)]),
+                ),
+            ]),
+            BorrowBound::Conservative,
+        )
+        .unwrap();
+        assert_eq!(
+            [3, 4, 5].map(|day| held.availability(&symbol("AAA"), session(day))),
+            [
+                ShortBorrow::Read(Borrow::Available),
+                ShortBorrow::Read(Borrow::Available),
+                ShortBorrow::Read(Borrow::Unavailable),
             ]
         );
     }

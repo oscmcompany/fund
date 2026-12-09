@@ -206,6 +206,12 @@ pub enum ExitCause {
         probed_at: DateTime<Utc>,
         signal: HaltSignal,
     },
+    /// The probe at `probed_at` fell in a halt no firm quote ended by the last read, so the exit is booked at the last
+    /// read at the name's last firm quote rather than dropped.
+    AtClose {
+        probed_at: DateTime<Utc>,
+        signal: HaltSignal,
+    },
 }
 
 impl std::fmt::Display for ExitCause {
@@ -217,9 +223,18 @@ impl std::fmt::Display for ExitCause {
                 "after_halt({signal}, probed_at={})",
                 probed_at.to_rfc3339()
             ),
+            Self::AtClose { probed_at, signal } => write!(
+                formatter,
+                "at_close({signal}, probed_at={})",
+                probed_at.to_rfc3339()
+            ),
         }
     }
 }
+
+/// How long a pause no resumption code ends lasts at least before a firm quote ends it, as `QUOTE_GAP_HALT`'s silence
+/// would; a print of the name ends it at the next firm quote sooner.
+pub const UNRESUMED_PAUSE: TimeDelta = QUOTE_GAP_HALT;
 
 /// A read's label at one horizon, with the instant its exit was read at and why there, or why none was read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -457,30 +472,47 @@ impl Waiting {
         }))
     }
 
-    /// The label of a probe held by `signal`, exiting at `exit_at` with `label`.
-    fn after_halt(
-        self,
-        signal: HaltSignal,
-        exit_at: DateTime<Utc>,
-        label: Result<HorizonLabel, ExitUnread>,
-    ) -> Labeled {
+    /// The label of a probe a halt held, exiting at `exit_at` with `label` for `cause`.
+    fn with_cause(self, cause: ExitCause, exit_at: DateTime<Utc>, label: HorizonLabel) -> Labeled {
         Labeled::Horizon(self.read.forward(AtHorizon {
             horizon: Horizon::After(self.seconds),
             exit_at,
-            label,
-            cause: ExitCause::AfterHalt {
-                probed_at: self.probed_at,
-                signal,
-            },
+            label: Ok(label),
+            cause,
         }))
     }
 }
 
-/// A name's halt as its quote conditions said: paused, or resumed and awaiting its first firm quote.
+/// A name's halt as its quote conditions said: paused, or resumed and awaiting its first firm quote; a pause with no
+/// resumption code ends at the first firm quote after a print of the name or `UNRESUMED_PAUSE` into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeHalt {
-    Paused,
-    Resumed,
+    /// Paused at `since`; `printed` once the name has printed since, which a vendor's missing resumption code leaves
+    /// as the sign trading came back.
+    Paused {
+        since: DateTime<Utc>,
+        printed: bool,
+    },
+    Resumed {
+        since: DateTime<Utc>,
+    },
+}
+
+impl CodeHalt {
+    fn since(self) -> DateTime<Utc> {
+        match self {
+            Self::Paused { since, .. } | Self::Resumed { since } => since,
+        }
+    }
+
+    /// Whether a firm quote at `known_at` ends the halt: after a resumption, or after a print or `UNRESUMED_PAUSE`
+    /// into a pause no resumption code closed.
+    fn ended_by_firm_quote(self, known_at: DateTime<Utc>) -> bool {
+        match self {
+            Self::Resumed { .. } => true,
+            Self::Paused { since, printed } => printed || known_at - since >= UNRESUMED_PAUSE,
+        }
+    }
 }
 
 /// Why a read was not tracked.
@@ -527,6 +559,8 @@ pub struct Labeler {
     last_seen: BTreeMap<Symbol, DateTime<Utc>>,
     /// The names a quote condition holds halted.
     halted: BTreeMap<Symbol, CodeHalt>,
+    /// Per name, each halt and, under the quote-gap rule, each silence that has ended, as its start and end.
+    spans: BTreeMap<Symbol, Vec<(DateTime<Utc>, DateTime<Utc>)>>,
     rule: HaltRule,
     /// Per name, the horizon probes waiting on its next event.
     waiting: BTreeMap<Symbol, Vec<Waiting>>,
@@ -561,6 +595,7 @@ impl Labeler {
             through: None,
             last_seen: BTreeMap::new(),
             halted: BTreeMap::new(),
+            spans: BTreeMap::new(),
             waiting: BTreeMap::new(),
             rule: HaltRule::Conditions,
         }
@@ -646,9 +681,14 @@ impl Labeler {
                     }
                     QuoteSides::OneSided | QuoteSides::Crossed(_) => false,
                 };
-                if touched && self.halted.get(symbol) == Some(&CodeHalt::Resumed) {
+                if let Some(halt) = self.halted.get(symbol).copied()
+                    && touched
+                    && halt.ended_by_firm_quote(known_at)
+                {
                     self.halted.remove(symbol);
+                    self.ended(symbol, halt.since(), known_at);
                 }
+                self.silence(symbol, known_at);
                 self.settle(symbol, known_at, touched, &mut emit);
                 self.last_seen.insert(symbol.clone(), known_at);
             }
@@ -659,6 +699,11 @@ impl Labeler {
                 if print.sets_high_low() {
                     self.fill(print.symbol(), known_at, print.price());
                 }
+                if let Some(CodeHalt::Paused { printed, .. }) = self.halted.get_mut(print.symbol())
+                {
+                    *printed = true;
+                }
+                self.silence(print.symbol(), known_at);
                 self.settle(print.symbol(), known_at, false, &mut emit);
                 self.last_seen.insert(print.symbol().clone(), known_at);
             }
@@ -666,9 +711,17 @@ impl Labeler {
                 let known_at = update.known_at();
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
+                // A halt already open keeps the instant it opened at.
+                let since = self
+                    .halted
+                    .get(update.symbol())
+                    .map_or(known_at, |halt| halt.since());
                 let halt = match update.halt() {
-                    Halt::Paused => CodeHalt::Paused,
-                    Halt::Resumed => CodeHalt::Resumed,
+                    Halt::Paused => CodeHalt::Paused {
+                        since,
+                        printed: false,
+                    },
+                    Halt::Resumed => CodeHalt::Resumed { since },
                 };
                 self.halted.insert(update.symbol().clone(), halt);
             }
@@ -686,6 +739,49 @@ impl Labeler {
 
     fn advance(&mut self, instant: DateTime<Utc>) {
         self.through = self.through.max(Some(instant));
+    }
+
+    fn ended(&mut self, symbol: &Symbol, since: DateTime<Utc>, until: DateTime<Utc>) {
+        self.spans
+            .entry(symbol.clone())
+            .or_default()
+            .push((since, until));
+    }
+
+    /// Records the silence an event of `symbol` at `known_at` ends, where the rule reads one.
+    fn silence(&mut self, symbol: &Symbol, known_at: DateTime<Utc>) {
+        if let Some(last) = self.last_seen.get(symbol).copied()
+            && self.rule.silent(last, known_at)
+        {
+            self.ended(symbol, last, known_at);
+        }
+    }
+
+    /// Whether a quote condition holds `symbol` halted now, so a read of it may not enter.
+    pub fn halted(&self, symbol: &Symbol) -> bool {
+        self.halted.contains_key(symbol)
+    }
+
+    /// Whether a horizon or resting label's span, from its read to its exit or its window's end, overlaps a halt or
+    /// silence of its name seen so far; a close or a read awaiting it spans nothing here.
+    pub fn spans_halt(&self, labeled: &Labeled) -> bool {
+        let (symbol, from, to) = match labeled {
+            Labeled::Horizon(forward) => (&forward.symbol, forward.at, forward.label.exit_at),
+            Labeled::Resting(forward) => (
+                &forward.symbol,
+                forward.at,
+                forward.at + self.resting.duration(),
+            ),
+            Labeled::AwaitingClose(_) | Labeled::Close(_) => return false,
+        };
+        let open = self
+            .halted
+            .get(symbol)
+            .is_some_and(|halt| halt.since() < to);
+        open || self
+            .spans
+            .get(symbol)
+            .is_some_and(|spans| spans.iter().any(|(start, end)| *start < to && *end > from))
     }
 
     /// Settles the probes of `symbol` waiting on an event at `known_at`: one not halted whose silence ran short of the
@@ -712,18 +808,19 @@ impl Labeler {
             match (halted, touched && free) {
                 (None, _) => emit(probe.at_probe()),
                 (Some(signal), true) => {
-                    let label = match known_at > self.last_read {
-                        true => Err(ExitUnread::HaltedPastLastRead),
-                        false => Ok(HorizonLabel::new(
-                            &probe.read.touch,
-                            &self.quotes[symbol],
-                            probe
-                                .read
-                                .index
-                                .zip(self.quotes.get(&self.index).map(doubled_mid)),
-                        )),
+                    let label = HorizonLabel::new(
+                        &probe.read.touch,
+                        &self.quotes[symbol],
+                        probe
+                            .read
+                            .index
+                            .zip(self.quotes.get(&self.index).map(doubled_mid)),
+                    );
+                    let cause = ExitCause::AfterHalt {
+                        probed_at: probe.probed_at,
+                        signal,
                     };
-                    emit(probe.after_halt(signal, known_at, label));
+                    emit(probe.with_cause(cause, known_at, label));
                 }
                 (Some(signal), false) => {
                     probe.halted = Some(signal);
@@ -762,7 +859,7 @@ impl Labeler {
     }
 
     /// Resolves every probe still pending against the last quotes and emits the labels.
-    pub fn close(mut self, mut emit: impl FnMut(Labeled)) {
+    pub fn close(&mut self, mut emit: impl FnMut(Labeled)) {
         self.resolve(|_| true, &mut emit);
     }
 
@@ -868,7 +965,8 @@ impl Labeler {
         }
         if due(*last_read) {
             // A probe still waiting at the last read exits at the quote in force at it unless a halt, or a silence
-            // through the last read, holds it, which leaves it unread.
+            // through the last read, holds it; a held one is booked at the last read at the name's last firm quote,
+            // since dropping it would keep only the trades a halt let out.
             for probe in std::mem::take(waiting).into_values().flatten() {
                 let halted = probe.halted.or_else(|| {
                     rule.silent(probe.last_seen, *last_read)
@@ -877,8 +975,16 @@ impl Labeler {
                 emit(match halted {
                     None => probe.at_probe(),
                     Some(signal) => {
-                        let probed_at = probe.probed_at;
-                        probe.after_halt(signal, probed_at, Err(ExitUnread::HaltedPastLastRead))
+                        let label = HorizonLabel::new(
+                            &probe.read.touch,
+                            &quotes[&probe.read.symbol],
+                            probe.read.index.zip(index_mid),
+                        );
+                        let cause = ExitCause::AtClose {
+                            probed_at: probe.probed_at,
+                            signal,
+                        };
+                        probe.with_cause(cause, *last_read, label)
                     }
                 });
             }
@@ -1318,6 +1424,57 @@ mod tests {
         );
     }
 
+    /// A pause no resumption code closes ends at the first firm quote after a print of the name, or after
+    /// `UNRESUMED_PAUSE` into it with no print; a firm quote before either does not end it.
+    #[test]
+    fn test_a_pause_without_a_resumption_code_ends_on_a_print_or_after_its_span() {
+        let run = |events: Vec<FoldEvent>| {
+            let mut labeler = labeler(&[5], 60);
+            let mut labels = Vec::new();
+            labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |labeled| {
+                labels.push(labeled)
+            });
+            track(
+                &mut labeler,
+                &read("AAA", 2, 500, 0, 1000, 1002),
+                &mut labels,
+            );
+            labeler.observe(&halt("AAA", 1_000, Halt::Paused), |labeled| {
+                labels.push(labeled)
+            });
+            assert!(labeler.halted(&symbol("AAA")));
+            for event in events {
+                labeler.observe(&event, |labeled| labels.push(labeled));
+            }
+            let still = labeler.halted(&symbol("AAA"));
+            labeler.close(|labeled| labels.push(labeled));
+            let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
+            (five.exit_at(), still)
+        };
+        // A firm quote 30 s in, with no print, leaves the pause open; one after a print ends it.
+        assert_eq!(
+            run(vec![
+                quote("AAA", 30_000, two_sided(990, 992)),
+                print("AAA", 40_000, 991),
+                quote("AAA", 45_000, two_sided(995, 997)),
+            ]),
+            (instant(45_000), false)
+        );
+        // With no print, the first firm quote a minute into the pause ends it.
+        assert_eq!(
+            run(vec![
+                quote("AAA", 30_000, two_sided(990, 992)),
+                quote("AAA", 61_000, two_sided(995, 997)),
+            ]),
+            (instant(61_000), false)
+        );
+        // Neither: still halted at the close, booked at the last read.
+        assert_eq!(
+            run(vec![quote("AAA", 30_000, two_sided(990, 992))]),
+            (instant(23_399_000), true)
+        );
+    }
+
     /// Under the quote-gap rule a probe inside a silence of at least the gap exits at the name's next firm quote,
     /// one in a shorter silence at the quote in force at it, and a halt no quote ends by the last read is unread.
     #[test]
@@ -1370,7 +1527,21 @@ mod tests {
             five("BBB").label().unwrap().exit(),
             ExitQuote::new(cents(2100), cents(2102)).unwrap()
         );
-        assert_eq!(five("CCC").label(), Err(ExitUnread::HaltedPastLastRead));
+        // CCC's silence runs through the last read, so it is booked there at its last firm quote.
+        assert_eq!(
+            (five("CCC").exit_at(), five("CCC").cause()),
+            (
+                instant(23_399_000),
+                ExitCause::AtClose {
+                    probed_at: instant(5_500),
+                    signal: HaltSignal::QuoteGap,
+                }
+            )
+        );
+        assert_eq!(
+            five("CCC").label().unwrap().exit(),
+            ExitQuote::new(cents(3000), cents(3002)).unwrap()
+        );
         assert_eq!(
             HaltRule::QuoteGap {
                 gap: QUOTE_GAP_HALT
