@@ -397,6 +397,15 @@ impl Ledger {
     }
 
     /// Each closed session's return on the equity it opened with, the series a Sharpe reads.
+    /// The equity each closed session opened with: the opening cash for the first, each close for the next.
+    pub fn openings(&self) -> BTreeMap<SessionDate, Cash> {
+        let mut start = self.opening;
+        self.closes
+            .iter()
+            .map(|(session, end)| (*session, std::mem::replace(&mut start, *end)))
+            .collect()
+    }
+
     pub fn returns(&self) -> Result<Series, SeriesRefusal> {
         let mut start = self.opening;
         Series::new(self.closes.iter().map(|(session, end)| {
@@ -882,6 +891,10 @@ mod tests {
                 (session(2), Some(0.01)),
                 (session(3), Some(-100.0 / 20_200.0))
             ]
+        );
+        assert_eq!(
+            ledger.openings(),
+            BTreeMap::from([(session(2), dollars(20_000)), (session(3), dollars(20_200))])
         );
     }
 
