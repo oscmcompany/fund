@@ -2190,16 +2190,18 @@ mod tests {
                 ".{0,12}",
                 any::<bool>(),
             )
-                .prop_map(|(kind, provider, session, archived, scratch, reason, mismatched)| {
-                    let cause = match mismatched {
-                        true => Unverified::FooterMismatch { archived, scratch },
-                        false => Unverified::UnreadableFooter { reason },
-                    };
-                    Observation::TicksDeleted(TicksDeleted::new(
-                        TicksKey::new(kind, provider, session),
-                        cause,
-                    ))
-                }),
+                .prop_map(
+                    |(kind, provider, session, archived, scratch, reason, mismatched)| {
+                        let cause = match mismatched {
+                            true => Unverified::FooterMismatch { archived, scratch },
+                            false => Unverified::UnreadableFooter { reason },
+                        };
+                        Observation::TicksDeleted(TicksDeleted::new(
+                            TicksKey::new(kind, provider, session),
+                            cause,
+                        ))
+                    }
+                ),
             (
                 prop::collection::btree_set(any_session(), 1..6),
                 prop::collection::btree_map(
