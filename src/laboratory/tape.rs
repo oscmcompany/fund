@@ -1,13 +1,12 @@
-//! One session's cleaned quotes and prints in scratch read as the fold's events: the provider's spelling, condition
+//! One session's quotes and prints from the archive's ticks family read as the fold's events: the provider's spelling, condition
 //! codes included, decoded here rather than in SQL, the members' rows inside the session kept, and each instant's
 //! events in the order the event table numbers them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_array::{
-    Array, Decimal128Array, ListArray, RecordBatch, StringArray, TimestampNanosecondArray,
+    Array, Int64Array, ListArray, RecordBatch, StringArray, TimestampNanosecondArray,
 };
-use arrow_schema::DataType;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use parquet::arrow::ProjectionMask;
@@ -30,15 +29,14 @@ use crate::common::market::trade_bars::{
     ConditionCode, ConditionLetter, Eligibility, Tape, TradeConditions,
 };
 use crate::common::market::{Price, Shares, Symbol};
-use crate::common::storage::{ObjectKey, ScratchTicksKey, TickKind, TickProvider};
+use crate::common::storage::{ObjectKey, TickKind, TickProvider, TicksKey};
 use crate::common::time::calendar::TradingSession;
+use crate::storage::parquet::LAYOUT_VERSION_KEY;
+use crate::storage::ticks::{LAYOUT_VERSION, fetch};
 use crate::storage::{Bucket, BucketError};
 
 pub mod depth;
 pub mod stream;
-
-/// The scale of the cleaned ticks' decimals: millionths, which a `Price`'s ticks and a `Shares`' units also count.
-const DECIMAL_SCALE: i8 = 6;
 
 /// The quote columns every provider spells alike, in the order an instant's updates are put in.
 const SIDES: [&str; 4] = ["bid_price", "ask_price", "bid_size", "ask_size"];
@@ -66,6 +64,9 @@ pub enum TapeRefusal {
         expected: &'static str,
         found: String,
     },
+    /// A file written under another layout than the family's, such as a scratch file in DuckDB's spelling.
+    #[error("the file is written under layout {found:?}, not the family's")]
+    Layout { found: Option<String> },
     /// A stamp before the one read ahead of it, which a reader that takes files as time-sorted cannot place.
     #[error("the {kind} stamp {at} follows {after}")]
     Unsorted {
@@ -428,22 +429,20 @@ impl SessionTape {
     }
 }
 
-/// `provider`'s cleaned quotes and trades of `members` over `session`, read from scratch, with the conditions table
-/// that places each print's codes or letters.
+/// `provider`'s quotes and trades of `members` over `session`, read whole from the archive's ticks family, with the
+/// conditions table that places each print's codes or letters.
 pub async fn session_tape(
-    scratch: &Bucket,
+    archive: &Bucket,
     provider: TickProvider,
     session: &TradingSession,
     members: &Members,
     conditions: &TapeConditions,
 ) -> Result<SessionTape, TapeRefusal> {
     let read = async |kind| {
-        let key = ScratchTicksKey::new(kind, provider, session.date());
-        let file = scratch
-            .get(&key)
+        let key = TicksKey::new(kind, provider, session.date());
+        fetch(archive, &key)
             .await?
-            .ok_or_else(|| TapeRefusal::Absent { path: key.path() })?;
-        Ok::<_, TapeRefusal>(Bytes::from(file))
+            .ok_or_else(|| TapeRefusal::Absent { path: key.path() })
     };
     let quotes = read(TickKind::Quotes).await?;
     let trades = read(TickKind::Trades).await?;
@@ -470,18 +469,27 @@ fn typed<'a, T: Array + 'static>(
         .ok_or_else(|| refused(array.data_type().to_string()))
 }
 
-/// A decimal column counted in millionths.
-fn millionths<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Decimal128Array, TapeRefusal> {
-    let expected = "a decimal of six places";
-    let array = typed::<Decimal128Array>(batch, name, expected)?;
-    if !matches!(array.data_type(), DataType::Decimal128(_, DECIMAL_SCALE)) {
-        return Err(TapeRefusal::Column {
-            name: name.into(),
-            expected,
-            found: array.data_type().to_string(),
-        });
+/// A column counted in millionths.
+fn millionths<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array, TapeRefusal> {
+    typed::<Int64Array>(batch, name, "integer millionths")
+}
+
+/// A count of millionths at `row`, absent where the row holds none.
+fn millionths_at(array: &Int64Array, row: usize) -> Option<i128> {
+    array.is_valid(row).then(|| i128::from(array.value(row)))
+}
+
+/// Refuses a file unless the family's writer wrote it under the layout this build reads.
+fn layout(metadata: &ParquetMetaData) -> Result<(), TapeRefusal> {
+    let found = metadata
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|entries| entries.iter().find(|entry| entry.key == LAYOUT_VERSION_KEY))
+        .and_then(|entry| entry.value.clone());
+    match found.as_deref() == Some(LAYOUT_VERSION) {
+        true => Ok(()),
+        false => Err(TapeRefusal::Layout { found }),
     }
-    Ok(array)
 }
 
 /// A session's hours, open to close.
@@ -515,6 +523,17 @@ fn holding(metadata: &ParquetMetaData, names: &BTreeSet<Symbol>) -> Vec<usize> {
             may_hold(statistics, names)
         })
         .collect()
+}
+
+/// `columns` of the row groups of a ticks file that may hold one of `names`, refused unless the family wrote it.
+fn tick_batches<'a>(
+    file: Bytes,
+    names: &BTreeSet<Symbol>,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<ParquetRecordBatchReader, TapeRefusal> {
+    let metadata = ParquetRecordBatchReaderBuilder::try_new(file.clone()).map_err(parquet)?;
+    layout(metadata.metadata())?;
+    batches(file, names, columns)
 }
 
 /// `columns` of the row groups of `file` that may hold one of `names`.
@@ -821,7 +840,7 @@ fn quote_rows(
         rows.push(QuoteRow {
             known_at: stamped.known_at,
             symbol: stamped.symbol.clone(),
-            sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
+            sides: sides.map(|array| millionths_at(array, row)),
             participant: stamped.participant,
             class,
         });
@@ -1012,8 +1031,10 @@ fn print_rows(
             known_at,
             participant,
         } = stamped;
-        let value = |array: &Decimal128Array| array.is_valid(row).then(|| array.value(row));
-        let refused = match (price(value(prices)), size(value(sizes))) {
+        let refused = match (
+            price(millionths_at(prices, row)),
+            size(millionths_at(sizes, row)),
+        ) {
             (None, _) => Err(RowRefusal::NoPrice {
                 symbol: symbol.clone(),
                 known_at,
@@ -1146,7 +1167,7 @@ fn whole_quotes(
     noted: &mut Noted,
 ) -> Result<Vec<QuoteEvent>, TapeRefusal> {
     let mut rows = Vec::new();
-    for batch in batches(file, names, quote_columns(provider))? {
+    for batch in tick_batches(file, names, quote_columns(provider))? {
         let batch = batch.map_err(parquet)?;
         rows.extend(quote_rows(
             &batch,
@@ -1208,7 +1229,7 @@ pub fn merged_tape(
         &mut quoted,
     )?;
     let mut prints = Vec::new();
-    for batch in batches(trades, &names, print_columns(provider))? {
+    for batch in tick_batches(trades, &names, print_columns(provider))? {
         let batch = batch.map_err(parquet)?;
         let hours = session.hours();
         prints.extend(print_rows(
@@ -1232,7 +1253,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow_array::ArrayRef;
-    use arrow_schema::{Field, Schema, TimeUnit};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
     use parquet::arrow::ArrowWriter;
     use parquet::basic::{Compression, ZstdLevel};
@@ -1291,54 +1312,62 @@ pub(crate) mod tests {
     /// The milliseconds after the open a stored stamp of zero nanoseconds lies at, 2026-03-02 14:30 UTC before 1970.
     pub(super) const ZERO_STAMP: i64 = -1_772_461_800_000;
 
-    /// `rows` in `provider`'s spelling with its decimals at `scale` places, zstd-compressed in row groups of two.
-    pub(crate) fn file(provider: TickProvider, rows: &[Row], scale: i8) -> Bytes {
-        grouped_file(provider, rows, scale, 2)
+    /// `rows` in `provider`'s spelling as the family stores them, zstd-compressed in row groups of two.
+    pub(crate) fn file(provider: TickProvider, rows: &[Row]) -> Bytes {
+        grouped_file(provider, rows, 2)
     }
 
     /// `file` in row groups of `group_rows`, each Massive quote spelled firm as most live quotes are (`1,81`).
-    pub(super) fn grouped_file(
-        provider: TickProvider,
-        rows: &[Row],
-        scale: i8,
-        group_rows: usize,
-    ) -> Bytes {
+    pub(super) fn grouped_file(provider: TickProvider, rows: &[Row], group_rows: usize) -> Bytes {
         let spelled = match provider {
             TickProvider::Massive => "1,81",
             TickProvider::Alpaca => "A:R",
         };
-        conditioned_file(
-            provider,
-            rows,
-            scale,
-            group_rows,
-            &vec![Some(spelled); rows.len()],
-        )
+        conditioned_file(provider, rows, group_rows, &vec![Some(spelled); rows.len()])
     }
 
     /// `grouped_file` with each row's conditions spelled as `conditions` gives, a null where it gives none.
     pub(super) fn conditioned_file(
         provider: TickProvider,
         rows: &[Row],
-        scale: i8,
         group_rows: usize,
         conditions: &[Option<&str>],
+    ) -> Bytes {
+        spelled_file(provider, rows, group_rows, conditions, Spelling::Family)
+    }
+
+    /// Who wrote a fixture: the family's writer, or the DuckDB clean that wrote scratch.
+    #[derive(Clone, Copy)]
+    pub(super) enum Spelling {
+        Family,
+        Scratch,
+    }
+
+    /// `conditioned_file` as `spelling` stores it: the family's millionths, UTC stamps and layout, or scratch's
+    /// decimals and zone-less stamps with no layout.
+    pub(super) fn spelled_file(
+        provider: TickProvider,
+        rows: &[Row],
+        group_rows: usize,
+        conditions: &[Option<&str>],
+        spelling: Spelling,
     ) -> Bytes {
         let (known_at_column, participant) = match provider {
             TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
             TickProvider::Alpaca => ("timestamp", None),
         };
+        let zone = match spelling {
+            Spelling::Family => Some("UTC".into()),
+            Spelling::Scratch => None,
+        };
+        let stamp_type = DataType::Timestamp(TimeUnit::Nanosecond, zone.clone());
         let nanoseconds = |milliseconds: i64| instant(milliseconds).timestamp_nanos_opt().unwrap();
         let timestamps = |values: Vec<Option<i64>>| -> ArrayRef {
-            Arc::new(TimestampNanosecondArray::from(values))
+            Arc::new(TimestampNanosecondArray::from(values).with_timezone_opt(zone.clone()))
         };
         let mut fields = vec![
             Field::new("ticker", DataType::Utf8, true),
-            Field::new(
-                known_at_column,
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ),
+            Field::new(known_at_column, stamp_type.clone(), true),
         ];
         let mut columns: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(
@@ -1378,11 +1407,7 @@ pub(crate) mod tests {
             }
         }
         if let Some(participant) = participant {
-            fields.push(Field::new(
-                participant,
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ));
+            fields.push(Field::new(participant, stamp_type, true));
             columns.push(timestamps(
                 rows.iter().map(|row| row.2.map(nanoseconds)).collect(),
             ));
@@ -1396,28 +1421,50 @@ pub(crate) mod tests {
         .into_iter()
         .enumerate()
         {
-            let scaled = rows
+            let scaled: Vec<Option<i64>> = rows
                 .iter()
-                .map(|row| row.3[index].map(|value| i128::from(value * per_unit)));
-            fields.push(Field::new(
-                name,
-                DataType::Decimal128(precision, scale),
-                true,
-            ));
-            columns.push(Arc::new(
-                Decimal128Array::from(scaled.collect::<Vec<_>>())
-                    .with_precision_and_scale(precision, scale)
-                    .unwrap(),
-            ));
+                .map(|row| row.3[index].map(|value| value * per_unit))
+                .collect();
+            let (data_type, column): (DataType, ArrayRef) = match spelling {
+                Spelling::Family => (DataType::Int64, Arc::new(Int64Array::from(scaled))),
+                Spelling::Scratch => (
+                    DataType::Decimal128(precision, 6),
+                    Arc::new(
+                        arrow_array::Decimal128Array::from(
+                            scaled
+                                .into_iter()
+                                .map(|value| value.map(i128::from))
+                                .collect::<Vec<_>>(),
+                        )
+                        .with_precision_and_scale(precision, 6)
+                        .unwrap(),
+                    ),
+                ),
+            };
+            fields.push(Field::new(name, data_type, true));
+            columns.push(column);
         }
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        written(&batch, group_rows, spelling)
+    }
+
+    /// `batch` zstd-compressed in row groups of `group_rows`, stamped with the family's layout when it wrote it.
+    pub(super) fn written(batch: &RecordBatch, group_rows: usize, spelling: Spelling) -> Bytes {
+        let layout = match spelling {
+            Spelling::Family => Some(vec![parquet::file::metadata::KeyValue::new(
+                LAYOUT_VERSION_KEY.to_string(),
+                LAYOUT_VERSION.to_string(),
+            )]),
+            Spelling::Scratch => None,
+        };
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
             .set_max_row_group_row_count(Some(group_rows))
+            .set_key_value_metadata(layout)
             .build();
         let mut writer =
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-        writer.write(&batch).unwrap();
+        writer.write(batch).unwrap();
         Bytes::from(writer.into_inner().unwrap())
     }
 
@@ -1806,7 +1853,7 @@ pub(crate) mod tests {
             ),
         ];
         let tape = quote_tape(
-            file(TickProvider::Massive, &rows, 6),
+            file(TickProvider::Massive, &rows),
             TickProvider::Massive,
             &session(),
             &members(),
@@ -1870,7 +1917,7 @@ pub(crate) mod tests {
             ),
         ];
         let tape = quote_tape(
-            file(TickProvider::Alpaca, &rows, 6),
+            file(TickProvider::Alpaca, &rows),
             TickProvider::Alpaca,
             &session(),
             &members(),
@@ -1903,7 +1950,7 @@ pub(crate) mod tests {
                 [Some(1000), Some(1001), sizes[0], sizes[1]],
             );
             quote_tape(
-                file(TickProvider::Massive, &[row], 6),
+                file(TickProvider::Massive, &[row]),
                 TickProvider::Massive,
                 &session(),
                 &members(),
@@ -1966,7 +2013,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_a_file_of_another_spelling_or_scale_is_refused_by_column() {
+    fn test_a_scratch_file_or_another_providers_spelling_is_refused() {
         let rows: [Row; 1] = [(
             "AAA",
             Some(2_000),
@@ -1975,21 +2022,23 @@ pub(crate) mod tests {
         )];
         assert_eq!(
             quote_tape(
-                file(TickProvider::Massive, &rows, 4),
+                spelled_file(
+                    TickProvider::Massive,
+                    &rows,
+                    2,
+                    &[Some("1,81")],
+                    Spelling::Scratch
+                ),
                 TickProvider::Massive,
                 &session(),
                 &members(),
                 &quote_letters()
             ),
-            Err(TapeRefusal::Column {
-                name: "bid_price".into(),
-                expected: "a decimal of six places",
-                found: "Decimal128(18, 4)".into()
-            })
+            Err(TapeRefusal::Layout { found: None })
         );
         assert_eq!(
             quote_tape(
-                file(TickProvider::Alpaca, &rows, 6),
+                file(TickProvider::Alpaca, &rows),
                 TickProvider::Massive,
                 &session(),
                 &members(),
@@ -2021,7 +2070,7 @@ pub(crate) mod tests {
             row("BBB"),
             row("QQQ"),
         ];
-        let bytes = file(TickProvider::Massive, &rows, 6);
+        let bytes = file(TickProvider::Massive, &rows);
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
         let members = members();
         let names: BTreeSet<Symbol> = members.names().cloned().collect();
@@ -2068,7 +2117,7 @@ pub(crate) mod tests {
             ),
         ];
         let tape = quote_tape(
-            file(TickProvider::Massive, &rows, 6),
+            file(TickProvider::Massive, &rows),
             TickProvider::Massive,
             &session(),
             &members(),
@@ -2161,44 +2210,35 @@ pub(crate) mod tests {
     ) -> Bytes {
         let (known_at_column, participant) = stamps(provider);
         let nanoseconds = |milliseconds: i64| instant(milliseconds).timestamp_nanos_opt().unwrap();
-        let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        let decimal = |precision, values: Vec<Option<i64>>| -> ArrayRef {
-            Arc::new(
-                Decimal128Array::from(
-                    values
-                        .into_iter()
-                        .map(|value| value.map(i128::from))
-                        .collect::<Vec<_>>(),
-                )
-                .with_precision_and_scale(precision, 6)
-                .unwrap(),
-            )
-        };
+        let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let millionths =
+            |values: Vec<Option<i64>>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
         let strings =
             |values: Vec<Option<&str>>| -> ArrayRef { Arc::new(StringArray::from(values)) };
         let mut fields = vec![
             Field::new("ticker", DataType::Utf8, true),
             Field::new(known_at_column, timestamp.clone(), true),
-            Field::new("price", DataType::Decimal128(18, 6), true),
-            Field::new("size", DataType::Decimal128(20, 6), true),
+            Field::new("price", DataType::Int64, true),
+            Field::new("size", DataType::Int64, true),
             Field::new("exchange", DataType::Utf8, true),
             Field::new("tape", DataType::Utf8, true),
         ];
         let mut columns: Vec<ArrayRef> = vec![
             strings(rows.iter().map(|row| Some(row.0)).collect()),
-            Arc::new(TimestampNanosecondArray::from(
-                rows.iter()
-                    .map(|row| row.1.map(nanoseconds))
-                    .collect::<Vec<_>>(),
-            )),
-            decimal(
-                18,
+            Arc::new(
+                TimestampNanosecondArray::from(
+                    rows.iter()
+                        .map(|row| row.1.map(nanoseconds))
+                        .collect::<Vec<_>>(),
+                )
+                .with_timezone("UTC"),
+            ),
+            millionths(
                 rows.iter()
                     .map(|row| row.3.map(|cents| cents * 10_000))
                     .collect(),
             ),
-            decimal(
-                20,
+            millionths(
                 rows.iter()
                     .map(|row| row.4.map(|shares| shares * 1_000_000))
                     .collect(),
@@ -2208,11 +2248,14 @@ pub(crate) mod tests {
         ];
         if let Some(participant) = participant {
             fields.push(Field::new(participant, timestamp, true));
-            columns.push(Arc::new(TimestampNanosecondArray::from(
-                rows.iter()
-                    .map(|row| row.2.map(nanoseconds))
-                    .collect::<Vec<_>>(),
-            )));
+            columns.push(Arc::new(
+                TimestampNanosecondArray::from(
+                    rows.iter()
+                        .map(|row| row.2.map(nanoseconds))
+                        .collect::<Vec<_>>(),
+                )
+                .with_timezone("UTC"),
+            ));
         }
         let conditions: ArrayRef = match provider {
             TickProvider::Massive => strings(rows.iter().map(|row| row.5).collect()),
@@ -2234,13 +2277,7 @@ pub(crate) mod tests {
         ));
         columns.push(conditions);
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-        let properties = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(group_rows))
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-        writer.write(&batch).unwrap();
-        Bytes::from(writer.into_inner().unwrap())
+        written(&batch, group_rows, Spelling::Family)
     }
 
     /// The listing's letters the fixtures spell: R a regular two-sided quote and O an opening one on every tape, M a
@@ -2327,7 +2364,7 @@ pub(crate) mod tests {
 
     fn tape_of(provider: TickProvider, quotes: &[Row], prints: &[PrintRow]) -> SessionTape {
         merged_tape(
-            file(provider, quotes, 6),
+            file(provider, quotes),
             trades_file(provider, prints),
             provider,
             &session(),
@@ -2584,7 +2621,7 @@ pub(crate) mod tests {
         ];
         for group_rows in [1, 2] {
             let tape = merged_tape(
-                file(TickProvider::Massive, &[], 6),
+                file(TickProvider::Massive, &[]),
                 grouped_trades_file(TickProvider::Massive, &prints, group_rows),
                 TickProvider::Massive,
                 &session(),

@@ -1751,7 +1751,9 @@ FROM 'table/rows_massive_2025-06-16.parquet' ORDER BY ticker, key;
                 ))
             },
         );
-        let file = bytes::Bytes::from(file.unwrap_or_else(|error| panic!("{error}: {stderr}")));
+        let file = in_family_spelling(bytes::Bytes::from(
+            file.unwrap_or_else(|error| panic!("{error}: {stderr}")),
+        ));
         let mut table_rows: BTreeMap<(String, i64), Vec<Option<f64>>> = BTreeMap::new();
         for line in stdout.lines() {
             let cells: Vec<&str> = line.split(',').collect();
@@ -1810,4 +1812,74 @@ FROM 'table/rows_massive_2025-06-16.parquet' ORDER BY ticker, key;
             }
         }
     }
+}
+
+/// A scratch fixture the SQL reads, respelled as the family stores ticks for the tape: decimals of six places as
+/// millionths, zone-less stamps as UTC, and the family's layout named.
+fn in_family_spelling(scratch: bytes::Bytes) -> bytes::Bytes {
+    use std::sync::Arc;
+
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Decimal128Type, TimestampNanosecondType};
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(scratch)
+        .unwrap()
+        .build()
+        .unwrap();
+    let batches: Vec<RecordBatch> = reader
+        .map(|batch| {
+            let batch = batch.unwrap();
+            let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = batch
+                .schema()
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .map(|(field, column)| {
+                    let stamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+                    if matches!(field.data_type(), DataType::Decimal128(_, 6)) {
+                        let values: Int64Array = column
+                            .as_primitive::<Decimal128Type>()
+                            .iter()
+                            .map(|value| value.map(|value| i64::try_from(value).unwrap()))
+                            .collect();
+                        (
+                            Field::new(field.name(), DataType::Int64, true),
+                            Arc::new(values) as ArrayRef,
+                        )
+                    } else if field.data_type() == &stamp {
+                        let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+                        let stamps = column
+                            .as_primitive::<TimestampNanosecondType>()
+                            .clone()
+                            .with_timezone("UTC");
+                        (
+                            Field::new(field.name(), utc, true),
+                            Arc::new(stamps) as ArrayRef,
+                        )
+                    } else {
+                        (field.as_ref().clone(), Arc::clone(column))
+                    }
+                })
+                .unzip();
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        })
+        .collect();
+    let properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![KeyValue::new(
+            "fund.layout_version".to_string(),
+            "1".to_string(),
+        )]))
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(Vec::new(), batches[0].schema(), Some(properties)).unwrap();
+    for batch in &batches {
+        writer.write(batch).unwrap();
+    }
+    bytes::Bytes::from(writer.into_inner().unwrap())
 }

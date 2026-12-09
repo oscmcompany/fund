@@ -2768,11 +2768,7 @@ mod tests {
 
         // Quotes-only tape is refused before walking.
         let quotes_only = crate::laboratory::tape::quote_tape(
-            crate::laboratory::tape::tests::file(
-                crate::common::storage::TickProvider::Alpaca,
-                &[],
-                6,
-            ),
+            crate::laboratory::tape::tests::file(crate::common::storage::TickProvider::Alpaca, &[]),
             crate::common::storage::TickProvider::Alpaca,
             &trading,
             &members_one,
