@@ -483,6 +483,9 @@ impl Waiting {
     }
 }
 
+/// A halt or silence that has ended, as its start and end.
+type Span = (DateTime<Utc>, DateTime<Utc>);
+
 /// A name's halt as its quote conditions said: paused, or resumed and awaiting its first firm quote; a pause with no
 /// resumption code ends at the first firm quote after a print of the name or `UNRESUMED_PAUSE` into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,7 +563,7 @@ pub struct Labeler {
     /// The names a quote condition holds halted.
     halted: BTreeMap<Symbol, CodeHalt>,
     /// Per name, each halt and, under the quote-gap rule, each silence that has ended, as its start and end.
-    spans: BTreeMap<Symbol, Vec<(DateTime<Utc>, DateTime<Utc>)>>,
+    spans: BTreeMap<Symbol, Vec<Span>>,
     rule: HaltRule,
     /// Per name, the horizon probes waiting on its next event.
     waiting: BTreeMap<Symbol, Vec<Waiting>>,
