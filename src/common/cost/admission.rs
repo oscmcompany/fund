@@ -1,0 +1,272 @@
+//! A candidate's expected net per share at the touch it was read at, priced under a cost model, and admitted only
+//! past that cost's floor; the one admission both the laboratory and the trader read.
+
+use crate::common::book::Side;
+use crate::common::cost::fees::Liquidity;
+use crate::common::cost::model::{AdmissionRefusal, CostModel, PricedCost, PricingRefusal};
+use crate::common::cost::{PerShare, PerShareRefusal};
+use crate::common::market::quote_bars::{Spread, StandingQuote};
+use crate::common::market::{Price, Symbol};
+
+/// A bar on the expected net per share, in signed hundredths of a basis point of the mid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Threshold(i32);
+
+impl Threshold {
+    pub fn from_hundredths(hundredths: i32) -> Self {
+        Self(hundredths)
+    }
+
+    pub fn hundredths(self) -> i32 {
+        self.0
+    }
+
+    /// Whether `net` lies strictly above the threshold's share of `mid`, compared exactly in integers.
+    pub fn clears(self, net: PerShare, mid: Price) -> bool {
+        // A hundredth of a basis point is a millionth of the mid, and both amounts are in millionths of a dollar.
+        i128::from(net.millionths()) * 1_000_000 > i128::from(self.0) * i128::from(mid.ticks())
+    }
+}
+
+/// A candidate's trade: its entry side, the mid of the touch it was read at, its edge per share net of the entry,
+/// and the priced cost of its exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    side: Side,
+    mid: Price,
+    edge: PerShare,
+    priced: PricedCost,
+}
+
+/// Why a candidate has no expectation, with the forecast or the refusal beneath.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExpectRefusal {
+    #[error("a forecast of {forecast} names no side")]
+    Flat { forecast: PerShare },
+    #[error("the candidate could not be priced: {0}")]
+    Pricing(#[from] PricingRefusal),
+    #[error("the expectation is out of range: {0}")]
+    OutOfRange(#[from] PerShareRefusal),
+}
+
+impl Expected {
+    pub fn side(self) -> Side {
+        self.side
+    }
+
+    /// The touch's midpoint, rounded down to the millionth; a threshold is read against it.
+    pub fn mid(self) -> Price {
+        self.mid
+    }
+
+    /// The forecast's magnitude less the entry's half spread, rounded up, and its fees.
+    pub fn edge(self) -> PerShare {
+        self.edge
+    }
+
+    pub fn priced(self) -> PricedCost {
+        self.priced
+    }
+
+    /// The edge net of the exit's priced cost.
+    pub fn net(self) -> PerShare {
+        self.edge
+            .minus(self.priced.point())
+            .expect("the net is checked in range when expected")
+    }
+
+    /// The candidate, admitted only when its net clears the exit cost's floor through `PricedCost::admit`.
+    pub fn admit(self) -> Result<Admitted, AdmissionRefusal> {
+        let net = self.priced.admit(self.edge)?;
+        Ok(Admitted {
+            expected: self,
+            net,
+        })
+    }
+
+    /// Whether the net is admitted and lies strictly above `threshold`'s share of the mid.
+    pub fn clears(self, threshold: Threshold) -> bool {
+        self.admit()
+            .is_ok_and(|admitted| threshold.clears(admitted.net, self.mid))
+    }
+}
+
+/// A candidate whose net cleared its cost's floor; built only by `Expected::admit`, so holding one proves it was priced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admitted {
+    expected: Expected,
+    net: PerShare,
+}
+
+impl Admitted {
+    pub fn expected(self) -> Expected {
+        self.expected
+    }
+
+    pub fn side(self) -> Side {
+        self.expected.side
+    }
+
+    pub fn mid(self) -> Price {
+        self.expected.mid
+    }
+
+    /// The edge net of the exit's priced cost, strictly above the floor.
+    pub fn net(self) -> PerShare {
+        self.net
+    }
+
+    pub fn floor(self) -> PerShare {
+        self.expected.priced.floor()
+    }
+
+    /// The tightest threshold the net clears at the mid, saturating at `i32::MAX` hundredths.
+    pub fn bar(self) -> Threshold {
+        // The net clears `h` exactly when `net x 1e6 > h x mid`, so the tightest is the ceiling of the ratio less one.
+        let scaled = u128::try_from(self.net.millionths())
+            .expect("an admitted net lies above a positive floor")
+            * 1_000_000;
+        let ceiling = scaled.div_ceil(u128::from(self.expected.mid.ticks_unsigned()));
+        Threshold(i32::try_from(ceiling - 1).unwrap_or(i32::MAX))
+    }
+}
+
+/// Half of `touch`'s spread per share, rounded up to the millionth: what taking it costs over its mid.
+pub fn half_spread(touch: &StandingQuote) -> PerShare {
+    // An uncrossed quote's difference is nonnegative, so adding one before halving rounds up.
+    PerShare::from_millionths((touch.ask().ticks() - touch.bid().ticks() + 1) / 2)
+        .expect("half an uncrossed quote's spread lies within a price")
+}
+
+/// The trade `forecast` per share implies for `symbol`: entered by taking `touch`, exited by taking its other side,
+/// the exit priced by `model` at the `trailing` spread.
+pub fn expect(
+    model: &CostModel,
+    symbol: &Symbol,
+    touch: &StandingQuote,
+    trailing: Spread,
+    forecast: PerShare,
+) -> Result<Expected, ExpectRefusal> {
+    let (side, entry, exit_side, exit) = match forecast.cmp(&PerShare::ZERO) {
+        std::cmp::Ordering::Greater => (Side::Buy, touch.ask(), Side::Sell, touch.bid()),
+        std::cmp::Ordering::Less => (Side::Sell, touch.bid(), Side::Buy, touch.ask()),
+        std::cmp::Ordering::Equal => return Err(ExpectRefusal::Flat { forecast }),
+    };
+    let half_spread = half_spread(touch);
+    let entry_fees = model
+        .fees()
+        .per_share(Liquidity::Removing, side, entry)
+        .map_err(PricingRefusal::from)?;
+    let edge = PerShare::from_millionths(forecast.millionths().abs())?
+        .minus(half_spread)?
+        .minus(entry_fees)?;
+    let priced = model.price(symbol, trailing, exit, exit_side, Liquidity::Removing)?;
+    edge.minus(priced.point())?;
+    let mid = Price::from_ticks((touch.bid().ticks() + touch.ask().ticks()) / 2)
+        .expect("a midpoint lies between two prices");
+    Ok(Expected {
+        side,
+        mid,
+        edge,
+        priced,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::DateTime;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
+    use crate::common::cost::model::{CostBasis, CostEstimate};
+    use crate::common::market::{Dollars, Shares};
+    use crate::common::monoid::{Monoid, concatenate};
+
+    fn per_share(millionths: i64) -> PerShare {
+        PerShare::from_millionths(millionths).unwrap()
+    }
+
+    fn quote(bid: i64, ask: i64) -> StandingQuote {
+        let size = Shares::from_units(100);
+        let price = |ticks| Price::from_ticks(ticks).unwrap();
+        StandingQuote::new(DateTime::UNIX_EPOCH, price(bid), price(ask), size, size).unwrap()
+    }
+
+    /// `AAA` costing `point` with an error of `error`, fee-free.
+    fn model(point: i64, error: i64) -> CostModel {
+        let pair = CostEstimate::of(per_share(point - 5 * error))
+            .combine(CostEstimate::of(per_share(point + 5 * error)));
+        CostModel::new(
+            CostBasis::ByName(BTreeMap::from([(
+                Symbol::new("AAA").unwrap(),
+                concatenate(std::iter::repeat_n(pair, 13)),
+            )])),
+            FeeRegime::CommissionFree {
+                regulatory: RegulatoryFees::new(Dollars::from_millionths(0), PerShare::ZERO)
+                    .unwrap(),
+            },
+        )
+    }
+
+    fn expected(forecast: i64, bid: i64, ask: i64, point: i64, error: i64) -> Expected {
+        expect(
+            &model(point, error),
+            &Symbol::new("AAA").unwrap(),
+            &quote(bid, ask),
+            Spread::from_ticks(1),
+            per_share(forecast),
+        )
+        .unwrap()
+    }
+
+    /// A forecast of 5,000 over a 2,000-wide touch and a cost of 1,000 nets 3,000, clearing a floor of 300 and a bar of
+    /// 59 hundredths of a basis point at a mid of 50, but not 60; at the floor itself it is refused with both numbers.
+    #[test]
+    fn test_an_admitted_candidate_carries_its_net_and_the_tightest_bar_it_clears() {
+        let admitted = expected(5_000, 49_999_000, 50_001_000, 1_000, 300)
+            .admit()
+            .unwrap();
+        assert_eq!(
+            (admitted.net(), admitted.floor(), admitted.side()),
+            (per_share(3_000), per_share(300), Side::Buy)
+        );
+        assert_eq!(admitted.bar(), Threshold(59));
+        assert_eq!(
+            expected(2_300, 49_999_000, 50_001_000, 1_000, 300).admit(),
+            Err(AdmissionRefusal::InsideFloor {
+                net: per_share(300),
+                floor: per_share(300)
+            })
+        );
+    }
+
+    proptest! {
+        /// The bar is cleared and the next tighter one is not, and admission is exactly `PricedCost::admit`.
+        #[test]
+        fn property_the_bar_is_the_tightest_threshold_cleared(
+            forecast in prop_oneof![1i64..2_000_000, -2_000_000i64..-1],
+            half in 1i64..50_000,
+            mid in 1_000_000i64..500_000_000,
+            point in 0i64..20_000,
+            error in 1i64..2_000,
+        ) {
+            let candidate = expected(forecast, mid - half, mid + half, point, error);
+            let admitted = candidate.admit();
+            prop_assert_eq!(
+                admitted.map(Admitted::net),
+                candidate.priced().admit(candidate.edge())
+            );
+            if let Ok(admitted) = admitted {
+                prop_assert_eq!(admitted.net(), candidate.net());
+                let bar = admitted.bar();
+                prop_assert!(bar.clears(admitted.net(), admitted.mid()));
+                if bar.hundredths() < i32::MAX {
+                    prop_assert!(!Threshold(bar.hundredths() + 1).clears(admitted.net(), admitted.mid()));
+                }
+            }
+        }
+    }
+}

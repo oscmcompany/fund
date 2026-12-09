@@ -1,6 +1,7 @@
 //! What a fill costs: a round trip read off a quoted spread in basis points for a bar replay, and per share with its
 //! error under a fee regime (`model`, `fees`), with basis points only to report.
 
+pub mod admission;
 pub mod fees;
 pub mod model;
 
