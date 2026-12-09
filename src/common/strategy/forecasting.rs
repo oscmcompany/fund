@@ -57,7 +57,8 @@ pub enum Unentered {
 }
 
 /// Enters on admission for `horizon`, keeps until then, and lets the name go flat after; a refused read changes
-/// nothing already held.
+/// nothing already held. Open positions live only in memory, so a resumed session exits every position it did not
+/// open at its first decision.
 #[derive(Debug, Clone)]
 pub struct Forecasting {
     model: ForecastModel,
@@ -94,7 +95,7 @@ impl Forecasting {
     }
 
     /// The read's entry if `read` is admitted, sized and allowed against the book; a renewal when the name is already
-    /// open on that side.
+    /// open and held on that side.
     fn on_read(&mut self, decision: Decision<'_>, cost: &CostModel, decided: Decided) -> Decided {
         let Trigger::Read(read) = decision.trigger else {
             return decided;
@@ -118,8 +119,14 @@ impl Forecasting {
         };
         let symbol = read.symbol().clone();
         let until = Until::from(read.at(), self.horizon);
+        // Only a holding the book has renews; an entry left unfilled enters again under this admission.
+        let held_on_side = decision.book.position(&symbol).units().signum()
+            == match admitted.side() {
+                Side::Buy => 1,
+                Side::Sell => -1,
+            };
         match self.open.get_mut(&symbol) {
-            Some(opened) if opened.side == admitted.side() => {
+            Some(opened) if opened.side == admitted.side() && held_on_side => {
                 opened.until = until;
                 return decided;
             }
@@ -291,5 +298,18 @@ mod tests {
         let expired = on_read(&mut strategy, &held, "BBB", 90, 0.0);
         assert!(!expired.wants().contains_key(&symbol("AAA")));
         assert!(expired.target().holdings().is_empty());
+    }
+
+    /// An entry the book never filled is not renewed by the next admission on its side, which enters again.
+    #[test]
+    fn test_an_unfilled_entry_enters_again_on_the_next_admission() {
+        let mut strategy = forecasting();
+        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let again = on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
+        assert!(
+            matches!(again.wants()[&symbol("AAA")], Want::Enter { .. }),
+            "{again:?}"
+        );
+        assert_eq!(again.tally().admitted_count(), 1);
     }
 }

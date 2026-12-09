@@ -32,7 +32,7 @@ use crate::common::strategy::{Decide, Decision, Trigger};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
-    Fees, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
+    Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
 };
 use crate::execution::{
     JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation, execute, flatten,
@@ -229,8 +229,6 @@ fn first_print(trades: &[AlpacaTradeOutcome]) -> Option<DateTime<Utc>> {
 /// Why a session's viability could not be read, with the refusal beneath.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ViabilityUnread {
-    #[error("the book could not be valued: {0}")]
-    Unvalued(ValuationRefusal),
     #[error("the iso-line was refused: {0}")]
     IsoLine(IsoLineRefusal),
 }
@@ -388,18 +386,18 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// The session's viability reading, its gross the book's worth at fresh prices less the open's, read against the
-    /// iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit when no entry sizes a
+    /// The session's viability reading, its gross the book's worth at fresh prices less the open's or why it is unvalued,
+    /// read against the iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit when no entry sizes a
     /// trade.
     pub fn viability(
         &self,
         now: DateTime<Utc>,
         trade_size: Option<DollarVolume>,
     ) -> Result<ViabilityRead, ViabilityUnread> {
-        let worth = self
-            .book
-            .value(|symbol| self.fresh_price(symbol, now))
-            .map_err(ViabilityUnread::Unvalued)?;
+        let gross = match self.book.value(|symbol| self.fresh_price(symbol, now)) {
+            Ok(worth) => Gross::Valued(Cash::from_units(worth.units() - self.opening.units())),
+            Err(refusal) => Gross::Unvalued(refusal),
+        };
         let trade_size = trade_size.unwrap_or(DollarVolume::from_units(
             self.settings.limits.per_name().units(),
         ));
@@ -408,8 +406,8 @@ impl<D: Decide> Session<D> {
         Ok(ViabilityRead::new(
             SessionDate::at(self.open),
             self.viability,
-            Cash::from_units(worth.units() - self.opening.units()),
-            Fees::Modeled(self.fees),
+            gross,
+            Fees::Modeled(self.fees.clone()),
             iso_line,
             None,
         ))
@@ -745,7 +743,7 @@ impl<D: Decide> Session<D> {
             Trigger::Read(read) => (
                 DecisionTrigger::Read {
                     symbol: read.symbol().clone(),
-                    quote: read.quote().get(),
+                    quote: read.quote(),
                     touch: read.touch(),
                 },
                 Some((now - read.at()).num_microseconds().unwrap_or(i64::MAX)),
@@ -844,11 +842,13 @@ impl<D: Decide> Session<D> {
         for outcome in outcomes {
             match outcome {
                 OrderOutcome::Closed(Some(fill)) => {
+                    // Every live order crosses until task 11c adds resting ones, which must price their own liquidity.
                     let fee =
                         self.cost
                             .fees()
                             .per_share(Liquidity::Removing, fill.side(), fill.price());
-                    self.fees = self.fees.combine(ModeledFees::of(fee, fill.shares()));
+                    self.fees =
+                        std::mem::take(&mut self.fees).combine(ModeledFees::of(fee, fill.shares()));
                     self.book = std::mem::take(&mut self.book).combine(Book::of(fill));
                     self.losses.take(fill);
                     self.fills.push(fill.clone());

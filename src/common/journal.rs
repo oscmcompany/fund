@@ -1193,7 +1193,9 @@ mod tests {
                 "2026-10-07T14:05:01Z".parse().unwrap(),
                 DecisionTrigger::Read {
                     symbol: Symbol::new("SPY").unwrap(),
-                    quote: 12,
+                    quote: crate::common::fold::event::EventNumber::new(
+                        std::num::NonZeroU64::new(12).unwrap(),
+                    ),
                     touch: crate::common::order::DecisionQuote::Unquoted {
                         cause: crate::common::order::QuoteAbsence::NoneFolded,
                     },

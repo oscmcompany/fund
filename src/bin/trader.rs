@@ -398,6 +398,19 @@ async fn trade(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let deadline = close + CLOSE_GRACE;
     let drained = || std::mem::take(&mut *streamed.lock().unwrap_or_else(PoisonError::into_inner));
+    // Taken at the close and at a halt; a refused write is logged, which the alarms read, and the run's ending stands.
+    let read_viability = |session: &Session<_>, journal: &mut Journal| match session
+        .viability(Utc::now(), playbook.trade_size())
+    {
+        Ok(reading) => {
+            if let Err(error) =
+                journal.append(Utc::now(), Observation::ViabilityRead(Box::new(reading)))
+            {
+                tracing::error!(%error, "Viability reading was not journaled");
+            }
+        }
+        Err(cause) => tracing::warn!(%cause, "Viability not read"),
+    };
     // The stream is stopped on every way out of the session, so it never outlives the trading it feeds.
     let ran = async {
         loop {
@@ -431,22 +444,16 @@ async fn trade(
             }
             match session.standing() {
                 Standing::Trading => {}
-                Standing::Halted(cause) => return Ok(Ran::Halted(cause.clone())),
+                Standing::Halted(cause) => {
+                    read_viability(&session, journal);
+                    return Ok(Ran::Halted(cause.clone()));
+                }
             }
             if session.built_through_close() {
                 break;
             }
         }
-        match session.viability(Utc::now(), playbook.trade_size()) {
-            Ok(reading) => {
-                if let Err(error) =
-                    journal.append(Utc::now(), Observation::ViabilityRead(Box::new(reading)))
-                {
-                    tracing::error!(%error, "Viability reading was not journaled");
-                }
-            }
-            Err(cause) => tracing::warn!(%cause, "Viability not read"),
-        }
+        read_viability(&session, journal);
         match broker.book().await {
             Ok(held) if held.positions().is_empty() => Ok(Ran::ToTheClose),
             Ok(held) => Ok(Ran::HeldAtTheClose {

@@ -7,13 +7,13 @@ use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::Cash;
+use crate::common::book::{Cash, ValuationRefusal};
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, Threshold};
-use crate::common::cost::fees::ChargeRefusal;
+use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind};
 use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
 use crate::common::market::{DollarVolume, Shares, Symbol};
-use crate::common::monoid::Monoid;
+use crate::common::monoid::{Monoid, Tally};
 use crate::common::time::SessionDate;
 
 /// The least and greatest floor among the candidates a session priced; producer: `PricedCost::floor`, the cost model's
@@ -135,11 +135,11 @@ impl Monoid for ViabilityTally {
 }
 
 /// The fees a session's fills would have paid under the cost model's regime, priced per fill since the paper account
-/// charges none, with the count of fills the regime refused to price.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// charges none, with the fills the regime refused to price counted by why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeledFees {
     total: Cash,
-    unpriced: u64,
+    unpriced: Tally<ChargeRefusalKind>,
 }
 
 impl ModeledFees {
@@ -148,11 +148,11 @@ impl ModeledFees {
         match fee {
             Ok(fee) => Self {
                 total: per_share_times(fee.max(PerShare::ZERO), shares),
-                unpriced: 0,
+                unpriced: Tally::default(),
             },
-            Err(_) => Self {
+            Err(refusal) => Self {
                 total: Cash::default(),
-                unpriced: 1,
+                unpriced: Tally::of(ChargeRefusalKind::from(refusal)),
             },
         }
     }
@@ -161,8 +161,8 @@ impl ModeledFees {
         self.total
     }
 
-    pub fn unpriced(&self) -> u64 {
-        self.unpriced
+    pub fn unpriced(&self) -> &Tally<ChargeRefusalKind> {
+        &self.unpriced
     }
 }
 
@@ -174,20 +174,20 @@ impl Monoid for ModeledFees {
     fn combine(self, other: Self) -> Self {
         Self {
             total: Cash::from_units(self.total.units() + other.total.units()),
-            unpriced: self.unpriced.saturating_add(other.unpriced),
+            unpriced: self.unpriced.combine(other.unpriced),
         }
     }
 }
 
 /// Where a session's fees came from; the paper account charges none, so they are modeled, not charged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fees {
     Modeled(ModeledFees),
 }
 
 impl Fees {
-    fn total(self) -> Cash {
+    fn total(&self) -> Cash {
         match self {
             Self::Modeled(modeled) => modeled.total,
         }
@@ -304,18 +304,25 @@ impl Capacity {
     }
 }
 
-/// One session's viability reading, journaled at its close.
+/// The book's worth at the end of a session less at the open, or why the book could not be valued then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gross {
+    Valued(Cash),
+    Unvalued(ValuationRefusal),
+}
+
+/// One session's viability reading, journaled at its close or its halt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViabilityRead {
     session: SessionDate,
     tally: ViabilityTally,
-    /// The book's worth at the close less at the open.
-    gross: Cash,
+    gross: Gross,
     fees: Fees,
-    /// `gross` less the fees, the net per session the target is read against.
-    net: Cash,
+    /// `gross` less the fees, the net per session the target is read against; `None` when `gross` is unvalued.
+    net: Option<Cash>,
     iso_line: IsoLine,
-    /// `None` when nothing was admitted, so there is no net per trade.
+    /// `None` when nothing was admitted or the net is unvalued, so there is no net per trade.
     reach: Option<Reach>,
     /// `None` until capacity is measured.
     capacity: Option<Capacity>,
@@ -325,13 +332,16 @@ impl ViabilityRead {
     pub fn new(
         session: SessionDate,
         tally: ViabilityTally,
-        gross: Cash,
+        gross: Gross,
         fees: Fees,
         iso_line: IsoLine,
         capacity: Option<Capacity>,
     ) -> Self {
-        let net = Cash::from_units(gross.units() - fees.total().units());
-        let reach = (tally.admitted > 0).then(|| {
+        let net = match &gross {
+            Gross::Valued(gross) => Some(Cash::from_units(gross.units() - fees.total().units())),
+            Gross::Unvalued(_) => None,
+        };
+        let reach = net.filter(|_| tally.admitted > 0).map(|net| {
             iso_line.reach(Cash::from_units(
                 net.units().div_euclid(i128::from(tally.admitted)),
             ))
@@ -352,7 +362,11 @@ impl ViabilityRead {
         &self.tally
     }
 
-    pub fn net(&self) -> Cash {
+    pub fn gross(&self) -> &Gross {
+        &self.gross
+    }
+
+    pub fn net(&self) -> Option<Cash> {
         self.net
     }
 
@@ -518,15 +532,22 @@ mod tests {
             ..ViabilityTally::default()
         };
         let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
-        let reading = ViabilityRead::new(session, two, cash(30), fees, line, None);
+        let reading = ViabilityRead::new(
+            session,
+            two,
+            Gross::Valued(cash(30)),
+            fees.clone(),
+            line,
+            None,
+        );
         assert_eq!(
             (reading.net(), reading.reach()),
-            (cash(24), Some(Reach::Trades(2)))
+            (Some(cash(24)), Some(Reach::Trades(2)))
         );
         let none = ViabilityRead::new(
             session,
             ViabilityTally::default(),
-            cash(30),
+            Gross::Valued(cash(30)),
             fees,
             line,
             None,
@@ -538,5 +559,64 @@ mod tests {
             serde_json::from_str::<ViabilityRead>(&written).unwrap(),
             reading
         );
+    }
+
+    /// A halted session whose book cannot be valued still journals what it admitted and the fees it paid, with no net
+    /// and no reach, the unvalued name kept as the cause.
+    #[test]
+    fn test_an_unvalued_reading_keeps_its_tally_and_names_why() {
+        let line = IsoLine::new(cash(20), DollarVolume::from_units(100)).unwrap();
+        let one = ViabilityTally {
+            admitted: 1,
+            ..ViabilityTally::default()
+        };
+        let refusal = ValuationRefusal::Unpriced {
+            symbol: Symbol::new("AAA").unwrap(),
+        };
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let reading = ViabilityRead::new(
+            session,
+            one,
+            Gross::Unvalued(refusal.clone()),
+            Fees::Modeled(ModeledFees::of(Ok(per_share(3)), Shares::from_units(2))),
+            line,
+            None,
+        );
+        assert_eq!(
+            (reading.gross(), reading.net(), reading.reach()),
+            (&Gross::Unvalued(refusal), None, None)
+        );
+        assert_eq!(reading.tally().admitted_count(), 1);
+        let written = serde_json::to_string(&reading).unwrap();
+        assert!(written.contains("\"unvalued\""), "{written}");
+        assert_eq!(
+            serde_json::from_str::<ViabilityRead>(&written).unwrap(),
+            reading
+        );
+    }
+
+    /// A fill the regime refused counts under why it was refused, beside any priced fill's total.
+    #[test]
+    fn test_unpriced_fills_are_counted_by_refusal_kind() {
+        let below = ChargeRefusal::CapBelowDollar {
+            price: crate::common::market::Price::from_ticks(500_000).unwrap(),
+        };
+        let fees = [
+            ModeledFees::of(Err(below), Shares::from_units(1)),
+            ModeledFees::of(Err(below), Shares::from_units(1)),
+            ModeledFees::of(Ok(per_share(3)), Shares::from_units(2)),
+        ]
+        .into_iter()
+        .fold(ModeledFees::empty(), Monoid::combine);
+        assert_eq!(fees.total(), cash(6));
+        assert_eq!(
+            fees.unpriced().counts(),
+            &BTreeMap::from([(
+                ChargeRefusalKind::CapBelowDollar,
+                NonZeroU64::new(2).unwrap()
+            )])
+        );
+        let written = serde_json::to_string(&fees).unwrap();
+        assert!(written.contains("\"cap_below_dollar\":2"), "{written}");
     }
 }

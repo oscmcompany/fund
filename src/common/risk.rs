@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
+use crate::common::fold::event::EventNumber;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::DecisionQuote;
@@ -329,7 +330,7 @@ pub enum DecisionTrigger {
     Read {
         symbol: Symbol,
         /// The fold's number of the quote update the read was scheduled by.
-        quote: u64,
+        quote: EventNumber,
         touch: DecisionQuote,
     },
 }

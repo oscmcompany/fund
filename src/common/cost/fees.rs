@@ -155,7 +155,24 @@ impl AccessFeeCap {
 }
 
 /// Why the fees on a fill could not be charged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, strum::EnumDiscriminants)]
+#[strum_discriminants(
+    name(ChargeRefusalKind),
+    vis(pub),
+    derive(
+        PartialOrd,
+        Ord,
+        Hash,
+        Serialize,
+        Deserialize,
+        strum::Display,
+        strum::EnumString,
+        strum::IntoStaticStr,
+        strum::EnumIter
+    ),
+    serde(rename_all = "snake_case"),
+    strum(serialize_all = "snake_case")
+)]
 pub enum ChargeRefusal {
     #[error("the fees are out of range: {0}")]
     OutOfRange(#[from] PerShareRefusal),

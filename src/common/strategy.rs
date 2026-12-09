@@ -259,8 +259,8 @@ fn capped_to(held: Position, wanted: Holding) -> Holding {
 }
 
 /// The decision `progress` of the way from `from` to `to`, each name rolled as `roll` rolls a target; a rolled holding
-/// past what `book` holds keeps the licence of whichever decision wanted it on that side, the incoming one first, and
-/// is capped to the book when neither did.
+/// past what `book` holds keeps the licence of whichever decision wanted at least as much on that side, the incoming
+/// one first, so an admission never licenses more than it sized, and is capped to the book when neither did.
 pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progress) -> Decided {
     let rolled = roll(&from.target(), &to.target(), progress);
     let symbols: BTreeSet<&Symbol> = from.wants.keys().chain(to.wants.keys()).collect();
@@ -274,6 +274,7 @@ pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progres
                 [to.wants.get(symbol), from.wants.get(symbol)]
                     .into_iter()
                     .flatten()
+                    .filter(|want| want.holding().shares() >= holding.shares())
                     .find_map(|want| want.licence(side))
             });
             let want = match (raises, licence) {
@@ -844,7 +845,8 @@ mod tests {
     }
 
     /// Halfway from an entry of 4 to flat holds 2 under the entry's licence, more than the book's 1; halfway from flat
-    /// to a keep of the book's 1 keeps a half; with no licence a rolled holding past the book is capped to it.
+    /// to a keep of the book's 1 keeps a half; with no licence a rolled holding past the book is capped to it; halfway from
+    /// a paper 4 to an entry of 1 holds 2.5 under the paper licence, since the admission sized only 1.
     #[test]
     fn test_a_rolled_decision_keeps_the_licence_of_what_it_rolls_toward_or_from() {
         let book = holding(&BTreeMap::from([(
@@ -881,6 +883,18 @@ mod tests {
         assert!(matches!(
             roll_decided(&Decided::flat(), &paper, &book, half).wants()[&symbol("AAA")],
             Want::Exercise { .. }
+        ));
+        let small_entry = Decided::flat()
+            .enter(
+                &Book::default(),
+                symbol("AAA"),
+                Shares::whole(1).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        assert!(matches!(
+            roll_decided(&paper, &small_entry, &Book::default(), half).wants()[&symbol("AAA")],
+            Want::Exercise { holding, .. } if holding == Holding::from(Shares::from_units(2_500_000))
         ));
     }
 
