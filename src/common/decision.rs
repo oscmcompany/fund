@@ -3,15 +3,12 @@
 
 use std::num::NonZeroUsize;
 
-use chrono::{DateTime, Utc};
-
 use crate::common::book::Side;
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, ExpectRefusal, expect};
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::fold::read::{Feature, Read};
 use crate::common::laboratory::entry::{basis_points_millionths, displayed, trailing_spread};
-use crate::common::laboratory::trades::Trade;
 use crate::common::learning::boosting::ensemble::{Booster, WidthError};
 use crate::common::learning::matrix::Matrix;
 use crate::common::learning::recipe::{Recipe, RecipeRefusal};
@@ -163,27 +160,6 @@ impl ForecastModel {
     }
 }
 
-/// A declared price band: a trade whose exit sits more than this many basis points from its entry is counted as out
-/// of band in `Walked::banded`, never refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PriceBand(std::num::NonZeroU32);
-
-impl PriceBand {
-    pub fn from_basis_points(basis_points: std::num::NonZeroU32) -> Self {
-        Self(basis_points)
-    }
-
-    pub fn basis_points(self) -> std::num::NonZeroU32 {
-        self.0
-    }
-
-    /// Whether `exit` lies within the band of `entry`, compared in exact ticks.
-    pub fn holds(self, entry: Price, exit: Price) -> bool {
-        let (entry, exit) = (i128::from(entry.ticks()), i128::from(exit.ticks()));
-        (exit - entry).abs() * 10_000 <= i128::from(self.0.get()) * entry
-    }
-}
-
 /// Whether each trade's share ask is capped at the touch's displayed depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,66 +168,11 @@ pub enum DepthCap {
     Displayed,
 }
 
-/// How many entries an arm may make in one name within a span, so a spike read again and again enters it a bounded
-/// number of times; every sizing declares one, `Unlimited` included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryCap {
-    Unlimited,
-    PerSpan {
-        entries: std::num::NonZeroU32,
-        span: Span,
-    },
-}
-
-/// A positive length of time an entry cap counts over; a zero or negative span would count no entry and leave the
-/// cap unlimited in all but name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span(chrono::TimeDelta);
-
-/// A span refused for not being positive, with the length given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("an entry cap's span of {length} is not positive")]
-pub struct NonPositiveSpan {
-    pub length: chrono::TimeDelta,
-}
-
-impl Span {
-    pub fn new(length: chrono::TimeDelta) -> Result<Self, NonPositiveSpan> {
-        match length > chrono::TimeDelta::zero() {
-            true => Ok(Self(length)),
-            false => Err(NonPositiveSpan { length }),
-        }
-    }
-
-    pub fn length(self) -> chrono::TimeDelta {
-        self.0
-    }
-}
-
-impl EntryCap {
-    /// Whether `entries`, one instant per entry kept, already hold the cap inside the span ending at `at`, the span's
-    /// far end excluded.
-    pub fn full(self, entries: &[DateTime<Utc>], at: DateTime<Utc>) -> bool {
-        match self {
-            Self::Unlimited => false,
-            Self::PerSpan { entries: cap, span } => {
-                let recent = entries
-                    .iter()
-                    .filter(|entered| at - span.length() < **entered && **entered <= at)
-                    .count();
-                recent >= cap.get() as usize
-            }
-        }
-    }
-}
-
 /// How an arm sizes each admitted trade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizing {
     notional: DollarVolume,
     cap: DepthCap,
-    entries: EntryCap,
-    band: PriceBand,
 }
 
 /// Why a sizing rule was refused.
@@ -260,19 +181,9 @@ pub struct Sizing {
 pub struct ZeroNotional;
 
 impl Sizing {
-    pub fn new(
-        notional: DollarVolume,
-        cap: DepthCap,
-        entries: EntryCap,
-        band: PriceBand,
-    ) -> Result<Self, ZeroNotional> {
+    pub fn new(notional: DollarVolume, cap: DepthCap) -> Result<Self, ZeroNotional> {
         match notional.units() > 0 {
-            true => Ok(Self {
-                notional,
-                cap,
-                entries,
-                band,
-            }),
+            true => Ok(Self { notional, cap }),
             false => Err(ZeroNotional),
         }
     }
@@ -283,23 +194,6 @@ impl Sizing {
 
     pub fn cap(self) -> DepthCap {
         self.cap
-    }
-
-    pub fn entries(self) -> EntryCap {
-        self.entries
-    }
-
-    pub fn band(self) -> PriceBand {
-        self.band
-    }
-
-    /// `trade` marked with what its exit quote displayed on the exit's side under `DepthCap::Displayed`, the walked
-    /// size kept, so the booking reads both; uncapped sizing marks nothing.
-    pub fn exit_capped(self, trade: Trade, displayed: Shares) -> Trade {
-        match self.cap {
-            DepthCap::Uncapped => trade,
-            DepthCap::Displayed => trade.capped(displayed),
-        }
     }
 
     /// Share count for `side` at `entry_price` against `touch`, or `None` when capped or rounded down to zero shares.

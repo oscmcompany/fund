@@ -14,8 +14,8 @@ use crate::common::book::Side;
 use crate::common::cost::FillBound;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 pub use crate::common::decision::{
-    CalibrationSlope, DepthCap, EntryCap, ForecastModel, InvalidSlope, ModelRefusal,
-    NonPositiveSpan, PriceBand, Scorer, Sizing, Span, ZeroNotional,
+    CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Scorer, Sizing,
+    ZeroNotional,
 };
 use crate::common::decision::{Declined, assess, read_trailing_spread};
 use crate::common::fold::event::EventNumber;
@@ -41,8 +41,8 @@ use crate::common::learning::execution::{
 };
 use crate::common::learning::matrix::Matrix;
 use crate::common::learning::registry::{Inputs, InputsRefusal, Weights, WeightsRefusal};
-use crate::common::market::Symbol;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
+use crate::common::market::{Price, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
@@ -153,6 +153,120 @@ impl EntryRule {
     }
 }
 
+/// A declared price band: a trade whose exit sits more than this many basis points from its entry is counted as out
+/// of band in `Walked::banded`, never refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriceBand(std::num::NonZeroU32);
+
+impl PriceBand {
+    pub fn from_basis_points(basis_points: std::num::NonZeroU32) -> Self {
+        Self(basis_points)
+    }
+
+    pub fn basis_points(self) -> std::num::NonZeroU32 {
+        self.0
+    }
+
+    /// Whether `exit` lies within the band of `entry`, compared in exact ticks.
+    fn holds(self, entry: Price, exit: Price) -> bool {
+        let (entry, exit) = (i128::from(entry.ticks()), i128::from(exit.ticks()));
+        (exit - entry).abs() * 10_000 <= i128::from(self.0.get()) * entry
+    }
+}
+
+/// How many entries an arm may make in one name within a span, so a spike read again and again enters it a bounded
+/// number of times; every arm declares one, `Unlimited` included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryCap {
+    Unlimited,
+    PerSpan {
+        entries: std::num::NonZeroU32,
+        span: Span,
+    },
+}
+
+/// A positive length of time an entry cap counts over; a zero or negative span would count no entry and leave the
+/// cap unlimited in all but name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span(chrono::TimeDelta);
+
+/// A span refused for not being positive, with the length given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("an entry cap's span of {length} is not positive")]
+pub struct NonPositiveSpan {
+    pub length: chrono::TimeDelta,
+}
+
+impl Span {
+    pub fn new(length: chrono::TimeDelta) -> Result<Self, NonPositiveSpan> {
+        match length > chrono::TimeDelta::zero() {
+            true => Ok(Self(length)),
+            false => Err(NonPositiveSpan { length }),
+        }
+    }
+
+    pub fn length(self) -> chrono::TimeDelta {
+        self.0
+    }
+}
+
+impl EntryCap {
+    /// Whether `entries`, one instant per entry kept, already hold the cap inside the span ending at `at`, the span's
+    /// far end excluded.
+    fn full(self, entries: &[DateTime<Utc>], at: DateTime<Utc>) -> bool {
+        match self {
+            Self::Unlimited => false,
+            Self::PerSpan { entries: cap, span } => {
+                let recent = entries
+                    .iter()
+                    .filter(|entered| at - span.length() < **entered && **entered <= at)
+                    .count();
+                recent >= cap.get() as usize
+            }
+        }
+    }
+}
+
+/// How a walk arm sizes each admitted trade: the decision's sizing, with how often it may enter a name and the band its
+/// exits are counted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmSizing {
+    sizing: Sizing,
+    entries: EntryCap,
+    band: PriceBand,
+}
+
+impl ArmSizing {
+    pub fn new(sizing: Sizing, entries: EntryCap, band: PriceBand) -> Self {
+        Self {
+            sizing,
+            entries,
+            band,
+        }
+    }
+
+    pub fn sizing(self) -> Sizing {
+        self.sizing
+    }
+
+    pub fn entries(self) -> EntryCap {
+        self.entries
+    }
+
+    pub fn band(self) -> PriceBand {
+        self.band
+    }
+
+    /// `trade` marked with what its exit quote displayed on the exit's side under `DepthCap::Displayed`, the walked
+    /// size kept, so the booking reads both; uncapped sizing marks nothing.
+    fn exit_capped(self, trade: Trade, displayed: Shares) -> Trade {
+        match self.sizing.cap() {
+            DepthCap::Uncapped => trade,
+            DepthCap::Displayed => trade.capped(displayed),
+        }
+    }
+}
+
 /// Keeps the trades `cap` allows, read in entry-time order per name whatever order they were collected in, and
 /// returns each dropped trade's name and entry instant; a stable sort keeps the collected order at one instant.
 fn within_cap(trades: &mut Vec<Trade>, cap: EntryCap) -> Vec<(Symbol, DateTime<Utc>)> {
@@ -180,7 +294,7 @@ pub struct WalkArm {
     thresholds: Thresholds,
     horizon: Horizon,
     entry: EntryRule,
-    sizing: Sizing,
+    sizing: ArmSizing,
 }
 
 impl WalkArm {
@@ -191,7 +305,7 @@ impl WalkArm {
         thresholds: Thresholds,
         horizon: Horizon,
         entry: EntryRule,
-        sizing: Sizing,
+        sizing: ArmSizing,
     ) -> Self {
         Self {
             name,
@@ -787,6 +901,7 @@ impl<'a> WalkState<'a> {
             }
             let Some(shares) =
                 arm.sizing
+                    .sizing()
                     .shares(&pending_entry.touch, decision.side, entered.price())
             else {
                 self.tally_refusal(&arm.name, WalkDecisionRefusal::ZeroShares);
@@ -821,7 +936,11 @@ impl<'a> WalkState<'a> {
                     continue;
                 }
             };
-            if !arm.sizing.band().holds(trade.entered().price(), trade.exit()) {
+            if !arm
+                .sizing
+                .band()
+                .holds(trade.entered().price(), trade.exit())
+            {
                 self.banded.add((arm.name.clone(), trade.symbol().clone()));
             }
             for &threshold in &decision.thresholds {
@@ -1175,24 +1294,20 @@ mod tests {
             span: Span::new(chrono::TimeDelta::seconds(60)).unwrap(),
         };
         assert_eq!(
-            Sizing::new(
-                notional,
-                DepthCap::Displayed,
+            ArmSizing::new(
+                Sizing::new(notional, DepthCap::Displayed).unwrap(),
                 cap,
                 PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap())
             )
-            .unwrap()
             .entries(),
             cap
         );
         assert_eq!(
-            Sizing::new(
-                notional,
-                DepthCap::Uncapped,
+            ArmSizing::new(
+                Sizing::new(notional, DepthCap::Uncapped).unwrap(),
                 EntryCap::Unlimited,
                 PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap())
             )
-            .unwrap()
             .entries(),
             EntryCap::Unlimited
         );
@@ -1736,13 +1851,7 @@ mod tests {
     #[test]
     fn test_a_sizing_rule_keeps_its_notional() {
         let notional = DollarVolume::of(price(1_000), Shares::whole(100).unwrap());
-        let sizing = Sizing::new(
-            notional,
-            DepthCap::Displayed,
-            EntryCap::Unlimited,
-            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        let sizing = Sizing::new(notional, DepthCap::Displayed).unwrap();
         // 100 shares at 10.00, in ticks times share units.
         assert_eq!(sizing.notional().units(), 1_000_000_000_000_000);
         assert_eq!(sizing.cap(), DepthCap::Displayed);
@@ -1767,8 +1876,6 @@ mod tests {
         let capped = Sizing::new(
             DollarVolume::of(price(1_000), Shares::whole(100).unwrap()),
             DepthCap::Displayed,
-            EntryCap::Unlimited,
-            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
         )
         .unwrap();
         assert_eq!(
@@ -1780,13 +1887,7 @@ mod tests {
             Some(Shares::whole(25).unwrap())
         );
         // Notional smaller than one share unit rounds down to zero shares.
-        let tiny = Sizing::new(
-            DollarVolume::from_units(1),
-            DepthCap::Uncapped,
-            EntryCap::Unlimited,
-            PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        let tiny = Sizing::new(DollarVolume::from_units(1), DepthCap::Uncapped).unwrap();
         assert_eq!(tiny.shares(&touch, Side::Buy, price(1_002)), None);
     }
 
@@ -1824,20 +1925,20 @@ mod tests {
             Threshold::from_hundredths(1_000),
         ])
         .unwrap();
-        let sizing = Sizing::new(
-            DollarVolume::of(price(1_000), Shares::whole(50).unwrap()),
-            DepthCap::Displayed,
+        let sizing = ArmSizing::new(
+            Sizing::new(
+                DollarVolume::of(price(1_000), Shares::whole(50).unwrap()),
+                DepthCap::Displayed,
+            )
+            .unwrap(),
             EntryCap::Unlimited,
             PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
-        let tiny_sizing = Sizing::new(
-            DollarVolume::from_units(1),
-            DepthCap::Uncapped,
+        );
+        let tiny_sizing = ArmSizing::new(
+            Sizing::new(DollarVolume::from_units(1), DepthCap::Uncapped).unwrap(),
             EntryCap::Unlimited,
             PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        );
 
         // EntryRule::choose refuses weights that read fewer names than the order inputs (13).
         let one = Inputs::try_from(vec!["quote_imbalance".to_string()]).unwrap();
@@ -2126,13 +2227,15 @@ mod tests {
         ])
         .unwrap();
         let thresholds = Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap();
-        let sizing = Sizing::new(
-            DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
-            DepthCap::Uncapped,
+        let sizing = ArmSizing::new(
+            Sizing::new(
+                DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+                DepthCap::Uncapped,
+            )
+            .unwrap(),
             EntryCap::Unlimited,
             PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        );
         let arm = WalkArm::new(
             Name::new("cross").unwrap(),
             ridge_model(),
@@ -2189,13 +2292,15 @@ mod tests {
         let trading = session();
         let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
         let thresholds = Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap();
-        let sizing = Sizing::new(
-            DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
-            DepthCap::Uncapped,
+        let sizing = ArmSizing::new(
+            Sizing::new(
+                DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+                DepthCap::Uncapped,
+            )
+            .unwrap(),
             EntryCap::Unlimited,
             PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        );
         let design = SampleDesign::new(
             SampleSeed::new(1),
             SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
@@ -2345,13 +2450,15 @@ mod tests {
                 Thresholds::new(vec![threshold]).unwrap(),
                 thirty,
                 EntryRule::Cross,
-                Sizing::new(
-                    DollarVolume::of(price(1_002), Shares::whole(10).unwrap()),
-                    DepthCap::Displayed,
+                ArmSizing::new(
+                    Sizing::new(
+                        DollarVolume::of(price(1_002), Shares::whole(10).unwrap()),
+                        DepthCap::Displayed,
+                    )
+                    .unwrap(),
                     EntryCap::Unlimited,
                     PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-                )
-                .unwrap(),
+                ),
             );
             let mut sample_writer =
                 SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
@@ -2479,13 +2586,15 @@ mod tests {
         let sixty = Horizon::After(NonZeroU32::new(60).unwrap());
         let two_minutes = Horizon::After(NonZeroU32::new(120).unwrap());
         let thresholds = Thresholds::new(vec![Threshold::from_hundredths(100)]).unwrap();
-        let sizing = Sizing::new(
-            DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
-            DepthCap::Uncapped,
+        let sizing = ArmSizing::new(
+            Sizing::new(
+                DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+                DepthCap::Uncapped,
+            )
+            .unwrap(),
             EntryCap::Unlimited,
             PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        );
         let design = SampleDesign::new(
             SampleSeed::new(1),
             SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
@@ -2731,13 +2840,15 @@ mod tests {
             Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap(),
             thirty,
             EntryRule::Cross,
-            Sizing::new(
-                DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
-                DepthCap::Uncapped,
+            ArmSizing::new(
+                Sizing::new(
+                    DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+                    DepthCap::Uncapped,
+                )
+                .unwrap(),
                 EntryCap::Unlimited,
                 PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-            )
-            .unwrap(),
+            ),
         );
         let design = SampleDesign::new(
             SampleSeed::new(1),
@@ -2854,13 +2965,15 @@ mod tests {
     fn chunked_arms() -> Vec<WalkArm> {
         let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
         let thresholds = Thresholds::new(vec![Threshold::from_hundredths(1_000)]).unwrap();
-        let sizing = Sizing::new(
-            DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
-            DepthCap::Uncapped,
+        let sizing = ArmSizing::new(
+            Sizing::new(
+                DollarVolume::of(price(1_000), Shares::whole(10).unwrap()),
+                DepthCap::Uncapped,
+            )
+            .unwrap(),
             EntryCap::Unlimited,
             PriceBand::from_basis_points(std::num::NonZeroU32::new(1_000).unwrap()),
-        )
-        .unwrap();
+        );
         [
             ("cross_thirty", thirty, EntryRule::Cross),
             ("cross_close", Horizon::Close, EntryRule::Cross),
