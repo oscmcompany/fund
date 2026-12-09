@@ -26,7 +26,7 @@ use fund::common::storage::{ConfigurationKey, Host, Key, ObjectKey, Provider, Se
 use fund::common::strategy::Decide;
 use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
-use fund::common::viability::Coverage;
+use fund::common::viability::{CoverageRead, CoverageSource};
 use fund::execution::CachedTradability;
 use fund::ingest::alpaca::Alpaca;
 use fund::ingest::{FetchError, VariableRefusal};
@@ -36,7 +36,7 @@ use fund::storage::reference::{SnapshotError, latest_conditions};
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
 use fund::trader::parameters::Parameters;
 use fund::trader::{
-    DecisionInterval, Session, SessionError, Standing, coverage, last_closes,
+    DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
     quote_outcomes_folded, resumed, streamed_quotes, warm,
 };
 
@@ -375,9 +375,20 @@ async fn trade(
         opening = opening.dollars(),
         "Session opened"
     );
-    // A run after an earlier run's fills resumes the session, so its tally misses what that run admitted; the start
-    // is the session-opened record's instant.
-    let coverage = coverage(&fills, started);
+    // A run after an earlier run's opening or decision resumes the session, so its tally misses what that run
+    // admitted; the start is the session-opened record's instant, and an unread journal falls back to the fills.
+    let coverage = match journal.session_lines(today) {
+        Ok(lines) => CoverageRead::new(coverage(&lines, started), CoverageSource::Journal),
+        Err(error) => {
+            tracing::warn!(%error, "Journal unread, coverage read from the fills");
+            CoverageRead::new(
+                coverage_from_fills(&fills, started),
+                CoverageSource::Fills {
+                    journal_unread: error.to_string(),
+                },
+            )
+        }
+    };
     sleep_until(open).await;
     let broker = CachedTradability::new(broker);
     let streamed = Arc::new(Mutex::new(MarketState::empty()));
@@ -482,7 +493,7 @@ async fn journal_viability<D: Decide>(
     opened: &Book,
     today: SessionDate,
     trade_size: Option<DollarVolume>,
-    coverage: Coverage,
+    coverage: CoverageRead,
     journal: &mut Journal,
 ) {
     let fills = match broker.inner().fills(today.midnight()).await {

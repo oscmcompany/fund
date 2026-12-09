@@ -12,7 +12,7 @@ use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::fold::read::Read;
-use crate::common::journal::Observation;
+use crate::common::journal::{Observation, ReadLine};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
@@ -31,7 +31,8 @@ use crate::common::strategy::{Decide, Decision, Trigger};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
-    Coverage, Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
+    Coverage, CoverageRead, Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead,
+    ViabilityTally,
 };
 use crate::execution::{
     JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation, execute, flatten,
@@ -309,8 +310,24 @@ fn journal_refused(error: &std::io::Error) -> HaltCause {
     }
 }
 
-/// How much of the session a run started at `started` covers: resumed when a fill since the open came before it.
-pub fn coverage(fills: &[Fill], started: DateTime<Utc>) -> Coverage {
+/// How much of the session a run started at `started` covers: resumed when the day's journal `lines` hold an earlier
+/// run's opening or decision stamped before it.
+pub fn coverage(lines: &[ReadLine], started: DateTime<Utc>) -> Coverage {
+    let earlier = lines.iter().any(|line| match line {
+        ReadLine::Read(line) => {
+            matches!(line.event_type(), "session_opened" | "target_decided")
+                && line.timestamp() < started
+        }
+        ReadLine::Unreadable { .. } => false,
+    });
+    match earlier {
+        true => Coverage::ResumedAt(started),
+        false => Coverage::Session,
+    }
+}
+
+/// `coverage` when the day's journal does not read: resumed when a fill since the open came before `started`.
+pub fn coverage_from_fills(fills: &[Fill], started: DateTime<Utc>) -> Coverage {
     match fills.iter().any(|fill| fill.filled_against() < started) {
         true => Coverage::ResumedAt(started),
         false => Coverage::Session,
@@ -399,7 +416,7 @@ impl<D: Decide> Session<D> {
         trade_size: Option<DollarVolume>,
         opened: &Book,
         fills: &[Fill],
-        coverage: Coverage,
+        coverage: CoverageRead,
     ) -> Result<ViabilityRead, ViabilityUnread> {
         let closing = fills
             .iter()
@@ -1243,7 +1260,16 @@ mod tests {
         let opened = Book::funded(Cash::from_units(10_000 * DOLLAR));
         let fills = [bought, spy_fill("19:58:01", Side::Sell, 701_000_000)];
         let reading = session
-            .viability(at("20:00:00"), None, &opened, &fills, Coverage::Session)
+            .viability(
+                at("20:00:00"),
+                None,
+                &opened,
+                &fills,
+                CoverageRead::new(
+                    Coverage::Session,
+                    crate::common::viability::CoverageSource::Journal,
+                ),
+            )
             .unwrap();
         assert_eq!(
             reading.gross(),
@@ -1251,19 +1277,47 @@ mod tests {
         );
     }
 
-    /// A run resumes the session only when a fill since the open came before it started; a cold start after the open
-    /// with none, or only later fills, covers the whole session.
+    /// A run resumes the session when the day's journal holds an earlier run's opening before it started; a cold
+    /// start, or an opening stamped at or after the start, covers the whole session.
     #[test]
-    fn test_a_run_resumes_only_after_an_earlier_fill() {
+    fn test_a_run_resumes_only_after_an_earlier_run_journaled_the_session() {
+        let (mut journal, directory) = journal();
+        let today = SessionDate::at(at("15:00:00"));
+        let started = at("15:00:00");
+        assert_eq!(
+            coverage(&journal.session_lines(today).unwrap(), started),
+            Coverage::Session
+        );
+        let opened = Observation::SessionOpened(crate::common::journal::SessionOpened::new(
+            today,
+            &Book::funded(Cash::from_units(10_000 * DOLLAR)),
+            Cash::from_units(10_000 * DOLLAR),
+        ));
+        journal.append(at("15:00:00"), opened.clone()).unwrap();
+        assert_eq!(
+            coverage(&journal.session_lines(today).unwrap(), started),
+            Coverage::Session
+        );
+        journal.append(at("14:30:00"), opened).unwrap();
+        assert_eq!(
+            coverage(&journal.session_lines(today).unwrap(), started),
+            Coverage::ResumedAt(started)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// When the journal does not read, a run resumes only when a fill since the open came before it started.
+    #[test]
+    fn test_a_run_falls_back_to_an_earlier_fill_when_the_journal_is_unread() {
         use crate::common::book::Side;
         let started = at("15:00:00");
-        assert_eq!(coverage(&[], started), Coverage::Session);
+        assert_eq!(coverage_from_fills(&[], started), Coverage::Session);
         assert_eq!(
-            coverage(&[spy_fill("15:00:01", Side::Buy, 700_000_000)], started),
+            coverage_from_fills(&[spy_fill("15:00:01", Side::Buy, 700_000_000)], started),
             Coverage::Session
         );
         assert_eq!(
-            coverage(&[spy_fill("14:59:59", Side::Buy, 700_000_000)], started),
+            coverage_from_fills(&[spy_fill("14:59:59", Side::Buy, 700_000_000)], started),
             Coverage::ResumedAt(started)
         );
     }

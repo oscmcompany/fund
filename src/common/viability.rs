@@ -195,7 +195,8 @@ impl Monoid for ModeledFees {
     }
 }
 
-/// Where a session's fees came from; the paper account charges none, so they are modeled, not charged.
+/// Where a session's fees came from; the paper account charges none, so they are modeled, not charged, until live keys,
+/// when task 20 adds fees charged as the broker's activities report them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fees {
@@ -346,6 +347,31 @@ pub enum Coverage {
     ResumedAt(DateTime<Utc>),
 }
 
+/// Where a run read its coverage: the day's journal, or the broker's fills when the journal did not read, with why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageSource {
+    Journal,
+    Fills { journal_unread: String },
+}
+
+/// A run's coverage and where it was read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageRead {
+    coverage: Coverage,
+    source: CoverageSource,
+}
+
+impl CoverageRead {
+    pub fn new(coverage: Coverage, source: CoverageSource) -> Self {
+        Self { coverage, source }
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        self.coverage
+    }
+}
+
 /// One session's viability reading, journaled at its close or its halt; its net and reach are written for a reader
 /// and derived again when read back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +379,7 @@ pub enum Coverage {
 pub struct ViabilityRead {
     session: SessionDate,
     tally: ViabilityTally,
-    coverage: Coverage,
+    coverage: CoverageRead,
     gross: Gross,
     fees: Fees,
     iso_line: IsoLine,
@@ -366,7 +392,7 @@ pub struct ViabilityRead {
 struct ViabilityWritten {
     session: SessionDate,
     tally: ViabilityTally,
-    coverage: Coverage,
+    coverage: CoverageRead,
     gross: Gross,
     fees: Fees,
     net: Option<Cash>,
@@ -396,7 +422,7 @@ impl ViabilityRead {
     pub fn new(
         session: SessionDate,
         tally: ViabilityTally,
-        coverage: Coverage,
+        coverage: CoverageRead,
         gross: Gross,
         fees: Fees,
         iso_line: IsoLine,
@@ -417,6 +443,8 @@ impl ViabilityRead {
         &self.tally
     }
 
+    /// Trading gross: the opening book with every fill since the open, valued at the end less at the open, so cash
+    /// that moves without a fill (a transfer, a broker-billed fee, a borrow charge) is not in it.
     pub fn gross(&self) -> &Gross {
         &self.gross
     }
@@ -434,7 +462,7 @@ impl ViabilityRead {
     /// The trades at the session's net per admitted trade that reach the target; `None` when nothing was admitted, the
     /// net is unvalued, or the tally covers only a resumed run.
     pub fn reach(&self) -> Option<Reach> {
-        let admitted = match self.coverage {
+        let admitted = match self.coverage.coverage {
             Coverage::Session => self.tally.admitted,
             Coverage::ResumedAt(_) => return None,
         };
@@ -606,7 +634,7 @@ mod tests {
         let reading = ViabilityRead::new(
             session,
             two,
-            Coverage::Session,
+            CoverageRead::new(Coverage::Session, CoverageSource::Journal),
             Gross::Valued(cash(30)),
             fees.clone(),
             line,
@@ -619,7 +647,7 @@ mod tests {
         let none = ViabilityRead::new(
             session,
             ViabilityTally::default(),
-            Coverage::Session,
+            CoverageRead::new(Coverage::Session, CoverageSource::Journal),
             Gross::Valued(cash(30)),
             fees,
             line,
@@ -650,7 +678,7 @@ mod tests {
         let reading = ViabilityRead::new(
             session,
             one,
-            Coverage::Session,
+            CoverageRead::new(Coverage::Session, CoverageSource::Journal),
             Gross::Unvalued(refusal.clone()),
             Fees::Modeled(ModeledFees::of(Ok(per_share(3)), Shares::from_units(2))),
             line,
@@ -718,7 +746,7 @@ mod tests {
         let reading = ViabilityRead::new(
             session,
             two,
-            Coverage::Session,
+            CoverageRead::new(Coverage::Session, CoverageSource::Journal),
             Gross::Valued(cash(30)),
             Fees::Modeled(ModeledFees::of(Ok(per_share(3)), Shares::from_units(2))),
             line,
@@ -747,7 +775,10 @@ mod tests {
         let reading = ViabilityRead::new(
             session,
             two,
-            Coverage::ResumedAt("2026-03-02T16:00:00Z".parse().unwrap()),
+            CoverageRead::new(
+                Coverage::ResumedAt("2026-03-02T16:00:00Z".parse().unwrap()),
+                CoverageSource::Journal,
+            ),
             Gross::Valued(cash(30)),
             Fees::Modeled(ModeledFees::default()),
             line,

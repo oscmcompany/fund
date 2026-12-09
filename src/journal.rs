@@ -56,6 +56,18 @@ impl Journal {
         &self.directory
     }
 
+    /// Every line `session`'s file holds, from every run, none when no run has written it yet.
+    pub fn session_lines(
+        &self,
+        session: SessionDate,
+    ) -> io::Result<Vec<crate::common::journal::ReadLine>> {
+        match std::fs::read_to_string(self.directory.join(file_name(session))) {
+            Ok(contents) => Ok(crate::common::journal::read(&contents)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Every record in this journal's directory, from every run, oldest file first, skipping a line that is not JSON
     /// since a crash can tear the last line it wrote; panics on any other line that does not type.
     #[cfg(test)]

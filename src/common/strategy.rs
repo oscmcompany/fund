@@ -200,7 +200,8 @@ impl Decided {
     }
 
     /// Wants `shares` of `symbol` under the admission that entered them, which counted when it entered; refused as
-    /// `enter` refuses.
+    /// `enter` refuses. A renewal passes its fresh admission with the shares first entered: it licenses the holding and
+    /// never re-sizes it.
     pub fn hold(
         mut self,
         book: &Book,
