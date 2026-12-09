@@ -100,8 +100,8 @@ fn test_a_billed_read_outside_the_tape_fails_and_is_named() {
     }
 }
 
-/// A grouped import formatted across lines, with a nested group before `fetch`, and a glob import each fail, named at
-/// the line the import opens on.
+/// A grouped import formatted across lines, with a nested group before `fetch`, and a glob or aliased import each fail,
+/// the grouped one named at the line it opens on.
 #[test]
 fn test_a_multiline_or_glob_import_of_fetch_fails() {
     let grouped = "use crate::common::storage::TicksKey;\nuse crate::storage::ticks::{\n    scratch::{from_scratch},\n    MinuteStage,\n    fetch,\n};\n\nfn read() { fetch(archive, &key); }\n";
@@ -110,6 +110,13 @@ fn test_a_multiline_or_glob_import_of_fetch_fails() {
     assert!(output.contains("src/heal.rs: 2:"), "{output}");
     let (code, output) = check(&[("src/heal.rs", "use crate::storage::ticks::*;\n")]);
     assert_eq!(code, 3, "{output}");
+    for aliased in [
+        "use fund::storage::ticks as stored;\n",
+        "use fund::storage::ticks::{\n    self as stored,\n    MinuteStage,\n};\n",
+    ] {
+        let (code, output) = check(&[("src/heal.rs", aliased)]);
+        assert_eq!(code, 3, "{aliased}: {output}");
+    }
     let (code, output) = check(&[(
         "src/heal.rs",
         "use crate::storage::ticks::{\n    MinuteStage,\n    store_minutes,\n};\n",

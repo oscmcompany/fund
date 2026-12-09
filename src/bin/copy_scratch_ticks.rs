@@ -1,7 +1,6 @@
 //! Copies every session of cleaned ticks in a bucket's `scratch/ticks/` into the archive's ticks family, once, on a
-//! held archiver: `copy_scratch_ticks <source-bucket>`. Each session copied is journaled under the archiver, and one
-//! already in the family is journaled as found once its footer counts the scratch file's rows, or deleted and copied
-//! again when it does not, so a run resumes with a whole log.
+//! held archiver: `copy_scratch_ticks <source-bucket>`. Each copy is journaled, and a session already in the family is
+//! journaled as found when its footer counts the scratch file's rows, else deleted and copied again, so a rerun resumes.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -260,6 +259,10 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
                             return None;
                         }
                         skipped += 1;
+                        continue;
+                    }
+                    Found::Unverifiable { reason } => {
+                        refused.insert(path, reason);
                         continue;
                     }
                     Found::Unverified { reason } => {
