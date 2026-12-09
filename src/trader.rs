@@ -1299,8 +1299,8 @@ mod tests {
             coverage(&journal.session_lines(today).unwrap(), this_run, started),
             Coverage::Session
         );
-        let mut earlier = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
-        earlier.append(at("15:30:00"), opened).unwrap();
+        let mut other = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        other.append(at("15:30:00"), opened).unwrap();
         assert_eq!(
             coverage(&journal.session_lines(today).unwrap(), this_run, started),
             Coverage::ResumedAt(started)
