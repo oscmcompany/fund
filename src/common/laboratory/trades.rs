@@ -198,6 +198,8 @@ pub struct Trade {
     exit: Price,
     exit_cause: ExitCause,
     exit_size: ExitSize,
+    /// The read the entry was decided at, from which its borrow is read; a resting entry fills later.
+    decided_at: DateTime<Utc>,
 }
 
 /// What the exit quote displayed against a trade's walked size on the exit's side: enough for the whole, or fewer
@@ -222,6 +224,11 @@ pub enum TradeShape {
     AcrossSessions {
         entered: SessionDate,
         exited: SessionDate,
+    },
+    #[error("the decision at {decided_at} falls after the entry at {entered_at}")]
+    DecidedAfterEntry {
+        decided_at: DateTime<Utc>,
+        entered_at: DateTime<Utc>,
     },
 }
 
@@ -266,6 +273,7 @@ impl Trade {
             exit,
             exit_cause,
             exit_size: ExitSize::Whole,
+            decided_at: entered_at,
         })
     }
 
@@ -283,6 +291,22 @@ impl Trade {
 
     pub fn exit_size(&self) -> ExitSize {
         self.exit_size
+    }
+
+    /// This trade decided at the read at `decided_at`, which a resting entry fills after; a trade not given one was
+    /// decided as it entered. Refused when the decision follows the entry.
+    pub fn decided(self, decided_at: DateTime<Utc>) -> Result<Self, TradeShape> {
+        match decided_at <= self.entered_at {
+            true => Ok(Self { decided_at, ..self }),
+            false => Err(TradeShape::DecidedAfterEntry {
+                decided_at,
+                entered_at: self.entered_at,
+            }),
+        }
+    }
+
+    pub fn decided_at(&self) -> DateTime<Utc> {
+        self.decided_at
     }
 
     pub fn symbol(&self) -> &Symbol {
@@ -859,7 +883,7 @@ pub fn book(
         {
             let trade = &trades[index];
             let phase = calendar.phase_at(at);
-            let read = borrows.availability(&trade.symbol, trade.entered_at);
+            let read = borrows.availability(&trade.symbol, trade.decided_at);
             let exit_price = trade.exit_price(borrows.bound());
             let borrow = booked_borrow(read, borrows.bound());
             // Either leg's price is an observation of the tape whichever way the booking goes, so it marks the
@@ -1771,6 +1795,57 @@ mod tests {
                 },
                 ShortBorrow::Read(Borrow::Available),
             ]
+        );
+    }
+
+    /// Borrow is read at the read the entry was decided at, not at a resting entry's later fill: a snapshot known
+    /// between the two is not read, and a decision after the entry is refused.
+    #[test]
+    fn test_borrow_is_read_at_the_decision_not_the_fill() {
+        let decision = at(2, 0);
+        let borrows = Borrows::new(
+            BTreeMap::from([
+                (
+                    session(1),
+                    Snapshot::new(
+                        Stamp::Unstamped,
+                        BTreeMap::from([(symbol("AAA"), Borrow::Available)]),
+                    ),
+                ),
+                (
+                    session(2),
+                    Snapshot::new(
+                        Stamp::Known(decision + TimeDelta::seconds(30)),
+                        BTreeMap::from([(symbol("AAA"), Borrow::Unavailable)]),
+                    ),
+                ),
+            ]),
+            BracketBound::Conservative,
+        )
+        .unwrap();
+        // A short decided at 10:00 rests and fills a minute later, after the unavailable snapshot became known.
+        let resting = trade("AAA", Side::Sell, 10.0, 50.0, 49.99, 2, 1);
+        assert_eq!(resting.decided_at(), at(2, 1));
+        let decided = resting.clone().decided(decision).unwrap();
+        let booked = book(
+            &terms(free()),
+            &calendar(),
+            &borrows,
+            &sessions(&[2]),
+            vec![decided],
+        )
+        .unwrap();
+        assert!(
+            matches!(booked.bookings()[0].outcome(), Outcome::Taken { .. }),
+            "{:?}",
+            booked.bookings()[0].outcome()
+        );
+        assert_eq!(
+            resting.clone().decided(at(2, 2)),
+            Err(TradeShape::DecidedAfterEntry {
+                decided_at: at(2, 2),
+                entered_at: at(2, 1),
+            })
         );
     }
 

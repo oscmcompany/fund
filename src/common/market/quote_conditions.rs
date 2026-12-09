@@ -1,7 +1,9 @@
 //! A quote's conditions as Massive codes them, and which of them make the quote a name's touch: one carrying a firm
 //! code and no code that withdraws it, while a trading pause and its resumption carry no touch at all.
 
-use crate::common::market::trade_bars::ConditionLetter;
+use std::collections::BTreeMap;
+
+use crate::common::market::trade_bars::{ConditionLetter, Tape};
 
 /// One of Massive's bbo quote conditions, by its vendor code.
 #[derive(
@@ -344,19 +346,78 @@ pub struct UnknownQuoteCondition {
     pub name: ListedName,
 }
 
-/// Refuses `table` when it lists a code `QuoteCondition` does not name; checked on load, so a vendor's new code
-/// stops the read instead of reading as unqualified.
+/// Refuses `table` when a current row lists a code `QuoteCondition` does not name, so a vendor's new code stops the
+/// read instead of reading as unqualified; a retired row no quote carries is not checked. `latest_quote_conditions`
+/// runs it on every load, which the heal and the study path both take, and `QuoteLetters::of` runs it again.
 pub fn check(table: &QuoteConditionTable) -> Result<(), UnknownQuoteCondition> {
     match table
         .rows()
         .iter()
-        .find(|row| QuoteCondition::from_code(row.code).is_none())
+        .find(|row| !row.retired && QuoteCondition::from_code(row.code).is_none())
     {
         Some(row) => Err(UnknownQuoteCondition {
             code: row.code,
             name: row.name.clone(),
         }),
         None => Ok(()),
+    }
+}
+
+/// Why a listing's letters cannot place a quote's conditions.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LettersRefusal {
+    #[error("{0}")]
+    Unknown(#[from] UnknownQuoteCondition),
+    /// Two current quote conditions spelled with one letter on one tape, so a quote carrying it reads two ways.
+    #[error("the letter {} names conditions {first} and {second} on {tape:?}", .letter.get())]
+    Ambiguous {
+        tape: Tape,
+        letter: ConditionLetter,
+        first: u16,
+        second: u16,
+    },
+}
+
+/// The quote conditions a tape's letters spell, from the current quote-condition rows of the vendor's listing: tapes
+/// A and B under the consolidated tape's letters, tape C under the unlisted trading plan's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteLetters(BTreeMap<(Tape, ConditionLetter), QuoteCondition>);
+
+impl QuoteLetters {
+    pub fn of(table: &QuoteConditionTable) -> Result<Self, LettersRefusal> {
+        check(table)?;
+        let mut letters: BTreeMap<(Tape, ConditionLetter), QuoteCondition> = BTreeMap::new();
+        for row in table.rows().iter().filter(|row| {
+            !row.retired
+                && match row.kind {
+                    ListedKind::QuoteCondition => true,
+                    ListedKind::SettlementCondition
+                    | ListedKind::SipGeneratedFlag
+                    | ListedKind::MarketCondition => false,
+                }
+        }) {
+            let condition = QuoteCondition::from_code(row.code).expect("checked above");
+            for (tape, letter) in [
+                (Tape::ConsolidatedTape, row.consolidated_tape_letter),
+                (Tape::UnlistedTrading, row.unlisted_trading_letter),
+            ] {
+                let Some(letter) = letter else { continue };
+                if let Some(first) = letters.insert((tape, letter), condition) {
+                    return Err(LettersRefusal::Ambiguous {
+                        tape,
+                        letter,
+                        first: first.code(),
+                        second: row.code,
+                    });
+                }
+            }
+        }
+        Ok(Self(letters))
+    }
+
+    /// The condition `letter` spells on `tape`, `None` for a letter the listing does not spell there.
+    pub fn condition(&self, tape: Tape, letter: ConditionLetter) -> Option<QuoteCondition> {
+        self.0.get(&(tape, letter)).copied()
     }
 }
 
@@ -423,11 +484,75 @@ mod tests {
         assert_eq!(class(&[16, 20]), QuoteClass::Halt(Halt::Resumed));
     }
 
+    /// Letters place conditions per tape from current quote-condition rows only: tape A and B read the consolidated
+    /// letter, tape C the unlisted one, a retired or settlement row spells nothing, and a letter two current rows
+    /// share on one tape refuses the listing.
+    #[test]
+    fn test_letters_place_quote_conditions_by_tape() {
+        let row = |code, retired, kind, cta: Option<char>, utp: Option<char>| {
+            ListedQuoteCondition::new(
+                code,
+                retired,
+                kind,
+                ListedName::new(format!("condition {code}")),
+                cta.map(ConditionLetter::of),
+                utp.map(ConditionLetter::of),
+            )
+        };
+        let table = QuoteConditionTable::new(vec![
+            row(1, false, ListedKind::QuoteCondition, Some('R'), Some('R')),
+            row(13, false, ListedKind::QuoteCondition, Some('O'), Some('O')),
+            row(26, true, ListedKind::QuoteCondition, Some('M'), Some('M')),
+            row(43, false, ListedKind::QuoteCondition, Some('M'), Some('M')),
+            row(41, false, ListedKind::SettlementCondition, Some('A'), None),
+            row(81, false, ListedKind::QuoteCondition, None, Some('C')),
+        ])
+        .unwrap();
+        let letters = QuoteLetters::of(&table).unwrap();
+        let read = |tape, letter| letters.condition(tape, ConditionLetter::of(letter));
+        assert_eq!(
+            read(Tape::ConsolidatedTape, 'R'),
+            Some(QuoteCondition::RegularTwoSidedOpen)
+        );
+        assert_eq!(
+            read(Tape::UnlistedTrading, 'O'),
+            Some(QuoteCondition::Opening)
+        );
+        assert_eq!(
+            read(Tape::ConsolidatedTape, 'M'),
+            Some(QuoteCondition::LuldTradingPause)
+        );
+        assert_eq!(
+            read(Tape::UnlistedTrading, 'C'),
+            Some(QuoteCondition::CorrectedPriceIndication)
+        );
+        assert_eq!(read(Tape::ConsolidatedTape, 'C'), None);
+        assert_eq!(read(Tape::ConsolidatedTape, 'A'), None);
+        assert_eq!(read(Tape::UnlistedTrading, 'Y'), None);
+        let ambiguous = QuoteConditionTable::new(vec![
+            row(1, false, ListedKind::QuoteCondition, Some('R'), None),
+            row(13, false, ListedKind::QuoteCondition, Some('R'), None),
+        ])
+        .unwrap();
+        assert_eq!(
+            QuoteLetters::of(&ambiguous),
+            Err(LettersRefusal::Ambiguous {
+                tape: Tape::ConsolidatedTape,
+                letter: ConditionLetter::of('R'),
+                first: 1,
+                second: 13,
+            })
+        );
+    }
+
     #[test]
     fn test_the_check_refuses_a_listed_code_no_condition_names() {
         let table =
             QuoteConditionTable::new(vec![listed(1, false), listed(30, false), listed(30, true)])
                 .unwrap();
+        assert_eq!(check(&table), Ok(()));
+        // A retired row the enum does not name is history no quote carries, so it passes.
+        let table = QuoteConditionTable::new(vec![listed(1, false), listed(93, true)]).unwrap();
         assert_eq!(check(&table), Ok(()));
         let table = QuoteConditionTable::new(vec![listed(1, false), listed(93, false)]).unwrap();
         assert_eq!(

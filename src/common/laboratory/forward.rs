@@ -153,16 +153,15 @@ impl HorizonLabel {
     }
 }
 
-/// The declared silence, no firm quote and no print, a probe must sit inside to read as halted under
-/// `HaltRule::QuoteGap`.
-pub const QUOTE_GAP_HALT: TimeDelta = TimeDelta::seconds(60);
-
 /// What tells the labeler a name is halted across a probe: its quote conditions alone, or those and a silence of
 /// `gap` around the probe, for tapes whose quotes carry no halt codes and pauses a vendor marks only by withdrawing
 /// its quotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HaltRule {
-    Conditions,
+    /// Conditions alone; a pause no resumption code closes ends at the first firm quote after a print of the name or
+    /// `unresumed_pause` into it.
+    Conditions { unresumed_pause: TimeDelta },
+    /// Conditions and a silence of `gap`, which also bounds a pause no resumption code closes.
     QuoteGap { gap: TimeDelta },
 }
 
@@ -170,17 +169,28 @@ impl HaltRule {
     /// The setting a study journals the rule under.
     pub fn setting(self) -> String {
         match self {
-            Self::Conditions => "conditions".to_string(),
+            Self::Conditions { unresumed_pause } => format!(
+                "conditions_unresumed_pause_seconds={}",
+                unresumed_pause.num_seconds()
+            ),
             Self::QuoteGap { gap } => {
                 format!("conditions_and_quote_gap_seconds={}", gap.num_seconds())
             }
         }
     }
 
+    /// How long a pause no resumption code closes lasts before a firm quote alone ends it.
+    fn unresumed_pause(self) -> TimeDelta {
+        match self {
+            Self::Conditions { unresumed_pause } => unresumed_pause,
+            Self::QuoteGap { gap } => gap,
+        }
+    }
+
     /// Whether a silence from `last_seen` to `until` holds a probe inside it.
     fn silent(self, last_seen: DateTime<Utc>, until: DateTime<Utc>) -> bool {
         match self {
-            Self::Conditions => false,
+            Self::Conditions { .. } => false,
             Self::QuoteGap { gap } => until - last_seen >= gap,
         }
     }
@@ -269,10 +279,6 @@ impl std::fmt::Display for ExitCause {
         }
     }
 }
-
-/// How long a pause no resumption code ends lasts at least before a firm quote ends it, as `QUOTE_GAP_HALT`'s silence
-/// would; a print of the name ends it at the next firm quote sooner.
-pub const UNRESUMED_PAUSE: TimeDelta = QUOTE_GAP_HALT;
 
 /// A read's label at one horizon, with the instant its exit was read at and why there, or why none was read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -527,7 +533,7 @@ impl Waiting {
 type Span = (DateTime<Utc>, DateTime<Utc>);
 
 /// A name's halt as its quote conditions said: paused, or resumed and awaiting its first firm quote; a pause with no
-/// resumption code ends at the first firm quote after a print of the name or `UNRESUMED_PAUSE` into it.
+/// resumption code ends at the first firm quote after a print of the name or the rule's unresumed pause into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeHalt {
     /// Paused at `since`; `printed` once the name has printed since, which a vendor's missing resumption code leaves
@@ -548,12 +554,12 @@ impl CodeHalt {
         }
     }
 
-    /// Whether a firm quote at `known_at` ends the halt: after a resumption, or after a print or `UNRESUMED_PAUSE`
+    /// Whether a firm quote at `known_at` ends the halt: after a resumption, or after a print or `unresumed_pause`
     /// into a pause no resumption code closed.
-    fn ended_by_firm_quote(self, known_at: DateTime<Utc>) -> bool {
+    fn ended_by_firm_quote(self, known_at: DateTime<Utc>, unresumed_pause: TimeDelta) -> bool {
         match self {
             Self::Resumed { .. } => true,
-            Self::Paused { since, printed } => printed || known_at - since >= UNRESUMED_PAUSE,
+            Self::Paused { since, printed } => printed || known_at - since >= unresumed_pause,
         }
     }
 }
@@ -622,6 +628,7 @@ impl Labeler {
         horizons: &ForwardHorizons,
         resting: RestingWindow,
         session: &TradingSession,
+        halts: HaltRule,
     ) -> Self {
         let (_, close) = session.hours();
         Self {
@@ -655,13 +662,8 @@ impl Labeler {
             halted: BTreeMap::new(),
             spans: BTreeMap::new(),
             waiting: BTreeMap::new(),
-            rule: HaltRule::Conditions,
+            rule: halts,
         }
-    }
-
-    /// This labeler reading halts by `rule`; a new labeler reads them by quote conditions alone.
-    pub fn halting(self, rule: HaltRule) -> Self {
-        Self { rule, ..self }
     }
 
     /// Whether this labeler emits labels at `horizon`.
@@ -743,7 +745,7 @@ impl Labeler {
                 };
                 if let Some(halt) = self.halted.get(symbol).copied()
                     && touched
-                    && halt.ended_by_firm_quote(known_at)
+                    && halt.ended_by_firm_quote(known_at, self.rule.unresumed_pause())
                 {
                     self.halted.remove(symbol);
                     self.before_halt.remove(symbol);
@@ -1000,7 +1002,8 @@ impl Labeler {
                         cause: ExitCause::Horizon,
                     })),
                     (Probe::After(seconds), false)
-                        if !halted.contains_key(&read.symbol) && *rule == HaltRule::Conditions =>
+                        if !halted.contains_key(&read.symbol)
+                            && matches!(rule, HaltRule::Conditions { .. }) =>
                     {
                         Labeled::Horizon(read.forward(AtHorizon {
                             horizon: Horizon::After(seconds),
@@ -1334,6 +1337,9 @@ mod tests {
             &horizons,
             RestingWindow::from_seconds(seconds(resting)),
             &session(),
+            HaltRule::Conditions {
+                unresumed_pause: TimeDelta::seconds(60),
+            },
         )
     }
 
@@ -1544,8 +1550,27 @@ mod tests {
         );
     }
 
+    /// The unresumed pause is the declaration's: under two minutes a firm quote a minute in leaves the pause open,
+    /// and one past two minutes ends it.
+    #[test]
+    fn test_the_unresumed_pause_is_the_declared_span() {
+        let mut labeler = Labeler::new(
+            &ForwardHorizons::from_seconds([seconds(5)].into()),
+            RestingWindow::from_seconds(seconds(60)),
+            &session(),
+            HaltRule::Conditions {
+                unresumed_pause: TimeDelta::seconds(120),
+            },
+        );
+        labeler.observe(&halt("AAA", 1_000, Halt::Paused), |_| {});
+        labeler.observe(&quote("AAA", 62_000, two_sided(990, 992)), |_| {});
+        assert!(labeler.halted(&symbol("AAA")));
+        labeler.observe(&quote("AAA", 121_500, two_sided(990, 992)), |_| {});
+        assert!(!labeler.halted(&symbol("AAA")));
+    }
+
     /// A pause no resumption code closes ends at the first firm quote after a print of the name, or after
-    /// `UNRESUMED_PAUSE` into it with no print; a firm quote before either does not end it.
+    /// the rule's unresumed pause into it with no print; a firm quote before either does not end it.
     #[test]
     fn test_a_pause_without_a_resumption_code_ends_on_a_print_or_after_its_span() {
         let run = |events: Vec<FoldEvent>| {
@@ -1600,9 +1625,14 @@ mod tests {
     /// booked there; each held label is counted as spanning its silence, ended or still open.
     #[test]
     fn test_a_silence_past_the_gap_holds_a_probe_and_a_shorter_one_does_not() {
-        let mut labeler = labeler(&[5], 60).halting(HaltRule::QuoteGap {
-            gap: TimeDelta::seconds(60),
-        });
+        let mut labeler = Labeler::new(
+            &ForwardHorizons::from_seconds([seconds(5)].into()),
+            RestingWindow::from_seconds(seconds(60)),
+            &session(),
+            HaltRule::QuoteGap {
+                gap: TimeDelta::seconds(60),
+            },
+        );
         let mut labels = Vec::new();
         for event in [
             quote("AAA", 0, two_sided(1000, 1002)),
@@ -1675,12 +1705,18 @@ mod tests {
         );
         assert_eq!(
             HaltRule::QuoteGap {
-                gap: QUOTE_GAP_HALT
+                gap: TimeDelta::seconds(60)
             }
             .setting(),
             "conditions_and_quote_gap_seconds=60"
         );
-        assert_eq!(HaltRule::Conditions.setting(), "conditions");
+        assert_eq!(
+            HaltRule::Conditions {
+                unresumed_pause: TimeDelta::seconds(300)
+            }
+            .setting(),
+            "conditions_unresumed_pause_seconds=300"
+        );
     }
 
     #[test]

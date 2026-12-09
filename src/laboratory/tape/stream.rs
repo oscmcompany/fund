@@ -16,14 +16,13 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataP
 use parquet::file::statistics::Statistics;
 
 use super::{
-    Hours, Noted, QuoteRow, RowRefusal, StampRepairs, TapeContents, TapeRefusal, holding, merged,
-    parquet, print_columns, print_rows, quote_columns, quote_events, quote_rows, spelled, stamps,
-    tallied, typed,
+    Hours, Noted, QuoteRow, RowRefusal, StampRepairs, TapeConditions, TapeContents, TapeRefusal,
+    holding, merged, parquet, print_columns, print_rows, quote_columns, quote_events, quote_rows,
+    spelled, stamps, tallied, typed,
 };
 use crate::common::fold::event::PrintUpdate;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::Symbol;
-use crate::common::market::trade_bars::TradeConditions;
 use crate::common::storage::{EntityTag, ObjectKey, TickKey, TickKind, TickProvider};
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::depth::Refusals;
@@ -113,7 +112,7 @@ trait TickRow: Sized {
         provider: TickProvider,
         hours: Hours,
         names: &BTreeSet<Symbol>,
-        conditions: &TradeConditions,
+        conditions: &TapeConditions,
         noted: &mut Noted,
     ) -> Result<Vec<Self>, TapeRefusal>;
 }
@@ -134,10 +133,10 @@ impl TickRow for QuoteRow {
         provider: TickProvider,
         hours: Hours,
         names: &BTreeSet<Symbol>,
-        _: &TradeConditions,
+        conditions: &TapeConditions,
         noted: &mut Noted,
     ) -> Result<Vec<Self>, TapeRefusal> {
-        quote_rows(batch, provider, hours, names, noted)
+        quote_rows(batch, provider, hours, names, conditions.quotes(), noted)
     }
 }
 
@@ -157,10 +156,10 @@ impl TickRow for PrintUpdate {
         provider: TickProvider,
         hours: Hours,
         names: &BTreeSet<Symbol>,
-        conditions: &TradeConditions,
+        conditions: &TapeConditions,
         noted: &mut Noted,
     ) -> Result<Vec<Self>, TapeRefusal> {
-        print_rows(batch, provider, hours, names, conditions, noted)
+        print_rows(batch, provider, hours, names, conditions.trades(), noted)
     }
 }
 
@@ -389,7 +388,7 @@ impl<R: TickRow> TickCursor<R> {
         provider: TickProvider,
         hours: Hours,
         names: &BTreeSet<Symbol>,
-        conditions: &TradeConditions,
+        conditions: &TapeConditions,
     ) -> Result<(), TapeRefusal> {
         self.next_group = fetched.place + 1;
         for batch in fetched.batches {
@@ -407,7 +406,7 @@ impl<R: TickRow> TickCursor<R> {
         provider: TickProvider,
         hours: Hours,
         names: &BTreeSet<Symbol>,
-        conditions: &TradeConditions,
+        conditions: &TapeConditions,
     ) -> Result<(), ChunkRefusal> {
         match self
             .fetch(provider)
@@ -487,7 +486,7 @@ pub struct TapeStream {
     provider: TickProvider,
     hours: Hours,
     names: BTreeSet<Symbol>,
-    conditions: TradeConditions,
+    conditions: TapeConditions,
     progress: Progress,
     contents: TapeContents,
 }
@@ -499,7 +498,7 @@ impl TapeStream {
         provider: TickProvider,
         session: &TradingSession,
         members: &Members,
-        conditions: &TradeConditions,
+        conditions: &TapeConditions,
         contents: TapeContents,
     ) -> Result<Self, TapeRefusal> {
         let file = |kind| TickFile::stored(scratch, TickKey::new(kind, provider, session.date()));
@@ -518,7 +517,7 @@ impl TapeStream {
         provider: TickProvider,
         session: &TradingSession,
         names: BTreeSet<Symbol>,
-        conditions: &TradeConditions,
+        conditions: &TapeConditions,
     ) -> Result<Self, TapeRefusal> {
         let hours = session.hours();
         let quotes = TickCursor::open(quotes, provider, hours, &names).await?;
@@ -882,7 +881,7 @@ mod tests {
             )
             .unwrap();
             assert_same(read, &whole)?;
-            let quoted = quote_tape(grouped_file(provider, &quotes, 6, 2), provider, &session(), &members())
+            let quoted = quote_tape(grouped_file(provider, &quotes, 6, 2), provider, &session(), &members(), &crate::laboratory::tape::tests::quote_letters())
                 .unwrap();
             let read = streamed(provider, grouped_file(provider, &quotes, 6, quote_groups), None).unwrap();
             assert_same(read, &quoted)?;
@@ -1113,6 +1112,7 @@ mod tests {
                 provider,
                 &session(),
                 &members(),
+                &crate::laboratory::tape::tests::quote_letters(),
             )
             .unwrap();
             let events = run(async {

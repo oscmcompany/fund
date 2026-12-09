@@ -1545,12 +1545,23 @@ fn labeled(
     });
     let market = MarketSet::of(&universe, UniverseSize::new(NonZeroU16::new(10).unwrap())).unwrap();
     let members = Members::new(contexts, market);
-    let tape = quote_tape(file, TickProvider::Massive, &session, &members).unwrap();
+    let listing = fund::common::market::quote_conditions::QuoteLetters::of(
+        &fund::common::market::quote_conditions::QuoteConditionTable::new(Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let tape = quote_tape(file, TickProvider::Massive, &session, &members, &listing).unwrap();
     assert_eq!(tape.refused().count(), 0);
     let mut fold = EventFold::open(&session, point_in_time, members).unwrap();
     let horizons = ForwardHorizons::from_seconds([NonZeroU32::new(horizon).unwrap()].into());
     let window = RestingWindow::from_seconds(NonZeroU32::new(window_seconds).unwrap());
-    let mut labeler = Labeler::new(&horizons, window, &session);
+    let mut labeler = Labeler::new(
+        &horizons,
+        window,
+        &session,
+        fund::common::laboratory::forward::HaltRule::Conditions {
+            unresumed_pause: chrono::TimeDelta::seconds(60),
+        },
+    );
     let (open, _) = session.hours();
     let (mut reads, mut forwards, mut awaiting) = (Vec::new(), Vec::new(), Vec::new());
     let mut prints = prints.iter().peekable();

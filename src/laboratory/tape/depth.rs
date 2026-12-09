@@ -154,7 +154,6 @@ impl SessionTape {
             repaired: self.repaired,
             features: FeatureSet::WithDepth,
             unfirm: self.unfirm,
-            halts: self.halts,
         }
     }
 }
