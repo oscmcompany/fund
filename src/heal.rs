@@ -1269,7 +1269,7 @@ async fn trade_conditions(
     journal: &mut Journal,
     deleted: &mut Vec<Key>,
 ) -> Result<TradeConditions, PartitionFailure> {
-    match latest_conditions(&clients.archive).await {
+    let held = match latest_conditions(&clients.archive).await {
         Ok((_, conditions)) => match latest_quote_conditions(&clients.archive).await {
             Ok(_) => return Ok(conditions),
             // A table that reads but names a code no quote condition does is the vendor's change, which a refetch
@@ -1284,19 +1284,30 @@ async fn trade_conditions(
                 | SnapshotError::Bucket(_)),
             ) => {
                 tracing::warn!(%error, "No quote conditions snapshot; fetching today's listing");
+                Some(conditions)
             }
         },
         Err(error) => {
             tracing::warn!(%error, "No readable conditions snapshot; fetching today's");
+            None
         }
-    }
-    write_conditions(
+    };
+    let written = write_conditions(
         journal,
         async || clients.massive.conditions().await,
         clients.store(deleted),
         clients.put(),
     )
-    .await
+    .await;
+    // Only the quote table was owed, so a failed refetch leaves the trade leg on the snapshot it already read.
+    match (written, held) {
+        (Ok(conditions), _) => Ok(conditions),
+        (Err(failure), Some(conditions)) => {
+            tracing::warn!(error = %failure, "Quote conditions refetch failed; reading the held trade conditions");
+            Ok(conditions)
+        }
+        (Err(failure), None) => Err(failure),
+    }
 }
 
 /// Fetches today's conditions with `fetch`, stores the response with `store`, writes them with `put` and journals the

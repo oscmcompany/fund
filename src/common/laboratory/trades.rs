@@ -27,7 +27,7 @@ use crate::common::time::calendar::{SessionPhase, TradingCalendar};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortBorrow {
     Read(Borrow),
-    /// No snapshot predates the session; `snapshot_date` is the earliest one held, which postdates it.
+    /// No snapshot predates the session; `snapshot_date` is the earliest one held, dated on or after it.
     Unknown {
         snapshot_date: SessionDate,
     },

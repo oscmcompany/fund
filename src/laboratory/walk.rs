@@ -254,8 +254,8 @@ impl EntryRule {
     }
 }
 
-/// The declared price band: a trade whose exit sits more than this many basis points from its entry is counted and
-/// journaled as out of band, never refused.
+/// The declared price band: a trade whose exit sits more than this many basis points from its entry is counted as
+/// out of band in `Walked::banded`, never refused.
 pub const PRICE_BAND_BASIS_POINTS: i64 = 1_000;
 
 /// Whether `exit` lies within `PRICE_BAND_BASIS_POINTS` of `entry`, compared in exact ticks.
@@ -1163,8 +1163,8 @@ impl<'a> Walk<'a> {
         )
     }
 
-    /// This walk reading halts by `rule`, as a streamed tape read from files declares; `open` reads them by quote
-    /// conditions alone.
+    /// This walk reading halts by `rule`; `open` reads them by quote conditions alone, since a streamed tape declares
+    /// no rule as a `SessionTape` does.
     pub fn halting(self, rule: HaltRule) -> Self {
         Self {
             labeler: self.labeler.halting(rule),
@@ -1367,6 +1367,7 @@ mod tests {
     use crate::common::market::Dollars;
     use crate::common::market::industry::Industry;
     use crate::common::market::order_book::{DepthState, Level, OrderFlow};
+    use crate::common::market::quote_conditions::Halt;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::monoid::Sequential;
@@ -2403,6 +2404,126 @@ mod tests {
                 ),
                 NonZeroU64::new(1).unwrap()
             )])
+        );
+    }
+
+    /// Through a whole walk, a buy whose horizon falls in a pause exits at the first firm quote after the resumption,
+    /// at that quote's bid, sized down to the bid it displays and counted out of band; one whose pause never ends is
+    /// refused.
+    #[test]
+    fn test_walk_exits_a_halted_trade_after_resumption_at_displayed_size() {
+        let trading = session();
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let threshold = Threshold::from_hundredths(1_000);
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 385),
+            thirty,
+            KnownAtSource::SipStamp,
+        );
+        let halt = |seconds, halt| {
+            FoldEvent::Halt(crate::common::fold::event::HaltUpdate::new(
+                symbol("AAA"),
+                instant(seconds),
+                halt,
+            ))
+        };
+        let walked = |events: Vec<FoldEvent>| {
+            let arm = WalkArm::new(
+                Name::new("cross").unwrap(),
+                ridge_model(),
+                cost_model(),
+                Thresholds::new(vec![threshold]).unwrap(),
+                thirty,
+                EntryRule::Cross,
+                Sizing::new(
+                    DollarVolume::of(price(1_002), Shares::whole(10).unwrap()),
+                    DepthCap::Displayed,
+                )
+                .unwrap(),
+            );
+            let mut sample_writer =
+                SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
+            let mut label_writer = new_label_writer();
+            walk(
+                &trading,
+                &SessionTape::from_events(events).unwrap(),
+                point_in_time,
+                members(&trading, market_set(&["AAA"])),
+                &ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()])),
+                RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
+                &[arm],
+                &SampleDesign::new(
+                    SampleSeed::new(1),
+                    SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+                    InclusionRate::ALL,
+                ),
+                &mut sample_writer,
+                &mut label_writer,
+            )
+            .unwrap()
+        };
+        let opening = || {
+            vec![
+                quote("SPY", 0, 50_000, 50_002, 100),
+                print("SPY", 0, 50_001, 100),
+                sided_quote("AAA", 0, 1_000, 1_002, 900, 100),
+                halt(10, Halt::Paused),
+                // Firm, but inside the pause, so the exit does not take it.
+                sided_quote("AAA", 50, 900, 902, 900, 900),
+            ]
+        };
+        let mut resumed = opening();
+        resumed.extend([
+            halt(100, Halt::Resumed),
+            // Balanced, so its own read decides nothing.
+            sided_quote("AAA", 101, 1_200, 1_202, 3, 3),
+            FoldEvent::Clock(trading.hours().1),
+        ]);
+        let resumed = walked(resumed);
+        let name = Name::new("cross").unwrap();
+        let trades = resumed.trades_for(&name, threshold).unwrap();
+        assert_eq!(trades.len(), 1, "{trades:?}");
+        assert_eq!(
+            (
+                trades[0].side(),
+                trades[0].shares(),
+                trades[0].exited_at(),
+                trades[0].exit(),
+                trades[0].exit_cause(),
+            ),
+            (
+                Side::Buy,
+                Shares::whole(3).unwrap(),
+                instant(101),
+                price(1_200),
+                crate::common::laboratory::forward::ExitCause::AfterHalt {
+                    probed_at: instant(31),
+                    signal: crate::common::laboratory::forward::HaltSignal::Condition,
+                },
+            )
+        );
+        assert_eq!(
+            resumed.banded().counts(),
+            &BTreeMap::from([((name.clone(), symbol("AAA")), NonZeroU64::new(1).unwrap())])
+        );
+        let mut paused = opening();
+        paused.push(FoldEvent::Clock(trading.hours().1));
+        let paused = walked(paused);
+        assert_eq!(paused.trades_for(&name, threshold).unwrap(), &[]);
+        assert_eq!(
+            paused.refused().counts(),
+            // The balanced quote inside the pause reads flat.
+            &BTreeMap::from([
+                (
+                    (name.clone(), WalkDecisionRefusal::ExpectFlat),
+                    NonZeroU64::new(1).unwrap()
+                ),
+                (
+                    (name, WalkDecisionRefusal::HaltedThroughClose),
+                    NonZeroU64::new(1).unwrap()
+                ),
+            ])
         );
     }
 

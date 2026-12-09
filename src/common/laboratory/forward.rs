@@ -167,7 +167,7 @@ pub enum HaltRule {
 }
 
 impl HaltRule {
-    /// The setting a walk journals the rule under.
+    /// The setting a study journals the rule under.
     pub fn setting(self) -> String {
         match self {
             Self::Conditions => "conditions".to_string(),

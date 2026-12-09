@@ -101,10 +101,10 @@ pub struct BettingSequence {
 }
 
 impl BettingSequence {
-    pub fn new(floor: LossFloor, alpha: f64) -> Self {
+    pub fn new(floor: LossFloor, haircut: Haircut) -> Self {
         Self {
             floor,
-            alpha,
+            alpha: haircut.error_rate(),
             readings: Vec::new(),
             lower: -floor.fraction(),
         }
@@ -221,16 +221,18 @@ pub struct SequentialRead {
 }
 
 /// Reads `sessions` in their declared order: the paired `differences` (candidate less baseline) recomputed after
-/// each against `bar` at `haircut`, and the candidate's own `returns` as a betting sequence against the same bar,
-/// stopping at the first futility or success; a session without a difference or a return is skipped by that read.
+/// each against `bar` at `haircut`, and the candidate's own `returns` as a betting sequence above `floor` against the
+/// same bar at the same haircut, stopping at the first futility or success; a session without a difference or a
+/// return is skipped by that read.
 pub fn read_in_order(
     sessions: &[SessionDate],
     differences: &BTreeMap<SessionDate, Option<f64>>,
     returns: &BTreeMap<SessionDate, Option<f64>>,
     bar: f64,
     haircut: Haircut,
-    mut betting: BettingSequence,
+    floor: LossFloor,
 ) -> Result<SequentialRead, BettingRefusal> {
+    let mut betting = BettingSequence::new(floor, haircut);
     let mut measured = Vec::new();
     let mut steps = Vec::new();
     for &session in sessions {
@@ -339,7 +341,7 @@ mod tests {
 
     #[test]
     fn test_a_session_below_the_floor_is_refused_with_its_reading() {
-        let mut betting = BettingSequence::new(LossFloor::new(0.02).unwrap(), 0.05);
+        let mut betting = BettingSequence::new(LossFloor::new(0.02).unwrap(), haircut());
         assert_eq!(
             betting.read(session(0), -0.03),
             Err(BettingRefusal::BelowFloor {
@@ -354,12 +356,12 @@ mod tests {
     #[test]
     fn test_a_steady_gain_succeeds_and_noise_around_zero_does_not() {
         let floor = LossFloor::new(0.02).unwrap();
-        let mut steady = BettingSequence::new(floor, 0.05);
+        let mut steady = BettingSequence::new(floor, haircut());
         for index in 0..200 {
             steady.read(session(index), 0.005).unwrap();
         }
         assert!(steady.succeeded(0.0));
-        let mut noise = BettingSequence::new(floor, 0.05);
+        let mut noise = BettingSequence::new(floor, haircut());
         for index in 0..200 {
             let reading = if index % 2 == 0 { 0.01 } else { -0.01 };
             noise.read(session(index), reading).unwrap();
@@ -386,7 +388,7 @@ mod tests {
             &returns,
             0.0,
             haircut(),
-            BettingSequence::new(LossFloor::new(0.02).unwrap(), 0.05),
+            LossFloor::new(0.02).unwrap(),
         )
         .unwrap();
         assert_eq!(read.steps.len(), 20);
@@ -419,7 +421,7 @@ mod tests {
             let width = width_share * (mean + floor.fraction());
             let mut random = SplitMix(seed);
             let (sequences, crossed) = (400, (0..400).filter(|_| {
-                let mut betting = BettingSequence::new(floor, 0.05);
+                let mut betting = BettingSequence::new(floor, haircut());
                 (0..120).any(|_| {
                     // Pushed without the bound, which this law does not read, so the law stays cheap.
                     betting.readings.push(mean + width * (2.0 * random.uniform() - 1.0));
@@ -441,7 +443,7 @@ mod tests {
         ) {
             let floor = LossFloor::new(0.02).unwrap();
             let read = |readings: &[f64]| {
-                let mut betting = BettingSequence::new(floor, 0.05);
+                let mut betting = BettingSequence::new(floor, haircut());
                 for (index, reading) in readings.iter().enumerate() {
                     betting.read(session(index as u64), *reading).unwrap();
                 }
@@ -462,7 +464,7 @@ mod tests {
             readings in prop::collection::vec(-0.02..0.05_f64, 1..60),
         ) {
             let floor = LossFloor::new(0.02).unwrap();
-            let mut betting = BettingSequence::new(floor, 0.05);
+            let mut betting = BettingSequence::new(floor, haircut());
             let mut previous = -floor.fraction();
             for (index, reading) in readings.iter().enumerate() {
                 let lower = betting.read(session(index as u64), *reading).unwrap();
