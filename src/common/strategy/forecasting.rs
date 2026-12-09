@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::common::book::{Position, Side};
+use crate::common::book::{Book, Position, Side};
 use crate::common::cost::admission::Admitted;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::decision::{Declined, ForecastModel, Sizing, assess};
@@ -40,12 +40,14 @@ impl Until {
     }
 }
 
-/// One name's open position: the shares entered under the admission that licensed them, and until when it is held.
+/// One name's open position: the shares entered under the admission that licensed them, until when it is held, and
+/// whether it still tops up to them, which it does only until the name's next read that does not renew it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Opened {
     shares: Shares,
     admitted: Admitted,
     until: Until,
+    topping_up: bool,
 }
 
 /// Whether `held` is a holding on `side`.
@@ -53,6 +55,30 @@ fn holds_on(held: Position, side: Side) -> bool {
     match side {
         Side::Buy => held.units() > 0,
         Side::Sell => held.units() < 0,
+    }
+}
+
+/// `decided` wanting `opened`'s name: its entered size under its admission while topping up, what the book holds on its
+/// side after, and nothing when the book holds nothing on that side.
+fn held_want(decided: Decided, book: &Book, symbol: &Symbol, opened: &Opened) -> Decided {
+    let held = book.position(symbol);
+    let kept = |decided: Decided| match Holding::try_from(held) {
+        Ok(holding) => decided.keep(book, symbol.clone(), holding),
+        Err(_) => decided,
+    };
+    match (holds_on(held, opened.admitted.side()), opened.topping_up) {
+        (true, true) => {
+            match decided
+                .clone()
+                .hold(book, symbol.clone(), opened.shares, opened.admitted)
+            {
+                Ok(holding) => holding,
+                // Unreachable while the side is checked and shorts are whole, but never exit on a refusal.
+                Err(_) => kept(decided),
+            }
+        }
+        (true, false) => kept(decided),
+        (false, _) => decided,
     }
 }
 
@@ -67,8 +93,9 @@ pub enum Unentered {
 }
 
 /// Enters on admission for `horizon`, keeps until then, and lets the name go flat after; a refused read changes
-/// nothing already held. Open positions live only in memory, so a resumed session exits every position it did not
-/// open at its first decision.
+/// nothing already held. Open positions live only in memory, so every position this strategy did not open is exited
+/// at the next decision: one a resumed session finds, or one a fill made after its entry left `open`, as when an
+/// unresolved order fills late.
 #[derive(Debug, Clone)]
 pub struct Forecasting {
     model: ForecastModel,
@@ -110,6 +137,14 @@ impl Forecasting {
         let Trigger::Read(read) = decision.trigger else {
             return decided;
         };
+        // A read that does not renew the name stops its top-up, keeping what the book holds until the horizon.
+        let decided = match self.open.get_mut(read.symbol()) {
+            Some(opened) => {
+                opened.topping_up = false;
+                held_want(decided, decision.book, read.symbol(), opened)
+            }
+            None => decided,
+        };
         let admitted = match assess(&self.model, cost, read, &mut self.buffer) {
             Ok(admitted) => admitted,
             Err(declined) => {
@@ -129,12 +164,16 @@ impl Forecasting {
         };
         let symbol = read.symbol().clone();
         let until = Until::from(read.at(), self.horizon);
-        // Only a holding the book has renews; an entry left unfilled enters again under this admission.
+        // Only a holding the book has renews, topping up to the entered size under the fresh admission; an entry left
+        // unfilled enters again under it.
         let held_on_side = holds_on(decision.book.position(&symbol), admitted.side());
         match self.open.get_mut(&symbol) {
             Some(opened) if opened.admitted.side() == admitted.side() && held_on_side => {
+                opened.admitted = admitted;
                 opened.until = until;
-                return decided.priced(admitted.floor());
+                opened.topping_up = true;
+                let renewed = held_want(decided, decision.book, &symbol, opened);
+                return renewed.priced(admitted.floor());
             }
             Some(_) | None => {}
         }
@@ -170,6 +209,7 @@ impl Forecasting {
                         shares,
                         admitted,
                         until,
+                        topping_up: true,
                     },
                 );
                 entered
@@ -186,29 +226,13 @@ impl Decide for Forecasting {
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         let now = decision.trigger.at();
         self.open.retain(|_, opened| !opened.until.passed(now));
-        // Each open name the book holds on its side wants the size it entered, so a roll into it never shrinks it; a name
-        // no longer open, or never opened, goes flat.
+        // Each open name the book holds on its side wants the size it entered while topping up, so a roll into it never
+        // shrinks it, and what the book holds after; a name no longer open, or never opened, goes flat.
         let kept = self
             .open
             .iter()
             .fold(Decided::flat(), |decided, (symbol, opened)| {
-                let held = decision.book.position(symbol);
-                match holds_on(held, opened.admitted.side()) {
-                    true => match decided.clone().hold(
-                        decision.book,
-                        symbol.clone(),
-                        opened.shares,
-                        opened.admitted,
-                    ) {
-                        Ok(holding) => holding,
-                        // Unreachable while the side is checked and shorts are whole, but never exit on a refusal.
-                        Err(_) => match Holding::try_from(held) {
-                            Ok(holding) => decided.keep(decision.book, symbol.clone(), holding),
-                            Err(_) => decided,
-                        },
-                    },
-                    false => decided,
-                }
+                held_want(decided, decision.book, symbol, opened)
             });
         let decided = self.on_read(decision, cost, kept);
         // A position the book no longer holds was exited by risk or the broker, so it is no longer open.
@@ -294,7 +318,7 @@ mod tests {
     }
 
     /// A read inside the floor enters nothing and counts its floor; an admitted sell against a long is refused, as the
-    /// ledger refuses it, and the long keeps wanting the size it entered.
+    /// ledger refuses it, and the long is kept at what the book holds.
     #[test]
     fn test_a_refused_read_enters_nothing_and_keeps_what_is_held() {
         let mut strategy = forecasting();
@@ -305,10 +329,10 @@ mod tests {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
         let opposed = on_read(&mut strategy, &long, "AAA", 2, -1.0);
-        assert!(matches!(
+        assert_eq!(
             opposed.wants()[&symbol("AAA")],
-            Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
-        ));
+            Want::Keep(Holding::Long(Shares::from_units(50_000_000)))
+        );
         assert_eq!(strategy.unentered().total(), 1);
     }
 
@@ -399,5 +423,38 @@ mod tests {
             Holding::Long(Shares::from_units(59_940_059))
         );
         assert_eq!(kept.tally().admitted_count(), 0);
+    }
+
+    /// A partly filled entry tops up only until its name's next read; a declining read keeps what the book holds, then
+    /// and at every decision after, until the horizon.
+    #[test]
+    fn test_a_declining_read_stops_the_top_up_at_what_is_held() {
+        let mut strategy = forecasting();
+        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let partial = book(&[("AAA", 49_950_049)]);
+        let held = Want::Keep(Holding::Long(Shares::from_units(49_950_049)));
+        let declined = on_read(&mut strategy, &partial, "AAA", 1, 0.0);
+        assert_eq!(declined.wants()[&symbol("AAA")], held);
+        let after = on_read(&mut strategy, &partial, "BBB", 2, 0.0);
+        assert_eq!(after.wants()[&symbol("AAA")], held);
+        let expired = on_read(&mut strategy, &partial, "BBB", 61, 0.0);
+        assert!(!expired.wants().contains_key(&symbol("AAA")));
+    }
+
+    /// A same-side admission while the entry is partly filled renews its licence at the fresh touch and keeps topping
+    /// up to the entered size.
+    #[test]
+    fn test_a_renewal_keeps_the_entered_size_under_the_fresh_admission() {
+        let mut strategy = forecasting();
+        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let partial = book(&[("AAA", 49_950_049)]);
+        let renewed = on_read(&mut strategy, &partial, "AAA", 1, 1.0);
+        assert!(
+            matches!(
+                renewed.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
+            ),
+            "{renewed:?}"
+        );
     }
 }

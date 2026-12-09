@@ -309,6 +309,14 @@ fn journal_refused(error: &std::io::Error) -> HaltCause {
     }
 }
 
+/// How much of the session a run started at `started` covers: resumed when a fill since the open came before it.
+pub fn coverage(fills: &[Fill], started: DateTime<Utc>) -> Coverage {
+    match fills.iter().any(|fill| fill.filled_against() < started) {
+        true => Coverage::ResumedAt(started),
+        false => Coverage::Session,
+    }
+}
+
 /// Where a session stands as a run starts: the book it opened with (the broker's book `now` less every fill since the
 /// open), that book's worth at `close`, and each name's gain since the open. Refused for a position with no close.
 pub fn resumed(
@@ -382,17 +390,20 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// The session's viability reading from the broker's `closing` book and every fill since the open: its gross the
-    /// closing book's worth at fresh prices less the open's, or why it is unvalued, its fees those of every fill, read
-    /// against the iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit without one.
+    /// The session's viability reading from the `opened` book and every fill since the open, one source for both its
+    /// gross, the closing book's worth at fresh prices less the open's or why it is unvalued, and its fees, read against
+    /// the iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit without one.
     pub fn viability(
         &self,
         now: DateTime<Utc>,
         trade_size: Option<DollarVolume>,
-        closing: &Book,
+        opened: &Book,
         fills: &[Fill],
         coverage: Coverage,
     ) -> Result<ViabilityRead, ViabilityUnread> {
+        let closing = fills
+            .iter()
+            .fold(opened.clone(), |book, fill| book.combine(Book::of(fill)));
         let gross = match closing.value(|symbol| self.fresh_price(symbol, now)) {
             Ok(worth) => Gross::Valued(Cash::from_units(worth.units() - self.opening.units())),
             Err(refusal) => Gross::Unvalued(refusal),
@@ -1208,29 +1219,52 @@ mod tests {
         }
     }
 
-    /// The reading values the broker's closing book, not the session's own, which a backstop's flatten never updates:
-    /// a session that opened at $10,000 and closed flat at $10,010 grossed $10, whatever its own book still holds.
+    fn spy_fill(text: &str, side: crate::common::book::Side, ticks: i64) -> Fill {
+        Fill::new(
+            at(text),
+            spy(),
+            side,
+            Shares::whole(10).unwrap(),
+            Price::from_ticks(ticks).unwrap(),
+            DollarVolume::default(),
+        )
+        .unwrap()
+    }
+
+    /// The reading's closing book is the opening book with every fill since the open, the backstop's included, not the
+    /// session's own book, which the flatten never updates: opened at $10,000, ten SPY bought at $700 and sold at
+    /// $701 close flat at $10,010, a $10 gross, whatever the session's book still holds.
     #[test]
-    fn test_the_viability_reading_values_the_brokers_closing_book() {
-        let held = Book::funded(Cash::from_units(3_000 * DOLLAR)).combine(Book::of(
-            &Fill::new(
-                at("14:05:02"),
-                spy(),
-                crate::common::book::Side::Buy,
-                Shares::whole(10).unwrap(),
-                Price::from_ticks(700_000_000).unwrap(),
-                DollarVolume::default(),
-            )
-            .unwrap(),
-        ));
+    fn test_the_viability_reading_closes_the_opening_book_with_every_fill() {
+        use crate::common::book::Side;
+        let bought = spy_fill("14:05:02", Side::Buy, 700_000_000);
+        let held = Book::funded(Cash::from_units(3_000 * DOLLAR)).combine(Book::of(&bought));
         let session = session(TimeDelta::minutes(1), held);
-        let closing = Book::funded(Cash::from_units(10_010 * DOLLAR));
+        let opened = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let fills = [bought, spy_fill("19:58:01", Side::Sell, 701_000_000)];
         let reading = session
-            .viability(at("20:00:00"), None, &closing, &[], Coverage::Session)
+            .viability(at("20:00:00"), None, &opened, &fills, Coverage::Session)
             .unwrap();
         assert_eq!(
             reading.gross(),
             &Gross::Valued(Cash::from_units(10 * DOLLAR))
+        );
+    }
+
+    /// A run resumes the session only when a fill since the open came before it started; a cold start after the open
+    /// with none, or only later fills, covers the whole session.
+    #[test]
+    fn test_a_run_resumes_only_after_an_earlier_fill() {
+        use crate::common::book::Side;
+        let started = at("15:00:00");
+        assert_eq!(coverage(&[], started), Coverage::Session);
+        assert_eq!(
+            coverage(&[spy_fill("15:00:01", Side::Buy, 700_000_000)], started),
+            Coverage::Session
+        );
+        assert_eq!(
+            coverage(&[spy_fill("14:59:59", Side::Buy, 700_000_000)], started),
+            Coverage::ResumedAt(started)
         );
     }
 

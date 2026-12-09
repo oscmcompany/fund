@@ -13,7 +13,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::Instrument;
 
 use fund::broker::{Broker, BrokerError, PaperAccount};
-use fund::common::book::{Fill, ValuationRefusal};
+use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostModel, CostOpenRefusal};
 use fund::common::journal::{Observation, SessionOpened};
 use fund::common::market::record::BarInterval;
@@ -36,8 +36,8 @@ use fund::storage::reference::{SnapshotError, latest_conditions};
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
 use fund::trader::parameters::Parameters;
 use fund::trader::{
-    DecisionInterval, Session, SessionError, Standing, last_closes, quote_outcomes_folded, resumed,
-    streamed_quotes, warm,
+    DecisionInterval, Session, SessionError, Standing, coverage, last_closes,
+    quote_outcomes_folded, resumed, streamed_quotes, warm,
 };
 
 const SERVICE: &str = "trader";
@@ -374,12 +374,9 @@ async fn trade(
         opening = opening.dollars(),
         "Session opened"
     );
-    // A run started after the open resumes the session, so its tally misses what an earlier run admitted.
-    let started = Utc::now();
-    let coverage = match started > open {
-        true => Coverage::ResumedAt(started),
-        false => Coverage::Session,
-    };
+    // A run after an earlier run's fills resumes the session, so its tally misses what that run admitted; the start
+    // itself is the session-opened record's instant.
+    let coverage = coverage(&fills, Utc::now());
     sleep_until(open).await;
     let broker = CachedTradability::new(broker);
     let streamed = Arc::new(Mutex::new(MarketState::empty()));
@@ -442,8 +439,10 @@ async fn trade(
                 Standing::Halted(cause) => {
                     let cause = cause.clone();
                     let trade_size = playbook.trade_size();
-                    journal_viability(&session, &broker, today, trade_size, coverage, journal)
-                        .await;
+                    journal_viability(
+                        &session, &broker, &opened, today, trade_size, coverage, journal,
+                    )
+                    .await;
                     return Ok(Ran::Halted(cause));
                 }
             }
@@ -454,6 +453,7 @@ async fn trade(
         journal_viability(
             &session,
             &broker,
+            &opened,
             today,
             playbook.trade_size(),
             coverage,
@@ -473,27 +473,25 @@ async fn trade(
     ran
 }
 
-/// Journals the session's viability reading from the broker's book and every fill since the open, at a halt or the
+/// Journals the session's viability reading from the `opened` book and every fill since the open, at a halt or the
 /// close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
 async fn journal_viability<D: Decide>(
     session: &Session<D>,
     broker: &CachedTradability<PaperAccount>,
+    opened: &Book,
     today: SessionDate,
     trade_size: Option<DollarVolume>,
     coverage: Coverage,
     journal: &mut Journal,
 ) {
-    let (closing, fills) = match (
-        broker.book().await,
-        broker.inner().fills(today.midnight()).await,
-    ) {
-        (Ok(closing), Ok(fills)) => (closing, fills),
-        (Err(error), _) | (_, Err(error)) => {
+    let fills = match broker.inner().fills(today.midnight()).await {
+        Ok(fills) => fills,
+        Err(error) => {
             tracing::warn!(%error, "Viability not read");
             return;
         }
     };
-    match session.viability(Utc::now(), trade_size, &closing, &fills, coverage) {
+    match session.viability(Utc::now(), trade_size, opened, &fills, coverage) {
         Ok(reading) => {
             if let Err(error) =
                 journal.append(Utc::now(), Observation::ViabilityRead(Box::new(reading)))
