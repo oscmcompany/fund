@@ -55,6 +55,11 @@ impl FloorSpan {
     }
 }
 
+/// `amount` a share on `shares`, exact in `Cash` units: a millionth of a dollar times a millionth of a share.
+fn per_share_times(amount: PerShare, shares: Shares) -> Cash {
+    Cash::from_units(i128::from(amount.millionths()) * i128::from(shares.units()))
+}
+
 /// What a session's decisions priced and admitted, folded decision by decision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViabilityTally {
@@ -83,9 +88,7 @@ impl ViabilityTally {
             floor: Some(FloorSpan::of(admitted.floor())),
             threshold: Some(admitted.bar()),
             admitted: 1,
-            expected: Cash::from_units(
-                i128::from(admitted.net().millionths()) * i128::from(shares.units()),
-            ),
+            expected: per_share_times(admitted.net(), shares),
         }
     }
 
@@ -144,9 +147,7 @@ impl ModeledFees {
     pub fn of(fee: Result<PerShare, ChargeRefusal>, shares: Shares) -> Self {
         match fee {
             Ok(fee) => Self {
-                total: Cash::from_units(
-                    i128::from(fee.millionths().max(0)) * i128::from(shares.units()),
-                ),
+                total: per_share_times(fee.max(PerShare::ZERO), shares),
                 unpriced: 0,
             },
             Err(_) => Self {
@@ -357,6 +358,26 @@ impl ViabilityRead {
 
     pub fn reach(&self) -> Option<Reach> {
         self.reach
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any amount a share on any count of shares is exact: it equals the product and its sign is the amount's.
+    #[kani::proof]
+    fn an_amount_on_shares_is_exact() {
+        let amount = PerShare::from_millionths(kani::any());
+        kani::assume(amount.is_ok());
+        let amount = amount.expect("assumed valid");
+        let shares = Shares::from_units(kani::any());
+        let product = per_share_times(amount, shares);
+        assert_eq!(
+            product.units(),
+            i128::from(amount.millionths()) * i128::from(shares.units())
+        );
+        assert!(product.units().signum() * i128::from(amount.millionths()).signum() >= 0);
     }
 }
 

@@ -130,13 +130,18 @@ impl Admitted {
 
     /// The tightest threshold the net clears at the mid, saturating at `i32::MAX` hundredths.
     pub fn bar(self) -> Threshold {
-        // The net clears `h` exactly when `net x 1e6 > h x mid`, so the tightest is the ceiling of the ratio less one.
-        let scaled = u128::try_from(self.net.millionths())
-            .expect("an admitted net lies above a positive floor")
-            * 1_000_000;
-        let ceiling = scaled.div_ceil(u128::from(self.expected.mid.ticks_unsigned()));
-        Threshold(i32::try_from(ceiling - 1).unwrap_or(i32::MAX))
+        tightest(self.net, self.expected.mid)
     }
+}
+
+/// The tightest threshold a positive `net` clears at `mid`, saturating at `i32::MAX` hundredths.
+fn tightest(net: PerShare, mid: Price) -> Threshold {
+    // The net clears `h` exactly when `net x 1e6 > h x mid`, so the tightest is the ceiling of the ratio less one.
+    let scaled = u128::try_from(net.millionths())
+        .expect("an admitted net lies above a positive floor")
+        * 1_000_000;
+    let ceiling = scaled.div_ceil(u128::from(mid.ticks_unsigned()));
+    Threshold(i32::try_from(ceiling - 1).unwrap_or(i32::MAX))
 }
 
 /// Half of `touch`'s spread per share, rounded up to the millionth: what taking it costs over its mid.
