@@ -2183,19 +2183,20 @@ mod tests {
                 }),
             (
                 prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                prop::sample::select(TickProvider::iter().collect::<Vec<_>>()),
                 any_session(),
                 any::<i64>(),
                 any::<u64>(),
                 ".{0,12}",
                 any::<bool>(),
             )
-                .prop_map(|(kind, session, archived, scratch, reason, mismatched)| {
+                .prop_map(|(kind, provider, session, archived, scratch, reason, mismatched)| {
                     let cause = match mismatched {
                         true => Unverified::FooterMismatch { archived, scratch },
                         false => Unverified::UnreadableFooter { reason },
                     };
                     Observation::TicksDeleted(TicksDeleted::new(
-                        TicksKey::new(kind, TickProvider::Alpaca, session),
+                        TicksKey::new(kind, provider, session),
                         cause,
                     ))
                 }),

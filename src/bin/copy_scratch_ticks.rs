@@ -209,7 +209,7 @@ async fn main() -> ExitCode {
 }
 
 /// Copies every scratch session not yet in the family, returning how many were refused, or `None` when the scratch
-/// ticks could not be listed.
+/// ticks could not be listed or a journal append failed.
 async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> Option<usize> {
     let paths = match source.list(&SeriesPrefix::scratch_ticks()).await {
         Ok(paths) => paths,
@@ -271,7 +271,7 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
                             ?cause,
                             "Found session unverified; deleting and copying again"
                         );
-                        // Journaled before the delete is sent, so a delete that fails and is retried is still recorded.
+                        // Journaled before the delete is sent, so every delete sent is on record even if the run stops after it.
                         let deleted = TicksDeleted::new(key.archived(), cause);
                         if let Err(error) =
                             journal.append(Utc::now(), Observation::TicksDeleted(deleted))

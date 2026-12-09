@@ -1181,13 +1181,13 @@ pub(crate) mod tests {
         assert_eq!(STAGED_BYTES_CAP, 25_769_803_776);
     }
 
-    /// Chunks are compressed with zstd, where a default writer would compress nothing.
+    /// Chunks are compressed with zstd at level 1, where a default writer would compress nothing.
     #[test]
     fn test_chunks_are_compressed_with_zstd() {
         let column = parquet::schema::types::ColumnPath::from("price");
         assert_eq!(
             chunk_properties().compression(&column),
-            Compression::ZSTD(ZstdLevel::default())
+            Compression::ZSTD(ZstdLevel::try_new(1).unwrap())
         );
     }
 
