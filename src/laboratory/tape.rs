@@ -2,7 +2,7 @@
 //! codes included, decoded here rather than in SQL, the members' rows inside the session kept, and each instant's
 //! events in the order the event table numbers them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_array::{
     Array, Decimal128Array, ListArray, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -16,13 +16,17 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 
 use super::depth::Refusals;
-use crate::common::fold::event::{EventRefusal, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate};
+use crate::common::fold::event::{
+    EventRefusal, HaltUpdate, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate,
+};
 use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::laboratory::event_table::{
     ALPACA_OFF_EXCHANGE, ALPACA_SWEEP, MASSIVE_OFF_EXCHANGE, MASSIVE_SWEEP,
 };
+use crate::common::laboratory::forward::{HaltRule, QUOTE_GAP_HALT};
 use crate::common::market::order_book::DepthStateRefusal;
+use crate::common::market::quote_conditions::{QuoteClass, QuoteCondition, classify};
 use crate::common::market::trade_bars::{
     ConditionCode, ConditionLetter, Eligibility, Tape, TradeConditions,
 };
@@ -105,6 +109,13 @@ pub enum RowRefusal {
         symbol: Symbol,
         known_at: DateTime<Utc>,
         spelled: Option<String>,
+    },
+    /// A quote condition spelled as no code `QuoteCondition` names, the spelling kept.
+    #[error("a quote of {symbol} known at {known_at} carries the condition {spelled:?}")]
+    QuoteCondition {
+        symbol: Symbol,
+        known_at: DateTime<Utc>,
+        spelled: String,
     },
     /// A tape other than A, B or C, which decides how the letters read.
     #[error("a print of {symbol} known at {known_at} is on the tape {spelled:?}")]
@@ -201,6 +212,8 @@ struct Noted {
     unstamped: Refusals<RowRefusal>,
     refused: Refusals<RowRefusal>,
     repaired: StampRepairs,
+    /// Per name, the quotes read and not taken as its touch because their conditions withdrew them.
+    unfirm: BTreeMap<Symbol, u64>,
 }
 
 /// The refusals and repairs of `quotes` then `trades`.
@@ -238,6 +251,7 @@ fn instant(event: &FoldEvent) -> DateTime<Utc> {
         FoldEvent::Quote(update) => update.known_at(),
         FoldEvent::Print(print) => print.known_at(),
         FoldEvent::Depth(update) => update.known_at(),
+        FoldEvent::Halt(update) => update.known_at(),
         FoldEvent::Clock(at) => *at,
     }
 }
@@ -250,6 +264,10 @@ pub struct SessionTape {
     repaired: StampRepairs,
     /// With depth once a depth stream is merged in or a book is among the events, so no tape holds a book without it.
     features: FeatureSet,
+    unfirm: BTreeMap<Symbol, u64>,
+    /// How a walk of the tape reads halts: a tape read from files reads silences too, a tape of events as given only
+    /// what its quotes' conditions say.
+    halts: HaltRule,
 }
 
 impl SessionTape {
@@ -264,7 +282,10 @@ impl SessionTape {
         }
         let booked = events.iter().any(|event| match event {
             FoldEvent::Depth(_) => true,
-            FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Clock(_) => false,
+            FoldEvent::Quote(_)
+            | FoldEvent::Print(_)
+            | FoldEvent::Halt(_)
+            | FoldEvent::Clock(_) => false,
         });
         let features = match booked {
             true => FeatureSet::WithDepth,
@@ -276,12 +297,18 @@ impl SessionTape {
                 refused: Refusals::default(),
                 repaired: StampRepairs::default(),
                 features,
+                unfirm: BTreeMap::new(),
+                halts: HaltRule::Conditions,
             }),
-            Some(FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Depth(_)) | None => {
-                Err(EventsRefusal::Unclosed {
-                    events: events.len(),
-                })
-            }
+            Some(
+                FoldEvent::Quote(_)
+                | FoldEvent::Print(_)
+                | FoldEvent::Depth(_)
+                | FoldEvent::Halt(_),
+            )
+            | None => Err(EventsRefusal::Unclosed {
+                events: events.len(),
+            }),
         }
     }
 
@@ -289,7 +316,10 @@ impl SessionTape {
     pub fn contents(&self) -> TapeContents {
         let printed = self.events.iter().any(|event| match event {
             FoldEvent::Print(_) => true,
-            FoldEvent::Quote(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_) => false,
+            FoldEvent::Quote(_)
+            | FoldEvent::Depth(_)
+            | FoldEvent::Halt(_)
+            | FoldEvent::Clock(_) => false,
         });
         match printed {
             true => TapeContents::Complete,
@@ -314,13 +344,35 @@ impl SessionTape {
         &self.repaired
     }
 
+    /// Per name, the quotes whose conditions withdrew them as its touch, which updated nothing.
+    pub fn unfirm(&self) -> &BTreeMap<Symbol, u64> {
+        &self.unfirm
+    }
+
+    pub fn halts(&self) -> HaltRule {
+        self.halts
+    }
+
+    /// This tape read with halts by `rule`.
+    pub fn halting(self, rule: HaltRule) -> Self {
+        Self {
+            halts: rule,
+            ..self
+        }
+    }
+
     fn tallied(events: Vec<FoldEvent>, quotes: Noted, trades: Noted) -> Self {
+        let unfirm = quotes.unfirm.clone();
         let (refused, repaired) = tallied(quotes, trades);
         Self {
             events,
             refused,
             repaired,
             features: FeatureSet::WithoutDepth,
+            unfirm,
+            halts: HaltRule::QuoteGap {
+                gap: QUOTE_GAP_HALT,
+            },
         }
     }
 }
@@ -539,6 +591,8 @@ struct QuoteRow {
     symbol: Symbol,
     sides: [Option<i128>; 4],
     participant: ParticipantStamp,
+    /// What the row's conditions make it; a provider whose quotes carry no codes reads every row as a touch.
+    class: QuoteClass,
 }
 
 impl QuoteRow {
@@ -577,13 +631,37 @@ fn size(raw: Option<i128>) -> Option<Shares> {
         .map(Shares::from_units)
 }
 
-/// The columns a provider's cleaned quotes are read from.
+/// The columns a provider's cleaned quotes are read from, Massive's conditions among them.
 fn quote_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
     let (known_at_column, participant) = stamps(provider);
+    let conditions: &[&'static str] = match provider {
+        TickProvider::Massive => &["conditions"],
+        TickProvider::Alpaca => &[],
+    };
     ["ticker", known_at_column]
         .into_iter()
         .chain(participant)
         .chain(SIDES)
+        .chain(conditions.iter().copied())
+}
+
+/// The class of a quote whose conditions Massive spells as comma-separated codes, a null read as no condition; the
+/// spelling of a code no `QuoteCondition` names is returned to refuse the row with.
+fn quote_class(spelled: Option<&str>) -> Result<QuoteClass, String> {
+    let Some(spelled) = spelled.filter(|spelled| !spelled.is_empty()) else {
+        return Ok(classify(&[]));
+    };
+    let conditions = spelled
+        .split(',')
+        .map(|code| {
+            code.trim()
+                .parse::<u16>()
+                .ok()
+                .and_then(QuoteCondition::from_code)
+                .ok_or_else(|| code.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(classify(&conditions))
 }
 
 /// The members' quotes of one batch stamped inside `hours`, in the batch's order.
@@ -600,34 +678,92 @@ fn quote_rows(
         millionths(batch, SIDES[2])?,
         millionths(batch, SIDES[3])?,
     ];
+    let conditions = match provider {
+        TickProvider::Massive => Some(typed::<StringArray>(batch, "conditions", "a string")?),
+        TickProvider::Alpaca => None,
+    };
     let stamped = stamped_rows(batch, provider, hours, names, &mut noted.unstamped)?;
-    Ok(stamped
-        .into_iter()
-        .map(|(row, stamped)| QuoteRow {
+    let mut rows = Vec::with_capacity(stamped.len());
+    for (row, stamped) in stamped {
+        let class = match conditions {
+            None => QuoteClass::Touch,
+            Some(conditions) => {
+                match quote_class(conditions.is_valid(row).then(|| conditions.value(row))) {
+                    Ok(class) => class,
+                    Err(spelled) => {
+                        noted.refused.note(RowRefusal::QuoteCondition {
+                            symbol: stamped.symbol.clone(),
+                            known_at: stamped.known_at,
+                            spelled,
+                        });
+                        continue;
+                    }
+                }
+            }
+        };
+        rows.push(QuoteRow {
             known_at: stamped.known_at,
             symbol: stamped.symbol.clone(),
             sides: sides.map(|array| array.is_valid(row).then(|| array.value(row))),
             participant: stamped.participant,
-        })
-        .collect())
+            class,
+        });
+    }
+    Ok(rows)
 }
 
-/// `rows` as updates in the event table's order (bid, ask, bid size, ask size at an instant), the unreadable refused.
-fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteUpdate> {
-    rows.sort_unstable();
-    let mut updates = Vec::with_capacity(rows.len());
-    for row in rows {
-        match row.update() {
-            Ok((update, repaired)) => {
-                updates.push(update);
-                if let Some(repaired) = repaired {
-                    noted.repaired.note(repaired);
-                }
-            }
-            Err(refusal) => noted.refused.note(refusal),
+/// A quote row as the fold takes it: a touch, or a halt that carries none.
+#[derive(Debug, Clone, PartialEq)]
+enum QuoteEvent {
+    Touch(QuoteUpdate),
+    Halt(HaltUpdate),
+}
+
+impl QuoteEvent {
+    fn key(&self) -> (DateTime<Utc>, &Symbol) {
+        match self {
+            Self::Touch(update) => (update.known_at(), update.symbol()),
+            Self::Halt(update) => (update.known_at(), update.symbol()),
         }
     }
-    updates
+
+    fn event(self) -> FoldEvent {
+        match self {
+            Self::Touch(update) => FoldEvent::Quote(update),
+            Self::Halt(update) => FoldEvent::Halt(update),
+        }
+    }
+}
+
+/// `rows` as events in the event table's order (bid, ask, bid size, ask size at an instant): a touch as an update,
+/// the unreadable refused, a pause or resumption as a halt, and a withdrawn quote counted against its name.
+fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteEvent> {
+    rows.sort_unstable();
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row.class {
+            QuoteClass::Touch => match row.update() {
+                Ok((update, repaired)) => {
+                    events.push(QuoteEvent::Touch(update));
+                    if let Some(repaired) = repaired {
+                        noted.repaired.note(repaired);
+                    }
+                }
+                Err(refusal) => noted.refused.note(refusal),
+            },
+            QuoteClass::Halt(halt) => {
+                events.push(QuoteEvent::Halt(HaltUpdate::new(
+                    row.symbol,
+                    row.known_at,
+                    halt,
+                )));
+            }
+            QuoteClass::NotFirm(_) | QuoteClass::Unqualified => {
+                *noted.unfirm.entry(row.symbol).or_insert(0) += 1;
+            }
+        }
+    }
+    events
 }
 
 /// How a provider spells a print's conditions: Massive's comma-separated codes, or Alpaca's letters read by tape.
@@ -828,16 +964,16 @@ fn spelled(members: &Members) -> BTreeSet<Symbol> {
 
 /// `updates` in the event table's order with `prints` merged in by `print_order`: at one instant names in symbol order,
 /// and a name's quotes before its prints, which the fold signs alike in either order.
-fn merged(updates: Vec<QuoteUpdate>, mut prints: Vec<PrintUpdate>) -> Vec<FoldEvent> {
+fn merged(updates: Vec<QuoteEvent>, mut prints: Vec<PrintUpdate>) -> Vec<FoldEvent> {
     prints.sort_by(|left, right| print_order(left).cmp(&print_order(right)));
     let mut events = Vec::with_capacity(updates.len() + prints.len() + 1);
     let mut prints = prints.into_iter().peekable();
     for update in updates {
-        let key = (update.known_at(), update.symbol());
+        let key = update.key();
         while let Some(print) = prints.next_if(|print| (print.known_at(), print.symbol()) < key) {
             events.push(FoldEvent::Print(print));
         }
-        events.push(FoldEvent::Quote(update));
+        events.push(update.event());
     }
     events.extend(prints.map(FoldEvent::Print));
     events
@@ -850,7 +986,7 @@ fn whole_quotes(
     session: &TradingSession,
     names: &BTreeSet<Symbol>,
     noted: &mut Noted,
-) -> Result<Vec<QuoteUpdate>, TapeRefusal> {
+) -> Result<Vec<QuoteEvent>, TapeRefusal> {
     let mut rows = Vec::new();
     for batch in batches(file, names, quote_columns(provider))? {
         let batch = batch.map_err(parquet)?;
@@ -870,8 +1006,11 @@ pub fn quote_tape(
     members: &Members,
 ) -> Result<SessionTape, TapeRefusal> {
     let mut quoted = Noted::default();
-    let updates = whole_quotes(file, provider, session, &spelled(members), &mut quoted)?;
-    let mut events: Vec<FoldEvent> = updates.into_iter().map(FoldEvent::Quote).collect();
+    let mut events: Vec<FoldEvent> =
+        whole_quotes(file, provider, session, &spelled(members), &mut quoted)?
+            .into_iter()
+            .map(QuoteEvent::event)
+            .collect();
     events.push(FoldEvent::Clock(session.hours().1));
     Ok(SessionTape::tallied(events, quoted, Noted::default()))
 }
@@ -978,12 +1117,33 @@ pub(crate) mod tests {
         grouped_file(provider, rows, scale, 2)
     }
 
-    /// `file` in row groups of `group_rows`.
+    /// `file` in row groups of `group_rows`, each Massive quote spelled firm as most live quotes are (`1,81`).
     pub(super) fn grouped_file(
         provider: TickProvider,
         rows: &[Row],
         scale: i8,
         group_rows: usize,
+    ) -> Bytes {
+        let spelled = match provider {
+            TickProvider::Massive => "1,81",
+            TickProvider::Alpaca => "R",
+        };
+        conditioned_file(
+            provider,
+            rows,
+            scale,
+            group_rows,
+            &vec![Some(spelled); rows.len()],
+        )
+    }
+
+    /// `grouped_file` with each row's conditions spelled as `conditions` gives, a null where it gives none.
+    pub(super) fn conditioned_file(
+        provider: TickProvider,
+        rows: &[Row],
+        scale: i8,
+        group_rows: usize,
+        conditions: &[Option<&str>],
     ) -> Bytes {
         let (known_at_column, participant) = match provider {
             TickProvider::Massive => ("sip_timestamp", Some("participant_timestamp")),
@@ -1007,7 +1167,7 @@ pub(crate) mod tests {
                 rows.iter().map(|row| row.0).collect::<Vec<_>>(),
             )),
             timestamps(rows.iter().map(|row| row.1.map(nanoseconds)).collect()),
-            Arc::new(StringArray::from(vec!["R"; rows.len()])),
+            Arc::new(StringArray::from(conditions.to_vec())),
         ];
         if let Some(participant) = participant {
             fields.push(Field::new(
@@ -1051,6 +1211,96 @@ pub(crate) mod tests {
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
         writer.write(&batch).unwrap();
         Bytes::from(writer.into_inner().unwrap())
+    }
+
+    /// A Massive quote is a touch only when firm: a withdrawn or unqualified one updates nothing and is counted
+    /// against its name, a pause and a resumption become halts, and a code no condition names refuses the row.
+    #[test]
+    fn test_massive_quotes_are_touches_only_when_firm_and_halts_carry_none() {
+        let row = |raw: &'static str, milliseconds: i64| -> Row {
+            (
+                raw,
+                Some(milliseconds),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows = [
+            row("AAA", 0),
+            row("AAA", 1_000),
+            row("AAA", 2_000),
+            row("AAA", 3_000),
+            row("BBB", 3_000),
+            row("AAA", 4_000),
+            row("AAA", 5_000),
+            row("BBB", 6_000),
+            row("AAA", 7_000),
+        ];
+        let conditions = [
+            Some("1,81"),
+            Some("20"),
+            Some("43"),
+            Some("16"),
+            Some("81"),
+            Some("1"),
+            Some("1,999"),
+            None,
+            Some("18,1"),
+        ];
+        let tape = quote_tape(
+            conditioned_file(TickProvider::Massive, &rows, 6, 2, &conditions),
+            TickProvider::Massive,
+            &session(),
+            &members(),
+        )
+        .unwrap();
+        let shape: Vec<(&str, &str, i64)> = tape
+            .events()
+            .iter()
+            .map(|event| match event {
+                FoldEvent::Quote(update) => (
+                    "quote",
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Halt(update) => (
+                    <&str>::from(update.halt()),
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Print(_) | FoldEvent::Depth(_) => ("other", "", 0),
+                FoldEvent::Clock(_) => ("clock", "", 0),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("quote", "AAA", 0),
+                ("paused", "AAA", 2_000),
+                ("resumed", "AAA", 3_000),
+                ("quote", "AAA", 4_000),
+                ("clock", "", 0),
+            ]
+        );
+        assert_eq!(
+            tape.unfirm(),
+            &BTreeMap::from([(symbol("AAA"), 2), (symbol("BBB"), 2)])
+        );
+        assert_eq!(tape.refused().count(), 1);
+        assert_eq!(
+            tape.refused().first(),
+            Some(&RowRefusal::QuoteCondition {
+                symbol: symbol("AAA"),
+                known_at: instant(5_000),
+                spelled: "999".to_string(),
+            })
+        );
+        assert_eq!(
+            tape.halts(),
+            HaltRule::QuoteGap {
+                gap: QUOTE_GAP_HALT
+            }
+        );
     }
 
     fn quote(raw: &str, known_at: i64, venue_time: i64, sides: QuoteSides) -> FoldEvent {

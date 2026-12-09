@@ -431,7 +431,9 @@ impl<W: Write + Send> Batched<HorizonRow, W> {
                     label.net().ok(),
                     Some(label.spread()),
                 ),
-                Err(ExitUnread::PastLastRead) => (None, None, None, None, None, None),
+                Err(ExitUnread::PastLastRead | ExitUnread::HaltedPastLastRead) => {
+                    (None, None, None, None, None, None)
+                }
             };
         self.push(HorizonRow {
             symbol: forward.symbol().as_str().to_string(),

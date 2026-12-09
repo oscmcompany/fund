@@ -9,6 +9,7 @@ use crate::common::book::{Cash, Fill, FillRefusal, Position, Side, ValuationRefu
 use crate::common::cost::PerShare;
 use crate::common::cost::fees::{ChargeRefusal, FeeRegime, Liquidity};
 use crate::common::laboratory::entry::{Entered, How};
+use crate::common::laboratory::forward::ExitCause;
 use crate::common::laboratory::ledger::{
     Binding, Bound, Ledger, LedgerRefusal, Leverage, TradeRefusal,
 };
@@ -21,50 +22,126 @@ use crate::common::risk::{Limit, Limits};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::{SessionPhase, TradingCalendar};
 
-/// Where an arm's borrow readings come from; a snapshot is read on sessions other than the one it was fetched on,
-/// so its availability is not point in time, and every reading of the arm says so.
+/// What a short entry reads of a name's borrow on its session: a snapshot dated before the session, or nothing,
+/// since a snapshot fetched later says nothing of what could be borrowed then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BorrowProvenance {
-    Snapshot { fetched: SessionDate },
-    PointInTime,
+pub enum ShortBorrow {
+    Read(Borrow),
+    /// No snapshot predates the session; `snapshot_date` is the earliest one held, which postdates it.
+    Unknown {
+        snapshot_date: SessionDate,
+    },
 }
 
-impl BorrowProvenance {
-    /// The flag a reading is journaled under, naming a snapshot's fetch session and that it is not point in time.
-    pub fn flag(self) -> String {
-        match self {
-            Self::Snapshot { fetched } => format!("snapshot(fetched={fetched}, not point in time)"),
-            Self::PointInTime => "point_in_time".to_string(),
-        }
-    }
+/// Which side of the borrow bracket a booking reads an unknown borrow on: the conservative bound refuses the short,
+/// the optimistic one allows it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    strum::Display,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum BorrowBound {
+    Conservative,
+    Optimistic,
 }
 
-/// Which names can be borrowed to sell short, under the provenance every reading carries.
+/// Why a borrow table was not built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a borrow table needs at least one snapshot")]
+pub struct NoSnapshot;
+
+/// Which names could be borrowed to sell short, as dated snapshots each read by the sessions after its date, and the
+/// bound an unknown borrow is booked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Borrows {
-    provenance: BorrowProvenance,
-    availability: BTreeMap<Symbol, Borrow>,
+    snapshots: BTreeMap<SessionDate, BTreeMap<Symbol, Borrow>>,
+    bound: BorrowBound,
 }
 
 impl Borrows {
-    pub fn new(provenance: BorrowProvenance, availability: BTreeMap<Symbol, Borrow>) -> Self {
-        Self {
-            provenance,
-            availability,
+    pub fn new(
+        snapshots: BTreeMap<SessionDate, BTreeMap<Symbol, Borrow>>,
+        bound: BorrowBound,
+    ) -> Result<Self, NoSnapshot> {
+        match snapshots.is_empty() {
+            true => Err(NoSnapshot),
+            false => Ok(Self { snapshots, bound }),
         }
     }
 
-    pub fn provenance(&self) -> BorrowProvenance {
-        self.provenance
+    /// These snapshots booked at `bound` instead.
+    pub fn bounded(self, bound: BorrowBound) -> Self {
+        Self { bound, ..self }
     }
 
-    /// A name's borrow; one off the list was not listed borrowable, which is a reading, not an absence.
-    pub fn availability(&self, symbol: &Symbol) -> Borrow {
-        self.availability
-            .get(symbol)
-            .copied()
-            .unwrap_or(Borrow::Unavailable)
+    pub fn bound(&self) -> BorrowBound {
+        self.bound
     }
+
+    fn first(&self) -> SessionDate {
+        *self
+            .snapshots
+            .keys()
+            .next()
+            .expect("a borrow table holds a snapshot")
+    }
+
+    /// A name's borrow on `session` from the latest snapshot dated before it; a name that snapshot does not list was
+    /// not listed borrowable, which is a reading, not an absence.
+    pub fn availability(&self, symbol: &Symbol, session: SessionDate) -> ShortBorrow {
+        match self.snapshots.range(..session).next_back() {
+            Some((_, snapshot)) => {
+                ShortBorrow::Read(snapshot.get(symbol).copied().unwrap_or(Borrow::Unavailable))
+            }
+            None => ShortBorrow::Unknown {
+                snapshot_date: self.first(),
+            },
+        }
+    }
+
+    /// The flag every reading is journaled under: the snapshots' dates, and that a session on or before the first
+    /// reads its borrow as unknown, booked at the bound.
+    pub fn flag(&self) -> String {
+        let last = self
+            .snapshots
+            .keys()
+            .next_back()
+            .expect("a borrow table holds a snapshot");
+        format!(
+            "snapshots(first={}, last={last}, count={}; unknown on or before the first, booked {})",
+            self.first(),
+            self.snapshots.len(),
+            self.bound
+        )
+    }
+}
+
+/// The borrow a leg is booked with: an unknown reads as available at the optimistic bound and unavailable at the
+/// conservative one, where a short entry on it is refused before the ledger is asked.
+fn booked_borrow(borrow: ShortBorrow, bound: BorrowBound) -> Borrow {
+    match (borrow, bound) {
+        (ShortBorrow::Read(borrow), _) => borrow,
+        (ShortBorrow::Unknown { .. }, BorrowBound::Conservative) => Borrow::Unavailable,
+        (ShortBorrow::Unknown { .. }, BorrowBound::Optimistic) => Borrow::Available,
+    }
+}
+
+/// The booking rule: an entry against the name's net holding is refused rather than allowed to reduce other trades'
+/// exposure, so every exit only reduces.
+pub fn opposes_holding(held: Position, side: Side) -> bool {
+    let direction = match side {
+        Side::Buy => 1,
+        Side::Sell => -1,
+    };
+    held.units() != 0 && held.units().signum() != direction
 }
 
 /// One intraday round trip an arm asks for: an entry already read off an event row and the exit that closes it,
@@ -78,6 +155,7 @@ pub struct Trade {
     entered: Entered,
     exited_at: DateTime<Utc>,
     exit: Price,
+    exit_cause: ExitCause,
 }
 
 /// Why a trade is not a round trip, with the instants or shares at fault.
@@ -106,6 +184,7 @@ impl Trade {
         entered: Entered,
         exited_at: DateTime<Utc>,
         exit: Price,
+        exit_cause: ExitCause,
     ) -> Result<Self, TradeShape> {
         if shares.is_zero() {
             return Err(TradeShape::NothingTraded);
@@ -131,6 +210,7 @@ impl Trade {
             entered,
             exited_at,
             exit,
+            exit_cause,
         })
     }
 
@@ -160,6 +240,10 @@ impl Trade {
 
     pub fn exit(&self) -> Price {
         self.exit
+    }
+
+    pub fn exit_cause(&self) -> ExitCause {
+        self.exit_cause
     }
 
     pub fn session(&self) -> SessionDate {
@@ -220,13 +304,17 @@ pub enum Trimmed {
 }
 
 /// Why a trade was not taken at all.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum RefusalCause {
     /// The name's net holding sits on the other side, and reducing it would break the trades that opened it.
     #[error("the book holds {} units of the name on the other side", .held.units())]
     OpposesHolding { held: Position },
     #[error("the ledger has no room: {binding:?}")]
     NoRoom { binding: Binding },
+    /// A short on a session no borrow snapshot predates, refused at the conservative bound.
+    #[error("no borrow snapshot predates the session; the earliest is dated {snapshot_date}")]
+    BorrowUnknown { snapshot_date: SessionDate },
     #[error("a short sized to {} millionths of a share is under one whole share and opens nothing", .sized.units())]
     ShortBelowOneShare { sized: Shares },
     #[error("the entry's fee could not be charged: {0}")]
@@ -309,12 +397,12 @@ pub enum BookingError {
     },
 }
 
-/// An arm booked: its final ledger, what became of each trade, and the borrow provenance every reading carries.
+/// An arm booked: its final ledger, what became of each trade, and the borrow bound it was booked at.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Booked {
     ledger: Ledger,
     bookings: Vec<Booking>,
-    provenance: BorrowProvenance,
+    bound: BorrowBound,
     opening: Cash,
 }
 
@@ -327,8 +415,8 @@ impl Booked {
         &self.bookings
     }
 
-    pub fn provenance(&self) -> BorrowProvenance {
-        self.provenance
+    pub fn bound(&self) -> BorrowBound {
+        self.bound
     }
 
     /// Each closed session's return on the equity it opened with.
@@ -371,7 +459,62 @@ impl Booked {
         (self.ledger.session_opening().units() - self.opening.units()) as f64
             / self.opening.units() as f64
     }
+
+    /// Every proposal and what the ledger did with it, one tab-separated line each under `LEDGER_COLUMNS` in the
+    /// order the arm asked, so an audit reads the ledger rather than the proposals.
+    pub fn ledger_rows(&self) -> Vec<String> {
+        self.bookings
+            .iter()
+            .map(|booking| {
+                let trade = &booking.trade;
+                let (outcome, taken, trimmed, net, refusal, detail) = match &booking.outcome {
+                    Outcome::Taken {
+                        shares,
+                        trimmed,
+                        net,
+                    } => (
+                        "taken",
+                        shares.units().to_string(),
+                        trimmed.map_or_else(String::new, |trimmed| format!("{trimmed:?}")),
+                        net.units().to_string(),
+                        "",
+                        String::new(),
+                    ),
+                    Outcome::Refused { cause } => (
+                        "refused",
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        <&str>::from(cause),
+                        cause.to_string(),
+                    ),
+                };
+                [
+                    trade.symbol.as_str().to_string(),
+                    trade.side.to_string(),
+                    trade.entered_at.to_rfc3339(),
+                    trade.entered.price().ticks().to_string(),
+                    format!("{:?}", trade.entered.how()),
+                    trade.exited_at.to_rfc3339(),
+                    trade.exit.ticks().to_string(),
+                    trade.exit_cause.to_string(),
+                    trade.shares.units().to_string(),
+                    outcome.to_string(),
+                    taken,
+                    trimmed,
+                    net,
+                    refusal.to_string(),
+                    detail,
+                    self.bound.to_string(),
+                ]
+                .join("\t")
+            })
+            .collect()
+    }
 }
+
+/// The header of `Booked::ledger_rows`: prices in ticks, shares in millionths and the net in cash units.
+pub const LEDGER_COLUMNS: &str = "symbol\tside\tentered_at\tentry_ticks\tentry_how\texited_at\texit_ticks\texit_cause\tasked_units\toutcome\ttaken_units\ttrimmed\tnet_units\trefusal\trefusal_detail\tborrow_bound";
 
 /// The liquidity an entry's fee is charged at: a fill that rested added liquidity, and one that crossed, at entry
 /// or at the window's end, removed it.
@@ -533,7 +676,8 @@ pub fn book(
         {
             let trade = &trades[index];
             let phase = calendar.phase_at(at);
-            let borrow = borrows.availability(&trade.symbol);
+            let read = borrows.availability(&trade.symbol, *session);
+            let borrow = booked_borrow(read, borrows.bound());
             // Either leg's price is an observation of the tape whichever way the booking goes, so it marks the
             // name for later risk checks, a refused entry's and a skipped exit's included.
             marks.insert(
@@ -544,7 +688,14 @@ pub fn book(
                 },
             );
             match leg {
-                Leg::Entry => match take(&ledger, trade, phase, borrow, terms.fees, &marks)? {
+                Leg::Entry => match take(
+                    &ledger,
+                    trade,
+                    phase,
+                    (read, borrows.bound()),
+                    terms.fees,
+                    &marks,
+                )? {
                     Entry::Filled { fill, trimmed } => {
                         let mut accept = |fill: &Fill, trimmed| {
                             open.insert(
@@ -678,7 +829,7 @@ pub fn book(
     Ok(Booked {
         ledger,
         bookings,
-        provenance: borrows.provenance(),
+        bound: borrows.bound(),
         opening: terms.opening,
     })
 }
@@ -694,26 +845,34 @@ enum Entry {
     },
 }
 
-/// Sizes one entry: refused against an opposing holding, trimmed to the ledger's room, a short floored to whole
-/// shares, and charged its fee at the liquidity its entry path took.
+/// Sizes one entry: refused against an opposing holding or, at the conservative bound, as a short on an unknown
+/// borrow, trimmed to the ledger's room, a short floored to whole shares, and charged its fee at the liquidity its
+/// entry path took.
 fn take(
     ledger: &Ledger,
     trade: &Trade,
     phase: SessionPhase,
-    borrow: Borrow,
+    (read, bound): (ShortBorrow, BorrowBound),
     fees: FeeRegime,
     marks: &BTreeMap<Symbol, Price>,
 ) -> Result<Entry, BookingError> {
     let held = ledger.book().position(&trade.symbol);
-    let direction = match trade.side {
-        Side::Buy => 1,
-        Side::Sell => -1,
-    };
-    if held.units() != 0 && held.units().signum() != direction {
+    if opposes_holding(held, trade.side) {
         return Ok(Entry::Refused {
             cause: RefusalCause::OpposesHolding { held },
         });
     }
+    match (trade.side, read, bound) {
+        (Side::Sell, ShortBorrow::Unknown { snapshot_date }, BorrowBound::Conservative) => {
+            return Ok(Entry::Refused {
+                cause: RefusalCause::BorrowUnknown { snapshot_date },
+            });
+        }
+        (Side::Buy, _, _)
+        | (Side::Sell, ShortBorrow::Read(_), _)
+        | (Side::Sell, ShortBorrow::Unknown { .. }, BorrowBound::Optimistic) => {}
+    }
+    let borrow = booked_borrow(read, bound);
     let room = ledger
         .room(
             &trade.symbol,
@@ -788,6 +947,7 @@ mod tests {
 
     use chrono::TimeDelta;
     use proptest::prelude::*;
+    use strum::IntoEnumIterator;
 
     use super::*;
     use crate::common::cost::fees::{PassThroughSchedule, RegulatoryFees};
@@ -860,16 +1020,19 @@ mod tests {
         )
     }
 
+    /// A snapshot dated the day before the calendar's first session, so every session reads it.
     fn borrows(available: &[&str]) -> Borrows {
         Borrows::new(
-            BorrowProvenance::Snapshot {
-                fetched: session(2),
-            },
-            available
-                .iter()
-                .map(|name| (symbol(name), Borrow::Available))
-                .collect(),
+            BTreeMap::from([(
+                session(1),
+                available
+                    .iter()
+                    .map(|name| (symbol(name), Borrow::Available))
+                    .collect(),
+            )]),
+            BorrowBound::Conservative,
         )
+        .unwrap()
     }
 
     /// A crossed entry of `whole` shares at a one-cent touch around `entry` dollars, exiting at `exit` dollars
@@ -911,6 +1074,7 @@ mod tests {
             entered,
             at(day, minutes + 5),
             price(exit),
+            ExitCause::Horizon,
         )
         .unwrap()
     }
@@ -1049,8 +1213,14 @@ mod tests {
     #[test]
     fn test_a_short_without_borrow_is_refused_and_an_unlisted_name_reads_unavailable() {
         let listed = borrows(&["AAA"]);
-        assert_eq!(listed.availability(&symbol("AAA")), Borrow::Available);
-        assert_eq!(listed.availability(&symbol("ZZZ")), Borrow::Unavailable);
+        assert_eq!(
+            listed.availability(&symbol("AAA"), session(2)),
+            ShortBorrow::Read(Borrow::Available)
+        );
+        assert_eq!(
+            listed.availability(&symbol("ZZZ"), session(2)),
+            ShortBorrow::Read(Borrow::Unavailable)
+        );
         let booked = book(
             &terms(free()),
             &calendar(),
@@ -1167,6 +1337,7 @@ mod tests {
                 built.entered(),
                 built.exited_at(),
                 built.exit(),
+                ExitCause::Horizon,
             ),
             Err(TradeShape::NothingTraded)
         );
@@ -1179,6 +1350,7 @@ mod tests {
                 built.entered(),
                 built.entered_at(),
                 built.exit(),
+                ExitCause::Horizon,
             ),
             Err(TradeShape::ExitNotAfterEntry {
                 entered_at: built.entered_at(),
@@ -1194,6 +1366,7 @@ mod tests {
                 built.entered(),
                 at(3, 0),
                 built.exit(),
+                ExitCause::Horizon,
             ),
             Err(TradeShape::AcrossSessions {
                 entered: session(2),
@@ -1202,16 +1375,118 @@ mod tests {
         );
     }
 
+    /// A snapshot dated on or after a session says nothing of that session's borrow, so a short there is refused at
+    /// the conservative bound with the snapshot's date and taken at the optimistic one; a buy is taken at either.
     #[test]
-    fn test_the_borrow_provenance_flags_a_snapshot_as_not_point_in_time() {
+    fn test_a_short_on_an_unknown_borrow_is_bracketed_by_the_bound() {
+        let later = Borrows::new(
+            BTreeMap::from([(
+                session(3),
+                BTreeMap::from([(symbol("AAA"), Borrow::Available)]),
+            )]),
+            BorrowBound::Conservative,
+        )
+        .unwrap();
         assert_eq!(
-            BorrowProvenance::Snapshot {
-                fetched: session(2)
+            later.availability(&symbol("AAA"), session(3)),
+            ShortBorrow::Unknown {
+                snapshot_date: session(3)
             }
-            .flag(),
-            "snapshot(fetched=2026-03-02, not point in time)"
         );
-        assert_eq!(BorrowProvenance::PointInTime.flag(), "point_in_time");
+        assert_eq!(
+            later.availability(&symbol("AAA"), session(4)),
+            ShortBorrow::Read(Borrow::Available)
+        );
+        assert_eq!(
+            later.flag(),
+            "snapshots(first=2026-03-03, last=2026-03-03, count=1; unknown on or before the first, booked conservative)"
+        );
+        let trades = || {
+            vec![
+                trade("AAA", Side::Sell, 10.0, 50.0, 49.99, 2, 0),
+                trade("BBB", Side::Buy, 10.0, 50.0, 50.01, 2, 1),
+            ]
+        };
+        let conservative = book(
+            &terms(free()),
+            &calendar(),
+            &later,
+            &sessions(&[2]),
+            trades(),
+        )
+        .unwrap();
+        assert_eq!(conservative.bound(), BorrowBound::Conservative);
+        assert_eq!(
+            conservative.bookings()[0].outcome(),
+            &Outcome::Refused {
+                cause: RefusalCause::BorrowUnknown {
+                    snapshot_date: session(3)
+                },
+            }
+        );
+        assert!(matches!(
+            conservative.bookings()[1].outcome(),
+            Outcome::Taken { .. }
+        ));
+        let optimistic = book(
+            &terms(free()),
+            &calendar(),
+            &later.bounded(BorrowBound::Optimistic),
+            &sessions(&[2]),
+            trades(),
+        )
+        .unwrap();
+        assert_eq!(optimistic.counts(), (2, 0, 0));
+        assert_eq!(
+            BorrowBound::iter().map(<&str>::from).collect::<Vec<_>>(),
+            ["conservative", "optimistic"]
+        );
+        assert_eq!(
+            Borrows::new(BTreeMap::new(), BorrowBound::Optimistic),
+            Err(NoSnapshot)
+        );
+    }
+
+    #[test]
+    fn test_an_entry_opposes_a_holding_only_on_its_other_side() {
+        let long = Position::from_units(5);
+        let short = Position::from_units(-5);
+        let flat = Position::from_units(0);
+        assert_eq!(
+            [
+                opposes_holding(long, Side::Buy),
+                opposes_holding(long, Side::Sell),
+                opposes_holding(short, Side::Buy),
+                opposes_holding(short, Side::Sell),
+                opposes_holding(flat, Side::Buy),
+                opposes_holding(flat, Side::Sell),
+            ],
+            [false, true, true, false, false, false]
+        );
+    }
+
+    /// The ledger record names every proposal with what the ledger did, a refusal by its kind and its number.
+    #[test]
+    fn test_the_ledger_rows_record_each_proposal_and_its_outcome() {
+        let booked = book(
+            &terms(free()),
+            &calendar(),
+            &borrows(&["AAA"]),
+            &sessions(&[2]),
+            vec![
+                trade("AAA", Side::Sell, 10.0, 50.0, 49.99, 2, 0),
+                trade("AAA", Side::Buy, 5.0, 50.0, 50.01, 2, 1),
+            ],
+        )
+        .unwrap();
+        assert_eq!(LEDGER_COLUMNS.split('\t').count(), 16);
+        assert_eq!(
+            booked.ledger_rows(),
+            [
+                "AAA\tsell\t2026-03-02T15:00:00+00:00\t49990000\tCrossed\t2026-03-02T15:05:00+00:00\t49990000\thorizon\t10000000\ttaken\t10000000\t\t0\t\t\tconservative",
+                "AAA\tbuy\t2026-03-02T15:01:00+00:00\t50010000\tCrossed\t2026-03-02T15:06:00+00:00\t50010000\thorizon\t5000000\trefused\t\t\t\topposes_holding\tthe book holds -10000000 units of the name on the other side\tconservative",
+            ]
+        );
     }
 
     #[test]
@@ -1400,6 +1675,7 @@ mod tests {
             held.entered(),
             at(2, 50),
             held.exit(),
+            ExitCause::Horizon,
         )
         .unwrap();
         let booked = book(
@@ -1447,6 +1723,7 @@ mod tests {
             // 370 minutes after 10:00 Eastern is 16:10, past the 16:00 close.
             at(2, 370),
             built.exit(),
+            ExitCause::Horizon,
         )
         .unwrap();
         assert_eq!(

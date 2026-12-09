@@ -120,7 +120,10 @@ impl DepthTape {
             let at = instant(&event);
             let precedes = |known_at: DateTime<Utc>| match event {
                 FoldEvent::Clock(_) => known_at <= at,
-                FoldEvent::Quote(_) | FoldEvent::Print(_) | FoldEvent::Depth(_) => known_at < at,
+                FoldEvent::Quote(_)
+                | FoldEvent::Print(_)
+                | FoldEvent::Depth(_)
+                | FoldEvent::Halt(_) => known_at < at,
             };
             while let Some(update) = self
                 .pending
@@ -150,6 +153,8 @@ impl SessionTape {
             refused: self.refused.then(depth.refused),
             repaired: self.repaired,
             features: FeatureSet::WithDepth,
+            unfirm: self.unfirm,
+            halts: self.halts,
         }
     }
 }
@@ -357,6 +362,7 @@ mod tests {
                     FoldEvent::Quote(_) => "quote",
                     FoldEvent::Print(_) => "print",
                     FoldEvent::Depth(_) => "depth",
+                    FoldEvent::Halt(_) => "halt",
                     FoldEvent::Clock(_) => "clock",
                 };
                 (kind, (instant(event) - after_open(0)).num_milliseconds())

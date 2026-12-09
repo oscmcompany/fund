@@ -227,6 +227,8 @@ impl ExitQuote {
 pub enum ExitUnread {
     /// The horizon falls after the session's last read.
     PastLastRead,
+    /// The horizon fell in a halt that no firm quote ended by the session's last read.
+    HaltedPastLastRead,
 }
 
 /// One event table row read at one horizon: the touch in force at arrival, the session's trailing spread, the exit

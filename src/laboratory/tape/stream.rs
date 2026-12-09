@@ -548,7 +548,10 @@ impl TapeStream {
     fn chunk(&mut self, events: Vec<FoldEvent>) -> TapeChunk {
         let printed = events.iter().any(|event| match event {
             FoldEvent::Print(_) => true,
-            FoldEvent::Quote(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_) => false,
+            FoldEvent::Quote(_)
+            | FoldEvent::Depth(_)
+            | FoldEvent::Halt(_)
+            | FoldEvent::Clock(_) => false,
         });
         if printed {
             self.contents = TapeContents::Complete;
@@ -564,6 +567,11 @@ impl TapeStream {
     /// The stamps repaired so far, every one of the session's once the last chunk is read.
     pub fn repaired(&self) -> StampRepairs {
         self.tally().1
+    }
+
+    /// Per name, the quotes so far whose conditions withdrew them as its touch.
+    pub fn unfirm(&self) -> &std::collections::BTreeMap<Symbol, u64> {
+        &self.quotes.noted.unfirm
     }
 
     fn tally(&self) -> (Refusals<RowRefusal>, StampRepairs) {

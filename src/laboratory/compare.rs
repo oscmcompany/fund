@@ -18,7 +18,9 @@ use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{
     IndexReading, IndexUnread, Targets, beside_index, index_returns,
 };
-use crate::common::laboratory::trades::{Booked, BookingError, Borrows, Terms, Trade, book};
+use crate::common::laboratory::trades::{
+    Booked, BookingError, BorrowBound, Borrows, Terms, Trade, book,
+};
 use crate::common::laboratory::verdict::{Cause, Checks, NullReading};
 use crate::common::market::Symbol;
 use crate::common::market::record::{BarInterval, Partition};
@@ -366,6 +368,49 @@ impl TradeSet {
 /// The coarsening a trade comparison's paired gains are journaled under.
 const TRADE_DIFFERENCE: &str = "trade_gain_difference";
 
+/// The estimate the optimistic borrow bound's paired difference is journaled under, beside the conservative one.
+const OPTIMISTIC_DIFFERENCE: &str = "session_return_difference_optimistic_borrow";
+
+/// The optimistic side of a trade comparison's borrow bracket: both arms booked with every unknown borrow available.
+#[derive(Debug)]
+pub struct Optimistic {
+    candidate: Booked,
+    baseline: Booked,
+    difference: Estimate,
+}
+
+impl Optimistic {
+    pub fn candidate(&self) -> &Booked {
+        &self.candidate
+    }
+
+    pub fn baseline(&self) -> &Booked {
+        &self.baseline
+    }
+
+    pub fn difference(&self) -> Estimate {
+        self.difference
+    }
+}
+
+/// A trade comparison read at the conservative borrow bound, which refuses a short on an unknown borrow, with the
+/// optimistic bound beside it, so a reading that leans on unmeasured borrow shows the lean.
+#[derive(Debug)]
+pub struct TradeComparison {
+    conservative: Comparison<Booked>,
+    optimistic: Optimistic,
+}
+
+impl TradeComparison {
+    pub fn conservative(&self) -> &Comparison<Booked> {
+        &self.conservative
+    }
+
+    pub fn optimistic(&self) -> &Optimistic {
+        &self.optimistic
+    }
+}
+
 /// Why a trade comparison was not read.
 #[derive(Debug, thiserror::Error)]
 pub enum CompareTradesError {
@@ -443,10 +488,12 @@ pub fn compare_trades(
     borrows: &Borrows,
     sessions: &BTreeSet<SessionDate>,
     benchmark: &Benchmark,
-) -> Result<Comparison<Booked>, CompareTradesError> {
+) -> Result<TradeComparison, CompareTradesError> {
     if sessions.is_empty() {
         return Err(CompareTradesError::NoSessions);
     }
+    let borrows = borrows.clone().bounded(BorrowBound::Conservative);
+    let optimistic_borrows = borrows.clone().bounded(BorrowBound::Optimistic);
     let point_in_time = candidate.payload.point_in_time;
     if point_in_time != baseline.payload.point_in_time {
         return Err(CompareTradesError::PointInTimeDiffers {
@@ -465,7 +512,7 @@ pub fn compare_trades(
                 baseline.name.as_str().to_string(),
             ),
             (INDEX.to_string(), benchmark.symbol.as_str().to_string()),
-            ("borrow".to_string(), borrows.provenance().flag()),
+            ("borrow".to_string(), borrows.flag()),
         ]
         .into_iter()
         .chain(
@@ -489,21 +536,45 @@ pub fn compare_trades(
         ),
     )
     .map_err(CompareTradesError::Experiment)?;
-    let booked = |arm: Arm<TradeSet>, side: ArmSide| {
-        book(terms, calendar, borrows, sessions, arm.payload.trades).map_err(|cause| {
+    let booked = |trades: &[Trade], side: ArmSide, borrows: &Borrows| {
+        book(terms, calendar, borrows, sessions, trades.to_vec()).map_err(|cause| {
             CompareTradesError::Booking {
                 arm: side.into(),
                 cause,
             }
         })
     };
-    let candidate_booked = booked(candidate, ArmSide::Candidate)?;
-    let baseline_booked = booked(baseline, ArmSide::Baseline)?;
+    let candidate_booked = booked(&candidate.payload.trades, ArmSide::Candidate, &borrows)?;
+    let baseline_booked = booked(&baseline.payload.trades, ArmSide::Baseline, &borrows)?;
+    let optimistic_candidate = booked(
+        &candidate.payload.trades,
+        ArmSide::Candidate,
+        &optimistic_borrows,
+    )?;
+    let optimistic_baseline = booked(
+        &baseline.payload.trades,
+        ArmSide::Baseline,
+        &optimistic_borrows,
+    )?;
     let returns = |booked: &Booked| booked.returns().map_err(CompareTradesError::Series);
     let (candidate_returns, baseline_returns) =
         (returns(&candidate_booked)?, returns(&baseline_booked)?);
     let difference = paired(Treatment(&candidate_returns), Control(&baseline_returns))
         .map_err(CompareTradesError::Estimate)?;
+    let optimistic_difference = paired(
+        Treatment(&returns(&optimistic_candidate)?),
+        Control(&returns(&optimistic_baseline)?),
+    )
+    .map_err(CompareTradesError::Estimate)?;
+    tracing::info!(
+        conservative_mean = difference.mean(),
+        conservative_standard_error = difference.standard_error(),
+        optimistic_mean = optimistic_difference.mean(),
+        optimistic_standard_error = optimistic_difference.standard_error(),
+        candidate_refused_conservative = candidate_booked.counts().2,
+        candidate_refused_optimistic = optimistic_candidate.counts().2,
+        "Borrow bracket read"
+    );
     let checks = checks(&candidate_returns, &baseline_returns, difference)?;
     let differences = trade_differences(&candidate_booked, &baseline_booked);
     if differences.is_empty() {
@@ -518,7 +589,19 @@ pub fn compare_trades(
     ));
     let mut outputs = Outputs::default()
         .estimate(DIFFERENCE, difference)
+        .and_then(|outputs| outputs.estimate(OPTIMISTIC_DIFFERENCE, optimistic_difference))
         .map_err(CompareTradesError::Experiment)?;
+    for (side, booked) in [
+        (ArmSide::Candidate, &optimistic_candidate),
+        (ArmSide::Baseline, &optimistic_baseline),
+    ] {
+        outputs = outputs
+            .metric(
+                format!("{side}_trades_refused_optimistic_borrow"),
+                booked.counts().2 as f64,
+            )
+            .map_err(CompareTradesError::Experiment)?;
+    }
     for (side, booked, returns) in [
         (ArmSide::Candidate, &candidate_booked, &candidate_returns),
         (ArmSide::Baseline, &baseline_booked, &baseline_returns),
@@ -548,13 +631,20 @@ pub fn compare_trades(
     study
         .experiment(parameters, &[benchmark.dataset.lineage()], outputs)
         .map_err(CompareTradesError::Study)?;
-    Ok(Comparison {
-        candidate: candidate_booked,
-        baseline: baseline_booked,
-        difference,
-        checks,
-        coarsening,
-        index,
+    Ok(TradeComparison {
+        conservative: Comparison {
+            candidate: candidate_booked,
+            baseline: baseline_booked,
+            difference,
+            checks,
+            coarsening,
+            index,
+        },
+        optimistic: Optimistic {
+            candidate: optimistic_candidate,
+            baseline: optimistic_baseline,
+            difference: optimistic_difference,
+        },
     })
 }
 
@@ -1567,7 +1657,6 @@ pub(crate) mod tests {
         Entry as EventEntry, EventRow, ExitUnread, UnknownCause, enter,
     };
     use crate::common::laboratory::ledger::Leverage;
-    use crate::common::laboratory::trades::BorrowProvenance;
     use crate::common::market::borrow::Borrow;
     use crate::common::market::quote_bars::{Spread, StandingQuote};
     use crate::common::market::{Price, SHARE_SCALE};
@@ -1611,6 +1700,7 @@ pub(crate) mod tests {
             entered,
             at + chrono::TimeDelta::minutes(5),
             price(exit),
+            crate::common::laboratory::forward::ExitCause::Horizon,
         )
         .unwrap()
     }
@@ -1639,13 +1729,16 @@ pub(crate) mod tests {
         )
     }
 
+    /// A snapshot dated before every session the tests book, so each reads it.
     fn snapshot_borrows() -> Borrows {
         Borrows::new(
-            BorrowProvenance::Snapshot {
-                fetched: crate::laboratory::dataset::tests::session(0),
-            },
-            BTreeMap::from([(Symbol::new("AAA").unwrap(), Borrow::Available)]),
+            BTreeMap::from([(
+                SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2000, 1, 3).unwrap()),
+                BTreeMap::from([(Symbol::new("AAA").unwrap(), Borrow::Available)]),
+            )]),
+            crate::common::laboratory::trades::BorrowBound::Conservative,
         )
+        .unwrap()
     }
 
     fn default_point_in_time() -> PointInTime {
@@ -1709,7 +1802,8 @@ pub(crate) mod tests {
         .unwrap();
         let ran = journaled(&directory);
         std::fs::remove_dir_all(&directory).unwrap();
-        let difference = comparison.difference();
+        let difference = comparison.conservative().difference();
+        assert_eq!(comparison.optimistic().difference(), difference);
         assert!(
             (difference.mean() - 0.002 / 3.0).abs() < 1e-15,
             "{difference:?}"
@@ -1725,7 +1819,7 @@ pub(crate) mod tests {
         assert_eq!(settings["baseline"], "baseline_trades()");
         assert_eq!(
             settings["borrow"],
-            "snapshot(fetched=2026-03-02, not point in time)"
+            "snapshots(first=2000-01-03, last=2000-01-03, count=1; unknown on or before the first, booked conservative)"
         );
         assert_eq!(settings["opening_cash_units"], "20000000000000000");
         assert_eq!(settings["leverage"], "2");
@@ -1751,6 +1845,7 @@ pub(crate) mod tests {
         assert_eq!(metrics["candidate_trades_taken"], 1.0);
         assert_eq!(metrics["baseline_trades_taken"], 1.0);
         assert_eq!(metrics["candidate_trades_refused"], 0.0);
+        assert_eq!(metrics["candidate_trades_refused_optimistic_borrow"], 0.0);
         assert!((metrics["candidate_net_return"] - 45.0 / 20_000.0).abs() < 1e-15);
         // The candidate's $45 gain at its entry and the baseline's $5 at its own, each paired against nothing.
         let coarsening = &ran.coarsenings()[TRADE_DIFFERENCE];
@@ -1791,6 +1886,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
+        let comparison = comparison.conservative();
         let difference = comparison.difference();
         // Three sessions close: the two traded ones and the eventless one between them.
         assert_eq!(
@@ -1845,6 +1941,7 @@ pub(crate) mod tests {
                     built.entered(),
                     built.exited_at(),
                     built.exit(),
+                    crate::common::laboratory::forward::ExitCause::Horizon,
                 )
                 .unwrap(),
             ]
