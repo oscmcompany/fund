@@ -353,14 +353,6 @@ impl SessionTape {
         self.halts
     }
 
-    /// This tape read with halts by `rule`.
-    pub fn halting(self, rule: HaltRule) -> Self {
-        Self {
-            halts: rule,
-            ..self
-        }
-    }
-
     fn tallied(events: Vec<FoldEvent>, quotes: Noted, trades: Noted) -> Self {
         let unfirm = quotes.unfirm.clone();
         let (refused, repaired) = tallied(quotes, trades);
