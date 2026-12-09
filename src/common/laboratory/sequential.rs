@@ -274,8 +274,9 @@ pub struct SequentialRead {
 /// same bar for the success stop, each bet bounded by the declared `support`. Futility ends the read; the success
 /// stop only annotates its step, so the read goes on to the end or to futility. A difference has no bound of its own,
 /// since the baseline may gain, so the success stop reads only under a guaranteed floor, and a difference below it
-/// still switches the stop off for the rest of the read; one that is not finite could not be measured and is listed,
-/// read by neither stop. A session without a difference is skipped.
+/// still switches the stop off for the rest of the read, as does a difference of minus infinity, which lies below any
+/// floor; a NaN or plus infinity could not be measured and is listed, read by neither stop, and so is minus infinity
+/// once the success stop is off. Neither stop reads an infinite difference. A session without a difference is skipped.
 pub fn read_in_order(
     sessions: &[SessionDate],
     differences: &BTreeMap<SessionDate, Option<f64>>,
@@ -296,6 +297,20 @@ pub fn read_in_order(
     let mut steps = Vec::new();
     for &session in sessions {
         match differences.get(&session).copied().flatten() {
+            Some(difference) if difference == f64::NEG_INFINITY => {
+                match (success, betting.as_ref()) {
+                    (SuccessStop::Armed, Some((_, floor))) => {
+                        success = SuccessStop::Off(SwitchedOff::Breach(Breach {
+                            session,
+                            difference,
+                            floor: floor.fraction(),
+                        }));
+                    }
+                    (SuccessStop::Armed, None) | (SuccessStop::Off(_), _) => {
+                        unmeasured.push((session, difference));
+                    }
+                }
+            }
             Some(difference) if !difference.is_finite() => unmeasured.push((session, difference)),
             Some(difference) => {
                 measured.push(difference);
@@ -616,6 +631,48 @@ mod tests {
                 .killed
                 .is_some()
         );
+    }
+
+    /// Minus infinity lies below any floor, so it breaches and switches the success stop off; plus infinity and NaN
+    /// could not be measured and are listed, leaving the stop armed.
+    #[test]
+    fn test_minus_infinity_breaches_and_plus_infinity_is_listed() {
+        let sessions: Vec<SessionDate> = (0..200).map(session).collect();
+        let floor = LossFloor::new(0.02).unwrap();
+        let mut differences: BTreeMap<_, _> = sessions
+            .iter()
+            .map(|session| (*session, Some(0.005)))
+            .collect();
+        differences.insert(session(3), Some(f64::NEG_INFINITY));
+        let read = read_in_order(
+            &sessions,
+            &differences,
+            0.0,
+            haircut(),
+            Support::Guaranteed(floor),
+        );
+        assert_eq!(
+            read.success,
+            SuccessStop::Off(SwitchedOff::Breach(Breach {
+                session: session(3),
+                difference: f64::NEG_INFINITY,
+                floor: 0.02,
+            }))
+        );
+        assert_eq!(
+            (read.succeeded, read.unmeasured.len(), read.steps.len()),
+            (None, 0, 200)
+        );
+        differences.insert(session(3), Some(f64::INFINITY));
+        let read = read_in_order(
+            &sessions,
+            &differences,
+            0.0,
+            haircut(),
+            Support::Guaranteed(floor),
+        );
+        assert_eq!(read.success, SuccessStop::Armed);
+        assert_eq!(read.unmeasured, [(session(3), f64::INFINITY)]);
     }
 
     /// The success stop annotates the session it first holds on and the read goes on past it, every later session
