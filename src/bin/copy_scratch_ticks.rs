@@ -9,9 +9,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-use fund::common::heal::Leg;
+use fund::common::heal::{FoldVersion, Leg};
 use fund::common::journal::RunId;
-use fund::common::storage::{Key, ObjectKey, ScratchTicksKey, SeriesPrefix, TickKind};
+use fund::common::storage::{
+    Key, ObjectKey, ScratchTicksKey, SeriesPrefix, TickKind, TickProvider, TicksKey,
+};
 use fund::journal::built_commit;
 use fund::records::RefusedToStart;
 use fund::storage::Bucket;
@@ -50,11 +52,13 @@ fn raw_key(key: &ScratchTicksKey) -> Key {
     }
 }
 
-/// The leg whose fold version stamps a kind of ticks; the copy's cast is the one `test_clean_seam` holds equal to it.
-fn leg(kind: TickKind) -> Leg {
-    match kind {
-        TickKind::Quotes => Leg::AlpacaQuotes,
-        TickKind::Trades => Leg::AlpacaTrades,
+/// The fold version a copied session is stamped with: the Alpaca leg's, whose cast `test_clean_seam` holds equal to
+/// the copy's, and none for Massive's ticks, which no leg derives.
+fn fold_version(key: &TicksKey) -> Option<FoldVersion> {
+    match (key.kind(), key.provider()) {
+        (TickKind::Quotes, TickProvider::Alpaca) => Leg::AlpacaQuotes.fold_version(),
+        (TickKind::Trades, TickProvider::Alpaca) => Leg::AlpacaTrades.fold_version(),
+        (TickKind::Quotes | TickKind::Trades, TickProvider::Massive) => None,
     }
 }
 
@@ -81,7 +85,7 @@ async fn provenance(
         .ok_or_else(|| unprovenanced("fetch time"))?;
     Ok(
         Provenance::new(subscription, fetched_at, run, built_commit())
-            .folded(leg(key.archived().kind()).fold_version()),
+            .folded(fold_version(&key.archived())),
     )
 }
 
@@ -104,7 +108,10 @@ async fn copy(
         reason: error.to_string(),
     };
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(unreadable)?;
-    let read = u64::try_from(builder.metadata().file_metadata().num_rows()).unwrap_or(0);
+    let counted = builder.metadata().file_metadata().num_rows();
+    let read = u64::try_from(counted).map_err(|_| CopyRefusal::Unreadable {
+        reason: format!("the footer counts {counted} rows"),
+    })?;
     let target = key.archived();
     let mut stage = MinuteStage::new(target.kind(), target.provider());
     for batch in builder.build().map_err(unreadable)? {

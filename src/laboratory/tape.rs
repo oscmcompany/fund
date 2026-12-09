@@ -531,9 +531,9 @@ fn tick_batches<'a>(
     names: &BTreeSet<Symbol>,
     columns: impl IntoIterator<Item = &'a str>,
 ) -> Result<ParquetRecordBatchReader, TapeRefusal> {
-    let metadata = ParquetRecordBatchReaderBuilder::try_new(file.clone()).map_err(parquet)?;
-    layout(metadata.metadata())?;
-    batches(file, names, columns)
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet)?;
+    layout(builder.metadata())?;
+    selected(builder, names, columns)
 }
 
 /// `columns` of the row groups of `file` that may hold one of `names`.
@@ -542,7 +542,19 @@ fn batches<'a>(
     names: &BTreeSet<Symbol>,
     columns: impl IntoIterator<Item = &'a str>,
 ) -> Result<ParquetRecordBatchReader, TapeRefusal> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet)?;
+    selected(
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet)?,
+        names,
+        columns,
+    )
+}
+
+/// `columns` of the row groups `builder` reads that may hold one of `names`.
+fn selected<'a>(
+    builder: ParquetRecordBatchReaderBuilder<Bytes>,
+    names: &BTreeSet<Symbol>,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Result<ParquetRecordBatchReader, TapeRefusal> {
     let groups = holding(builder.metadata(), names);
     let mask = ProjectionMask::columns(builder.parquet_schema(), columns);
     builder

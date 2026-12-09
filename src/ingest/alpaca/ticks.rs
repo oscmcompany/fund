@@ -13,7 +13,7 @@ use crate::common::market::ticks::{AlpacaQuoteTick, AlpacaTradeTick, CastRefusal
 pub enum CleanRefusal {
     #[error("the page is not the JSON a tick page holds: {reason}")]
     Json { reason: String },
-    #[error("{ticker}'s stamp `{raw}` is not an RFC 3339 instant")]
+    #[error("{ticker}'s stamp `{raw}` is not an RFC 3339 instant a nanosecond count holds")]
     Stamp { ticker: String, raw: String },
     #[error("{0}")]
     Cast(CastRefusal),
@@ -63,12 +63,17 @@ fn json(error: serde_json::Error) -> CleanRefusal {
 
 fn stamp(ticker: &str, raw: Option<String>) -> Result<Option<DateTime<Utc>>, CleanRefusal> {
     raw.map(|raw| {
-        DateTime::parse_from_rfc3339(&raw)
-            .map(|instant| instant.with_timezone(&Utc))
-            .map_err(|_| CleanRefusal::Stamp {
+        // A stamp past what nanoseconds since the epoch hold would be stored as no stamp, so it is refused.
+        match DateTime::parse_from_rfc3339(&raw)
+            .ok()
+            .filter(|instant| instant.timestamp_nanos_opt().is_some())
+        {
+            Some(instant) => Ok(instant.with_timezone(&Utc)),
+            None => Err(CleanRefusal::Stamp {
                 ticker: ticker.to_string(),
                 raw,
-            })
+            }),
+        }
     })
     .transpose()
 }
@@ -211,6 +216,13 @@ mod tests {
                 ..
             }))
         ));
+        assert_eq!(
+            quote_ticks(br#"{"quotes":{"AAA":[{"t":"2263-01-01T00:00:00Z"}]}}"#),
+            Err(CleanRefusal::Stamp {
+                ticker: "AAA".to_string(),
+                raw: "2263-01-01T00:00:00Z".to_string()
+            })
+        );
         assert!(matches!(
             quote_ticks(b"not json"),
             Err(CleanRefusal::Json { .. })
