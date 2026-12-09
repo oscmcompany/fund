@@ -203,7 +203,8 @@ pub struct Trade {
 }
 
 /// What the exit quote displayed against a trade's walked size on the exit's side: enough for the whole, or fewer
-/// shares, the round trip still booked at its walked size with a pro rata net at the exitable shares read beside it.
+/// shares, the round trip still booked at its walked size with a pro rata net at the exitable shares read beside it as
+/// a scenario, not a bound, since the unexited shares' value is not measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitSize {
     Whole,
@@ -612,8 +613,9 @@ impl Booked {
             )
     }
 
-    /// The whole-period return on the opening equity with each capped trade's net taken at its exitable shares, read
-    /// beside `net_return`, which books every trade at its walked size.
+    /// The whole-period return on the opening equity with each capped trade's net taken pro rata at its exitable
+    /// shares: a scenario beside `net_return`, which books every trade at its walked size, and neither a bound nor a
+    /// reading any gate uses, since scaling a signed net drops the unexited shares' exposure.
     pub fn exit_capped_net_return(&self) -> f64 {
         let capped: i128 = self
             .bookings

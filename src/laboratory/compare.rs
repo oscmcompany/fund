@@ -451,7 +451,7 @@ pub enum CompareTradesError {
 fn write_ledgers(
     notes: &std::path::Path,
     parameters: &Parameters,
-    booked: [(ArmSide, BracketBound, &Booked); 4],
+    booked: [(ArmSide, &Booked); 4],
 ) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(notes)?;
     let index = std::fs::read_dir(notes)?
@@ -469,8 +469,8 @@ fn write_ledgers(
         .map(|(name, value)| format!("{}={value}", name.as_str()))
         .collect::<Vec<_>>()
         .join("; ");
-    for (side, bound, booked) in booked {
-        let rows = booked.ledger_rows().join("\n");
+    for (side, booked) in booked {
+        let (bound, rows) = (booked.bound(), booked.ledger_rows().join("\n"));
         std::fs::write(
             notes.join(format!("ledger_{index:04}_{side}_{bound}.tsv")),
             format!("# {heading}\n{LEDGER_COLUMNS}\n{rows}\n"),
@@ -581,18 +581,20 @@ pub fn compare_trades(
             }
         })
     };
+    // The baseline is subtracted, so the conservative difference books it at its optimistic bound and the optimistic
+    // difference at its conservative one; each arm at its own bound would let a better baseline raise the low reading.
     let candidate_booked = booked(&candidate.payload.trades, ArmSide::Candidate, &borrows)?;
-    let baseline_booked = booked(&baseline.payload.trades, ArmSide::Baseline, &borrows)?;
+    let baseline_booked = booked(
+        &baseline.payload.trades,
+        ArmSide::Baseline,
+        &optimistic_borrows,
+    )?;
     let optimistic_candidate = booked(
         &candidate.payload.trades,
         ArmSide::Candidate,
         &optimistic_borrows,
     )?;
-    let optimistic_baseline = booked(
-        &baseline.payload.trades,
-        ArmSide::Baseline,
-        &optimistic_borrows,
-    )?;
+    let optimistic_baseline = booked(&baseline.payload.trades, ArmSide::Baseline, &borrows)?;
     let returns = |booked: &Booked| booked.returns().map_err(CompareTradesError::Series);
     let (candidate_returns, baseline_returns) =
         (returns(&candidate_booked)?, returns(&baseline_booked)?);
@@ -677,26 +679,10 @@ pub fn compare_trades(
         &study.notes(),
         &parameters,
         [
-            (
-                ArmSide::Candidate,
-                BracketBound::Conservative,
-                &candidate_booked,
-            ),
-            (
-                ArmSide::Baseline,
-                BracketBound::Conservative,
-                &baseline_booked,
-            ),
-            (
-                ArmSide::Candidate,
-                BracketBound::Optimistic,
-                &optimistic_candidate,
-            ),
-            (
-                ArmSide::Baseline,
-                BracketBound::Optimistic,
-                &optimistic_baseline,
-            ),
+            (ArmSide::Candidate, &candidate_booked),
+            (ArmSide::Baseline, &baseline_booked),
+            (ArmSide::Candidate, &optimistic_candidate),
+            (ArmSide::Baseline, &optimistic_baseline),
         ],
     )
     .map_err(CompareTradesError::Notes)?;
@@ -1962,6 +1948,69 @@ pub(crate) mod tests {
     }
 
     /// A trade arm against itself differs by nothing in every session and at every trade.
+    /// The bracket bounds the difference, not each arm: a flat candidate against a baseline holding a position a halt
+    /// held through the close reads below zero at the conservative bound, the baseline out at its pre-halt quote, and
+    /// above zero at the optimistic one, the baseline out at its worst quote.
+    #[test]
+    fn test_the_bracket_books_the_baseline_at_the_opposite_bound() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        // The candidate buys at $50.01 and exits there: it gains nothing whichever bound reads it.
+        let flat = round_trip("AAA", 10.0, 50.01, 0, 0);
+        // The baseline's buy is held through the close: out at $50.51 optimistically, at $49.01 conservatively.
+        let walked = round_trip("BBB", 10.0, 50.51, 0, 0);
+        let halted = Trade::new(
+            walked.symbol().clone(),
+            walked.side(),
+            walked.shares(),
+            walked.entered_at(),
+            walked.entered(),
+            walked.exited_at(),
+            walked.exit(),
+            crate::common::laboratory::forward::ExitCause::HaltedThroughClose {
+                probed_at: walked.entered_at(),
+                signal: crate::common::laboratory::forward::HaltSignal::Condition,
+                adverse: crate::common::laboratory::forward::Adverse::new(
+                    Some(Price::from_ticks(49_010_000).unwrap()),
+                    Some(Price::from_ticks(50_510_000).unwrap()),
+                ),
+            },
+        )
+        .unwrap();
+        let comparison = compare_trades(
+            &mut study,
+            trade_arm("flat_trades", vec![flat]),
+            trade_arm("halted_trades", vec![halted]),
+            &terms(),
+            &calendar_between(0, 2),
+            &snapshot_borrows(),
+            &fit_sessions(),
+            &benchmark,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let (low, high) = (
+            comparison.conservative().difference().mean(),
+            comparison.optimistic().difference().mean(),
+        );
+        // 10 shares x $0.50 = $5, and 10 x $1.00 = $10, over three sessions on $20,000.
+        assert!((low + 5.0 / 20_000.0 / 3.0).abs() < 1e-15, "{low}");
+        assert!((high - 10.0 / 20_000.0 / 3.0).abs() < 1e-15, "{high}");
+        assert_eq!(
+            comparison.conservative().baseline().bound(),
+            BracketBound::Optimistic
+        );
+    }
+
     #[test]
     fn test_a_trade_arm_against_itself_differs_by_nothing() {
         let (mut study, directory) = study();
@@ -2005,7 +2054,11 @@ pub(crate) mod tests {
             (0.0, 0.0, 3)
         );
         assert_eq!(comparison.coarsening().mean(), 0.0);
-        assert_eq!(comparison.candidate(), comparison.baseline());
+        // The arms are booked at opposite bounds, which an arm with no unknown borrow or halted exit reads alike.
+        assert_eq!(
+            comparison.candidate().ledger(),
+            comparison.baseline().ledger()
+        );
     }
 
     /// Two empty arms have no session to read, and two arms whose every trade is refused have nothing to coarsen;
