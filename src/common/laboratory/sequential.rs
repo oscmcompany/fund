@@ -275,8 +275,8 @@ pub struct SequentialRead {
 /// stop only annotates its step, so the read goes on to the end or to futility. A difference has no bound of its own,
 /// since the baseline may gain, so the success stop reads only under a guaranteed floor, and a difference below it
 /// still switches the stop off for the rest of the read, as does a difference of minus infinity, which lies below any
-/// floor; a NaN or plus infinity could not be measured and is listed, read by neither stop, and so is minus infinity
-/// once the success stop is off. Neither stop reads an infinite difference. A session without a difference is skipped.
+/// floor. No stop bets on or averages a difference that is not finite: a NaN, plus infinity, or a minus infinity that
+/// switched nothing off is listed as unmeasured. A session without a difference is skipped.
 pub fn read_in_order(
     sessions: &[SessionDate],
     differences: &BTreeMap<SessionDate, Option<f64>>,
@@ -673,6 +673,15 @@ mod tests {
         );
         assert_eq!(read.success, SuccessStop::Armed);
         assert_eq!(read.unmeasured, [(session(3), f64::INFINITY)]);
+        differences.insert(session(3), Some(f64::NEG_INFINITY));
+        let read = read_in_order(
+            &sessions,
+            &differences,
+            0.0,
+            haircut(),
+            Support::Unbounded,
+        );
+        assert_eq!(read.unmeasured, [(session(3), f64::NEG_INFINITY)]);
     }
 
     /// The success stop annotates the session it first holds on and the read goes on past it, every later session

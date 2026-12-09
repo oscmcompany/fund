@@ -449,8 +449,8 @@ pub enum RefusalCause {
     OpposesHolding { held: Position },
     #[error("the ledger has no room: {binding:?}")]
     NoRoom { binding: Binding },
-    /// A short on a session no borrow snapshot predates, refused at the bound where taking it would be the better case
-    /// for the arm: at the conservative bound where it gains, at the optimistic one where it loses.
+    /// A short on a session no borrow snapshot predates, refused at the conservative bound unless its round trip loses
+    /// and at the optimistic one unless it gains, fees included, so one that breaks even is refused at both.
     #[error("no borrow snapshot predates the session; the earliest is dated {snapshot_date}")]
     BorrowUnknown { snapshot_date: SessionDate },
     #[error("a short sized to {} millionths of a share is under one whole share and opens nothing", .sized.units())]
@@ -1611,9 +1611,6 @@ mod tests {
         );
     }
 
-    /// An unstamped snapshot dated on or after a session says nothing of that session's borrow, so a short there is
-    /// refused at the conservative bound with the snapshot's date and taken at the optimistic one; a buy is taken at
-    /// either.
     /// Each bound is a bound per trade: a losing short on an unknown borrow is taken at the conservative bound and
     /// refused at the optimistic one, so the conservative booking never reads better than the optimistic.
     #[test]
@@ -1663,6 +1660,68 @@ mod tests {
         );
     }
 
+    /// Fees decide whether a short on an unknown borrow loses: one that gains a cent a share before fees loses after
+    /// them, so the conservative bound takes it at its exact net and the optimistic one refuses it.
+    #[test]
+    fn test_fees_turn_a_gaining_unknown_borrow_short_into_a_conservative_take() {
+        let later = Borrows::new(
+            BTreeMap::from([(
+                session(3),
+                Snapshot::new(
+                    Stamp::Unstamped,
+                    BTreeMap::from([(symbol("AAA"), Borrow::Available)]),
+                ),
+            )]),
+            BracketBound::Conservative,
+        )
+        .unwrap();
+        let schedule = PassThroughSchedule::new(
+            PerShare::from_millionths(10_000).unwrap(),
+            PerShare::from_millionths(3_000).unwrap(),
+            PerShare::from_millionths(2_000).unwrap(),
+        )
+        .unwrap();
+        let regulatory =
+            RegulatoryFees::new(Dollars::from_millionths(10_000_000), PerShare::ZERO).unwrap();
+        let fees = FeeRegime::PassThrough {
+            regulatory,
+            schedule,
+        };
+        // Short 10 at the $49.99 bid (13,000 plus the 500 levy a share), covered at $49.98 (13,000 a share).
+        let short = || vec![trade("AAA", Side::Sell, 10.0, 50.0, 49.98, 2, 0)];
+        let booked = |fees, bound| {
+            book(
+                &terms(fees),
+                &calendar(),
+                &later.clone().bounded(bound),
+                &sessions(&[2]),
+                short(),
+            )
+            .unwrap()
+        };
+        let refused = Outcome::Refused {
+            cause: RefusalCause::BorrowUnknown {
+                snapshot_date: session(3),
+            },
+        };
+        match booked(fees, BracketBound::Conservative).bookings()[0].outcome() {
+            // $0.10 of swing less 10 shares at 13,500 in and 13,000 out.
+            Outcome::Taken { net, .. } => assert_eq!(net.units(), -165_000_000_000),
+            Outcome::Refused { cause } => panic!("{cause}"),
+        }
+        assert_eq!(
+            booked(fees, BracketBound::Optimistic).bookings()[0].outcome(),
+            &refused
+        );
+        assert_eq!(
+            booked(free(), BracketBound::Conservative).bookings()[0].outcome(),
+            &refused
+        );
+    }
+
+    /// An unstamped snapshot dated on or after a session says nothing of that session's borrow, so a gaining short
+    /// there is refused at the conservative bound with the snapshot's date and taken at the optimistic one; a buy is
+    /// taken at either.
     #[test]
     fn test_a_short_on_an_unknown_borrow_is_bracketed_by_the_bound() {
         let later = Borrows::new(
