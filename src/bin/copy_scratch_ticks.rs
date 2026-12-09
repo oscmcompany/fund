@@ -1,27 +1,31 @@
 //! Copies every session of cleaned ticks in a bucket's `scratch/ticks/` into the archive's ticks family, once, on a
-//! held archiver: `copy_scratch_ticks <source-bucket>`. A session already in the family is skipped, so a run resumes.
+//! held archiver: `copy_scratch_ticks <source-bucket>`. Each session copied is journaled under the archiver, and one
+//! already in the family is skipped, so a run resumes.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use bytes::Bytes;
+use chrono::Utc;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
+use tracing::Instrument;
 
 use fund::common::heal::{FoldVersion, Leg};
-use fund::common::journal::RunId;
+use fund::common::journal::{Observation, TicksCopied};
 use fund::common::storage::{
-    Key, ObjectKey, ScratchTicksKey, SeriesPrefix, TickKind, TickProvider, TicksKey,
+    Host, Key, ObjectKey, ScratchTicksKey, SeriesPrefix, Service, TickKind, TickProvider, TicksKey,
 };
-use fund::journal::built_commit;
-use fund::records::RefusedToStart;
+use fund::common::time::SessionDate;
+use fund::heal;
+use fund::journal::Journal;
+use fund::records::{RefusedToStart, resolved, ship_logged, start};
 use fund::storage::Bucket;
 use fund::storage::provenance::Provenance;
 use fund::storage::ticks::scratch::from_scratch;
 use fund::storage::ticks::{MinuteStage, TicksError, store_minutes};
 
 const USAGE: &str = "copy_scratch_ticks <source-bucket>";
+const SERVICE: &str = "copy_scratch_ticks";
 
 /// Why one session was not copied.
 #[derive(Debug, thiserror::Error)]
@@ -36,8 +40,10 @@ enum CopyRefusal {
     Unreadable { reason: String },
     #[error("{0}")]
     Ticks(TicksError),
-    #[error("{read} rows were read and {written} written")]
-    Rows { read: u64, written: u64 },
+    #[error("the footer counts {read} rows and {staged} were staged")]
+    Rows { read: u64, staged: u64 },
+    #[error("journaling the copy failed: {0}")]
+    Journal(std::io::Error),
 }
 
 /// The raw object the session's ticks were cleaned from, whose metadata says which subscription fetched it and when.
@@ -65,7 +71,7 @@ fn fold_version(key: &TicksKey) -> Option<FoldVersion> {
 async fn provenance(
     archive: &Bucket,
     key: &ScratchTicksKey,
-    run: RunId,
+    journal: &Journal,
 ) -> Result<Provenance, CopyRefusal> {
     let raw = raw_key(key);
     let unprovenanced = |entry| CopyRefusal::Unprovenanced {
@@ -83,20 +89,24 @@ async fn provenance(
     let fetched_at = stored
         .fetched_at()
         .ok_or_else(|| unprovenanced("fetch time"))?;
-    Ok(
-        Provenance::new(subscription, fetched_at, run, built_commit())
-            .folded(fold_version(&key.archived())),
+    Ok(Provenance::new(
+        subscription,
+        fetched_at,
+        journal.run_id(),
+        journal.commit().cloned(),
     )
+    .folded(fold_version(&key.archived())))
 }
 
-/// Copies one session, its rows read and written counted against each other before it is reported copied.
+/// Copies one session and journals it: the footer's row count must match the rows staged, and `store_minutes` refuses
+/// minutes whose rows or millionths sums differ from what was staged.
 async fn copy(
     source: &Bucket,
     archive: &Bucket,
     key: &ScratchTicksKey,
-    run: RunId,
+    journal: &mut Journal,
 ) -> Result<u64, CopyRefusal> {
-    let provenance = provenance(archive, key, run).await?;
+    let provenance = provenance(archive, key, journal).await?;
     let file = Bytes::from(
         source
             .get(key)
@@ -124,48 +134,80 @@ async fn copy(
     }
     let staged = stage.rows();
     if staged != read {
-        return Err(CopyRefusal::Rows {
-            read,
-            written: staged,
-        });
+        return Err(CopyRefusal::Rows { read, staged });
     }
     let (_, written) = store_minutes(archive, target, &provenance, stage)
         .await
         .map_err(CopyRefusal::Ticks)?;
-    match written == read {
-        true => Ok(written),
-        false => Err(CopyRefusal::Rows { read, written }),
-    }
+    journal
+        .append(
+            Utc::now(),
+            Observation::TicksCopied(TicksCopied::new(target, written.rows())),
+        )
+        .map_err(CopyRefusal::Journal)?;
+    Ok(written.rows())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // An operator's one-time command that ships nothing, so it logs to standard output alone.
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [source_name] = arguments.as_slice() else {
-        tracing::error!(usage = USAGE, "Usage refused");
-        return RefusedToStart.into();
-    };
-    let configuration = aws_config::load_from_env().await;
-    let archive = match Bucket::archive(&configuration) {
-        Ok(archive) => archive,
-        Err(refusal) => {
-            tracing::error!(%refusal, "Archive bucket configuration refused");
+    let service = Service::new(SERVICE).expect("the service name is one path segment");
+    let parameters = heal::Parameters::from_environment();
+    let started = start(service.clone(), SessionDate::at(Utc::now()));
+    let span = started.span();
+    async move {
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        let [source_name] = arguments.as_slice() else {
+            tracing::error!(usage = USAGE, "Usage refused");
             return RefusedToStart.into();
+        };
+        let (parameters, configuration) = match resolved(parameters) {
+            Ok(resolved) => resolved,
+            Err(refused) => return refused.into(),
+        };
+        // The lock is held until the process exits.
+        let (mut journal, _lock) = match started.open(parameters.journal_directory(), configuration)
+        {
+            Ok(opened) => opened,
+            Err(refused) => return refused.into(),
+        };
+        let sdk_configuration = aws_config::load_from_env().await;
+        let (archive, profile) = match (
+            Bucket::archive(&sdk_configuration),
+            Bucket::profile(&sdk_configuration),
+        ) {
+            (Ok(archive), Ok(profile)) => (archive, profile),
+            (Err(refusal), _) | (_, Err(refusal)) => {
+                tracing::error!(%refusal, "Bucket configuration refused");
+                return RefusedToStart.into();
+            }
+        };
+        let source = Bucket::named_by(&sdk_configuration, source_name.clone());
+        let refused = copy_all(&source, &archive, &mut journal).await;
+        let all_shipped = ship_logged(
+            &profile,
+            Host::Archiver,
+            &service,
+            parameters.journal_directory(),
+            parameters.log_directory(),
+        )
+        .await;
+        match (refused, all_shipped) {
+            (Some(0), true) => ExitCode::SUCCESS,
+            (Some(_) | None, true | false) => ExitCode::FAILURE,
         }
-    };
-    let source = Bucket::named_by(&configuration, source_name.clone());
+    }
+    .instrument(span)
+    .await
+}
+
+/// Copies every scratch session not yet in the family, returning how many were refused, or `None` when the scratch
+/// ticks could not be listed.
+async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> Option<usize> {
     let paths = match source.list(&SeriesPrefix::scratch_ticks()).await {
         Ok(paths) => paths,
         Err(error) => {
             tracing::error!(%error, "Scratch ticks not listed");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     let (keys, others): (Vec<_>, Vec<_>) = paths
@@ -177,7 +219,6 @@ async fn main() -> ExitCode {
         passed_over = others.len(),
         "Scratch ticks listed"
     );
-    let run = RunId::new(Uuid::new_v4());
     let mut refused = BTreeMap::new();
     let (mut copied, mut skipped) = (0_u64, 0_u64);
     for key in keys.into_iter().filter_map(|(_, key)| key) {
@@ -193,10 +234,14 @@ async fn main() -> ExitCode {
                 continue;
             }
         }
-        match copy(&source, &archive, &key, run).await {
+        match copy(source, archive, &key, journal).await {
             Ok(rows) => {
                 copied += 1;
                 tracing::info!(path, rows, "Session copied");
+            }
+            Err(CopyRefusal::Journal(error)) => {
+                tracing::error!(path, %error, "Copy not journaled; stopping");
+                return None;
             }
             Err(refusal) => {
                 tracing::warn!(path, %refusal, "Session not copied");
@@ -204,9 +249,12 @@ async fn main() -> ExitCode {
             }
         }
     }
-    tracing::info!(copied, skipped, refused = refused.len(), ?refused, %run, "Copy finished");
-    match refused.is_empty() {
-        true => ExitCode::SUCCESS,
-        false => ExitCode::FAILURE,
-    }
+    tracing::info!(
+        copied,
+        skipped,
+        refused = refused.len(),
+        ?refused,
+        "Copy finished"
+    );
+    Some(refused.len())
 }

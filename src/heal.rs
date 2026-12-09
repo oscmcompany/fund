@@ -1440,7 +1440,7 @@ where
         concurrency,
         fetch,
         async |body: Vec<u8>| {
-            ticks.page(&body);
+            ticks.page(&body).await;
             writer.push_line(&body).await
         },
         each,
@@ -1463,11 +1463,11 @@ where
 /// clean; the first page that fails to cast or stage is kept and every later page dropped.
 struct TickStage {
     kind: TickKind,
-    pages: std::sync::mpsc::SyncSender<Vec<u8>>,
+    pages: Sender<Vec<u8>>,
     staging: std::thread::JoinHandle<Result<MinuteStage, PartitionFailure>>,
 }
 
-/// Pages a stage holds unread before `page` blocks the fetch.
+/// Pages a stage holds unread before `page` waits, yielding the fetch's worker to other tasks.
 const STAGED_PAGES: usize = 256;
 
 impl TickStage {
@@ -1475,11 +1475,11 @@ impl TickStage {
         kind: TickKind,
         cast: impl Fn(&[u8]) -> Result<RecordBatch, CleanRefusal> + Send + 'static,
     ) -> Self {
-        let (pages, received) = std::sync::mpsc::sync_channel::<Vec<u8>>(STAGED_PAGES);
+        let (pages, mut received) = mpsc::channel::<Vec<u8>>(STAGED_PAGES);
         let staging = std::thread::spawn(move || {
             let mut stage = MinuteStage::new(kind, TickProvider::Alpaca);
             let mut failure = None;
-            for body in received {
+            while let Some(body) = received.blocking_recv() {
                 if failure.is_some() {
                     continue;
                 }
@@ -1500,9 +1500,10 @@ impl TickStage {
         }
     }
 
-    /// Hands a stored page to the stage; a send to a stage that has stopped is dropped, its failure kept for `store`.
-    fn page(&self, body: &[u8]) {
-        let _ = self.pages.send(body.to_vec());
+    /// Hands a stored page to the stage, waiting without blocking the worker while the stage is full; a send to a
+    /// stage that has stopped is dropped, its failure kept for `store`.
+    async fn page(&self, body: &[u8]) {
+        let _ = self.pages.send(body.to_vec()).await;
     }
 
     /// Writes every staged minute as the session's ticks file, returning how many rows it holds.
@@ -1522,10 +1523,10 @@ impl TickStage {
             .await
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-        let (_, rows) = store_minutes(archive, alpaca_ticks(kind, session), provenance, stage)
+        let (_, written) = store_minutes(archive, alpaca_ticks(kind, session), provenance, stage)
             .await
             .map_err(PartitionFailure::Ticks)?;
-        Ok(rows)
+        Ok(written.rows())
     }
 }
 
@@ -1806,6 +1807,43 @@ mod tests {
             ])
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A stage backed up past its capacity yields the fetch's worker rather than blocking it, so a task the stage
+    /// waits on still runs on a single-threaded runtime; a blocking send would hang it.
+    #[test]
+    fn test_a_backed_up_stage_never_blocks_the_runtime() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (gate, opened) = std::sync::mpsc::channel::<()>();
+                let opened = std::sync::Mutex::new(opened);
+                let stage = TickStage::start(TickKind::Trades, move |body| {
+                    let _ = opened.lock().unwrap().recv();
+                    trade_ticks(body).map(|ticks| trade_batch(&ticks))
+                });
+                let release = tokio::spawn(async move {
+                    for _ in 0..STAGED_PAGES + 8 {
+                        let _ = gate.send(());
+                    }
+                });
+                for _ in 0..STAGED_PAGES + 4 {
+                    stage.page(br#"{"trades":null}"#).await;
+                }
+                release.await.unwrap();
+                done.send(()).unwrap();
+            });
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "the stage blocked the runtime's only worker"
+        );
     }
 
     fn written_one_row() -> Written {

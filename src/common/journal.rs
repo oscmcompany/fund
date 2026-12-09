@@ -26,7 +26,7 @@ use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::TargetDecided;
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
-use crate::common::storage::Key;
+use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
 use crate::common::viability::ViabilityRead;
 
@@ -214,6 +214,7 @@ pub enum Observation {
     PartitionWritten(PartitionWritten),
     PartitionFailed(PartitionFailed),
     ConditionsWritten(ConditionsWritten),
+    TicksCopied(TicksCopied),
     HealFinished(HealFinished),
     ArchiveSurveyed(ArchiveSurveyed),
     ViewsChecked(ViewsChecked),
@@ -439,6 +440,26 @@ pub struct ConditionsWritten {
 impl ConditionsWritten {
     pub fn new(as_of: SessionDate, conditions: u64) -> Self {
         Self { as_of, conditions }
+    }
+}
+
+/// One session of a study's cleaned ticks copied from scratch into the archive's ticks family, with the rows written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicksCopied {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+    rows: u64,
+}
+
+impl TicksCopied {
+    pub fn new(key: TicksKey, rows: u64) -> Self {
+        Self {
+            kind: key.kind(),
+            provider: key.provider(),
+            session: key.session(),
+            rows,
+        }
     }
 }
 
@@ -1577,6 +1598,33 @@ mod tests {
         }
     }
 
+    /// A copied session is journaled by its key's parts in the casing its path spells them, with the rows written.
+    #[test]
+    fn test_a_copied_session_encodes_to_its_wire_format() {
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        let copied = Observation::TicksCopied(TicksCopied::new(
+            TicksKey::new(TickKind::Quotes, TickProvider::Massive, session),
+            42,
+        ));
+        let line = r#"{"event_type":"ticks_copied","payload":{"kind":"quotes","provider":"massive","session":"2026-01-05","rows":42}}"#;
+        assert_eq!(serde_json::to_string(&copied).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), copied);
+    }
+
+    /// The tick enums' serde names are the strum names their paths spell.
+    #[test]
+    fn test_serde_and_strum_agree_on_every_tick_kind_and_provider() {
+        for kind in TickKind::iter() {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{kind}\""));
+        }
+        for provider in TickProvider::iter() {
+            assert_eq!(
+                serde_json::to_string(&provider).unwrap(),
+                format!("\"{provider}\"")
+            );
+        }
+    }
+
     /// The survey's wire format reads back to itself: one series with one gap and nothing off the calendar, one raw
     /// series missing a session its parsed counterpart holds, and one sparse series; a line journaled before sparse
     /// series were set apart still reads, with none.
@@ -1959,6 +2007,18 @@ mod tests {
             (any_session(), any::<u64>()).prop_map(|(as_of, conditions)| {
                 Observation::ConditionsWritten(ConditionsWritten::new(as_of, conditions))
             }),
+            (
+                prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                prop::sample::select(TickProvider::iter().collect::<Vec<_>>()),
+                any_session(),
+                any::<u64>()
+            )
+                .prop_map(|(kind, provider, session, rows)| {
+                    Observation::TicksCopied(TicksCopied::new(
+                        TicksKey::new(kind, provider, session),
+                        rows,
+                    ))
+                }),
             (
                 prop::collection::btree_set(any_session(), 1..6),
                 prop::collection::btree_map(

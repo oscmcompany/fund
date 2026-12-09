@@ -53,11 +53,14 @@ pub enum Provider {
     Eq,
     PartialOrd,
     Ord,
+    Serialize,
+    Deserialize,
     strum::Display,
     strum::EnumString,
     strum::IntoStaticStr,
     strum::EnumIter,
 )]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum TickProvider {
     Massive,
@@ -235,11 +238,14 @@ impl ObjectKey for DepthKey {
     Copy,
     PartialEq,
     Eq,
+    Serialize,
+    Deserialize,
     strum::Display,
     strum::EnumString,
     strum::IntoStaticStr,
     strum::EnumIter,
 )]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum TickKind {
     Quotes,

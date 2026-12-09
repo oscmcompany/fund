@@ -8,6 +8,8 @@ use std::sync::Arc;
 use arrow_array::builder::{
     Int64Builder, ListBuilder, StringBuilder, TimestampNanosecondBuilder, UInt64Builder,
 };
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use arrow_array::{
     Array, ArrayRef, RecordBatch, StringArray, TimestampNanosecondArray, UInt32Array,
 };
@@ -131,6 +133,83 @@ pub enum TicksError {
     Parquet { reason: String },
     #[error("{0}")]
     Upload(TeeError),
+    /// The minutes written do not hold what was staged, so the upload is abandoned before it completes.
+    #[error("{0}")]
+    Tally(TallyMismatch),
+}
+
+/// The rows a session's ticks hold and each millionths column's sum, counted where the rows enter and leave.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TicksTally {
+    rows: u64,
+    sums: BTreeMap<String, i128>,
+}
+
+/// Where two tallies of one session first differ: the rows, or a column with both of its sums.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TallyMismatch {
+    #[error("{staged} rows were staged and {written} written")]
+    Rows { staged: u64, written: u64 },
+    #[error("{column} sums to {staged} staged and {written} written")]
+    Sum {
+        column: String,
+        staged: i128,
+        written: i128,
+    },
+}
+
+/// Whether `field` holds prices or sizes in millionths.
+fn counts_millionths(field: &Field) -> bool {
+    field.data_type() == &DataType::Int64
+        && (field.name().ends_with("price") || field.name().ends_with("size"))
+}
+
+impl TicksTally {
+    /// Counts `batch`'s rows and adds each millionths column's values, an absent value adding nothing.
+    pub fn add(&mut self, batch: &RecordBatch) {
+        self.rows += batch.num_rows() as u64;
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            if counts_millionths(field) {
+                let sum: i128 = column
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .flatten()
+                    .map(i128::from)
+                    .sum();
+                *self.sums.entry(field.name().clone()).or_default() += sum;
+            }
+        }
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Refuses `written` unless it holds the rows and every column sum this tally of what was staged holds.
+    pub fn vouch(&self, written: &Self) -> Result<(), TallyMismatch> {
+        if self.rows != written.rows {
+            return Err(TallyMismatch::Rows {
+                staged: self.rows,
+                written: written.rows,
+            });
+        }
+        let columns: std::collections::BTreeSet<&String> =
+            self.sums.keys().chain(written.sums.keys()).collect();
+        for column in columns {
+            let (staged, written) = (
+                self.sums.get(column).copied().unwrap_or(0),
+                written.sums.get(column).copied().unwrap_or(0),
+            );
+            if staged != written {
+                return Err(TallyMismatch::Sum {
+                    column: column.clone(),
+                    staged,
+                    written,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn parquet_error(error: impl std::fmt::Display) -> TicksError {
@@ -330,7 +409,7 @@ pub struct MinuteStage {
     staged_bytes: usize,
     seal_rows: usize,
     cap: usize,
-    rows: u64,
+    tally: TicksTally,
 }
 
 impl MinuteStage {
@@ -348,7 +427,7 @@ impl MinuteStage {
             staged_bytes: 0,
             seal_rows,
             cap,
-            rows: 0,
+            tally: TicksTally::default(),
         }
     }
 
@@ -359,7 +438,7 @@ impl MinuteStage {
             self.pending_rows += part.num_rows();
             self.pending.entry(placement).or_default().push(part);
         }
-        self.rows += batch.num_rows() as u64;
+        self.tally.add(batch);
         match self.pending_rows >= self.seal_rows {
             true => self.seal_pending(),
             false => Ok(()),
@@ -367,7 +446,12 @@ impl MinuteStage {
     }
 
     pub fn rows(&self) -> u64 {
-        self.rows
+        self.tally.rows()
+    }
+
+    /// What every batch staged so far holds.
+    pub fn tally(&self) -> &TicksTally {
+        &self.tally
     }
 
     fn seal_pending(&mut self) -> Result<(), TicksError> {
@@ -417,7 +501,7 @@ pub struct TicksWriter {
     upload: Upload,
     writer: ArrowWriter<Vec<u8>>,
     schema: SchemaRef,
-    rows: u64,
+    tally: TicksTally,
 }
 
 impl Bucket {
@@ -448,7 +532,7 @@ impl Bucket {
             upload,
             writer,
             schema,
-            rows: 0,
+            tally: TicksTally::default(),
         })
     }
 }
@@ -459,7 +543,7 @@ impl TicksWriter {
         conforming(minute, &self.schema)?;
         self.writer.write(minute).map_err(parquet_error)?;
         self.writer.flush().map_err(parquet_error)?;
-        self.rows += minute.num_rows() as u64;
+        self.tally.add(minute);
         // Taking the bytes leaves the writer's own count of what it wrote, which places the footer, unchanged.
         if self.writer.inner().len() >= PART_LENGTH {
             let part = std::mem::take(self.writer.inner_mut());
@@ -468,8 +552,9 @@ impl TicksWriter {
         Ok(())
     }
 
-    pub fn rows(&self) -> u64 {
-        self.rows
+    /// What every minute written so far holds.
+    pub fn tally(&self) -> &TicksTally {
+        &self.tally
     }
 
     /// Writes the footer and completes the object, refusing it unless stored at the length written.
@@ -490,13 +575,15 @@ impl TicksWriter {
     }
 }
 
-/// Writes every minute of `stage` under `key`, aborting the upload on any failure.
+/// Writes every minute of `stage` under `key`, aborting the upload on any failure and before completing it when the
+/// minutes written do not tally with what was staged.
 pub async fn store_minutes(
     archive: &Bucket,
     key: TicksKey,
     provenance: &Provenance,
     stage: MinuteStage,
-) -> Result<(Stored, u64), TicksError> {
+) -> Result<(Stored, TicksTally), TicksError> {
+    let staged = stage.tally().clone();
     let mut writer = archive.begin_ticks(key, provenance).await?;
     for minute in stage.minutes() {
         let written = match minute {
@@ -508,8 +595,12 @@ pub async fn store_minutes(
             return Err(error);
         }
     }
-    let rows = writer.rows();
-    Ok((writer.finish().await?, rows))
+    let written = writer.tally().clone();
+    if let Err(mismatch) = staged.vouch(&written) {
+        writer.abort().await;
+        return Err(TicksError::Tally(mismatch));
+    }
+    Ok((writer.finish().await?, written))
 }
 
 /// The whole session file under `key`, every byte of it billed; `None` when nothing is there.
@@ -615,6 +706,69 @@ pub(crate) mod tests {
             );
             assert_eq!(minutes[2].0, Placement::Unstamped);
         }
+    }
+
+    /// A tally counts rows and sums only the price and size columns, and every minute taken back tallies as staged.
+    #[test]
+    fn test_the_minutes_tally_as_staged() {
+        let mut stage = MinuteStage::new(TickKind::Trades, TickProvider::Alpaca);
+        stage
+            .push(&trade_batch(&[
+                trade("AAA", at("2026-12-04T14:30:00Z"), 1_500_000),
+                trade("BBB", at("2026-12-04T14:31:00Z"), 2_000_000),
+                trade("AAA", None, 7),
+            ]))
+            .unwrap();
+        let staged = stage.tally().clone();
+        assert_eq!(
+            staged,
+            TicksTally {
+                rows: 3,
+                sums: BTreeMap::from([
+                    ("price".to_string(), 3_500_007),
+                    ("size".to_string(), 300_000_000),
+                ]),
+            }
+        );
+        let mut written = TicksTally::default();
+        for minute in stage.minutes() {
+            written.add(&minute.unwrap().1);
+        }
+        assert_eq!(staged.vouch(&written), Ok(()));
+    }
+
+    /// A tally that differs is refused by the rows first, then by the first column whose sums differ, both named.
+    #[test]
+    fn test_a_tally_that_differs_is_refused_with_both_numbers() {
+        let tally = |rows, price| TicksTally {
+            rows,
+            sums: BTreeMap::from([("price".to_string(), price), ("size".to_string(), 5)]),
+        };
+        assert_eq!(
+            tally(3, 10).vouch(&tally(2, 10)),
+            Err(TallyMismatch::Rows {
+                staged: 3,
+                written: 2
+            })
+        );
+        assert_eq!(
+            tally(3, 10).vouch(&tally(3, 11)),
+            Err(TallyMismatch::Sum {
+                column: "price".to_string(),
+                staged: 10,
+                written: 11
+            })
+        );
+        let mut missing = tally(3, 10);
+        missing.sums.remove("size");
+        assert_eq!(
+            tally(3, 10).vouch(&missing),
+            Err(TallyMismatch::Sum {
+                column: "size".to_string(),
+                staged: 5,
+                written: 0
+            })
+        );
     }
 
     /// The stage refuses once its compressed chunks pass the cap, naming both numbers.
