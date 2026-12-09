@@ -426,28 +426,28 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use strum::IntoEnumIterator;
+
+    use super::*;
+    use crate::common::monoid::{concatenate, laws};
+
     /// A long admits a buy and refuses a sell naming itself, a short the reverse, and flat admits either.
     #[test]
     fn test_an_entry_against_the_holding_is_refused_naming_it() {
         let long = Position::from_units(2_000_000);
         let short = Position::from_units(-1);
         let entries = [long, Position::default(), short]
-            .map(|held| [Side::Buy, Side::Sell].map(|side| super::admits_entry(held, side)));
+            .map(|held| [Side::Buy, Side::Sell].map(|side| admits_entry(held, side)));
         assert_eq!(
             entries,
             [
-                [Ok(()), Err(super::OpposesHolding { held: long })],
+                [Ok(()), Err(OpposesHolding { held: long })],
                 [Ok(()), Ok(())],
-                [Err(super::OpposesHolding { held: short }), Ok(())],
+                [Err(OpposesHolding { held: short }), Ok(())],
             ]
         );
     }
-
-    use proptest::prelude::*;
-    use strum::IntoEnumIterator;
-
-    use super::*;
-    use crate::common::monoid::{concatenate, laws};
 
     fn symbol(raw: &str) -> Symbol {
         Symbol::new(raw).unwrap()

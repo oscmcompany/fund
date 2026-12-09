@@ -1934,24 +1934,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_an_entry_opposes_a_holding_only_on_its_other_side() {
-        let long = Position::from_units(5);
-        let short = Position::from_units(-5);
-        let flat = Position::from_units(0);
-        assert_eq!(
-            [
-                admits_entry(long, Side::Buy).is_err(),
-                admits_entry(long, Side::Sell).is_err(),
-                admits_entry(short, Side::Buy).is_err(),
-                admits_entry(short, Side::Sell).is_err(),
-                admits_entry(flat, Side::Buy).is_err(),
-                admits_entry(flat, Side::Sell).is_err(),
-            ],
-            [false, true, true, false, false, false]
-        );
-    }
-
     /// The ledger record names every proposal with what the ledger did, a refusal by its kind and its number.
     #[test]
     fn test_the_ledger_rows_record_each_proposal_and_its_outcome() {
