@@ -486,6 +486,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(line.target(), cash(dollars(16)));
+        assert_eq!(line.trade_size().units(), 500 * 1_000_000_000_000);
         assert_eq!(line.required(NonZeroU64::new(2).unwrap()), 16_000);
         assert_eq!(line.required(NonZeroU64::new(3).unwrap()), 10_667);
         assert_eq!(line.reach(cash(dollars(5))), Reach::Trades(4));
