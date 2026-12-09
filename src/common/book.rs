@@ -146,6 +146,26 @@ pub enum Side {
     Sell,
 }
 
+/// An entry refused because the name's holding sits on the other side, with the holding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the book holds {} units of the name on the other side", .held.units())]
+pub struct OpposesHolding {
+    pub held: Position,
+}
+
+/// Admits an entry on `side` unless `held` sits on the other side: an entry never reduces exposure another entry
+/// opened, so every exit only reduces. The one booking rule the laboratory's ledger and the live decide share.
+pub fn admits_entry(held: Position, side: Side) -> Result<(), OpposesHolding> {
+    let opposed = match side {
+        Side::Buy => held.units() < 0,
+        Side::Sell => held.units() > 0,
+    };
+    match opposed {
+        true => Err(OpposesHolding { held }),
+        false => Ok(()),
+    }
+}
+
 /// One execution: `shares` of `symbol` at `price`, charged `cost`, stamped `filled_against`: the bar it filled at in a
 /// replay, or the broker's closing report of the order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +426,24 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
+    /// A long admits a buy and refuses a sell naming itself, a short the reverse, and flat admits either.
+    #[test]
+    fn test_an_entry_against_the_holding_is_refused_naming_it() {
+        let long = Position::from_units(2_000_000);
+        let short = Position::from_units(-1);
+        let entries = [long, Position::default(), short].map(|held| {
+            [Side::Buy, Side::Sell].map(|side| super::admits_entry(held, side))
+        });
+        assert_eq!(
+            entries,
+            [
+                [Ok(()), Err(super::OpposesHolding { held: long })],
+                [Ok(()), Ok(())],
+                [Err(super::OpposesHolding { held: short }), Ok(())],
+            ]
+        );
+    }
+
     use proptest::prelude::*;
     use strum::IntoEnumIterator;
 

@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
-use crate::common::book::{Cash, Fill, FillRefusal, Position, Side, ValuationRefusal};
+use crate::common::book::{
+    Cash, Fill, FillRefusal, OpposesHolding, Position, Side, ValuationRefusal, admits_entry,
+};
 use crate::common::cost::PerShare;
 use crate::common::cost::fees::{ChargeRefusal, FeeRegime, Liquidity};
 use crate::common::laboratory::entry::{Entered, How};
@@ -218,16 +220,6 @@ fn booked_borrow(borrow: ShortBorrow) -> Borrow {
         ShortBorrow::Read(borrow) => borrow,
         ShortBorrow::Unknown { .. } => Borrow::Available,
     }
-}
-
-/// The booking rule: an entry against the name's net holding is refused rather than allowed to reduce other trades'
-/// exposure, so every exit only reduces.
-pub fn opposes_holding(held: Position, side: Side) -> bool {
-    let direction = match side {
-        Side::Buy => 1,
-        Side::Sell => -1,
-    };
-    held.units() != 0 && held.units().signum() != direction
 }
 
 /// One intraday round trip an arm asks for: an entry already read off an event row and the exit that closes it,
@@ -1238,8 +1230,9 @@ fn take(
     fees: FeeRegime,
     marks: &BTreeMap<Symbol, Price>,
 ) -> Result<Entry, BookingError> {
-    let held = ledger.book().position(&trade.symbol);
-    if opposes_holding(held, trade.side) {
+    if let Err(OpposesHolding { held }) =
+        admits_entry(ledger.book().position(&trade.symbol), trade.side)
+    {
         return Ok(Entry::Refused {
             cause: RefusalCause::OpposesHolding { held },
         });
@@ -1948,12 +1941,12 @@ mod tests {
         let flat = Position::from_units(0);
         assert_eq!(
             [
-                opposes_holding(long, Side::Buy),
-                opposes_holding(long, Side::Sell),
-                opposes_holding(short, Side::Buy),
-                opposes_holding(short, Side::Sell),
-                opposes_holding(flat, Side::Buy),
-                opposes_holding(flat, Side::Sell),
+                admits_entry(long, Side::Buy).is_err(),
+                admits_entry(long, Side::Sell).is_err(),
+                admits_entry(short, Side::Buy).is_err(),
+                admits_entry(short, Side::Sell).is_err(),
+                admits_entry(flat, Side::Buy).is_err(),
+                admits_entry(flat, Side::Sell).is_err(),
             ],
             [false, true, true, false, false, false]
         );
