@@ -1736,6 +1736,25 @@ pub(crate) mod tests {
 
     /// A crossed round trip of `whole` shares at a $49.99 by $50.01 touch, exiting at `exit` dollars 5 minutes in.
     fn round_trip(name: &str, whole: f64, exit: f64, day: i64, minutes: i64) -> Trade {
+        sided_trip(
+            name,
+            crate::common::book::Side::Buy,
+            whole,
+            exit,
+            day,
+            minutes,
+        )
+    }
+
+    /// `round_trip` on `side`, a short entering at the $49.99 bid.
+    fn sided_trip(
+        name: &str,
+        side: crate::common::book::Side,
+        whole: f64,
+        exit: f64,
+        day: i64,
+        minutes: i64,
+    ) -> Trade {
         let at = trade_at(day, minutes);
         let price = |dollars: f64| Price::from_ticks((dollars * 1e6).round() as i64).unwrap();
         let size = Shares::whole(1_000).unwrap();
@@ -1756,10 +1775,10 @@ pub(crate) mod tests {
             Err(UnknownCause::WindowPastLastRead),
         )
         .unwrap();
-        let entered = enter(&row, crate::common::book::Side::Buy, EventEntry::Cross).unwrap();
+        let entered = enter(&row, side, EventEntry::Cross).unwrap();
         Trade::new(
             Symbol::new(name).unwrap(),
-            crate::common::book::Side::Buy,
+            side,
             Shares::from_units((whole * SHARE_SCALE as f64).round() as u64),
             at,
             entered,
@@ -1952,6 +1971,63 @@ pub(crate) mod tests {
         assert_eq!((coarsening.measured(), coarsening.undefined()), (2, 0));
         assert!((coarsening.mean() - (0.00225 - 0.00025) / 2.0).abs() < 1e-15);
         assert_eq!(ran.fingerprints(), [dataset.fingerprint().unwrap().clone()]);
+    }
+
+    /// A losing short on an unknown borrow on each arm keeps the bracket ordered: the conservative difference takes
+    /// the candidate's loss and refuses the baseline's, the optimistic one the reverse.
+    #[test]
+    fn test_losing_unknown_borrow_shorts_on_both_arms_keep_the_bracket_ordered() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        // No snapshot predates the sessions, so every short's borrow is unknown.
+        let unknown = Borrows::new(
+            BTreeMap::from([(
+                SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap()),
+                crate::common::laboratory::trades::Snapshot::new(
+                    crate::common::laboratory::trades::Stamp::Unstamped,
+                    BTreeMap::new(),
+                ),
+            )]),
+            BracketBound::Conservative,
+        )
+        .unwrap();
+        let short = crate::common::book::Side::Sell;
+        // A flat buy both arms take, so the paired gains have a second trade to coarsen.
+        let shared = || round_trip("CCC", 10.0, 50.01, 2, 0);
+        // Each short sells at $49.99: the candidate covers at $50.49 ($5 lost on 10), the baseline at $50.99 ($10).
+        let comparison = compare_trades(
+            &mut study,
+            trade_arm(
+                "candidate_shorts",
+                vec![sided_trip("AAA", short, 10.0, 50.49, 0, 0), shared()],
+            ),
+            trade_arm(
+                "baseline_shorts",
+                vec![sided_trip("BBB", short, 10.0, 50.99, 0, 0), shared()],
+            ),
+            &terms(),
+            &calendar_between(0, 2),
+            &unknown,
+            &fit_sessions(),
+            &benchmark,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let (low, high) = (
+            comparison.conservative().difference().mean(),
+            comparison.optimistic().difference().mean(),
+        );
+        assert!((low + 5.0 / 20_000.0 / 3.0).abs() < 1e-15, "{low}");
+        assert!((high - 10.0 / 20_000.0 / 3.0).abs() < 1e-15, "{high}");
     }
 
     /// The bracket bounds the difference, not each arm: a flat candidate against a baseline holding a position a halt

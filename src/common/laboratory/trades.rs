@@ -33,9 +33,10 @@ pub enum ShortBorrow {
     },
 }
 
-/// Which side of a reading's bracket a booking takes: the conservative bound refuses a short on an unknown borrow and
-/// books a position a halt held through the close at its worst firm quote, the optimistic one allows the short and
-/// books the position at the last firm quote before its halt.
+/// Which side of a reading's bracket a booking takes, the worse or the better for the arm trade by trade: the
+/// conservative bound takes a short on an unknown borrow only where it loses and books a position a halt held through
+/// the close at its worst firm quote, the optimistic one takes the short only where it gains and books the position at
+/// the last firm quote before its halt.
 #[derive(
     Debug,
     Clone,
@@ -165,14 +166,34 @@ impl Borrows {
     }
 }
 
-/// The borrow a leg is booked with: an unknown reads as available at the optimistic bound and unavailable at the
-/// conservative one, where a short entry on it is refused before the ledger is asked.
-fn booked_borrow(borrow: ShortBorrow, bound: BracketBound) -> Borrow {
-    match (borrow, bound) {
-        (ShortBorrow::Read(borrow), _) => borrow,
-        (ShortBorrow::Unknown { .. }, BracketBound::Conservative) => Borrow::Unavailable,
-        (ShortBorrow::Unknown { .. }, BracketBound::Optimistic) => Borrow::Available,
+/// The borrow a leg is booked with: an unknown reads as available, since `take` has already chosen, per trade,
+/// whether a short on it is taken at the bound.
+fn booked_borrow(borrow: ShortBorrow) -> Borrow {
+    match borrow {
+        ShortBorrow::Read(borrow) => borrow,
+        ShortBorrow::Unknown { .. } => Borrow::Available,
     }
+}
+
+/// The round trip's net per share in millionths of a dollar at `bound`'s exit, both fees taken out, a fee the
+/// schedule cannot price counted as none; its sign decides whether a short on an unknown borrow is taken.
+fn net_per_share(trade: &Trade, fees: FeeRegime, bound: BracketBound) -> i64 {
+    let exit = trade.exit_price(bound);
+    let fee = |liquidity, side, price| {
+        fees.per_share(liquidity, side, price)
+            .map_or(0, |fee| fee.millionths().max(0))
+    };
+    let swing = match trade.side {
+        Side::Buy => exit.ticks() - trade.entered.price().ticks(),
+        Side::Sell => trade.entered.price().ticks() - exit.ticks(),
+    };
+    swing
+        - fee(
+            liquidity(trade.entered.how()),
+            trade.side,
+            trade.entered.price(),
+        )
+        - fee(Liquidity::Removing, exit_side(trade.side), exit)
 }
 
 /// The booking rule: an entry against the name's net holding is refused rather than allowed to reduce other trades'
@@ -428,7 +449,8 @@ pub enum RefusalCause {
     OpposesHolding { held: Position },
     #[error("the ledger has no room: {binding:?}")]
     NoRoom { binding: Binding },
-    /// A short on a session no borrow snapshot predates, refused at the conservative bound.
+    /// A short on a session no borrow snapshot predates, refused at the bound where taking it would be the better case
+    /// for the arm: at the conservative bound where it gains, at the optimistic one where it loses.
     #[error("no borrow snapshot predates the session; the earliest is dated {snapshot_date}")]
     BorrowUnknown { snapshot_date: SessionDate },
     #[error("a short sized to {} millionths of a share is under one whole share and opens nothing", .sized.units())]
@@ -887,7 +909,7 @@ pub fn book(
             let phase = calendar.phase_at(at);
             let read = borrows.availability(&trade.symbol, trade.decided_at);
             let exit_price = trade.exit_price(borrows.bound());
-            let borrow = booked_borrow(read, borrows.bound());
+            let borrow = booked_borrow(read);
             // Either leg's price is an observation of the tape whichever way the booking goes, so it marks the
             // name for later risk checks, a refused entry's and a skipped exit's included.
             marks.insert(
@@ -1069,17 +1091,21 @@ fn take(
             cause: RefusalCause::OpposesHolding { held },
         });
     }
-    match (trade.side, read, bound) {
-        (Side::Sell, ShortBorrow::Unknown { snapshot_date }, BracketBound::Conservative) => {
+    // A short on an unknown borrow is taken where that is worse for the arm at its conservative bound (it loses) and
+    // better at its optimistic one (it gains), so each bound is a bound per trade whichever way the trade went.
+    if let (Side::Sell, ShortBorrow::Unknown { snapshot_date }) = (trade.side, read) {
+        let net = net_per_share(trade, fees, bound);
+        let taken = match bound {
+            BracketBound::Conservative => net < 0,
+            BracketBound::Optimistic => net > 0,
+        };
+        if !taken {
             return Ok(Entry::Refused {
                 cause: RefusalCause::BorrowUnknown { snapshot_date },
             });
         }
-        (Side::Buy, _, _)
-        | (Side::Sell, ShortBorrow::Read(_), _)
-        | (Side::Sell, ShortBorrow::Unknown { .. }, BracketBound::Optimistic) => {}
     }
-    let borrow = booked_borrow(read, bound);
+    let borrow = booked_borrow(read);
     let room = ledger
         .room(
             &trade.symbol,
@@ -1588,6 +1614,55 @@ mod tests {
     /// An unstamped snapshot dated on or after a session says nothing of that session's borrow, so a short there is
     /// refused at the conservative bound with the snapshot's date and taken at the optimistic one; a buy is taken at
     /// either.
+    /// Each bound is a bound per trade: a losing short on an unknown borrow is taken at the conservative bound and
+    /// refused at the optimistic one, so the conservative booking never reads better than the optimistic.
+    #[test]
+    fn test_a_losing_short_on_an_unknown_borrow_is_taken_only_at_the_conservative_bound() {
+        let later = Borrows::new(
+            BTreeMap::from([(
+                session(3),
+                Snapshot::new(
+                    Stamp::Unstamped,
+                    BTreeMap::from([(symbol("AAA"), Borrow::Available)]),
+                ),
+            )]),
+            BracketBound::Conservative,
+        )
+        .unwrap();
+        // Short 10 at the $49.99 bid, covered at $50.51: a $5.20 loss.
+        let losing = || vec![trade("AAA", Side::Sell, 10.0, 50.0, 50.51, 2, 0)];
+        let conservative = book(
+            &terms(free()),
+            &calendar(),
+            &later,
+            &sessions(&[2]),
+            losing(),
+        )
+        .unwrap();
+        let optimistic = book(
+            &terms(free()),
+            &calendar(),
+            &later.bounded(BracketBound::Optimistic),
+            &sessions(&[2]),
+            losing(),
+        )
+        .unwrap();
+        assert!(
+            (conservative.net_return() + 5.2 / 20_000.0).abs() < 1e-15,
+            "{}",
+            conservative.net_return()
+        );
+        assert_eq!(optimistic.net_return(), 0.0);
+        assert_eq!(
+            optimistic.bookings()[0].outcome(),
+            &Outcome::Refused {
+                cause: RefusalCause::BorrowUnknown {
+                    snapshot_date: session(3)
+                }
+            }
+        );
+    }
+
     #[test]
     fn test_a_short_on_an_unknown_borrow_is_bracketed_by_the_bound() {
         let later = Borrows::new(
@@ -1617,7 +1692,7 @@ mod tests {
         );
         let trades = || {
             vec![
-                trade("AAA", Side::Sell, 10.0, 50.0, 49.99, 2, 0),
+                trade("AAA", Side::Sell, 10.0, 50.0, 49.49, 2, 0),
                 trade("BBB", Side::Buy, 10.0, 50.0, 50.01, 2, 1),
             ]
         };
