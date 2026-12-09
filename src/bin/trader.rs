@@ -359,9 +359,10 @@ async fn trade(
         .map_err(|refusal| refused(StartRefusal::PreviousSession(refusal)))?;
     let (opened, opening, losses) = resumed(&book, &fills, |symbol| closes.get(symbol).copied())
         .map_err(|refusal| refused(StartRefusal::Opening(refusal)))?;
+    let started = Utc::now();
     journal
         .append(
-            Utc::now(),
+            started,
             Observation::SessionOpened(SessionOpened::new(today, &opened, opening)),
         )
         .map_err(|error| refused(StartRefusal::Journal(error)))?;
@@ -375,8 +376,8 @@ async fn trade(
         "Session opened"
     );
     // A run after an earlier run's fills resumes the session, so its tally misses what that run admitted; the start
-    // itself is the session-opened record's instant.
-    let coverage = coverage(&fills, Utc::now());
+    // is the session-opened record's instant.
+    let coverage = coverage(&fills, started);
     sleep_until(open).await;
     let broker = CachedTradability::new(broker);
     let streamed = Arc::new(Mutex::new(MarketState::empty()));

@@ -441,20 +441,22 @@ mod tests {
         assert!(!expired.wants().contains_key(&symbol("AAA")));
     }
 
-    /// A same-side admission while the entry is partly filled renews its licence at the fresh touch and keeps topping
-    /// up to the entered size.
+    /// A same-side admission while the entry is partly filled renews its licence at the fresh read's admission and
+    /// tops up to the entered size again, after a declining read stopped it.
     #[test]
     fn test_a_renewal_keeps_the_entered_size_under_the_fresh_admission() {
+        let admission = |decided: &Decided| match decided.wants()[&symbol("AAA")] {
+            Want::Enter { holding, admitted } => (holding, admitted),
+            want => panic!("{want:?}"),
+        };
         let mut strategy = forecasting();
-        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let (_, entered) = admission(&on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0));
         let partial = book(&[("AAA", 49_950_049)]);
-        let renewed = on_read(&mut strategy, &partial, "AAA", 1, 1.0);
-        assert!(
-            matches!(
-                renewed.wants()[&symbol("AAA")],
-                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
-            ),
-            "{renewed:?}"
-        );
+        on_read(&mut strategy, &partial, "AAA", 1, 0.0);
+        let (holding, renewed) = admission(&on_read(&mut strategy, &partial, "AAA", 2, 2.0));
+        let (_, fresh) = admission(&on_read(&mut forecasting(), &book(&[]), "AAA", 2, 2.0));
+        assert_eq!(holding, Holding::Long(Shares::from_units(99_900_099)));
+        assert_eq!(renewed, fresh);
+        assert_ne!(renewed, entered);
     }
 }
