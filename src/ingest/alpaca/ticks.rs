@@ -1,22 +1,27 @@
 //! One page of Alpaca's historical quotes or trades as served, cast row by row into ticks: every row filed under any
-//! ticker kept, an absent field kept absent, and a field that does not cast refusing the page.
+//! ticker kept, an absent field kept absent, and a value that does not cast stored absent and counted. The raw tee
+//! keeps every byte served, so the parsed form carries the named fields only and drops any other.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::common::market::ticks::{AlpacaQuoteTick, AlpacaTradeTick, CastRefusal, Millionths};
+use crate::common::market::ticks::{AlpacaQuoteTick, AlpacaTradeTick, Millionths, RefusedCasts};
 
-/// Why a page was not cast.
+/// Why a page was not cast: only a page that is not the JSON a tick page holds, since a value that does not cast is
+/// kept absent.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CleanRefusal {
     #[error("the page is not the JSON a tick page holds: {reason}")]
     Json { reason: String },
-    #[error("{ticker}'s stamp `{raw}` is not an RFC 3339 instant a nanosecond count holds")]
-    Stamp { ticker: String, raw: String },
-    #[error("{0}")]
-    Cast(CastRefusal),
+}
+
+/// A page's ticks, with how many values of each column did not cast.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cleaned<Tick> {
+    pub ticks: Vec<Tick>,
+    pub refused: RefusedCasts,
 }
 
 #[derive(Deserialize)]
@@ -61,45 +66,41 @@ fn json(error: serde_json::Error) -> CleanRefusal {
     }
 }
 
-fn stamp(ticker: &str, raw: Option<String>) -> Result<Option<DateTime<Utc>>, CleanRefusal> {
-    raw.map(|raw| {
-        // A stamp past what nanoseconds since the epoch hold would be stored as no stamp, so it is refused.
-        match DateTime::parse_from_rfc3339(&raw)
-            .ok()
-            .filter(|instant| instant.timestamp_nanos_opt().is_some())
-        {
-            Some(instant) => Ok(instant.with_timezone(&Utc)),
-            None => Err(CleanRefusal::Stamp {
-                ticker: ticker.to_string(),
-                raw,
-            }),
+/// The stamp as a UTC instant, or absent and counted when it is not an RFC 3339 instant a nanosecond count holds.
+fn stamp(raw: Option<String>, refused: &mut RefusedCasts) -> Option<DateTime<Utc>> {
+    let raw = raw?;
+    match DateTime::parse_from_rfc3339(&raw)
+        .ok()
+        .filter(|instant| instant.timestamp_nanos_opt().is_some())
+    {
+        Some(instant) => Some(instant.with_timezone(&Utc)),
+        None => {
+            refused.note("timestamp");
+            None
         }
-    })
-    .transpose()
+    }
 }
 
 fn millionths(
     column: &'static str,
     value: Option<f64>,
-) -> Result<Option<Millionths>, CleanRefusal> {
-    value
-        .map(|value| Millionths::from_float(column, value))
-        .transpose()
-        .map_err(CleanRefusal::Cast)
+    refused: &mut RefusedCasts,
+) -> Option<Millionths> {
+    value.and_then(|value| refused.kept(column, Millionths::from_float(column, value)))
 }
 
 /// Every quote of a page under the ticker it was filed under, ticker by ticker, each ticker's in the page's order.
-pub fn quote_ticks(body: &[u8]) -> Result<Vec<AlpacaQuoteTick>, CleanRefusal> {
+pub fn quote_ticks(body: &[u8]) -> Result<Cleaned<AlpacaQuoteTick>, CleanRefusal> {
     let page: QuotesPage = serde_json::from_slice(body).map_err(json)?;
-    let mut ticks = Vec::new();
+    let (mut ticks, mut refused) = (Vec::new(), RefusedCasts::default());
     for (ticker, quotes) in page.quotes.unwrap_or_default() {
         for quote in quotes {
             ticks.push(AlpacaQuoteTick {
-                timestamp: stamp(&ticker, quote.t)?,
-                bid_price: millionths("bid_price", quote.bp)?,
-                bid_size: millionths("bid_size", quote.bs)?,
-                ask_price: millionths("ask_price", quote.ap)?,
-                ask_size: millionths("ask_size", quote.ask_size)?,
+                timestamp: stamp(quote.t, &mut refused),
+                bid_price: millionths("bid_price", quote.bp, &mut refused),
+                bid_size: millionths("bid_size", quote.bs, &mut refused),
+                ask_price: millionths("ask_price", quote.ap, &mut refused),
+                ask_size: millionths("ask_size", quote.ask_size, &mut refused),
                 bid_exchange: quote.bx,
                 ask_exchange: quote.ax,
                 conditions: quote.c,
@@ -108,19 +109,19 @@ pub fn quote_ticks(body: &[u8]) -> Result<Vec<AlpacaQuoteTick>, CleanRefusal> {
             });
         }
     }
-    Ok(ticks)
+    Ok(Cleaned { ticks, refused })
 }
 
 /// Every trade of a page under the ticker it was filed under, ticker by ticker, each ticker's in the page's order.
-pub fn trade_ticks(body: &[u8]) -> Result<Vec<AlpacaTradeTick>, CleanRefusal> {
+pub fn trade_ticks(body: &[u8]) -> Result<Cleaned<AlpacaTradeTick>, CleanRefusal> {
     let page: TradesPage = serde_json::from_slice(body).map_err(json)?;
-    let mut ticks = Vec::new();
+    let (mut ticks, mut refused) = (Vec::new(), RefusedCasts::default());
     for (ticker, trades) in page.trades.unwrap_or_default() {
         for trade in trades {
             ticks.push(AlpacaTradeTick {
-                timestamp: stamp(&ticker, trade.t)?,
-                price: millionths("price", trade.p)?,
-                size: millionths("size", trade.s)?,
+                timestamp: stamp(trade.t, &mut refused),
+                price: millionths("price", trade.p, &mut refused),
+                size: millionths("size", trade.s, &mut refused),
                 conditions: trade.c,
                 exchange: trade.x,
                 tape: trade.z,
@@ -130,7 +131,7 @@ pub fn trade_ticks(body: &[u8]) -> Result<Vec<AlpacaTradeTick>, CleanRefusal> {
             });
         }
     }
-    Ok(ticks)
+    Ok(Cleaned { ticks, refused })
 }
 
 #[cfg(test)]
@@ -146,7 +147,9 @@ mod tests {
     #[test]
     fn test_a_quote_page_keeps_every_row_and_every_absence() {
         let body = br#"{"quotes":{"AAA":[{"t":"2026-12-04T14:30:00.123456789Z","bp":10.5,"bs":2,"ap":10.51,"as":3,"bx":"P","ax":"Q","c":["R"],"z":"C"},{"t":"2026-12-04T14:30:01Z","bp":0,"bs":0,"ap":10.52,"as":1,"c":[]}],"BBB":[{"t":"2026-12-04T14:31:00Z","ap":7.0000005}]},"next_page_token":null}"#;
-        let ticks = quote_ticks(body).unwrap();
+        let cleaned = quote_ticks(body).unwrap();
+        assert!(cleaned.refused.is_empty());
+        let ticks = cleaned.ticks;
         assert_eq!(
             ticks
                 .iter()
@@ -172,7 +175,7 @@ mod tests {
     fn test_a_trade_page_keeps_every_field() {
         let body = br#"{"trades":{"AAA":[{"t":"2026-12-04T14:30:00Z","p":10.5,"s":100,"c":["@","I"],"x":"V","z":"C","i":52983525029461,"u":"canceled"}]},"next_page_token":"x"}"#;
         assert_eq!(
-            trade_ticks(body).unwrap(),
+            trade_ticks(body).unwrap().ticks,
             [AlpacaTradeTick {
                 ticker: "AAA".to_string(),
                 timestamp: at("2026-12-04T14:30:00Z"),
@@ -189,39 +192,49 @@ mod tests {
 
     #[test]
     fn test_an_empty_page_holds_no_ticks() {
+        let empty = Cleaned {
+            ticks: Vec::new(),
+            refused: RefusedCasts::default(),
+        };
         assert_eq!(
             quote_ticks(br#"{"quotes":null,"next_page_token":null}"#),
-            Ok(Vec::new())
+            Ok(empty.clone())
         );
         assert_eq!(
             trade_ticks(br#"{"trades":{},"next_page_token":null}"#),
-            Ok(Vec::new())
+            Ok(Cleaned {
+                ticks: Vec::new(),
+                refused: RefusedCasts::default(),
+            })
         );
     }
 
-    /// A stamp or value that does not cast refuses the page, as DuckDB fails the whole session on it.
+    /// A stamp or value that does not cast is kept absent and counted, the row and the page kept; only a page that is
+    /// not JSON is refused.
     #[test]
-    fn test_a_value_that_does_not_cast_refuses_the_page() {
+    fn test_a_value_that_does_not_cast_is_kept_absent_and_counted() {
+        let trades = trade_ticks(
+            br#"{"trades":{"AAA":[{"t":"yesterday","p":1,"s":1},{"t":"2026-12-04T14:30:00Z","p":1e303,"s":2}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(trades.ticks.len(), 2);
+        assert_eq!(trades.ticks[0].timestamp, None);
         assert_eq!(
-            trade_ticks(br#"{"trades":{"AAA":[{"t":"yesterday","p":1,"s":1}]}}"#),
-            Err(CleanRefusal::Stamp {
-                ticker: "AAA".to_string(),
-                raw: "yesterday".to_string()
-            })
+            trades.ticks[0].price.map(Millionths::value),
+            Some(1_000_000)
         );
-        assert!(matches!(
-            trade_ticks(br#"{"trades":{"AAA":[{"t":"2026-12-04T14:30:00Z","p":1e303,"s":1}]}}"#),
-            Err(CleanRefusal::Cast(CastRefusal::NotFinite {
-                column: "price",
-                ..
-            }))
-        ));
+        assert_eq!(trades.ticks[1].price, None);
+        assert_eq!(trades.ticks[1].size.map(Millionths::value), Some(2_000_000));
         assert_eq!(
-            quote_ticks(br#"{"quotes":{"AAA":[{"t":"2263-01-01T00:00:00Z"}]}}"#),
-            Err(CleanRefusal::Stamp {
-                ticker: "AAA".to_string(),
-                raw: "2263-01-01T00:00:00Z".to_string()
-            })
+            trades.refused.counts(),
+            &BTreeMap::from([("price".to_string(), 1), ("timestamp".to_string(), 1)])
+        );
+        let quotes =
+            quote_ticks(br#"{"quotes":{"AAA":[{"t":"2263-01-01T00:00:00Z","bp":1}]}}"#).unwrap();
+        assert_eq!(quotes.ticks[0].timestamp, None);
+        assert_eq!(
+            quotes.refused.counts(),
+            &BTreeMap::from([("timestamp".to_string(), 1)])
         );
         assert!(matches!(
             quote_ticks(b"not json"),

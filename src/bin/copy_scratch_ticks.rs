@@ -1,6 +1,6 @@
 //! Copies every session of cleaned ticks in a bucket's `scratch/ticks/` into the archive's ticks family, once, on a
 //! held archiver: `copy_scratch_ticks <source-bucket>`. Each session copied is journaled under the archiver, and one
-//! already in the family is skipped, so a run resumes.
+//! already in the family is journaled as found from its metadata alone and skipped, so a run resumes with a whole log.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -11,7 +11,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tracing::Instrument;
 
 use fund::common::heal::{FoldVersion, Leg};
-use fund::common::journal::{Observation, TicksCopied};
+use fund::common::journal::{Observation, TicksCopied, TicksFound};
+use fund::common::market::ticks::RefusedCasts;
 use fund::common::storage::{
     Host, Key, ObjectKey, ScratchTicksKey, SeriesPrefix, Service, TickKind, TickProvider, TicksKey,
 };
@@ -136,9 +137,15 @@ async fn copy(
     if staged != read {
         return Err(CopyRefusal::Rows { read, staged });
     }
-    let (_, written) = store_minutes(archive, target, &provenance, stage)
-        .await
-        .map_err(CopyRefusal::Ticks)?;
+    let (_, written) = store_minutes(
+        archive,
+        target,
+        &provenance,
+        &RefusedCasts::default(),
+        stage,
+    )
+    .await
+    .map_err(CopyRefusal::Ticks)?;
     journal
         .append(
             Utc::now(),
@@ -224,7 +231,17 @@ async fn copy_all(source: &Bucket, archive: &Bucket, journal: &mut Journal) -> O
     for key in keys.into_iter().filter_map(|(_, key)| key) {
         let path = key.archived().path();
         match archive.stored(&Key::from(key.archived())).await {
-            Ok(Some(_)) => {
+            Ok(Some(stored)) => {
+                let found = TicksFound::new(
+                    key.archived(),
+                    stored.length(),
+                    stored.run_id(),
+                    stored.fetched_at(),
+                );
+                if let Err(error) = journal.append(Utc::now(), Observation::TicksFound(found)) {
+                    tracing::error!(path, %error, "Found session not journaled; stopping");
+                    return None;
+                }
                 skipped += 1;
                 continue;
             }

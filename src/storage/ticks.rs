@@ -25,8 +25,10 @@ use super::parquet::LAYOUT_VERSION_KEY;
 use super::provenance::Provenance;
 use super::raw::{Stored, TeeError, Upload};
 use super::{Bucket, BucketError};
-use crate::common::market::ticks::{AlpacaQuoteTick, AlpacaTradeTick, Millionths, Placement};
-use crate::common::storage::{TickKind, TickProvider, TicksKey};
+use crate::common::market::ticks::{
+    AlpacaQuoteTick, AlpacaTradeTick, Millionths, Placement, RefusedCasts,
+};
+use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 
 pub mod scratch;
 
@@ -39,7 +41,7 @@ const PART_LENGTH: usize = 64 * 1024 * 1024;
 /// Rows staged uncompressed before every minute's are sealed into a compressed chunk.
 const SEAL_ROWS: usize = 1 << 23;
 
-/// The most compressed bytes a session may stage before it is refused, kept well inside an archiver's memory.
+/// The most compressed bytes a session may stage before it is refused: 24 GiB.
 pub const STAGED_BYTES_CAP: usize = 24 << 30;
 
 /// The column each row's SIP stamp is stored in, which places it in its minute.
@@ -50,76 +52,123 @@ pub fn stamp_column(provider: TickProvider) -> &'static str {
     }
 }
 
-fn instant() -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+/// What a column of the family holds, which sets its stored type and whether a tally sums it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Text,
+    /// A price or size counted in millionths, which a tally sums.
+    Millionths,
+    /// A UTC instant at the nanosecond.
+    Instant,
+    /// A count the vendor keeps, such as a sequence number, never summed.
+    Count,
+    /// A list of condition letters.
+    Letters,
+    /// An unsigned trade id.
+    Id,
 }
 
-fn letters() -> DataType {
-    DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))
+impl ColumnKind {
+    fn data_type(self) -> DataType {
+        match self {
+            Self::Text => DataType::Utf8,
+            Self::Millionths | Self::Count => DataType::Int64,
+            Self::Instant => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            Self::Letters => DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+            Self::Id => DataType::UInt64,
+        }
+    }
 }
 
-/// The exact columns of a provider's ticks of `kind`, in the order its vendor serves them; every column may be null,
-/// since a row is kept whatever it omits.
+/// One column of a ticks file: its name and what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Column {
+    pub name: &'static str,
+    pub kind: ColumnKind,
+}
+
+const fn column(name: &'static str, kind: ColumnKind) -> Column {
+    Column { name, kind }
+}
+
+use ColumnKind::{Count, Id, Instant, Letters, Millionths as Scaled, Text};
+
+const ALPACA_QUOTES: [Column; 10] = [
+    column("ticker", Text),
+    column("timestamp", Instant),
+    column("bid_price", Scaled),
+    column("bid_size", Scaled),
+    column("ask_price", Scaled),
+    column("ask_size", Scaled),
+    column("bid_exchange", Text),
+    column("ask_exchange", Text),
+    column("conditions", Letters),
+    column("tape", Text),
+];
+
+const ALPACA_TRADES: [Column; 9] = [
+    column("ticker", Text),
+    column("timestamp", Instant),
+    column("price", Scaled),
+    column("size", Scaled),
+    column("conditions", Letters),
+    column("exchange", Text),
+    column("tape", Text),
+    column("id", Id),
+    column("update", Text),
+];
+
+const MASSIVE_QUOTES: [Column; 14] = [
+    column("ticker", Text),
+    column("ask_exchange", Text),
+    column("ask_price", Scaled),
+    column("ask_size", Scaled),
+    column("bid_exchange", Text),
+    column("bid_price", Scaled),
+    column("bid_size", Scaled),
+    column("conditions", Text),
+    column("indicators", Text),
+    column("participant_timestamp", Instant),
+    column("sequence_number", Count),
+    column("sip_timestamp", Instant),
+    column("tape", Text),
+    column("trf_timestamp", Instant),
+];
+
+const MASSIVE_TRADES: [Column; 13] = [
+    column("ticker", Text),
+    column("conditions", Text),
+    column("correction", Text),
+    column("exchange", Text),
+    column("id", Text),
+    column("participant_timestamp", Instant),
+    column("price", Scaled),
+    column("sequence_number", Count),
+    column("sip_timestamp", Instant),
+    column("size", Scaled),
+    column("tape", Text),
+    column("trf_id", Text),
+    column("trf_timestamp", Instant),
+];
+
+/// The columns of a provider's ticks of `kind`, in the order its vendor serves them.
+pub fn columns(kind: TickKind, provider: TickProvider) -> &'static [Column] {
+    match (kind, provider) {
+        (TickKind::Quotes, TickProvider::Alpaca) => &ALPACA_QUOTES,
+        (TickKind::Trades, TickProvider::Alpaca) => &ALPACA_TRADES,
+        (TickKind::Quotes, TickProvider::Massive) => &MASSIVE_QUOTES,
+        (TickKind::Trades, TickProvider::Massive) => &MASSIVE_TRADES,
+    }
+}
+
+/// The exact schema of `columns(kind, provider)`; every column may be null, since a row is kept whatever it omits.
 pub fn schema(kind: TickKind, provider: TickProvider) -> Schema {
-    let column = |name: &str, data_type: DataType| Field::new(name, data_type, true);
-    let (text, count, millionths) = (DataType::Utf8, DataType::Int64, DataType::Int64);
-    let fields = match (kind, provider) {
-        (TickKind::Quotes, TickProvider::Alpaca) => vec![
-            column("ticker", text.clone()),
-            column("timestamp", instant()),
-            column("bid_price", millionths.clone()),
-            column("bid_size", millionths.clone()),
-            column("ask_price", millionths.clone()),
-            column("ask_size", millionths),
-            column("bid_exchange", text.clone()),
-            column("ask_exchange", text.clone()),
-            column("conditions", letters()),
-            column("tape", text),
-        ],
-        (TickKind::Trades, TickProvider::Alpaca) => vec![
-            column("ticker", text.clone()),
-            column("timestamp", instant()),
-            column("price", millionths.clone()),
-            column("size", millionths),
-            column("conditions", letters()),
-            column("exchange", text.clone()),
-            column("tape", text.clone()),
-            column("id", DataType::UInt64),
-            column("update", text),
-        ],
-        (TickKind::Quotes, TickProvider::Massive) => vec![
-            column("ticker", text.clone()),
-            column("ask_exchange", text.clone()),
-            column("ask_price", millionths.clone()),
-            column("ask_size", millionths.clone()),
-            column("bid_exchange", text.clone()),
-            column("bid_price", millionths.clone()),
-            column("bid_size", millionths),
-            column("conditions", text.clone()),
-            column("indicators", text.clone()),
-            column("participant_timestamp", instant()),
-            column("sequence_number", count),
-            column("sip_timestamp", instant()),
-            column("tape", text),
-            column("trf_timestamp", instant()),
-        ],
-        (TickKind::Trades, TickProvider::Massive) => vec![
-            column("ticker", text.clone()),
-            column("conditions", text.clone()),
-            column("correction", text.clone()),
-            column("exchange", text.clone()),
-            column("id", text.clone()),
-            column("participant_timestamp", instant()),
-            column("price", millionths.clone()),
-            column("sequence_number", count),
-            column("sip_timestamp", instant()),
-            column("size", millionths),
-            column("tape", text.clone()),
-            column("trf_id", text),
-            column("trf_timestamp", instant()),
-        ],
-    };
-    Schema::new(fields)
+    Schema::new(
+        columns(kind, provider)
+            .iter()
+            .map(|column| Field::new(column.name, column.kind.data_type(), true))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Why ticks were not staged, sorted or written.
@@ -136,6 +185,9 @@ pub enum TicksError {
     /// The minutes written do not hold what was staged, so the upload is abandoned before it completes.
     #[error("{0}")]
     Tally(TallyMismatch),
+    /// The stored file's footer counts other rows than were written, so the object is deleted.
+    #[error("the stored footer counts {stored} rows where {written} were written")]
+    Stored { stored: i64, written: u64 },
 }
 
 /// The rows a session's ticks hold and each millionths column's sum, counted where the rows enter and leave.
@@ -158,25 +210,33 @@ pub enum TallyMismatch {
     },
 }
 
-/// Whether `field` holds prices or sizes in millionths.
-fn counts_millionths(field: &Field) -> bool {
-    field.data_type() == &DataType::Int64
-        && (field.name().ends_with("price") || field.name().ends_with("size"))
-}
-
 impl TicksTally {
-    /// Counts `batch`'s rows and adds each millionths column's values, an absent value adding nothing.
-    pub fn add(&mut self, batch: &RecordBatch) {
+    /// Counts `batch`'s rows and adds the values of each of `columns` that holds millionths, an absent value adding
+    /// nothing; `batch` must hold `columns`, as a conforming batch does. A batch of no rows adds nothing, so a tally
+    /// does not depend on how its rows were split into batches.
+    pub fn add(&mut self, batch: &RecordBatch, columns: &[Column]) {
+        if batch.num_rows() == 0 {
+            return;
+        }
         self.rows += batch.num_rows() as u64;
-        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-            if counts_millionths(field) {
-                let sum: i128 = column
-                    .as_primitive::<Int64Type>()
-                    .iter()
-                    .flatten()
-                    .map(i128::from)
-                    .sum();
-                *self.sums.entry(field.name().clone()).or_default() += sum;
+        for column in columns {
+            match column.kind {
+                ColumnKind::Millionths => {
+                    let sum: i128 = batch
+                        .column_by_name(column.name)
+                        .expect("a conforming batch holds every column")
+                        .as_primitive::<Int64Type>()
+                        .iter()
+                        .flatten()
+                        .map(i128::from)
+                        .sum();
+                    *self.sums.entry(column.name.to_string()).or_default() += sum;
+                }
+                ColumnKind::Text
+                | ColumnKind::Instant
+                | ColumnKind::Count
+                | ColumnKind::Letters
+                | ColumnKind::Id => {}
             }
         }
     }
@@ -402,6 +462,7 @@ fn unseal(chunk: Bytes) -> Result<Vec<RecordBatch>, TicksError> {
 /// every minute can be written whole; refused once the compressed bytes staged pass the cap.
 pub struct MinuteStage {
     provider: TickProvider,
+    columns: &'static [Column],
     schema: SchemaRef,
     pending: BTreeMap<Placement, Vec<RecordBatch>>,
     pending_rows: usize,
@@ -420,6 +481,7 @@ impl MinuteStage {
     fn with_limits(kind: TickKind, provider: TickProvider, seal_rows: usize, cap: usize) -> Self {
         Self {
             provider,
+            columns: columns(kind, provider),
             schema: Arc::new(schema(kind, provider)),
             pending: BTreeMap::new(),
             pending_rows: 0,
@@ -438,7 +500,7 @@ impl MinuteStage {
             self.pending_rows += part.num_rows();
             self.pending.entry(placement).or_default().push(part);
         }
-        self.tally.add(batch);
+        self.tally.add(batch, self.columns);
         match self.pending_rows >= self.seal_rows {
             true => self.seal_pending(),
             false => Ok(()),
@@ -496,26 +558,75 @@ impl MinuteStage {
     }
 }
 
+/// Where a session file's minutes go, one row group each, then completed or abandoned.
+pub(crate) trait MinuteSink {
+    type Finished;
+
+    async fn write_minute(&mut self, minute: &RecordBatch) -> Result<(), TicksError>;
+
+    /// What every minute written so far holds.
+    fn tally(&self) -> &TicksTally;
+
+    async fn finish(self) -> Result<Self::Finished, TicksError>;
+
+    async fn abort(self);
+}
+
+/// Writes every minute of `stage` to `sink`, abandoning it on any failure and before completing it when the minutes
+/// written do not tally with what was staged.
+pub(crate) async fn write_minutes<Sink: MinuteSink>(
+    mut sink: Sink,
+    stage: MinuteStage,
+) -> Result<(Sink::Finished, TicksTally), TicksError> {
+    let staged = stage.tally().clone();
+    for minute in stage.minutes() {
+        let written = match minute {
+            Ok((_, minute)) => sink.write_minute(&minute).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            sink.abort().await;
+            return Err(error);
+        }
+    }
+    let written = sink.tally().clone();
+    if let Err(mismatch) = staged.vouch(&written) {
+        sink.abort().await;
+        return Err(TicksError::Tally(mismatch));
+    }
+    Ok((sink.finish().await?, written))
+}
+
 /// A session file being written to the family one minute at a time and uploaded in parts as it grows.
 pub struct TicksWriter {
+    archive: Bucket,
+    key: TicksKey,
     upload: Upload,
     writer: ArrowWriter<Vec<u8>>,
     schema: SchemaRef,
     tally: TicksTally,
 }
 
+/// The metadata key a session file names how many values of each column did not cast under.
+pub(crate) const REFUSED_CASTS_KEY: &str = "fund.refused_casts";
+
 impl Bucket {
-    /// Opens a session file under `key` stamped with `provenance`; finish or abort it, or its parts keep billing.
+    /// Opens a session file under `key` stamped with `provenance` and the values `refused` counts as stored absent;
+    /// finish or abort it, or its parts keep billing.
     pub async fn begin_ticks(
         &self,
         key: TicksKey,
         provenance: &Provenance,
+        refused: &RefusedCasts,
     ) -> Result<TicksWriter, TicksError> {
         let schema = Arc::new(schema(key.kind(), key.provider()));
-        let mut metadata = vec![KeyValue::new(
-            LAYOUT_VERSION_KEY.to_string(),
-            LAYOUT_VERSION.to_string(),
-        )];
+        let mut metadata = vec![
+            KeyValue::new(LAYOUT_VERSION_KEY.to_string(), LAYOUT_VERSION.to_string()),
+            KeyValue::new(
+                REFUSED_CASTS_KEY.to_string(),
+                serde_json::to_string(refused).expect("counts by column serialize"),
+            ),
+        ];
         metadata.extend(provenance.metadata());
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
@@ -529,6 +640,8 @@ impl Bucket {
             .await
             .map_err(TicksError::Upload)?;
         Ok(TicksWriter {
+            archive: self.clone(),
+            key,
             upload,
             writer,
             schema,
@@ -537,13 +650,67 @@ impl Bucket {
     }
 }
 
-impl TicksWriter {
+/// The row count a stored session file's footer records, read from the file's tail alone.
+async fn stored_rows(archive: &Bucket, key: &TicksKey) -> Result<i64, TicksError> {
+    let unread = |reason: String| TicksError::Parquet { reason };
+    let (length, tag) = archive
+        .extent(key)
+        .await
+        .map_err(|error| unread(error.to_string()))?
+        .ok_or_else(|| unread("the file vanished once written".to_string()))?;
+    let tail_start = length
+        .checked_sub(FOOTER_TAIL)
+        .ok_or_else(|| unread(format!("{length} bytes hold no footer")))?;
+    let tail = archive
+        .get_range_billed(key, &tag, tail_start..length)
+        .await
+        .map_err(|error| unread(error.to_string()))?;
+    let metadata = archive
+        .get_range_billed(key, &tag, metadata_span(length, &tail)?)
+        .await
+        .map_err(|error| unread(error.to_string()))?;
+    rows_in(&metadata)
+}
+
+/// The bytes a Parquet file ends with: its metadata's length and the magic.
+const FOOTER_TAIL: u64 = 8;
+
+/// Where a file of `length` bytes holds its metadata, read from the `tail` it ends with.
+fn metadata_span(length: u64, tail: &[u8]) -> Result<std::ops::Range<u64>, TicksError> {
+    let unread = |reason: String| TicksError::Parquet { reason };
+    let (size, magic) = match tail {
+        [size @ .., m0, m1, m2, m3] if size.len() == 4 => (size, [*m0, *m1, *m2, *m3]),
+        _ => return Err(unread(format!("a tail of {} bytes", tail.len()))),
+    };
+    if &magic != b"PAR1" {
+        return Err(unread("the file does not end as Parquet".to_string()));
+    }
+    let size = u64::from(u32::from_le_bytes(size.try_into().expect("four bytes")));
+    let end = length
+        .checked_sub(FOOTER_TAIL)
+        .ok_or_else(|| unread(format!("{length} bytes hold no footer")))?;
+    end.checked_sub(size)
+        .map(|start| start..end)
+        .ok_or_else(|| unread(format!("a footer of {size} bytes in {length}")))
+}
+
+/// The row count a file's metadata records.
+fn rows_in(metadata: &[u8]) -> Result<i64, TicksError> {
+    parquet::file::metadata::ParquetMetaDataReader::decode_metadata(metadata)
+        .map(|metadata| metadata.file_metadata().num_rows())
+        .map_err(parquet_error)
+}
+
+impl MinuteSink for TicksWriter {
+    type Finished = Stored;
+
     /// Writes one minute's rows as one row group, uploading a part once enough bytes have accumulated.
-    pub async fn write_minute(&mut self, minute: &RecordBatch) -> Result<(), TicksError> {
+    async fn write_minute(&mut self, minute: &RecordBatch) -> Result<(), TicksError> {
         conforming(minute, &self.schema)?;
         self.writer.write(minute).map_err(parquet_error)?;
         self.writer.flush().map_err(parquet_error)?;
-        self.tally.add(minute);
+        self.tally
+            .add(minute, columns(self.key.kind(), self.key.provider()));
         // Taking the bytes leaves the writer's own count of what it wrote, which places the footer, unchanged.
         if self.writer.inner().len() >= PART_LENGTH {
             let part = std::mem::take(self.writer.inner_mut());
@@ -552,55 +719,58 @@ impl TicksWriter {
         Ok(())
     }
 
-    /// What every minute written so far holds.
-    pub fn tally(&self) -> &TicksTally {
+    fn tally(&self) -> &TicksTally {
         &self.tally
     }
 
-    /// Writes the footer and completes the object, refusing it unless stored at the length written.
-    pub async fn finish(self) -> Result<Stored, TicksError> {
-        let last = match self.writer.into_inner() {
+    /// Writes the footer and completes the object, then reads the stored footer's row count back and deletes the
+    /// object unless it is the count written.
+    async fn finish(self) -> Result<Stored, TicksError> {
+        let Self {
+            archive,
+            key,
+            upload,
+            writer,
+            tally,
+            ..
+        } = self;
+        let last = match writer.into_inner() {
             Ok(last) => last,
             Err(error) => {
-                self.upload.abort().await;
+                upload.abort().await;
                 return Err(parquet_error(error));
             }
         };
-        self.upload.finish(last).await.map_err(TicksError::Upload)
+        let stored = upload.finish(last).await.map_err(TicksError::Upload)?;
+        let rows = stored_rows(&archive, &key).await?;
+        if u64::try_from(rows).ok() == Some(tally.rows()) {
+            return Ok(stored);
+        }
+        if let Err(error) = archive.delete(&key).await {
+            tracing::error!(path = %Key::from(key).path(), %error, "A file whose footer disagrees was not deleted");
+        }
+        Err(TicksError::Stored {
+            stored: rows,
+            written: tally.rows(),
+        })
     }
 
     /// Discards the upload and its parts.
-    pub async fn abort(self) {
+    async fn abort(self) {
         self.upload.abort().await;
     }
 }
 
-/// Writes every minute of `stage` under `key`, aborting the upload on any failure and before completing it when the
-/// minutes written do not tally with what was staged.
+/// Writes every minute of `stage` under `key` as `write_minutes` does, its footer naming the values `refused` counts.
 pub async fn store_minutes(
     archive: &Bucket,
     key: TicksKey,
     provenance: &Provenance,
+    refused: &RefusedCasts,
     stage: MinuteStage,
 ) -> Result<(Stored, TicksTally), TicksError> {
-    let staged = stage.tally().clone();
-    let mut writer = archive.begin_ticks(key, provenance).await?;
-    for minute in stage.minutes() {
-        let written = match minute {
-            Ok((_, minute)) => writer.write_minute(&minute).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = written {
-            writer.abort().await;
-            return Err(error);
-        }
-    }
-    let written = writer.tally().clone();
-    if let Err(mismatch) = staged.vouch(&written) {
-        writer.abort().await;
-        return Err(TicksError::Tally(mismatch));
-    }
-    Ok((writer.finish().await?, written))
+    let writer = archive.begin_ticks(key, provenance, refused).await?;
+    write_minutes(writer, stage).await
 }
 
 /// The whole session file under `key`, every byte of it billed; `None` when nothing is there.
@@ -619,6 +789,7 @@ pub(crate) mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int64Type, TimestampNanosecondType};
     use chrono::{DateTime, Utc};
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -732,7 +903,7 @@ pub(crate) mod tests {
         );
         let mut written = TicksTally::default();
         for minute in stage.minutes() {
-            written.add(&minute.unwrap().1);
+            written.add(&minute.unwrap().1, &ALPACA_TRADES);
         }
         assert_eq!(staged.vouch(&written), Ok(()));
     }
@@ -755,7 +926,10 @@ pub(crate) mod tests {
             })
             .collect();
         let mut tally = TicksTally::default();
-        tally.add(&RecordBatch::try_new(schema, columns).unwrap());
+        tally.add(
+            &RecordBatch::try_new(schema, columns).unwrap(),
+            &MASSIVE_TRADES,
+        );
         assert_eq!(
             tally,
             TicksTally {
@@ -763,6 +937,179 @@ pub(crate) mod tests {
                 sums: BTreeMap::from([("price".to_string(), 10), ("size".to_string(), 7)]),
             }
         );
+    }
+
+    /// A file's row count is read from its tail and metadata alone, and a tail that is not Parquet's is refused.
+    #[test]
+    fn test_a_footer_reads_back_its_row_count() {
+        let batch = trade_batch(&[
+            trade("AAA", at("2026-12-04T14:30:00Z"), 1),
+            trade("BBB", at("2026-12-04T14:31:00Z"), 2),
+            trade("CCC", None, 3),
+        ]);
+        let file = seal(&batch.schema(), &[batch]).unwrap();
+        let length = file.len() as u64;
+        let tail = &file[file.len() - 8..];
+        let span = metadata_span(length, tail).unwrap();
+        assert_eq!(span.end, length - 8);
+        assert_eq!(
+            rows_in(&file[span.start as usize..span.end as usize]),
+            Ok(3)
+        );
+        assert!(metadata_span(length, b"\x10\0\0\0PAR2").is_err());
+        assert!(metadata_span(4, b"\xff\0\0\0PAR1").is_err());
+    }
+
+    /// What a test sink was asked to do, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Write,
+        Finish,
+        Abort,
+    }
+
+    /// A sink that records each call and refuses its `fail_at`th write, or under-counts every minute's rows.
+    struct Recording {
+        calls: std::rc::Rc<std::cell::RefCell<Vec<Call>>>,
+        fail_at: Option<usize>,
+        drops_a_row: bool,
+        tally: TicksTally,
+    }
+
+    impl MinuteSink for Recording {
+        type Finished = ();
+
+        async fn write_minute(&mut self, minute: &RecordBatch) -> Result<(), TicksError> {
+            let writes = self
+                .calls
+                .borrow()
+                .iter()
+                .filter(|call| **call == Call::Write)
+                .count();
+            self.calls.borrow_mut().push(Call::Write);
+            if self.fail_at == Some(writes) {
+                return Err(TicksError::Parquet {
+                    reason: "an injected write failure".to_string(),
+                });
+            }
+            let kept = match self.drops_a_row {
+                true => minute.slice(0, minute.num_rows().saturating_sub(1)),
+                false => minute.clone(),
+            };
+            self.tally.add(&kept, &ALPACA_TRADES);
+            Ok(())
+        }
+
+        fn tally(&self) -> &TicksTally {
+            &self.tally
+        }
+
+        async fn finish(self) -> Result<(), TicksError> {
+            self.calls.borrow_mut().push(Call::Finish);
+            Ok(())
+        }
+
+        async fn abort(self) {
+            self.calls.borrow_mut().push(Call::Abort);
+        }
+    }
+
+    /// A failed write, or minutes that do not tally with the stage, abandon the sink and never finish it.
+    #[test]
+    fn test_a_failed_or_short_write_aborts_and_never_finishes() {
+        let staged = || {
+            let mut stage = MinuteStage::new(TickKind::Trades, TickProvider::Alpaca);
+            stage
+                .push(&trade_batch(&[
+                    trade("AAA", at("2026-12-04T14:30:00Z"), 1),
+                    trade("AAA", at("2026-12-04T14:31:00Z"), 2),
+                    trade("AAA", at("2026-12-04T14:32:00Z"), 3),
+                ]))
+                .unwrap();
+            stage
+        };
+        let run = |fail_at, drops_a_row| {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let sink = Recording {
+                calls: calls.clone(),
+                fail_at,
+                drops_a_row,
+                tally: TicksTally::default(),
+            };
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(write_minutes(sink, staged()))
+                .map(|_| ());
+            let calls = calls.borrow().clone();
+            (outcome, calls)
+        };
+        let (outcome, calls) = run(Some(1), false);
+        assert!(
+            matches!(outcome, Err(TicksError::Parquet { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(calls, [Call::Write, Call::Write, Call::Abort]);
+        let (outcome, calls) = run(None, true);
+        assert_eq!(
+            outcome,
+            Err(TicksError::Tally(TallyMismatch::Rows {
+                staged: 3,
+                written: 0
+            }))
+        );
+        assert_eq!(calls, [Call::Write, Call::Write, Call::Write, Call::Abort]);
+        let (outcome, calls) = run(None, false);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(calls, [Call::Write, Call::Write, Call::Write, Call::Finish]);
+    }
+
+    fn any_trade() -> impl Strategy<Value = AlpacaTradeTick> {
+        (
+            prop::sample::select(vec!["AAA", "BBB", "CCC"]),
+            prop::option::of(0_i64..600),
+            prop::option::of(-1_000_000_i64..1_000_000_000),
+            prop::option::of(0_i64..10_000_000_000),
+        )
+            .prop_map(|(ticker, seconds, price, size)| AlpacaTradeTick {
+                ticker: ticker.to_string(),
+                timestamp: seconds.map(|seconds| {
+                    at("2026-12-04T14:30:00Z").unwrap() + chrono::TimeDelta::seconds(seconds)
+                }),
+                price: price
+                    .map(|price| Millionths::from_scaled("price", i128::from(price)).unwrap()),
+                size: size.map(|size| Millionths::from_scaled("size", i128::from(size)).unwrap()),
+                conditions: None,
+                exchange: None,
+                tape: None,
+                id: None,
+                update: None,
+            })
+    }
+
+    proptest! {
+        /// The minutes a stage gives back hold exactly what was staged, however the batches arrive and however
+        /// often the stage seals: the law the writer's tally check leans on.
+        #[test]
+        fn property_the_minutes_tally_as_staged(
+            batches in prop::collection::vec(prop::collection::vec(any_trade(), 0..20), 0..6),
+            seal_rows in 1_usize..40,
+        ) {
+            let mut stage = MinuteStage::with_limits(TickKind::Trades, TickProvider::Alpaca, seal_rows, usize::MAX);
+            for batch in &batches {
+                stage.push(&trade_batch(batch)).unwrap();
+            }
+            let staged = stage.tally().clone();
+            let minutes: Vec<RecordBatch> = stage
+                .minutes()
+                .map(|minute| minute.map(|(_, batch)| batch))
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let family = Arc::new(schema(TickKind::Trades, TickProvider::Alpaca));
+            let mut whole = TicksTally::default();
+            whole.add(&arrow_select::concat::concat_batches(&family, &minutes).unwrap(), &ALPACA_TRADES);
+            prop_assert_eq!(staged, whole);
+        }
     }
 
     /// A tally that differs is refused by the rows first, then by the first column whose sums differ, both named.

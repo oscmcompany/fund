@@ -86,8 +86,8 @@ fn rust_clean(kind: TickKind, pages: &Path) -> RecordBatch {
     let mut stage = MinuteStage::new(kind, TickProvider::Alpaca);
     for page in std::fs::read_to_string(pages).unwrap().lines() {
         let batch = match kind {
-            TickKind::Quotes => quote_batch(&quote_ticks(page.as_bytes()).unwrap()),
-            TickKind::Trades => trade_batch(&trade_ticks(page.as_bytes()).unwrap()),
+            TickKind::Quotes => quote_batch(&quote_ticks(page.as_bytes()).unwrap().ticks),
+            TickKind::Trades => trade_batch(&trade_ticks(page.as_bytes()).unwrap().ticks),
         };
         stage.push(&batch).unwrap();
     }

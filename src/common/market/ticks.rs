@@ -1,7 +1,11 @@
 //! A vendor's ticks cast to our types and nothing else: prices and sizes to millionths, stamps to UTC instants,
-//! every row and column kept, so a value the domain would refuse is still stored and refused when read.
+//! every row and column kept, so a value the domain would refuse is still stored and refused when read; a value no
+//! stored type can hold is stored absent and counted against its column.
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 /// Millionths of a dollar or of a share per unit, the scale every price and size column is stored at.
 const MILLIONTHS_PER_UNIT: f64 = 1_000_000.0;
@@ -49,6 +53,48 @@ impl Millionths {
 
     pub fn value(self) -> i64 {
         self.0
+    }
+}
+
+/// How many values of each column did not cast and were stored absent instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RefusedCasts(BTreeMap<String, u64>);
+
+impl RefusedCasts {
+    /// Counts one value of `column` stored absent.
+    pub fn note(&mut self, column: &str) {
+        *self.0.entry(column.to_string()).or_default() += 1;
+    }
+
+    /// Adds every count of `other` to this one.
+    pub fn absorb(&mut self, other: &Self) {
+        for (column, count) in &other.0 {
+            *self.0.entry(column.clone()).or_default() += count;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn counts(&self) -> &BTreeMap<String, u64> {
+        &self.0
+    }
+
+    /// `cast`'s value, or absent with its column counted when it did not cast.
+    pub fn kept(
+        &mut self,
+        column: &'static str,
+        cast: Result<Millionths, CastRefusal>,
+    ) -> Option<Millionths> {
+        match cast {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.note(column);
+                None
+            }
+        }
     }
 }
 
@@ -171,6 +217,34 @@ mod tests {
         assert_eq!(Minute::of_nanoseconds(-1), Minute(-1));
         assert_eq!(Minute::of_nanoseconds(0), Minute(0));
         assert!(Placement::of(Some(i64::MAX)) < Placement::Unstamped);
+    }
+
+    /// A value that did not cast is kept absent and counted under its column, and counts add across pages.
+    #[test]
+    fn test_a_refused_cast_is_kept_absent_and_counted() {
+        let mut refused = RefusedCasts::default();
+        assert_eq!(
+            refused.kept("price", Millionths::from_float("price", f64::INFINITY)),
+            None
+        );
+        assert_eq!(
+            refused
+                .kept("price", Millionths::from_float("price", 1.5))
+                .map(Millionths::value),
+            Some(1_500_000)
+        );
+        let mut page = RefusedCasts::default();
+        page.note("price");
+        page.note("timestamp");
+        refused.absorb(&page);
+        assert_eq!(
+            refused.counts(),
+            &BTreeMap::from([("price".to_string(), 2), ("timestamp".to_string(), 1)])
+        );
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap(),
+            r#"{"price":2,"timestamp":1}"#
+        );
     }
 
     proptest! {

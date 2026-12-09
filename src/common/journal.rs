@@ -18,6 +18,7 @@ use crate::common::laboratory::verdict::{QuestionDeclared, VerdictReached};
 use crate::common::market::Symbol;
 use crate::common::market::quote_bars::QuoteFoldCounts;
 use crate::common::market::refusal::RowRefusalKind;
+use crate::common::market::ticks::RefusedCasts;
 use crate::common::market::trade_bars::{BarBuilt, TradeFoldCounts};
 use crate::common::monoid::Tally;
 use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnresolved};
@@ -215,6 +216,7 @@ pub enum Observation {
     PartitionFailed(PartitionFailed),
     ConditionsWritten(ConditionsWritten),
     TicksCopied(TicksCopied),
+    TicksFound(TicksFound),
     HealFinished(HealFinished),
     ArchiveSurveyed(ArchiveSurveyed),
     ViewsChecked(ViewsChecked),
@@ -297,6 +299,9 @@ pub struct PartitionWritten {
     unanswered: BTreeMap<Symbol, Unanswered>,
     /// What a tick leg's fold did with each row it was offered; empty for a leg that folds nothing.
     folded: BTreeMap<FoldCount, u64>,
+    /// Values a tick leg's clean stored absent because they did not cast, by column; left out when none were.
+    #[serde(default, skip_serializing_if = "RefusedCasts::is_empty")]
+    refused_casts: RefusedCasts,
     /// Every archive object the write deleted before rewriting it, in order; a key may have held nothing, since S3
     /// answers a delete of an absent object as done. Empty on a line journaled before deletes were recorded, which
     /// leaves the key out rather than writing an empty list.
@@ -321,7 +326,16 @@ impl PartitionWritten {
             refused,
             unanswered,
             folded,
+            refused_casts: RefusedCasts::default(),
             deleted,
+        }
+    }
+
+    /// The same write with the values its clean stored absent, by column.
+    pub fn with_refused_casts(self, refused_casts: RefusedCasts) -> Self {
+        Self {
+            refused_casts,
+            ..self
         }
     }
 
@@ -459,6 +473,38 @@ impl TicksCopied {
             provider: key.provider(),
             session: key.session(),
             rows,
+        }
+    }
+}
+
+/// One session of the ticks family already present when a copy ran, read from its object's metadata alone, so the
+/// journal records every session the family holds even when the copy that wrote it went unrecorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicksFound {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+    length: u64,
+    /// The run that wrote it, absent when its metadata records none.
+    run_id: Option<RunId>,
+    /// When the bytes it was cleaned from were fetched, absent when its metadata records none.
+    fetched_at: Option<DateTime<Utc>>,
+}
+
+impl TicksFound {
+    pub fn new(
+        key: TicksKey,
+        length: u64,
+        run_id: Option<RunId>,
+        fetched_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            kind: key.kind(),
+            provider: key.provider(),
+            session: key.session(),
+            length,
+            run_id,
+            fetched_at,
         }
     }
 }
@@ -901,7 +947,12 @@ mod tests {
             ]),
             quotes_folded(QuoteFoldCounts::default(), 3, 2),
             vec![raw_trades.clone()],
-        );
+        )
+        .with_refused_casts({
+            let mut refused = RefusedCasts::default();
+            refused.note("bid_price");
+            refused
+        });
         let failed = PartitionFailed::new(
             Leg::AlpacaTrades,
             session,
@@ -958,6 +1009,7 @@ mod tests {
                     r#""refused":{"dollar_volume":1,"duplicate":2},"#,
                     r#""unanswered":{"ABC":"missing","BC.PRC":"invalid"},"#,
                     r#""folded":{"accepted":0,"out_of_order":0,"one_sided":3,"restated":2},"#,
+                    r#""refused_casts":{"bid_price":1},"#,
                     r#""deleted":[""#,
                 ),
                 r#""]}}"#,
@@ -1611,6 +1663,21 @@ mod tests {
         assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), copied);
     }
 
+    /// A session found present is journaled from its metadata, an absent run or fetch time kept absent.
+    #[test]
+    fn test_a_found_session_encodes_to_its_wire_format() {
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        let found = Observation::TicksFound(TicksFound::new(
+            TicksKey::new(TickKind::Trades, TickProvider::Alpaca, session),
+            4_096,
+            Some(RunId::new(uuid::Uuid::from_u128(7))),
+            None,
+        ));
+        let line = r#"{"event_type":"ticks_found","payload":{"kind":"trades","provider":"alpaca","session":"2026-01-05","length":4096,"run_id":"00000000-0000-0000-0000-000000000007","fetched_at":null}}"#;
+        assert_eq!(serde_json::to_string(&found).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), found);
+    }
+
     /// The tick enums' serde names are the strum names their paths spell.
     #[test]
     fn test_serde_and_strum_agree_on_every_tick_kind_and_provider() {
@@ -1977,19 +2044,30 @@ mod tests {
                 prop::collection::vec(refusal, 0..6),
                 prop::collection::btree_map(symbol, unanswered, 0..6),
                 prop::collection::btree_map(fold_count, any::<u64>(), 0..4),
+                prop::collection::vec(
+                    prop::sample::select(vec!["price", "size", "timestamp"]),
+                    0..4
+                ),
                 prop::collection::vec(crate::common::storage::tests::any_key(), 0..3),
             )
                 .prop_map(
-                    |(leg, session, rows, refused, unanswered, folded, deleted)| {
-                        Observation::PartitionWritten(PartitionWritten::new(
-                            leg,
-                            session,
-                            rows,
-                            concatenate(refused.into_iter().map(Tally::of)),
-                            unanswered,
-                            folded,
-                            deleted,
-                        ))
+                    |(leg, session, rows, refused, unanswered, folded, uncast, deleted)| {
+                        let mut refused_casts = RefusedCasts::default();
+                        uncast
+                            .into_iter()
+                            .for_each(|column| refused_casts.note(column));
+                        Observation::PartitionWritten(
+                            PartitionWritten::new(
+                                leg,
+                                session,
+                                rows,
+                                concatenate(refused.into_iter().map(Tally::of)),
+                                unanswered,
+                                folded,
+                                deleted,
+                            )
+                            .with_refused_casts(refused_casts),
+                        )
                     },
                 ),
             (
@@ -2017,6 +2095,21 @@ mod tests {
                     Observation::TicksCopied(TicksCopied::new(
                         TicksKey::new(kind, provider, session),
                         rows,
+                    ))
+                }),
+            (
+                prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                any_session(),
+                any::<u64>(),
+                prop::option::of(any::<u128>()),
+                prop::option::of(0_i64..4_000_000_000),
+            )
+                .prop_map(|(kind, session, length, run, seconds)| {
+                    Observation::TicksFound(TicksFound::new(
+                        TicksKey::new(kind, TickProvider::Massive, session),
+                        length,
+                        run.map(|run| RunId::new(uuid::Uuid::from_u128(run))),
+                        seconds.map(|seconds| DateTime::from_timestamp(seconds, 0).unwrap()),
                     ))
                 }),
             (

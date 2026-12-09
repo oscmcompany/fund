@@ -37,6 +37,7 @@ use crate::common::market::restatements::Restatements;
 use crate::common::market::security_details::{
     CentralIndexKey, IndustryCode, SecurityDetails, SecurityType,
 };
+use crate::common::market::ticks::RefusedCasts;
 use crate::common::market::trade_bars::{TradeConditions, TradeFold};
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
@@ -454,6 +455,8 @@ pub async fn survey(clients: &Clients, today: SessionDate) -> Result<ArchiveSurv
 #[derive(Debug, Clone, PartialEq)]
 struct Written {
     rows: u64,
+    /// Values a tick leg's clean stored absent because they did not cast, by column; empty for any other leg.
+    refused_casts: RefusedCasts,
     refused: Tally<RowRefusalKind>,
     unanswered: BTreeMap<Symbol, Unanswered>,
     folded: BTreeMap<FoldCount, u64>,
@@ -470,6 +473,7 @@ impl Written {
             self.folded,
             deleted,
         )
+        .with_refused_casts(self.refused_casts)
     }
 }
 
@@ -634,6 +638,7 @@ async fn write_traded_symbols(
     let daily =
         record_traded_symbols(session, fetched, &provenance, clients.store(deleted)).await?;
     Ok(Written {
+        refused_casts: RefusedCasts::default(),
         rows: u64::try_from(daily.bars().len())
             .expect("a session lists fewer than u64::MAX symbols"),
         refused: refused_by_cause(daily.refused()),
@@ -695,6 +700,7 @@ async fn write_splits(
     )
     .await?;
     Ok(Written {
+        refused_casts: RefusedCasts::default(),
         rows,
         refused: refused_by_cause(splits.refused()),
         unanswered: BTreeMap::new(),
@@ -798,6 +804,7 @@ async fn write_series_boundaries(
     )
     .await?;
     Ok(Written {
+        refused_casts: RefusedCasts::default(),
         rows,
         refused: refused_by_cause(read.refused()),
         unanswered: BTreeMap::new(),
@@ -834,6 +841,7 @@ async fn write_borrow_flags(
     )
     .await?;
     Ok(Written {
+        refused_casts: RefusedCasts::default(),
         rows,
         refused: refused_by_cause(&read.refused),
         unanswered: BTreeMap::new(),
@@ -926,6 +934,7 @@ async fn write_security_details(
     )
     .await?;
     Ok(Written {
+        refused_casts: RefusedCasts::default(),
         rows,
         refused: refused_by_cause(&gathered.refused),
         unanswered: gathered
@@ -1057,6 +1066,7 @@ async fn write_filed_industry_codes(
     )
     .await?;
     Ok(Written {
+        refused_casts: RefusedCasts::default(),
         rows,
         refused: Tally::empty(),
         unanswered,
@@ -1140,7 +1150,7 @@ async fn write_quotes(
     let mut restatements = Restatements::default();
     let mut restated = 0_u64;
     let ticks = TickStage::start(TickKind::Quotes, |body| {
-        quote_ticks(body).map(|ticks| quote_batch(&ticks))
+        quote_ticks(body).map(|cleaned| (quote_batch(&cleaned.ticks), cleaned.refused))
     });
     let (unanswered, provenance) = per_symbol_raw(
         &clients.archive,
@@ -1183,7 +1193,7 @@ async fn write_quotes(
     .await?;
     let (minutes, counts) = fold.finish();
     let provenance = provenance.folded(Leg::AlpacaQuotes.fold_version());
-    let cleaned = ticks.store(&clients.archive, session, &provenance).await?;
+    let (cleaned, refused_casts) = ticks.store(&clients.archive, session, &provenance).await?;
     let minute_bars = publish_ticks(
         clients.publish(&provenance),
         minutes,
@@ -1196,6 +1206,7 @@ async fn write_quotes(
     let mut folded = quotes_folded(counts, one_sided, restated);
     folded.insert(FoldCount::Cleaned, cleaned);
     Ok(Written {
+        refused_casts,
         rows: minute_bars,
         refused: refused_by_cause(&refused),
         unanswered,
@@ -1275,7 +1286,7 @@ async fn write_trades(
     let mut fold = TradeFold::new(session, conditions);
     let mut refused = Vec::new();
     let ticks = TickStage::start(TickKind::Trades, |body| {
-        trade_ticks(body).map(|ticks| trade_batch(&ticks))
+        trade_ticks(body).map(|cleaned| (trade_batch(&cleaned.ticks), cleaned.refused))
     });
     let (unanswered, provenance) = per_symbol_raw(
         &clients.archive,
@@ -1307,7 +1318,7 @@ async fn write_trades(
     .await?;
     let (minutes, counts) = fold.finish();
     let provenance = provenance.folded(Leg::AlpacaTrades.fold_version());
-    let cleaned = ticks.store(&clients.archive, session, &provenance).await?;
+    let (cleaned, refused_casts) = ticks.store(&clients.archive, session, &provenance).await?;
     let minute_bars = publish_ticks(
         clients.publish(&provenance),
         minutes,
@@ -1320,6 +1331,7 @@ async fn write_trades(
     let mut folded = trades_folded(&counts);
     folded.insert(FoldCount::Cleaned, cleaned);
     Ok(Written {
+        refused_casts,
         rows: minute_bars,
         refused: refused_by_cause(&refused),
         unanswered,
@@ -1464,7 +1476,7 @@ where
 struct TickStage {
     kind: TickKind,
     pages: Sender<Vec<u8>>,
-    staging: std::thread::JoinHandle<Result<MinuteStage, PartitionFailure>>,
+    staging: std::thread::JoinHandle<Result<(MinuteStage, RefusedCasts), PartitionFailure>>,
 }
 
 /// Pages a stage holds unread before `page` waits, yielding the fetch's worker to other tasks.
@@ -1473,24 +1485,28 @@ const STAGED_PAGES: usize = 256;
 impl TickStage {
     fn start(
         kind: TickKind,
-        cast: impl Fn(&[u8]) -> Result<RecordBatch, CleanRefusal> + Send + 'static,
+        cast: impl Fn(&[u8]) -> Result<(RecordBatch, RefusedCasts), CleanRefusal> + Send + 'static,
     ) -> Self {
         let (pages, mut received) = mpsc::channel::<Vec<u8>>(STAGED_PAGES);
         let staging = std::thread::spawn(move || {
             let mut stage = MinuteStage::new(kind, TickProvider::Alpaca);
+            let mut refused = RefusedCasts::default();
             let mut failure = None;
             while let Some(body) = received.blocking_recv() {
                 if failure.is_some() {
                     continue;
                 }
-                let staged = cast(&body)
-                    .map_err(PartitionFailure::Clean)
-                    .and_then(|batch| stage.push(&batch).map_err(PartitionFailure::Ticks));
+                let staged = cast(&body).map_err(PartitionFailure::Clean).and_then(
+                    |(batch, page_refused)| {
+                        refused.absorb(&page_refused);
+                        stage.push(&batch).map_err(PartitionFailure::Ticks)
+                    },
+                );
                 failure = staged.err();
             }
             match failure {
                 Some(failure) => Err(failure),
-                None => Ok(stage),
+                None => Ok((stage, refused)),
             }
         });
         Self {
@@ -1506,27 +1522,37 @@ impl TickStage {
         let _ = self.pages.send(body.to_vec()).await;
     }
 
-    /// Writes every staged minute as the session's ticks file, returning how many rows it holds.
+    /// Writes every staged minute as the session's ticks file, returning how many rows it holds and the values its
+    /// pages stored absent.
     async fn store(
         self,
         archive: &Bucket,
         session: SessionDate,
         provenance: &Provenance,
-    ) -> Result<u64, PartitionFailure> {
+    ) -> Result<(u64, RefusedCasts), PartitionFailure> {
         let Self {
             kind,
             pages,
             staging,
         } = self;
         drop(pages);
-        let stage = tokio::task::spawn_blocking(move || staging.join())
+        let (stage, refused) = tokio::task::spawn_blocking(move || staging.join())
             .await
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-        let (_, written) = store_minutes(archive, alpaca_ticks(kind, session), provenance, stage)
-            .await
-            .map_err(PartitionFailure::Ticks)?;
-        Ok(written.rows())
+        let (_, written) = store_minutes(
+            archive,
+            alpaca_ticks(kind, session),
+            provenance,
+            &refused,
+            stage,
+        )
+        .await
+        .map_err(PartitionFailure::Ticks)?;
+        if !refused.is_empty() {
+            tracing::warn!(%session, %kind, refused = ?refused.counts(), "Ticks stored absent where they did not cast");
+        }
+        Ok((written.rows(), refused))
     }
 }
 
@@ -1824,7 +1850,7 @@ mod tests {
                 let opened = std::sync::Mutex::new(opened);
                 let stage = TickStage::start(TickKind::Trades, move |body| {
                     let _ = opened.lock().unwrap().recv();
-                    trade_ticks(body).map(|ticks| trade_batch(&ticks))
+                    trade_ticks(body).map(|cleaned| (trade_batch(&cleaned.ticks), cleaned.refused))
                 });
                 let release = tokio::spawn(async move {
                     for _ in 0..STAGED_PAGES + 8 {
@@ -1848,6 +1874,7 @@ mod tests {
 
     fn written_one_row() -> Written {
         Written {
+            refused_casts: RefusedCasts::default(),
             rows: 1,
             refused: Tally::default(),
             unanswered: BTreeMap::new(),
@@ -3057,7 +3084,7 @@ mod tests {
         let (journal, directory) = temporary_journal();
         let started = Utc::now();
         let ticks = TickStage::start(TickKind::Quotes, |body| {
-            quote_ticks(body).map(|ticks| quote_batch(&ticks))
+            quote_ticks(body).map(|cleaned| (quote_batch(&cleaned.ticks), cleaned.refused))
         });
         let (unanswered, folded) = per_symbol_raw(
             &profile,

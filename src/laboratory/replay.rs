@@ -512,6 +512,7 @@ pub(crate) mod tests {
                     | Observation::PartitionFailed(_)
                     | Observation::ConditionsWritten(_)
                     | Observation::TicksCopied(_)
+                    | Observation::TicksFound(_)
                     | Observation::HealFinished(_)
                     | Observation::ArchiveSurveyed(_)
                     | Observation::ViewsChecked(_)

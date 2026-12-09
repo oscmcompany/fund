@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use super::provenance::{MetadataEntry, Provenance, Subscription};
 use super::{Bucket, BucketError};
 use crate::common::heal::FoldVersion;
+use crate::common::journal::RunId;
 use crate::common::storage::{Key, ReferenceKey, StorageClass};
 
 /// The length a gzip part reaches before it is uploaded.
@@ -33,6 +34,8 @@ pub struct Stored {
     fold_version: Option<FoldVersion>,
     /// `None` on a copy that never recorded it.
     subscription: Option<Subscription>,
+    /// `None` on a copy that never recorded it.
+    run_id: Option<RunId>,
 }
 
 impl Stored {
@@ -54,6 +57,10 @@ impl Stored {
 
     pub fn subscription(&self) -> Option<Subscription> {
         self.subscription
+    }
+
+    pub fn run_id(&self) -> Option<RunId> {
+        self.run_id
     }
 }
 
@@ -157,6 +164,7 @@ impl Bucket {
                 let fetched_at = fetched_at(response.metadata()).map_err(failed)?;
                 let fold_version = fold_version(response.metadata()).map_err(failed)?;
                 let subscription = subscription(response.metadata()).map_err(failed)?;
+                let run_id = run_id(response.metadata()).map_err(failed)?;
                 Ok(Some(Stored {
                     length,
                     checksum: Checksum::of(
@@ -166,6 +174,7 @@ impl Bucket {
                     fetched_at,
                     fold_version,
                     subscription,
+                    run_id,
                 }))
             }
             Err(error)
@@ -476,6 +485,18 @@ fn fold_version(metadata: Option<&HashMap<String, String>>) -> Result<Option<Fol
         .transpose()
 }
 
+/// The run an object's metadata records as its writer, refusing one that is present but no run id.
+fn run_id(metadata: Option<&HashMap<String, String>>) -> Result<Option<RunId>, String> {
+    metadata
+        .and_then(|metadata| metadata.get(<&str>::from(MetadataEntry::RunId)))
+        .map(|raw| {
+            raw.parse()
+                .map(RunId::new)
+                .map_err(|_| format!("run id {raw:?} is no run id"))
+        })
+        .transpose()
+}
+
 /// The subscription an object's metadata records, refusing one that is present but names none.
 fn subscription(
     metadata: Option<&HashMap<String, String>>,
@@ -528,6 +549,17 @@ mod tests {
         assert_eq!(fold_version(Some(&HashMap::new())), Ok(None));
         assert!(fold_version(Some(&stamped("0"))).is_err());
         assert!(fold_version(Some(&stamped("latest"))).is_err());
+    }
+
+    #[test]
+    fn test_a_run_id_is_read_absent_or_refused_never_dropped() {
+        let stamped = |raw: &str| HashMap::from([("fund.run_id".to_string(), raw.to_string())]);
+        assert_eq!(
+            run_id(Some(&stamped("00000000-0000-0000-0000-000000000007"))),
+            Ok(Some(RunId::new(uuid::Uuid::from_u128(7))))
+        );
+        assert_eq!(run_id(Some(&HashMap::new())), Ok(None));
+        assert!(run_id(Some(&stamped("seven"))).is_err());
     }
 
     #[test]
