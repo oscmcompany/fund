@@ -22,6 +22,7 @@ use super::{
     quote_rows, spelled, stamps, tallied, typed,
 };
 use crate::common::fold::event::PrintUpdate;
+use crate::common::fold::halt::halt_window_opens;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::Symbol;
 use crate::common::storage::{EntityTag, ObjectKey, TickKind, TickProvider, TicksKey};
@@ -534,8 +535,8 @@ impl TapeStream {
         conditions: &TapeConditions,
     ) -> Result<Self, TapeRefusal> {
         let hours = session.hours();
-        // Quote groups before the open are read for the pauses and resumptions `quote_rows` keeps from them.
-        let quoted = (DateTime::from_timestamp_nanos(i64::MIN), hours.1);
+        // Quote groups in the pre-open halt window are read for the pauses and resumptions `quote_rows` keeps from them.
+        let quoted = (halt_window_opens(hours.0), hours.1);
         let quotes = TickCursor::open(quotes, provider, quoted, &names).await?;
         let trades = match trades {
             Some(trades) => Some(TickCursor::open(trades, provider, hours, &names).await?),

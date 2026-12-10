@@ -7,6 +7,20 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::market::quote_conditions::Halt;
 
+/// How long before the open a pause or resumption is taken, live and replayed alike, so a name opens in the halt state
+/// the same events set whenever the stream subscribed; one stamped earlier is ignored.
+pub const PRE_OPEN_HALT_WINDOW: TimeDelta = TimeDelta::minutes(60);
+
+/// The instant the pre-open halt window opens for a session opening at `open`.
+pub fn halt_window_opens(open: DateTime<Utc>) -> DateTime<Utc> {
+    open - PRE_OPEN_HALT_WINDOW
+}
+
+/// Whether a pause or resumption known at `known_at` is taken for a session opening at `open`.
+pub fn within_halt_window(known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
+    known_at >= halt_window_opens(open)
+}
+
 /// What tells a name is halted: its quote conditions alone, or those and a silence of a `QuoteGap`, for tapes whose
 /// quotes carry no halt codes and pauses a vendor marks only by withdrawing its quotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -13,7 +13,7 @@ use crate::common::cost::FillBound;
 use crate::common::fold::FoldEvent;
 use crate::common::fold::event::{EventNumber, QuoteSides};
 pub use crate::common::fold::halt::{HaltRule, HaltSignal, QuoteGap, QuoteGapRefusal};
-use crate::common::fold::halt::{NameHalt, Span};
+use crate::common::fold::halt::{NameHalt, Span, within_halt_window};
 use crate::common::fold::read::{Feature, FeatureValue, IndexName, Read};
 pub use crate::common::fold::timing::Horizon;
 use crate::common::fold::timing::last_read;
@@ -695,6 +695,10 @@ impl Labeler {
             }
             FoldEvent::Halt(update) => {
                 let known_at = update.known_at();
+                // The fold refuses a pause or resumption before the pre-open halt window, so the labeler ignores it too.
+                if !within_halt_window(known_at, self.open) {
+                    return;
+                }
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
                 // A halt already open keeps the firm quote in force when it opened.

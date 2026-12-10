@@ -19,6 +19,7 @@ use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostModel, CostOpenRefusal};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
+use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
@@ -830,13 +831,21 @@ async fn stream_ticks(
     sender: UnboundedSender<Streamed>,
 ) {
     let symbols = decoder.subscribed();
+    let window_opens = halt_window_opens(decoder.open());
     let mut latest: Option<DateTime<Utc>> = None;
     let mut undecoded: Tally<Undecoded> = Tally::default();
+    let mut first = true;
     loop {
         match alpaca.stream(&symbols, &symbols).await {
             Ok(mut stream) => {
-                tape.subscribed(Utc::now());
+                let subscribed = Utc::now();
+                tape.subscribed(subscribed);
                 tracing::info!(symbols = symbols.len(), "Stream subscribed");
+                // Replay reads every pause from the window's start, so a later first subscription may open a name
+                // in a halt state replay would not.
+                if std::mem::take(&mut first) && subscribed > window_opens {
+                    tracing::warn!(%subscribed, %window_opens, "Stream subscribed after the halt window opened");
+                }
                 loop {
                     match stream.next().await {
                         Ok(messages) => {

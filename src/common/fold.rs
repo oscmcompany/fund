@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 
 use self::context::SessionContext;
 use self::event::{DepthUpdate, EventNumber, HaltUpdate, PrintUpdate, QuoteUpdate};
-use self::halt::HaltRule;
+use self::halt::{HaltRule, halt_window_opens, within_halt_window};
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
@@ -94,29 +94,37 @@ impl Members {
 }
 
 /// Whether an event known before the open is folded: a venue's book then is what its flow since the open is read
-/// against, and a pause or resumption then is the halt state a name opens in, while a quote or print then is outside
-/// the session.
+/// against, and a pause or resumption within the pre-open halt window is the halt state a name opens in, while a quote
+/// or print then is outside the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opening {
     Refused,
+    HaltWindow,
     Kept,
 }
 
 impl Opening {
     fn of(event: &FoldEvent) -> Self {
         match event {
-            FoldEvent::Depth(_) | FoldEvent::Halt(_) | FoldEvent::Clock(_) => Self::Kept,
+            FoldEvent::Depth(_) | FoldEvent::Clock(_) => Self::Kept,
+            FoldEvent::Halt(_) => Self::HaltWindow,
             FoldEvent::Quote(_) | FoldEvent::Print(_) => Self::Refused,
+        }
+    }
+
+    /// Whether an event of this kind known at `known_at`, before a session opening at `open`, is folded.
+    fn keeps(self, known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
+        match self {
+            Self::Kept => true,
+            Self::HaltWindow => within_halt_window(known_at, open),
+            Self::Refused => false,
         }
     }
 }
 
-/// Whether the fold takes `event` when it is known before the open.
-pub fn kept_before_open(event: &FoldEvent) -> bool {
-    match Opening::of(event) {
-        Opening::Kept => true,
-        Opening::Refused => false,
-    }
+/// Whether the fold takes `event`, known at `known_at`, before a session opening at `open`.
+pub fn kept_before_open(event: &FoldEvent, known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
+    Opening::of(event).keeps(known_at, open)
 }
 
 /// A read waiting for its instant.
@@ -160,6 +168,11 @@ pub enum FoldRefusal {
         known_at: DateTime<Utc>,
         open: DateTime<Utc>,
         close: DateTime<Utc>,
+    },
+    #[error("a pause or resumption known at {known_at}, before the halt window opening at {opens}")]
+    BeforeHaltWindow {
+        known_at: DateTime<Utc>,
+        opens: DateTime<Utc>,
     },
 }
 
@@ -389,11 +402,20 @@ impl EventFold {
                 symbol: symbol.clone(),
             });
         }
-        let before_open = match opening {
-            Opening::Refused => known_at < open,
-            Opening::Kept => false,
-        };
-        if before_open || known_at >= close {
+        if known_at < open && !opening.keeps(known_at, open) {
+            return Err(match opening {
+                Opening::HaltWindow => FoldRefusal::BeforeHaltWindow {
+                    known_at,
+                    opens: halt_window_opens(open),
+                },
+                Opening::Refused | Opening::Kept => FoldRefusal::OutsideSession {
+                    known_at,
+                    open,
+                    close,
+                },
+            });
+        }
+        if known_at >= close {
             return Err(FoldRefusal::OutsideSession {
                 known_at,
                 open,
@@ -2063,15 +2085,19 @@ mod tests {
         }
 
         /// The fold's halt at each read is the labeler's at that read, the labeler advanced over the same events as a
-        /// walk advances it, pauses and resumptions before the open among them, under either rule: one halt rule,
-        /// whichever copy reads it.
+        /// walk advances it, pauses and resumptions before the open among them on both sides of the pre-open halt
+        /// window's edge, under either rule: one halt rule, whichever copy reads it, and one window, whichever path
+        /// ignores what falls before it.
         #[test]
         fn property_the_fold_and_the_labeler_read_one_halt(
             tape in any_tape(),
             halts in prop::collection::vec((0..120usize, 0..4usize, any::<bool>()), 0..12),
             rule in any_halts(),
             delay in 0..2_000u32,
-            before_open in prop::collection::vec((1..3_600_000i64, 0..4usize, any::<bool>()), 0..6),
+            before_open in prop::collection::vec(
+                (prop_oneof![1..7_200_000i64, 3_599_999..3_600_002i64], 0..4usize, any::<bool>()),
+                0..6,
+            ),
         ) {
             use crate::common::laboratory::forward::{ForwardHorizons, Labeler, RestingWindow};
             use crate::common::market::quote_conditions::Halt;
@@ -2103,9 +2129,14 @@ mod tests {
                 &session(),
                 rule,
             );
+            let opens = halt_window_opens(session().hours().0);
             for event in &tape {
                 let mut emitted = Vec::new();
-                fold.apply(event, |read| emitted.push(read)).unwrap();
+                match fold.apply(event, |read| emitted.push(read)) {
+                    Ok(_) => {}
+                    Err(FoldRefusal::BeforeHaltWindow { known_at, .. }) => prop_assert!(known_at < opens),
+                    Err(refusal) => prop_assert!(false, "refused {refusal}"),
+                }
                 for read in &emitted {
                     prop_assert_eq!(read.halted(), labeler.halted(read.symbol(), read.at()));
                 }

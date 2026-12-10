@@ -75,7 +75,8 @@ pub enum Undecoded {
     Withdrawn,
     /// A tick the decoding refused, as the tape refuses its row.
     Refused,
-    /// Stamped before the open and of a kind the fold takes only in session, so never held.
+    /// Stamped before the open and of a kind the fold takes only in session, or a pause or resumption before the
+    /// pre-open halt window, so never held.
     BeforeOpen,
 }
 
@@ -117,6 +118,11 @@ impl Decoder {
             conditions,
             open,
         }
+    }
+
+    /// The open of the session the decoder reads for.
+    pub fn open(&self) -> DateTime<Utc> {
+        self.open
     }
 
     /// The names the stream subscribes to: the fold's and the bars'.
@@ -223,7 +229,10 @@ impl Decoder {
         }
         // Before the open only what the fold keeps is held, so a stream opened early holds no backlog of quotes.
         let decoded = events.len();
-        events.retain(|keyed| keyed.key.known_at >= self.open || kept_before_open(&keyed.event));
+        events.retain(|keyed| {
+            keyed.key.known_at >= self.open
+                || kept_before_open(&keyed.event, keyed.key.known_at, self.open)
+        });
         for _ in events.len()..decoded {
             undecoded.add(Undecoded::BeforeOpen);
         }
@@ -259,7 +268,7 @@ pub enum Late {
     OutOfOrder,
     /// Folded, but stamped at or before a read already taken, which it would have changed had it come in time.
     AfterRead,
-    /// Stamped outside the session's hours.
+    /// Stamped outside the session's hours, or a pause or resumption before the pre-open halt window.
     OutsideSession,
     /// Of a name the fold does not hold.
     NotAMember,
@@ -326,7 +335,9 @@ impl LiveFold {
                 Ok(_) if after_read => self.late.add(Late::AfterRead),
                 Ok(_) => {}
                 Err(FoldRefusal::OutOfOrder { .. }) => self.late.add(Late::OutOfOrder),
-                Err(FoldRefusal::OutsideSession { .. }) => self.late.add(Late::OutsideSession),
+                Err(FoldRefusal::OutsideSession { .. } | FoldRefusal::BeforeHaltWindow { .. }) => {
+                    self.late.add(Late::OutsideSession)
+                }
                 Err(FoldRefusal::NotAMember { .. }) => self.late.add(Late::NotAMember),
             }
         }
@@ -1142,6 +1153,56 @@ mod tests {
             [(at("13:30:06"), Some(HaltSignal::Condition))]
         );
         assert_eq!(live.late().total(), 0);
+    }
+
+    /// A pause streamed before the pre-open halt window is dropped and counted, leaving the name's first read free,
+    /// while one at the window's start carries into the session and refuses it, as the walk's tape reads both.
+    #[test]
+    fn test_a_pause_before_the_halt_window_is_ignored() {
+        let first_read = |paused: &str| {
+            let decoder = Decoder::new(
+                BTreeSet::from([symbol("AAA")]),
+                BTreeSet::new(),
+                quote_letters(),
+                TradeConditions::new(BTreeMap::new()),
+                at("13:30:00"),
+            );
+            let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:30:00"));
+            let mut undecoded = Tally::default();
+            let frame = format!(
+                r#"[
+                {{"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["M"],"z":"C","t":"2026-10-07T{paused}Z"}},
+                {{"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T13:30:05Z"}}
+            ]"#
+            );
+            let events = decoder.frame(read_frame(&frame).unwrap(), &tape, &mut undecoded);
+            let mut live = LiveFold::new(fold());
+            let mut reads = Vec::new();
+            live.receive(events, at("13:30:10"), |read| reads.push(read));
+            let dropped = undecoded
+                .counts()
+                .iter()
+                .map(|(kind, count)| (*kind, count.get()))
+                .collect::<Vec<_>>();
+            (
+                reads
+                    .iter()
+                    .map(|read| (read.at(), read.halted()))
+                    .collect::<Vec<_>>(),
+                dropped,
+            )
+        };
+        assert_eq!(
+            first_read("12:29:59.999"),
+            (
+                vec![(at("13:30:06"), None)],
+                vec![(Undecoded::BeforeOpen, 1)]
+            )
+        );
+        assert_eq!(
+            first_read("12:30:00"),
+            (vec![(at("13:30:06"), Some(HaltSignal::Condition))], vec![])
+        );
     }
 
     /// A trade of AAA printed off exchange.

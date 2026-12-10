@@ -16,6 +16,7 @@ use parquet::file::statistics::Statistics;
 
 use super::depth::Refusals;
 use crate::common::fold::event::{EventRefusal, HaltUpdate, PrintUpdate, PrintVenue, QuoteUpdate};
+use crate::common::fold::halt::halt_window_opens;
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal, Unlettered};
 use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
@@ -771,8 +772,8 @@ fn lettered_class(
     })
 }
 
-/// The members' quotes of one batch stamped inside `hours`, and their pauses and resumptions stamped before the open,
-/// in the batch's order.
+/// The members' quotes of one batch stamped inside `hours`, and their pauses and resumptions stamped within the pre-open
+/// halt window, in the batch's order.
 fn quote_rows(
     batch: &RecordBatch,
     provider: TickProvider,
@@ -791,7 +792,7 @@ fn quote_rows(
     let stamped = stamped_rows(
         batch,
         provider,
-        (DateTime::<Utc>::MIN_UTC, close),
+        (halt_window_opens(open), close),
         names,
         &mut noted.unstamped,
     )?;
@@ -1182,10 +1183,10 @@ fn whole_quotes(
     Ok(quote_events(rows, noted))
 }
 
-/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions before the open, from a
-/// cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue at the
-/// participant's where one is kept and usable (else the SIP's), an instant's updates in the tape's order (bid, ask, bid
-/// size, ask size), closed by a `Clock` at the close.
+/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions within the pre-open halt
+/// window, from a cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue
+/// at the participant's where one is kept and usable (else the SIP's), an instant's updates in the tape's order (bid,
+/// ask, bid size, ask size), closed by a `Clock` at the close.
 pub fn quote_tape(
     file: Bytes,
     provider: TickProvider,
@@ -1604,8 +1605,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Before the open only a pause or resumption is read, the halt state a name opens in: a firm quote then is left
-    /// out, and an unreadable one is neither read nor refused.
+    /// Before the open only a pause or resumption within the pre-open halt window is read, the halt state a name opens
+    /// in: one before the window and a firm quote then are left out, and an unreadable one is neither read nor refused.
     #[test]
     fn test_only_halts_are_read_before_the_open() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
@@ -1617,13 +1618,23 @@ pub(crate) mod tests {
             )
         };
         let rows = [
+            row("BBB", -3_600_001),
+            row("BBB", -3_600_000),
             row("AAA", -60_000),
             row("AAA", -30_000),
             row("BBB", -20_000),
             row("BBB", -10_000),
             row("AAA", 1_000),
         ];
-        let conditions = [Some("43"), Some("1"), Some("999"), Some("16"), Some("1")];
+        let conditions = [
+            Some("43"),
+            Some("16"),
+            Some("43"),
+            Some("1"),
+            Some("999"),
+            Some("16"),
+            Some("1"),
+        ];
         let tape = quote_tape(
             conditioned_file(TickProvider::Massive, &rows, 2, &conditions),
             TickProvider::Massive,
@@ -1653,6 +1664,7 @@ pub(crate) mod tests {
         assert_eq!(
             shape,
             [
+                ("resumed", "BBB", -3_600_000),
                 ("paused", "AAA", -60_000),
                 ("resumed", "BBB", -10_000),
                 ("quote", "AAA", 1_000),
