@@ -472,7 +472,8 @@ pub struct StaleReads {
 }
 
 /// Every read whose decision repeated the last one journaled and every read skipped as stale, by the read's name,
-/// tallied rather than journaled and journaled once at the session's close or halt.
+/// tallied rather than journaled; the tally since the last is journaled at each bar decision holding one, the close
+/// and a halt, so a session's tallies combine to its whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadsTallied {
     repeated: BTreeMap<Symbol, RepeatedReads>,
@@ -506,6 +507,30 @@ impl ReadsTallied {
 
     pub fn stale(&self) -> &BTreeMap<Symbol, StaleReads> {
         &self.stale
+    }
+}
+
+impl Monoid for ReadsTallied {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn combine(mut self, other: Self) -> Self {
+        for (symbol, reads) in other.repeated {
+            let tallied = self.repeated.entry(symbol).or_default();
+            tallied.reads += reads.reads;
+            tallied.largest_step_microseconds = tallied
+                .largest_step_microseconds
+                .max(reads.largest_step_microseconds);
+        }
+        for (symbol, reads) in other.stale {
+            let tallied = self.stale.entry(symbol).or_default();
+            tallied.reads += reads.reads;
+            tallied.largest_lag_microseconds = tallied
+                .largest_lag_microseconds
+                .max(reads.largest_lag_microseconds);
+        }
+        self
     }
 }
 
@@ -1589,6 +1614,38 @@ mod tests {
             let written = serde_json::to_string(&limit).unwrap();
             prop_assert_eq!(&written, &format!("\"{units}\""));
             prop_assert_eq!(serde_json::from_str::<DollarLimit>(&written).unwrap(), limit);
+        }
+    }
+
+    proptest! {
+        /// A session's reads tallied in pieces, split wherever a bar decision journals one, combine to the tally of the
+        /// whole session, whatever the reads and wherever the splits.
+        #[test]
+        fn property_tallies_split_anywhere_combine_to_the_whole(
+            reads in prop::collection::vec((0..3usize, any::<bool>(), 0..5_000u64, any::<bool>()), 0..40),
+        ) {
+            let names = ["SPY", "QQQ", "AAA"];
+            let add = |tallied: &mut ReadsTallied, (name, repeated, microseconds, _): (usize, bool, u64, bool)| {
+                let symbol = Symbol::new(names[name]).unwrap();
+                match repeated {
+                    true => tallied.add_repeated(&symbol, DecideLatency::new(microseconds, None)),
+                    false => tallied.add_stale(
+                        &symbol,
+                        TimeDelta::microseconds(i64::try_from(microseconds).unwrap()),
+                    ),
+                }
+            };
+            let mut whole = ReadsTallied::default();
+            let mut pieces = vec![ReadsTallied::default()];
+            for read in &reads {
+                add(&mut whole, *read);
+                add(pieces.last_mut().unwrap(), *read);
+                // The fourth field marks a bar decision after this read, which journals the piece and starts another.
+                if read.3 {
+                    pieces.push(ReadsTallied::default());
+                }
+            }
+            prop_assert_eq!(concatenate(pieces), whole);
         }
     }
 }

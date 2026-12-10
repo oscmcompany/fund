@@ -361,7 +361,8 @@ pub struct Session<D: Decide> {
     viability: ViabilityTally,
     /// The last decision journaled, which a read's decision is journaled only when it differs from.
     last_journaled: Option<TargetDecided>,
-    /// The reads whose decision repeated the last one journaled, and those skipped as stale.
+    /// The reads whose decision repeated the last one journaled, and those skipped as stale, since the last tally
+    /// journaled.
     tallied: ReadsTallied,
 }
 
@@ -515,14 +516,16 @@ impl<D: Decide> Session<D> {
         ))
     }
 
-    /// Journals the reads whose decision repeated the last one journaled and those skipped as stale, once, at the
-    /// session's close or halt.
+    /// Journals the reads whose decision repeated the last one journaled and those skipped as stale since the last
+    /// tally journaled, then starts a new tally; a tally the journal refuses is kept for the next.
     pub fn journal_reads_tallied(
-        &self,
+        &mut self,
         now: DateTime<Utc>,
         journal: &mut Journal,
     ) -> std::io::Result<()> {
-        journal.append(now, Observation::ReadsTallied(self.tallied.clone()))
+        journal.append(now, Observation::ReadsTallied(self.tallied.clone()))?;
+        self.tallied = ReadsTallied::default();
+        Ok(())
     }
 
     pub fn standing(&self) -> &Standing {
@@ -845,6 +848,15 @@ impl<D: Decide> Session<D> {
                 return Ok(());
             }
             (false, false) => {}
+        }
+        // Journaled at each bar holding reads, not only at the close or a halt, so a crash loses at most one bar's tally.
+        if self.tallied != ReadsTallied::default()
+            && let Err(error) = self.journal_reads_tallied(now, journal)
+        {
+            self.halt(journal, journal_refused(&error));
+            return Err(SessionError::Journal(JournalFailure::before_any_order(
+                error,
+            )));
         }
         if let Some(minute) = self.abandoned_in(bar) {
             tracing::warn!(%bar, %minute, "Decision skipped, a minute in its bar abandoned");
@@ -2024,6 +2036,66 @@ mod tests {
             session.book.position(&spy()),
             Position::from_units(1_000_000)
         );
+    }
+
+    /// Two bar decisions and the close each journal the reads tallied since the last, and the three combine to the
+    /// session's whole tally, so a crash between them loses only the tally since the last bar; a bar with no read
+    /// since the last tally journals none.
+    #[tokio::test(start_paused = true)]
+    async fn test_reads_tallied_journal_at_each_bar_and_combine_to_the_session() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(700_000_000, funded.clone());
+        let mut session = session(TimeDelta::minutes(5), funded);
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        for instant in ["14:03:00", "14:03:01", "14:03:02"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        tape.file(print("14:04:30", 700_000_000));
+        session
+            .advance_unstreamed(&|| at("14:05:02"), &tape, &broker, &mut journal)
+            .await
+            .unwrap();
+        for instant in ["14:06:00", "14:06:01"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        tape.file(print("14:09:30", 700_000_000));
+        session
+            .advance_unstreamed(&|| at("14:10:02"), &tape, &broker, &mut journal)
+            .await
+            .unwrap();
+        for instant in ["14:11:00", "14:11:01", "14:11:02", "14:11:03"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        session
+            .journal_reads_tallied(at("16:00:00"), &mut journal)
+            .unwrap();
+        let tallies: Vec<ReadsTallied> = records(&directory)
+            .iter()
+            .filter(|record| record.observation().event_type() == "reads_tallied")
+            .map(|record| {
+                serde_json::from_value(
+                    serde_json::to_value(record.observation()).unwrap()["payload"].clone(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let reads = |tallied: &ReadsTallied| {
+            tallied
+                .repeated()
+                .values()
+                .map(|reads| reads.reads())
+                .sum::<u64>()
+        };
+        assert_eq!(tallies.iter().map(reads).collect::<Vec<_>>(), [2, 2, 4]);
+        assert_eq!(
+            serde_json::to_value(crate::common::monoid::concatenate(tallies)).unwrap(),
+            serde_json::json!({
+                "repeated": {"SPY": {"reads": 8, "largest_step_microseconds": 0}},
+                "stale": {}
+            })
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// A read handed over 1.5 seconds after its instant, the second's read delay and half-second window, is decided;

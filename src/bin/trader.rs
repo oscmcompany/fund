@@ -691,7 +691,7 @@ async fn trade(
                             let cause = cause.clone();
                             let trade_size = playbook.trade_size();
                             journal_viability(
-                                &session, &broker, &opened, today, trade_size, coverage, journal,
+                                &mut session, &broker, &opened, today, trade_size, coverage, journal,
                             )
                             .await;
                             return Ok(Ran::Halted(cause));
@@ -725,7 +725,7 @@ async fn trade(
             }
         }
         journal_viability(
-            &session,
+            &mut session,
             &broker,
             &opened,
             today,
@@ -756,7 +756,7 @@ async fn trade(
 /// Journals the session's tallied reads and its viability reading from the `opened` book and every fill since the open,
 /// at a halt or the close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
 async fn journal_viability<D: Decide>(
-    session: &Session<D>,
+    session: &mut Session<D>,
     broker: &CachedTradability<PaperAccount>,
     opened: &Book,
     today: SessionDate,
