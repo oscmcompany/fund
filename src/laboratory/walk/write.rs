@@ -66,8 +66,10 @@ fn parquet(error: impl std::fmt::Display) -> WriteRefusal {
     }
 }
 
+/// A UTC instant as zone-less nanoseconds, which DuckDB reads as `TIMESTAMP_NS` to the nanosecond, where a column
+/// adjusted to UTC reads as a microsecond `TIMESTAMPTZ`.
 fn instant_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+    DataType::Timestamp(TimeUnit::Nanosecond, None)
 }
 
 fn nanoseconds(instant: DateTime<Utc>) -> Result<i64, WriteRefusal> {
@@ -191,8 +193,7 @@ fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
             rows.iter().map(|row| row.quote_number),
         )),
         Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds))
-                .with_timezone("UTC"),
+            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds)),
         ),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|row| row.stratum),
@@ -209,8 +210,7 @@ fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
             rows.iter().map(|row| row.ask_share_units),
         )),
         Arc::new(
-            TimestampNanosecondArray::from_iter(rows.iter().map(|row| row.quoted_at_nanoseconds))
-                .with_timezone("UTC"),
+            TimestampNanosecondArray::from_iter(rows.iter().map(|row| row.quoted_at_nanoseconds)),
         ),
     ];
     columns.extend((0..feature_count).map(|index| {
@@ -343,8 +343,7 @@ fn horizon_columns(rows: &[HorizonRow]) -> Vec<ArrayRef> {
             rows.iter().map(|row| row.quote_number),
         )),
         Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds))
-                .with_timezone("UTC"),
+            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds)),
         ),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|row| row.horizon.as_str()),
@@ -390,8 +389,7 @@ fn resting_columns(rows: &[RestingRow]) -> Vec<ArrayRef> {
             rows.iter().map(|row| row.quote_number),
         )),
         Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds))
-                .with_timezone("UTC"),
+            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds)),
         ),
         Arc::new(Int64Array::from_iter(
             rows.iter().map(|row| row.window_bid_ticks),
@@ -480,8 +478,7 @@ fn awaiting_schema() -> Arc<Schema> {
 fn awaiting_columns(rows: &[AwaitingRow]) -> Vec<ArrayRef> {
     let instants = |instant: fn(&AwaitingRow) -> i64| {
         Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(instant))
-                .with_timezone("UTC"),
+            TimestampNanosecondArray::from_iter_values(rows.iter().map(instant)),
         ) as ArrayRef
     };
     vec![
@@ -1035,6 +1032,53 @@ pub(crate) mod tests {
         assert_eq!(
             instants("screen_quoted_at"),
             [1_772_461_859_000_000_000, 1_772_461_860_000_000_000]
+        );
+    }
+
+    /// DuckDB reads a sample's instants back to the nanosecond: a read 123 ns past a whole second keeps its remainder
+    /// under `epoch_ns`, as a join against nanosecond keys needs.
+    #[test]
+    fn test_duckdb_reads_a_samples_instants_to_the_nanosecond() {
+        let date = session().date();
+        let design = SampleDesign::new(
+            SampleSeed::new(1),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::per_million(NonZeroU32::new(1_000_000).unwrap()).unwrap(),
+        );
+        let read = sample_read(7, 60);
+        let read = Read::new(
+            read.symbol().clone(),
+            read.quote(),
+            read.at() + TimeDelta::nanoseconds(123),
+            read.touch(),
+            read.features().clone(),
+        );
+        let mut writer = SampleWriter::new(&[Feature::LogMid], Vec::new()).unwrap();
+        writer
+            .push(date, &read, included(&design, date, &read).unwrap())
+            .unwrap();
+        let (bytes, _) = writer.finish().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "sample-nanoseconds-{}.parquet",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let output = std::process::Command::new("duckdb")
+            .arg("-noheader")
+            .arg("-csv")
+            .arg("-c")
+            .arg(format!(
+                "SELECT epoch_ns(\"at\") FROM read_parquet('{}')",
+                path.display()
+            ))
+            .output()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "1772461860000000123",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
