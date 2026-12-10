@@ -42,7 +42,7 @@ use fund::common::playbook::{
 use fund::common::standing::{HaltCause, SessionClosed, SessionEnding};
 use fund::common::storage::{
     ConfigurationKey, Host, Key, ModelFile, ObjectKey, Provider, ReferenceKey, ReferenceTable,
-    Service, TradesKey,
+    SeriesPrefix, Service, TradesKey,
 };
 use fund::common::strategy::Decide;
 use fund::common::time::calendar::TradingCalendar;
@@ -858,15 +858,14 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
     };
     let refit = model.refit(&costed.fills);
     let bytes = refit.encode();
-    let refit_pin = CostPin::of(key.clone(), &bytes);
     if let Err(error) = profile
-        .create(&ConfigurationKey::CostModel(key), bytes)
+        .create(&ConfigurationKey::CostModel(key.clone()), bytes)
         .await
     {
         tracing::error!(%error, "Cost model not refit: the new version was not written");
         return;
     }
-    let refitted = CostModelRefitted::new(prior, &refit, refit_pin, &costed);
+    let refitted = CostModelRefitted::new(prior, &refit, key, &costed);
     tracing::info!(fills = costed.fills.len(), "Cost model refit");
     if let Err(error) = journal.append(
         Utc::now(),
@@ -876,31 +875,31 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
     }
 }
 
-/// The newest stored version under `pin`'s name from the pinned one on, each later version the refit's own, with the
-/// pin of the bytes read.
+/// The newest stored version under `pin`'s name from the pinned one on, found by listing the name's versions so the
+/// read does not grow with the sessions since the pin, with the pin of the bytes read.
 async fn newest_cost(profile: &Bucket, pin: &CostPin) -> Result<(CostPin, CostModel), String> {
-    let read = async |key: &CostKey| {
-        profile
-            .get(&ConfigurationKey::CostModel(key.clone()))
-            .await
-            .map_err(|error| error.to_string())
+    let listed = profile
+        .list(&SeriesPrefix::cost_versions(pin.key().name()))
+        .await
+        .map_err(|error| error.to_string())?;
+    let newest = listed
+        .iter()
+        .filter_map(|path| ConfigurationKey::cost_model(path))
+        .filter(|key| key.version() > pin.key().version())
+        .max_by_key(CostKey::version);
+    let key = newest.as_ref().unwrap_or(pin.key());
+    let bytes = profile
+        .get(&ConfigurationKey::CostModel(key.clone()))
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("version {} is absent", key.version()))?;
+    let read_pin = match newest {
+        // A later version is the refit's own, so its pin is of the bytes read.
+        Some(key) => CostPin::of(key, &bytes),
+        None => pin.clone(),
     };
-    let bytes = read(pin.key())
-        .await?
-        .ok_or_else(|| "the pinned version is absent".to_string())?;
-    let mut newest = (
-        pin.clone(),
-        CostModel::open(pin, &bytes).map_err(|refusal| refusal.to_string())?,
-    );
-    while let Some(next) = newest.0.key().next() {
-        let Some(bytes) = read(&next).await? else {
-            break;
-        };
-        let read_pin = CostPin::of(next, &bytes);
-        let model = CostModel::open(&read_pin, &bytes).map_err(|refusal| refusal.to_string())?;
-        newest = (read_pin, model);
-    }
-    Ok(newest)
+    let model = CostModel::open(&read_pin, &bytes).map_err(|refusal| refusal.to_string())?;
+    Ok((read_pin, model))
 }
 
 /// The previous session's one-minute trade bars of `symbols` as the archive derived them, folded into a state beside

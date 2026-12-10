@@ -282,8 +282,8 @@ JSON
 )"
     ;;
   trader)
-    # ListBucket on the profile bucket covers only the cost models, so a missing playbook still answers 403 and the trader
-    # reports it unread, while a cost model version not yet written answers 404, which ends the refit's walk to the newest.
+    # ListBucket on the profile bucket covers only the cost models, which the refit lists for the newest version; a missing
+    # playbook still answers 403 and the trader reports it unread.
     ROLE_STATEMENTS="$(cat <<JSON
     {"Sid": "ReadArchiveData", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${ARCHIVE_BUCKET}/data/equity/*"},

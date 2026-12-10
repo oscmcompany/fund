@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{CostModel, CostPin, KeyedEstimate};
+use super::model::{CostKey, CostModel, CostPin, KeyedEstimate};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
 use crate::common::journal::{ReadLine, RunId};
@@ -169,11 +169,11 @@ pub struct CostModelRefitted {
 }
 
 impl CostModelRefitted {
-    /// `refit` is `prior`'s model with `costed`'s fills folded in, stored under `pin`.
-    pub fn new(prior: CostPin, refit: &CostModel, pin: CostPin, costed: &Costed) -> Self {
+    /// The record of `refit` stored under `key`, its pin taken from its own bytes, folded from `prior` with `costed`.
+    pub fn new(prior: CostPin, refit: &CostModel, key: CostKey, costed: &Costed) -> Self {
         Self {
             prior,
-            refit: pin,
+            refit: refit.pin(key),
             costed: costed.fills.len() as u64,
             uncosted: costed.uncosted.clone(),
             estimates: refit.estimates(),
@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::cost::fees::{FeeRegime, Liquidity, RegulatoryFees};
-    use crate::common::cost::model::{CostBasis, CostEstimate, CostKey, SpreadBins};
+    use crate::common::cost::model::{CostBasis, CostEstimate, SpreadBins};
     use crate::common::journal::{Observation, Record, read};
     use crate::common::learning::registry::ModelName;
     use crate::common::market::state::LastQuote;
@@ -449,7 +449,8 @@ mod tests {
             uncosted: Tally::of(Uncosted::NoOrder),
         };
         let prior_pin = prior.pin(CostKey::new(name, NonZeroU32::MIN));
-        let refitted = CostModelRefitted::new(prior_pin, &opened, pin, &costed);
+        let refitted = CostModelRefitted::new(prior_pin, &opened, pin.key().clone(), &costed);
+        assert_eq!(refitted.refit(), &pin);
         let journaled = serde_json::to_value(&refitted).unwrap();
         assert_eq!(journaled["costed"], 40);
         assert_eq!(journaled["uncosted"], serde_json::json!({"no_order": 1}));

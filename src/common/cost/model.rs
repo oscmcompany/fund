@@ -579,6 +579,10 @@ impl CostKey {
         format!("{COSTS_ROOT}/{}/{}", self.name, self.version)
     }
 
+    pub fn name(&self) -> &ModelName {
+        &self.name
+    }
+
     pub fn version(&self) -> NonZeroU32 {
         self.version
     }
@@ -1599,6 +1603,30 @@ mod tests {
             let pin = model.pin(CostKey::new(name(), NonZeroU32::MIN));
             prop_assert_eq!(CostModel::open(&pin, &model.encode()), Ok(model));
         }
+    }
+
+    /// An estimate without an error journals the refusal with its count, and reads back as itself.
+    #[test]
+    fn test_an_unmeasured_estimate_journals_its_refusal_and_reads_back() {
+        let keyed = KeyedEstimate::read(
+            EstimateKey::Bin {
+                bin: SpreadBin(2),
+                lower_ticks: Some(10_000),
+            },
+            fills(&[4_000, 5_000, 6_000]),
+        );
+        let journaled = serde_json::to_value(&keyed).unwrap();
+        assert_eq!(
+            journaled,
+            serde_json::json!({
+                "key": "bin", "bin": 2, "lower_ticks": 10_000, "fills": 3,
+                "read": "unmeasured", "refusal": {"refusal": "too_few_fills", "fills": 3}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<KeyedEstimate>(journaled).unwrap(),
+            keyed
+        );
     }
 
     /// Stored deciles, tied bounds included, open as bins that price every spread from the estimate it priced from.
