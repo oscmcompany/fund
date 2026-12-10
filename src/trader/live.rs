@@ -1,0 +1,974 @@
+//! The live interpreter: the SIP stream's messages read into the fold's events through the decoding the laboratory's
+//! tape uses, held a reorder window in the tape's order and folded as they leave it, a clock releasing each read due;
+//! and the stream's trades kept for the minute bars, cancels and corrections applied as REST's labels apply them.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use chrono::{DateTime, TimeDelta, Utc};
+
+use crate::common::fold::event::PrintVenue;
+use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
+use crate::common::fold::read::Read;
+use crate::common::fold::{EventFold, FoldEvent, FoldRefusal};
+use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
+use crate::common::market::ticks::Millionths;
+use crate::common::market::trade_bars::{Correction, Print, TradeConditions};
+use crate::common::market::{Price, Shares, Symbol};
+use crate::common::monoid::Tally;
+use crate::common::order::{DecisionQuote, DecisionQuotes, QuoteAbsence};
+use crate::ingest::FetchError;
+use crate::ingest::alpaca::AlpacaTradeOutcome;
+use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
+
+use super::MinuteTape;
+
+/// Where an event sits among one instant's events of one name, as the tape orders them: quotes by their sides in
+/// millionths and class, then prints by price, shares, sweep, venue and whether they set the high and low.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Placed {
+    Quote {
+        sides: [Option<i128>; 4],
+        class: QuoteClass,
+    },
+    Print {
+        price: Price,
+        shares: Shares,
+        sweep: bool,
+        off_exchange: bool,
+        sets_high_low: bool,
+    },
+}
+
+/// An event's place in the tape's order: by instant, then name, then `Placed`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TapeKey {
+    known_at: DateTime<Utc>,
+    symbol: Symbol,
+    placed: Placed,
+}
+
+/// A decoded event with its place in the tape's order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyed {
+    key: TapeKey,
+    event: FoldEvent,
+}
+
+impl Keyed {
+    pub fn event(&self) -> &FoldEvent {
+        &self.event
+    }
+
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.key.known_at
+    }
+}
+
+/// Why a streamed message became no event, by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Undecoded {
+    /// Filed under a ticker that is no symbol.
+    Ticker,
+    /// A quote whose conditions withdraw it, which the tape counts and folds nothing for.
+    Withdrawn,
+    /// A tick the decoding refused, as the tape refuses its row.
+    Refused,
+}
+
+/// What the stream sends the session: a frame's events, or the stream's loss at an instant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Streamed {
+    Events(Vec<Keyed>),
+    Lost { at: DateTime<Utc> },
+}
+
+fn millionths(value: Option<Millionths>) -> Option<i128> {
+    value.map(|value| i128::from(value.value()))
+}
+
+/// Reads stream messages for the fold's names, and keeps the trades of the names the minute bars are built for.
+#[derive(Debug, Clone)]
+pub struct Decoder {
+    names: BTreeSet<Symbol>,
+    bars: BTreeSet<Symbol>,
+    letters: QuoteLetters,
+    conditions: TradeConditions,
+}
+
+impl Decoder {
+    /// A decoder of the fold's `names`, keeping `bars`' trades, reading quote letters through `letters` and trade
+    /// letters through `conditions`, the tables the tape reads them by.
+    pub fn new(
+        names: BTreeSet<Symbol>,
+        bars: BTreeSet<Symbol>,
+        letters: QuoteLetters,
+        conditions: TradeConditions,
+    ) -> Self {
+        Self {
+            names,
+            bars,
+            letters,
+            conditions,
+        }
+    }
+
+    /// The names the stream subscribes to: the fold's and the bars'.
+    pub fn subscribed(&self) -> Vec<Symbol> {
+        self.names.union(&self.bars).cloned().collect()
+    }
+
+    /// A frame's events for the fold, in the order sent, with each message that became none tallied; trades,
+    /// cancels and corrections of the bars' names go to `tape`.
+    pub fn frame(
+        &self,
+        messages: Vec<StreamMessage>,
+        tape: &StreamedTape,
+        undecoded: &mut Tally<Undecoded>,
+    ) -> Vec<Keyed> {
+        let mut events = Vec::new();
+        for message in messages {
+            match message {
+                StreamMessage::Quote(tick) => {
+                    let Ok(symbol) = Symbol::new(&tick.ticker) else {
+                        undecoded.add(Undecoded::Ticker);
+                        continue;
+                    };
+                    if !self.names.contains(&symbol) {
+                        continue;
+                    }
+                    let sides = [
+                        millionths(tick.bid_price),
+                        millionths(tick.ask_price),
+                        millionths(tick.bid_size),
+                        millionths(tick.ask_size),
+                    ];
+                    match lettered::quote_event(symbol.clone(), &tick, &self.letters) {
+                        Ok(LetteredQuote::Event(event)) => {
+                            let class = match &event {
+                                FoldEvent::Halt(update) => QuoteClass::Halt(update.halt()),
+                                FoldEvent::Quote(_)
+                                | FoldEvent::Print(_)
+                                | FoldEvent::Depth(_)
+                                | FoldEvent::Clock(_) => QuoteClass::Touch,
+                            };
+                            let known_at =
+                                tick.timestamp.expect("a decoded quote carries its stamp");
+                            events.push(Keyed {
+                                key: TapeKey {
+                                    known_at,
+                                    symbol,
+                                    placed: Placed::Quote { sides, class },
+                                },
+                                event,
+                            });
+                        }
+                        Ok(LetteredQuote::Withdrawn(_)) => undecoded.add(Undecoded::Withdrawn),
+                        Err(_) => undecoded.add(Undecoded::Refused),
+                    }
+                }
+                StreamMessage::Trade(trade) => {
+                    let Ok(symbol) = Symbol::new(&trade.tick.ticker) else {
+                        undecoded.add(Undecoded::Ticker);
+                        continue;
+                    };
+                    if self.bars.contains(&symbol) {
+                        tape.push(trade.tick.id, trade.outcome);
+                    }
+                    if !self.names.contains(&symbol) {
+                        continue;
+                    }
+                    match lettered::print_event(symbol.clone(), &trade.tick, &self.conditions) {
+                        Ok(print) => events.push(Keyed {
+                            key: TapeKey {
+                                known_at: print.known_at(),
+                                symbol,
+                                placed: Placed::Print {
+                                    price: print.price(),
+                                    shares: print.shares(),
+                                    sweep: print.sweep(),
+                                    off_exchange: print.venue() == PrintVenue::OffExchange,
+                                    sets_high_low: print.sets_high_low(),
+                                },
+                            },
+                            event: FoldEvent::Print(print),
+                        }),
+                        Err(TickRefusal::NoSipStamp)
+                        | Err(TickRefusal::Letters(_))
+                        | Err(TickRefusal::NoPrice)
+                        | Err(TickRefusal::NoSize { .. })
+                        | Err(TickRefusal::NoShares) => undecoded.add(Undecoded::Refused),
+                    }
+                }
+                StreamMessage::Correction(correction) => tape.correct(correction),
+                StreamMessage::Cancel(cancel) => tape.cancel(&cancel),
+                StreamMessage::Success { .. }
+                | StreamMessage::Error { .. }
+                | StreamMessage::Subscription
+                | StreamMessage::Unread => {}
+            }
+        }
+        events
+    }
+}
+
+/// A held event, ordered by its place in the tape and then by arrival.
+#[derive(Debug, Clone, PartialEq)]
+struct Held {
+    keyed: Keyed,
+    arrival: u64,
+}
+
+impl Eq for Held {}
+
+impl Ord for Held {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (&self.keyed.key, self.arrival).cmp(&(&other.keyed.key, other.arrival))
+    }
+}
+
+impl PartialOrd for Held {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Why a streamed event did not fold where it belonged, by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Late {
+    /// Arrived after the reorder window had passed an event stamped after it, so it was refused.
+    OutOfOrder,
+    /// Stamped at or before a read already taken, which it would have changed had it come in time.
+    AfterRead,
+    /// Stamped outside the session's hours.
+    OutsideSession,
+    /// Of a name the fold does not hold.
+    NotAMember,
+}
+
+/// The session's fold fed by the stream: events held for a window shorter than the read delay so a late one still
+/// folds in the tape's order, a clock released behind them, and the instant the stream was last lost.
+#[derive(Debug, Clone)]
+pub struct LiveFold {
+    fold: EventFold,
+    window: TimeDelta,
+    held: BinaryHeap<Reverse<Held>>,
+    arrivals: u64,
+    lost: Option<DateTime<Utc>>,
+    late: Tally<Late>,
+}
+
+impl LiveFold {
+    /// The live interpreter of `fold`, holding each event for half the read delay.
+    pub fn new(fold: EventFold) -> Self {
+        let window = fold.point_in_time().read_delay().duration() / 2;
+        Self {
+            fold,
+            window,
+            held: BinaryHeap::new(),
+            arrivals: 0,
+            lost: None,
+            late: Tally::default(),
+        }
+    }
+
+    /// Holds `events` and then folds, as `tick` does at `now`.
+    pub fn receive(&mut self, events: Vec<Keyed>, now: DateTime<Utc>, emit: impl FnMut(Read)) {
+        for keyed in events {
+            self.arrivals += 1;
+            self.held.push(Reverse(Held {
+                keyed,
+                arrival: self.arrivals,
+            }));
+        }
+        self.tick(now, emit);
+    }
+
+    /// Folds every held event stamped at least the window before `now`, in the tape's order, then a clock at that
+    /// instant, emitting each read released.
+    pub fn tick(&mut self, now: DateTime<Utc>, mut emit: impl FnMut(Read)) {
+        let through = now - self.window;
+        while let Some(Reverse(held)) = self.held.peek()
+            && held.keyed.key.known_at <= through
+        {
+            let Some(Reverse(held)) = self.held.pop() else {
+                break;
+            };
+            let event = held.keyed.event;
+            if self
+                .fold
+                .released_through()
+                .is_some_and(|released| held.keyed.key.known_at <= released)
+            {
+                self.late.add(Late::AfterRead);
+            }
+            match self.fold.apply(&event, &mut emit) {
+                Ok(_) => {}
+                Err(FoldRefusal::OutOfOrder { .. }) => self.late.add(Late::OutOfOrder),
+                Err(FoldRefusal::OutsideSession { .. }) => self.late.add(Late::OutsideSession),
+                Err(FoldRefusal::NotAMember { .. }) => self.late.add(Late::NotAMember),
+            }
+        }
+        self.fold
+            .apply(&FoldEvent::Clock(through), &mut emit)
+            .expect("a clock is never refused");
+    }
+
+    /// When the next held event leaves the window or the next read falls due behind it, whichever is first.
+    pub fn next_wake(&self) -> Option<DateTime<Utc>> {
+        let held = self
+            .held
+            .peek()
+            .map(|Reverse(held)| held.keyed.key.known_at);
+        held.into_iter()
+            .chain(self.fold.next_due())
+            .min()
+            .map(|instant| instant + self.window)
+    }
+
+    /// Marks the stream lost at `at`: no name has a quote for its orders until one stamped after it folds.
+    pub fn lost(&mut self, at: DateTime<Utc>) {
+        self.lost = Some(at);
+    }
+
+    /// Events that did not fold where they belonged, by kind.
+    pub fn late(&self) -> &Tally<Late> {
+        &self.late
+    }
+
+    pub fn fold(&self) -> &EventFold {
+        &self.fold
+    }
+
+    /// The quotes a decision's orders journal, the fold's touches with the stream's loss applied.
+    pub fn quotes(&self) -> FoldQuotes<'_> {
+        FoldQuotes {
+            fold: &self.fold,
+            lost: self.lost,
+        }
+    }
+}
+
+/// The fold's touch for each name, the quote in force's one home, unquoted for a name with no quote stamped after the
+/// stream was last lost.
+#[derive(Debug, Clone, Copy)]
+pub struct FoldQuotes<'a> {
+    fold: &'a EventFold,
+    lost: Option<DateTime<Utc>>,
+}
+
+fn quoted_at(quote: DecisionQuote) -> Option<DateTime<Utc>> {
+    match quote {
+        DecisionQuote::Quoted(last) => Some(last.quoted_at()),
+        DecisionQuote::OneSided { quoted_at } | DecisionQuote::Crossed { quoted_at, .. } => {
+            Some(quoted_at)
+        }
+        DecisionQuote::Unquoted { .. } => None,
+    }
+}
+
+impl DecisionQuotes for FoldQuotes<'_> {
+    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
+        let touch = self.fold.touch(symbol);
+        match self.lost {
+            Some(since) if quoted_at(touch).is_none_or(|latest| latest <= since) => {
+                DecisionQuote::Unquoted {
+                    cause: QuoteAbsence::StreamLost { since },
+                }
+            }
+            Some(_) | None => touch,
+        }
+    }
+}
+
+/// Why a cancel or correction withdrew nothing, by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unmatched {
+    /// It names no trade id, or a ticker that is no symbol.
+    Unnamed,
+    /// The trade it names is not held: older than the tape keeps, or never streamed.
+    Unheld,
+}
+
+/// The stream's trades of the bars' names by stamp and arrival, with each trade's place by its id.
+#[derive(Debug, Default)]
+struct Prints {
+    by_stamp: BTreeMap<(DateTime<Utc>, u64), (Option<(Symbol, u64)>, AlpacaTradeOutcome)>,
+    by_id: BTreeMap<(Symbol, u64), (DateTime<Utc>, u64)>,
+    arrivals: u64,
+    unmatched: Tally<Unmatched>,
+    refused: u64,
+}
+
+/// The stream's trades of the bars' names served as REST serves a minute's trades, a cancel withdrawing its trade
+/// and a correction withdrawing the original and standing its corrected record at the original's stamp, as REST's
+/// update labels do. Trades stamped more than `retain` before the latest are let go.
+#[derive(Debug)]
+pub struct StreamedTape {
+    prints: Mutex<Prints>,
+    retain: TimeDelta,
+}
+
+impl StreamedTape {
+    pub fn new(retain: TimeDelta) -> Self {
+        Self {
+            prints: Mutex::new(Prints::default()),
+            retain,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Prints> {
+        self.prints.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps a streamed trade of id `id`; a refused one is counted, since it has no stamp to serve it at.
+    pub fn push(&self, id: Option<u64>, outcome: AlpacaTradeOutcome) {
+        let mut prints = self.lock();
+        let (symbol, stamp) = match &outcome {
+            AlpacaTradeOutcome::Print { print, .. } => (print.symbol().clone(), print.timestamp()),
+            AlpacaTradeOutcome::Refused(_) => {
+                prints.refused += 1;
+                return;
+            }
+        };
+        let named = id.map(|id| (symbol, id));
+        Self::keep(&mut prints, stamp, named, outcome);
+        let before = stamp - self.retain;
+        while let Some(((oldest, _), _)) = prints.by_stamp.first_key_value()
+            && *oldest < before
+        {
+            let Some((place, (named, _))) = prints.by_stamp.pop_first() else {
+                break;
+            };
+            if let Some(named) = named
+                && prints.by_id.get(&named) == Some(&place)
+            {
+                prints.by_id.remove(&named);
+            }
+        }
+    }
+
+    fn keep(
+        prints: &mut Prints,
+        stamp: DateTime<Utc>,
+        named: Option<(Symbol, u64)>,
+        outcome: AlpacaTradeOutcome,
+    ) {
+        prints.arrivals += 1;
+        let place = (stamp, prints.arrivals);
+        if let Some(named) = &named {
+            prints.by_id.insert(named.clone(), place);
+        }
+        prints.by_stamp.insert(place, (named, outcome));
+    }
+
+    /// Withdraws the trade `symbol`'s `id` names, returning where it stood.
+    fn withdraw(prints: &mut Prints, symbol: Symbol, id: u64) -> Option<(DateTime<Utc>, u64)> {
+        let place = prints.by_id.get(&(symbol, id)).copied()?;
+        if let Some((_, AlpacaTradeOutcome::Print { correction, .. })) =
+            prints.by_stamp.get_mut(&place)
+        {
+            *correction = Correction::Withdrawn;
+        }
+        Some(place)
+    }
+
+    pub fn cancel(&self, cancel: &StreamedCancel) {
+        let mut prints = self.lock();
+        let named = Symbol::new(&cancel.ticker).ok().zip(cancel.id);
+        let unmatched = match named {
+            None => Some(Unmatched::Unnamed),
+            Some((symbol, id)) => {
+                Self::withdraw(&mut prints, symbol, id).map_or(Some(Unmatched::Unheld), |_| None)
+            }
+        };
+        if let Some(unmatched) = unmatched {
+            prints.unmatched.add(unmatched);
+        }
+    }
+
+    pub fn correct(&self, correction: StreamedCorrection) {
+        let mut prints = self.lock();
+        let named = Symbol::new(&correction.ticker)
+            .ok()
+            .zip(correction.original);
+        let Some((symbol, original)) = named else {
+            prints.unmatched.add(Unmatched::Unnamed);
+            return;
+        };
+        let Some((stamp, _)) = Self::withdraw(&mut prints, symbol.clone(), original) else {
+            prints.unmatched.add(Unmatched::Unheld);
+            return;
+        };
+        let corrected = match correction.corrected.outcome {
+            AlpacaTradeOutcome::Print {
+                print,
+                tape,
+                letters,
+                correction,
+                origin,
+            } => AlpacaTradeOutcome::Print {
+                print: Print::new(
+                    symbol.clone(),
+                    stamp,
+                    print.price(),
+                    match &print {
+                        Print::Trade(trade) => trade.size(),
+                        Print::Unsized { .. } => Shares::default(),
+                    },
+                ),
+                tape,
+                letters,
+                correction,
+                origin,
+            },
+            AlpacaTradeOutcome::Refused(_) => {
+                prints.refused += 1;
+                return;
+            }
+        };
+        let named = correction.corrected.tick.id.map(|id| (symbol, id));
+        Self::keep(&mut prints, stamp, named, corrected);
+    }
+
+    /// Cancels and corrections that withdrew nothing, by kind.
+    pub fn unmatched(&self) -> Tally<Unmatched> {
+        self.lock().unmatched.clone()
+    }
+}
+
+impl MinuteTape for StreamedTape {
+    async fn trades_between(
+        &self,
+        symbols: &[Symbol],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<AlpacaTradeOutcome>, FetchError> {
+        let prints = self.lock();
+        Ok(prints
+            .by_stamp
+            .range((start, 0)..(end, 0))
+            .map(|(_, (_, outcome))| outcome)
+            .filter(|outcome| match outcome {
+                AlpacaTradeOutcome::Print { print, .. } => symbols.contains(print.symbol()),
+                AlpacaTradeOutcome::Refused(_) => false,
+            })
+            .cloned()
+            .collect())
+    }
+}
+
+/// `event` placed by its own stamp and name: a quote by the millionths its sides hold, a print by its fields.
+#[cfg(test)]
+pub(crate) fn keyed(event: FoldEvent) -> Keyed {
+    use crate::common::fold::event::QuoteSides;
+    let units = |price: Price| Some(i128::from(price.ticks()));
+    let shares = |shares: Shares| Some(i128::from(shares.units()));
+    let (known_at, symbol, placed) = match &event {
+        FoldEvent::Quote(update) => {
+            let sides = match update.sides() {
+                QuoteSides::TwoSided(sides) => [
+                    units(sides.bid()),
+                    units(sides.ask()),
+                    shares(sides.bid_size()),
+                    shares(sides.ask_size()),
+                ],
+                QuoteSides::Crossed(crossed) => {
+                    [units(crossed.bid()), units(crossed.ask()), None, None]
+                }
+                QuoteSides::OneSided => [None; 4],
+            };
+            let placed = Placed::Quote {
+                sides,
+                class: QuoteClass::Touch,
+            };
+            (update.known_at(), update.symbol().clone(), placed)
+        }
+        FoldEvent::Halt(update) => (
+            update.known_at(),
+            update.symbol().clone(),
+            Placed::Quote {
+                sides: [None; 4],
+                class: QuoteClass::Halt(update.halt()),
+            },
+        ),
+        FoldEvent::Print(print) => (
+            print.known_at(),
+            print.symbol().clone(),
+            Placed::Print {
+                price: print.price(),
+                shares: print.shares(),
+                sweep: print.sweep(),
+                off_exchange: print.venue() == PrintVenue::OffExchange,
+                sets_high_low: print.sets_high_low(),
+            },
+        ),
+        FoldEvent::Depth(_) | FoldEvent::Clock(_) => panic!("only quotes and prints stream"),
+    };
+    Keyed {
+        key: TapeKey {
+            known_at,
+            symbol,
+            placed,
+        },
+        event,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use chrono::{NaiveDate, NaiveTime};
+
+    use super::*;
+    use crate::common::fold::Members;
+    use crate::common::fold::context::{DailyLookback, SessionContext};
+    use crate::common::fold::event::{QuoteSides, QuoteUpdate};
+    use crate::common::fold::halt::{HaltRule, HaltSignal};
+    use crate::common::fold::market::listed;
+    use crate::common::fold::timing::{
+        EntryWindow, Horizon, KnownAtSource, PointInTime, ReadDelay,
+    };
+    use crate::common::market::industry::Industry;
+    use crate::common::time::SessionDate;
+    use crate::common::time::SessionRange;
+    use crate::common::time::calendar::{TradingCalendar, TradingSession};
+    use crate::ingest::alpaca::stream::read_frame;
+    use crate::laboratory::tape::tests::quote_letters;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        format!("2026-10-07T{text}Z").parse().unwrap()
+    }
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    /// A fold of 2026-10-07 trading AAA, watching BBB, reading a second after each update, under conditions alone.
+    fn fold() -> EventFold {
+        let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 7).unwrap());
+        let calendar = TradingCalendar::new(
+            vec![
+                TradingSession::new(
+                    date,
+                    NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                    NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+                )
+                .unwrap(),
+            ],
+            SessionRange::single(date),
+        )
+        .unwrap();
+        let context = SessionContext::new(
+            &DailyLookback::before(&calendar, date),
+            &symbol("AAA"),
+            NonZeroU16::MIN,
+            Industry::Other,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let members = Members::new([context], listed(date, &["AAA"]))
+            .watching(BTreeSet::from([symbol("BBB")]));
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 15),
+            Horizon::After(NonZeroU32::new(60).unwrap()),
+            KnownAtSource::SipStamp,
+        );
+        let halts = HaltRule::Conditions {
+            unresumed_pause: TimeDelta::seconds(60),
+        };
+        EventFold::open(
+            calendar.session(date).unwrap(),
+            point_in_time,
+            members,
+            halts,
+        )
+        .unwrap()
+    }
+
+    fn quote(raw: &str, known_at: DateTime<Utc>, bid: i64) -> Keyed {
+        let sides = QuoteSides::of(
+            Some(Price::from_ticks(bid * 10_000).unwrap()),
+            Some(Price::from_ticks((bid + 1) * 10_000).unwrap()),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        );
+        keyed(FoldEvent::Quote(
+            QuoteUpdate::new(symbol(raw), known_at, known_at, sides).unwrap(),
+        ))
+    }
+
+    /// An event arriving within the window of its stamp folds in stamp order whatever order it came in, and its read
+    /// waits for the window to pass behind it.
+    #[test]
+    fn test_events_inside_the_window_fold_in_stamp_order() {
+        let mut live = LiveFold::new(fold());
+        let mut reads = Vec::new();
+        live.receive(
+            vec![quote("AAA", at("14:00:00.200"), 1000)],
+            at("14:00:00.300"),
+            |read| reads.push(read),
+        );
+        live.receive(
+            vec![quote("AAA", at("14:00:00.100"), 999)],
+            at("14:00:00.400"),
+            |read| reads.push(read),
+        );
+        assert_eq!(live.next_wake(), Some(at("14:00:00.600")));
+        live.tick(at("14:00:01.599"), |read| reads.push(read));
+        assert!(reads.is_empty());
+        assert_eq!(live.next_wake(), Some(at("14:00:01.600")));
+        live.tick(at("14:00:01.700"), |read| reads.push(read));
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| (read.at(), read.quote().get()))
+                .collect::<Vec<_>>(),
+            [(at("14:00:01.100"), 1), (at("14:00:01.200"), 2)]
+        );
+        assert_eq!(live.late().total(), 0);
+    }
+
+    /// An event arriving past the window of its stamp, behind one already folded, is refused and counted late, and
+    /// one stamped at or before a read already taken is counted as after the read.
+    #[test]
+    fn test_an_event_past_the_window_is_counted_late() {
+        let mut live = LiveFold::new(fold());
+        let mut reads = Vec::new();
+        live.receive(
+            vec![quote("AAA", at("14:00:01"), 1000)],
+            at("14:00:03"),
+            |read| reads.push(read),
+        );
+        assert_eq!(reads.len(), 1);
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 999)],
+            at("14:00:04"),
+            |read| reads.push(read),
+        );
+        assert_eq!(
+            live.late()
+                .counts()
+                .iter()
+                .map(|(late, count)| (*late, count.get()))
+                .collect::<Vec<_>>(),
+            [(Late::OutOfOrder, 1), (Late::AfterRead, 1)]
+        );
+        live.receive(
+            vec![quote("AAA", at("13:00:00"), 999)],
+            at("14:00:05"),
+            |read| reads.push(read),
+        );
+        assert_eq!(live.late().total(), 4);
+    }
+
+    /// The fold's touch is an order's quote; a watched name has one and is never read, and once the stream is lost no
+    /// name has one until a quote stamped after the loss folds.
+    #[test]
+    fn test_a_lost_stream_unquotes_each_name_until_it_quotes_again() {
+        let mut live = LiveFold::new(fold());
+        let mut reads = Vec::new();
+        live.receive(
+            vec![
+                quote("AAA", at("14:00:00"), 1000),
+                quote("BBB", at("14:00:00"), 500),
+            ],
+            at("14:00:02"),
+            |read| reads.push(read),
+        );
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| read.symbol().as_str())
+                .collect::<Vec<_>>(),
+            ["AAA"]
+        );
+        let quoted = |live: &LiveFold, raw: &str| {
+            matches!(
+                live.quotes().decision_quote(&symbol(raw)),
+                DecisionQuote::Quoted(_)
+            )
+        };
+        assert!(quoted(&live, "AAA") && quoted(&live, "BBB"));
+        live.lost(at("14:00:00"));
+        assert_eq!(
+            live.quotes().decision_quote(&symbol("BBB")),
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::StreamLost {
+                    since: at("14:00:00")
+                }
+            }
+        );
+        live.receive(
+            vec![quote("BBB", at("14:00:03"), 501)],
+            at("14:00:04"),
+            |_| {},
+        );
+        assert!(quoted(&live, "BBB") && !quoted(&live, "AAA"));
+        assert_eq!(
+            live.quotes().decision_quote(&symbol("CCC")),
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::StreamLost {
+                    since: at("14:00:00")
+                }
+            }
+        );
+    }
+
+    /// A frame decodes as the tape decodes: a firm quote to a touch, a pause to a halt its read carries, a quote its
+    /// condition withdraws to nothing, and a trade to a print and, for a bar's name, a kept trade.
+    #[test]
+    fn test_a_frame_decodes_as_the_tape_does() {
+        let decoder = Decoder::new(
+            BTreeSet::from([symbol("AAA"), symbol("BBB")]),
+            BTreeSet::from([symbol("AAA")]),
+            quote_letters(),
+            TradeConditions::new(BTreeMap::new()),
+        );
+        let tape = StreamedTape::new(TimeDelta::minutes(15));
+        let mut undecoded = Tally::default();
+        let frame = r#"[
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T14:00:00Z"},
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["M"],"z":"C","t":"2026-10-07T14:00:01Z"},
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["O"],"z":"C","t":"2026-10-07T14:00:01Z"},
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["Q"],"z":"C","t":"2026-10-07T14:00:01Z"},
+            {"T":"q","S":"ZZZ","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T14:00:01Z"},
+            {"T":"t","S":"AAA","i":7,"x":"D","p":10.005,"s":5,"c":["@"],"z":"C","t":"2026-10-07T14:00:02Z"}
+        ]"#;
+        let events = decoder.frame(read_frame(frame).unwrap(), &tape, &mut undecoded);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|keyed| match keyed.event() {
+                FoldEvent::Quote(_) => "quote",
+                FoldEvent::Halt(_) => "halt",
+                FoldEvent::Print(_) => "print",
+                FoldEvent::Depth(_) | FoldEvent::Clock(_) => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["quote", "halt", "quote", "print"]);
+        assert_eq!(
+            undecoded
+                .counts()
+                .iter()
+                .map(|(kind, count)| (*kind, count.get()))
+                .collect::<Vec<_>>(),
+            [(Undecoded::Refused, 1)]
+        );
+        let mut live = LiveFold::new(fold());
+        let mut reads = Vec::new();
+        live.receive(events, at("14:00:05"), |read| reads.push(read));
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| (read.at(), read.halted()))
+                .collect::<Vec<_>>(),
+            [
+                (at("14:00:01"), Some(HaltSignal::Condition)),
+                (at("14:00:02"), Some(HaltSignal::Condition)),
+            ]
+        );
+        assert_eq!(
+            reads[1].touch().standing().map(|touch| touch.since()),
+            Some(at("14:00:01"))
+        );
+    }
+
+    fn trade(id: u64, stamp: &str, cents: i64) -> AlpacaTradeOutcome {
+        AlpacaTradeOutcome::Print {
+            print: Print::new(
+                symbol("AAA"),
+                at(stamp),
+                Price::from_ticks(cents * 10_000).unwrap(),
+                Shares::whole(1).unwrap(),
+            ),
+            tape: crate::common::market::trade_bars::Tape::UnlistedTrading,
+            letters: Vec::new(),
+            correction: Correction::Stands,
+            origin: crate::ingest::PrintOrigin {
+                exchange: None,
+                tape: "C".to_string(),
+                id: Some(id.to_string()),
+            },
+        }
+    }
+
+    fn served(tape: &StreamedTape, from: &str, to: &str) -> Vec<(DateTime<Utc>, i64, Correction)> {
+        let outcomes = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(tape.trades_between(&[symbol("AAA")], at(from), at(to)))
+            .unwrap();
+        outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                AlpacaTradeOutcome::Print {
+                    print, correction, ..
+                } => (
+                    print.timestamp(),
+                    print.price().ticks() / 10_000,
+                    correction,
+                ),
+                AlpacaTradeOutcome::Refused(row) => panic!("{row:?}"),
+            })
+            .collect()
+    }
+
+    /// A cancel withdraws the trade it names; a correction withdraws its original and stands the corrected record at
+    /// the original's stamp; one naming a trade not held withdraws nothing and is counted; a trade older than the tape
+    /// keeps is let go.
+    #[test]
+    fn test_cancels_and_corrections_withdraw_as_rest_labels_do() {
+        let tape = StreamedTape::new(TimeDelta::minutes(15));
+        tape.push(Some(1), trade(1, "14:00:01", 1000));
+        tape.push(Some(2), trade(2, "14:00:02", 1001));
+        tape.push(Some(3), trade(3, "14:00:03", 1002));
+        tape.cancel(&StreamedCancel {
+            ticker: "AAA".to_string(),
+            id: Some(1),
+            action: Some("C".to_string()),
+        });
+        let frame = r#"[{"T":"c","S":"AAA","x":"D","oi":2,"op":10.01,"os":1,"oc":["@"],"ci":4,"cp":10.05,"cs":1,"cc":["@"],"z":"C","t":"2026-10-07T14:00:09Z"},
+            {"T":"x","S":"AAA","i":99,"x":"D","p":1,"s":1,"a":"1","z":"C","t":"2026-10-07T14:00:09Z"}]"#;
+        let decoder = Decoder::new(
+            BTreeSet::new(),
+            BTreeSet::from([symbol("AAA")]),
+            quote_letters(),
+            TradeConditions::new(BTreeMap::new()),
+        );
+        decoder.frame(read_frame(frame).unwrap(), &tape, &mut Tally::default());
+        assert_eq!(
+            served(&tape, "14:00:00", "14:01:00"),
+            [
+                (at("14:00:01"), 1000, Correction::Withdrawn),
+                (at("14:00:02"), 1001, Correction::Withdrawn),
+                (at("14:00:02"), 1005, Correction::Stands),
+                (at("14:00:03"), 1002, Correction::Stands),
+            ]
+        );
+        assert_eq!(served(&tape, "14:00:02", "14:00:03").len(), 2);
+        assert_eq!(
+            tape.unmatched()
+                .counts()
+                .iter()
+                .map(|(kind, count)| (*kind, count.get()))
+                .collect::<Vec<_>>(),
+            [(Unmatched::Unheld, 1)]
+        );
+        tape.push(Some(5), trade(5, "14:15:03", 1003));
+        assert_eq!(
+            served(&tape, "14:00:00", "14:01:00"),
+            [(at("14:00:03"), 1002, Correction::Stands)]
+        );
+        tape.cancel(&StreamedCancel {
+            ticker: "AAA".to_string(),
+            id: Some(2),
+            action: None,
+        });
+        assert_eq!(tape.unmatched().total(), 2);
+    }
+}

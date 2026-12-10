@@ -6,6 +6,7 @@ pub mod decay;
 pub mod depth;
 pub mod event;
 pub mod halt;
+pub mod lettered;
 pub mod lookback;
 pub mod market;
 pub mod name;
@@ -13,7 +14,7 @@ pub mod print;
 pub mod read;
 pub mod timing;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 
@@ -25,6 +26,7 @@ use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
 use self::timing::{EmptyWindow, PointInTime, last_read};
 use crate::common::market::{DollarVolume, Symbol};
+use crate::common::order::{DecisionQuote, QuoteAbsence};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 
@@ -40,12 +42,13 @@ pub enum FoldEvent {
 }
 
 /// The names a fold accepts: the declared traded names, which alone are read, each with its session's context, the
-/// market names whose prints market flow sums, and the index names.
+/// market names whose prints market flow sums, the index names, and names watched only for the quote in force.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Members {
     traded: BTreeMap<Symbol, SessionContext>,
     market: MarketSet,
     indexes: [Symbol; 2],
+    watched: BTreeSet<Symbol>,
 }
 
 impl Members {
@@ -58,21 +61,30 @@ impl Members {
                 .collect(),
             market,
             indexes: [IndexName::Spy.symbol(), IndexName::Qqq.symbol()],
+            watched: BTreeSet::new(),
         }
     }
 
-    /// Every name the fold accepts: the traded, market and index names, a name in two of them given twice.
+    /// These members also folding `watched`'s events for each name's quote in force, never reading them.
+    pub fn watching(mut self, watched: BTreeSet<Symbol>) -> Self {
+        self.watched = watched;
+        self
+    }
+
+    /// Every name the fold accepts: the traded, market, index and watched names, a name in two of them given twice.
     pub fn names(&self) -> impl Iterator<Item = &Symbol> {
         self.traded
             .keys()
             .chain(self.market.iter())
             .chain(&self.indexes)
+            .chain(&self.watched)
     }
 
     fn holds(&self, symbol: &Symbol) -> bool {
         self.traded.contains_key(symbol)
             || self.market.contains(symbol)
             || self.indexes.contains(symbol)
+            || self.watched.contains(symbol)
     }
 }
 
@@ -252,6 +264,15 @@ impl EventFold {
 
     pub fn halts(&self) -> HaltRule {
         self.halts
+    }
+
+    pub fn members(&self) -> &Members {
+        &self.members
+    }
+
+    /// Every name the fold accepts, a name in two kinds of member given twice.
+    pub fn names(&self) -> impl Iterator<Item = &Symbol> {
+        self.members.names()
     }
 
     /// Emits each read due strictly before the event's `known_at` (or, for a `Clock`, at or before its instant), then
@@ -470,6 +491,16 @@ impl EventFold {
     /// The latest instant folded, which an event's `known_at` may not precede.
     pub fn folded_through(&self) -> Option<DateTime<Utc>> {
         self.folded_through
+    }
+
+    /// The quote a decision holds for any member at the state folded so far; unquoted before its first quote.
+    pub fn touch(&self, symbol: &Symbol) -> DecisionQuote {
+        self.names.get(symbol).map_or(
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::NoneFolded,
+            },
+            NameState::touch,
+        )
     }
 
     /// A traded name's state read at `at`, keyed by its latest valid update, for a read off the schedule.
@@ -977,7 +1008,13 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), HALTS).unwrap();
+        let fold = EventFold::open(
+            &session(),
+            point_in_time,
+            members(&["AAA"], &["AAA"]),
+            HALTS,
+        )
+        .unwrap();
         let reads = closed(
             fold,
             &[
@@ -1197,8 +1234,13 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let mut late =
-            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), HALTS).unwrap();
+        let mut late = EventFold::open(
+            &session(),
+            point_in_time,
+            members(&["AAA"], &["AAA"]),
+            HALTS,
+        )
+        .unwrap();
         assert_eq!(
             late.apply(
                 &quote("AAA", 23_397_501, two_sided(1000, 1001, 1, 1)),
@@ -1747,8 +1789,16 @@ mod tests {
         assert_eq!(fold.names.get(&symbol("SPY")), None);
     }
 
-    fn halt(raw: &str, milliseconds: i64, halt: crate::common::market::quote_conditions::Halt) -> FoldEvent {
-        FoldEvent::Halt(event::HaltUpdate::new(symbol(raw), instant(milliseconds), halt))
+    fn halt(
+        raw: &str,
+        milliseconds: i64,
+        halt: crate::common::market::quote_conditions::Halt,
+    ) -> FoldEvent {
+        FoldEvent::Halt(event::HaltUpdate::new(
+            symbol(raw),
+            instant(milliseconds),
+            halt,
+        ))
     }
 
     /// A read carries the halt the fold's own events put its name in: paused by a condition until a firm quote after
@@ -1763,7 +1813,13 @@ mod tests {
                 Horizon::Close,
                 KnownAtSource::SipStamp,
             );
-            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), halts).unwrap()
+            EventFold::open(
+                &session(),
+                point_in_time,
+                members(&["AAA"], &["AAA"]),
+                halts,
+            )
+            .unwrap()
         };
         let tape = [
             quote("AAA", 0, two_sided(1000, 1001, 100, 100)),
@@ -1809,10 +1865,7 @@ mod tests {
         // A read taken off the schedule 30 s after the last quote is inside the gap's silence.
         let off = fold.read(&symbol("AAA"), instant(88_000)).unwrap();
         fold.close(|read| reads.push(read));
-        assert_eq!(
-            halted(reads),
-            [(500, None), (29_500, None), (58_500, None)]
-        );
+        assert_eq!(halted(reads), [(500, None), (29_500, None), (58_500, None)]);
         assert_eq!(off.halted(), Some(HaltSignal::QuoteGap));
     }
 

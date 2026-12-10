@@ -46,6 +46,10 @@ pub enum RowRefusal {
     Correction {
         raw: String,
     },
+    /// A field the record needs, absent from the row.
+    Missing {
+        field: &'static str,
+    },
     /// Answered for a symbol that was not asked for, as when a vendor normalizes a name into another security's.
     Unrequested,
     /// One of several rows claiming the same record; none is kept, since nothing says which is true.
@@ -99,7 +103,7 @@ mod tests {
         let names: Vec<String> = RowRefusalKind::iter()
             .map(|kind| kind.to_string())
             .collect();
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
         for kind in RowRefusalKind::iter() {
             let named = serde_json::to_string(&kind).unwrap();
             assert_eq!(named, format!("\"{kind}\""));
@@ -111,6 +115,7 @@ mod tests {
         }
         assert_eq!(&names[..4], ["symbol", "session", "price", "prices"]);
         assert_eq!(RowRefusalKind::DollarVolume.to_string(), "dollar_volume");
+        assert_eq!(RowRefusalKind::Missing.to_string(), "missing");
         assert_eq!(
             RowRefusalKind::CentralIndexKey.to_string(),
             "central_index_key"

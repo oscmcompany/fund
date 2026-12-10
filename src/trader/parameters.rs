@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::num::{NonZeroU16, ParseIntError};
+use std::num::{NonZeroU16, NonZeroU32, ParseIntError};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,7 +11,10 @@ use std::time::Duration;
 use chrono::TimeDelta;
 
 use crate::common::book::Cash;
+use crate::common::fold::halt::HaltRule;
+use crate::common::fold::timing::{EntryWindow, Horizon, KnownAtSource, PointInTime, ReadDelay};
 use crate::common::journal::ConfigurationResolved;
+use crate::common::laboratory::universe::UniverseSize;
 use crate::common::market::state::{Staleness, StalenessRefusal};
 use crate::common::market::{Dollars, Symbol, SymbolRefusal};
 use crate::common::parameter::{Parameter, ParameterRefusal, record, record_required};
@@ -130,6 +133,58 @@ impl From<OpeningSettleMinutes> for TimeDelta {
     }
 }
 
+/// Milliseconds after a quote update before its read is taken, at most a minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadDelayMilliseconds(u16);
+
+impl FromStr for ReadDelayMilliseconds {
+    type Err = CountRefusal;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        count(raw, 60_000).map(Self)
+    }
+}
+
+/// The longest a position is held, in whole seconds up to a regular session, or `close`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LongestHorizon(Horizon);
+
+/// The spelling of a horizon held to the session's end.
+const CLOSE: &str = "close";
+
+impl FromStr for LongestHorizon {
+    type Err = CountRefusal;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            CLOSE => Ok(Self(Horizon::Close)),
+            _ => positive_count(raw, 23_400)
+                .map(|seconds| Self(Horizon::After(NonZeroU32::from(seconds)))),
+        }
+    }
+}
+
+impl Display for LongestHorizon {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Horizon::After(seconds) => write!(formatter, "{seconds}"),
+            Horizon::Close => formatter.write_str(CLOSE),
+        }
+    }
+}
+
+/// How many names, by prior-month dollar volume, market flow sums the prints of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarketSize(NonZeroU16);
+
+impl FromStr for MarketSize {
+    type Err = CountRefusal;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        positive_count(raw, u16::MAX).map(Self)
+    }
+}
+
 /// Seconds a price may age before the trader treats its symbol as unpriced, at most an hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StaleAfter(u16);
@@ -213,6 +268,8 @@ macro_rules! display_count {
 }
 
 display_count!(
+    ReadDelayMilliseconds,
+    MarketSize,
     FlatBeforeClose,
     OpeningSettleMinutes,
     StaleAfter,
@@ -244,11 +301,34 @@ impl From<ParameterRefusal> for ParametersRefusal {
     }
 }
 
+/// What the live fold is declared under: the instants a decision reads, the halt rule, and the market set's size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldSettings {
+    point_in_time: PointInTime,
+    halts: HaltRule,
+    market: UniverseSize,
+}
+
+impl FoldSettings {
+    pub fn point_in_time(&self) -> PointInTime {
+        self.point_in_time
+    }
+
+    pub fn halts(&self) -> HaltRule {
+        self.halts
+    }
+
+    pub fn market(&self) -> UniverseSize {
+        self.market
+    }
+}
+
 /// The trader's settings.
 #[derive(Debug, Clone)]
 pub struct Parameters {
     universe: Universe,
     settings: SessionSettings,
+    fold: FoldSettings,
     directories: Directories,
 }
 
@@ -312,6 +392,25 @@ impl Parameters {
             DEFAULT_OPENING_SETTLE,
             &mut resolved,
         )?;
+        // The read delay, the longest horizon, the halt rule and the market set are what a model is read under, so a
+        // trader states each deliberately.
+        let read_delay: ReadDelayMilliseconds =
+            record_required(read(Parameter::ReadDelayMilliseconds)?, &mut resolved)?;
+        let longest: LongestHorizon =
+            record_required(read(Parameter::LongestHorizonSeconds)?, &mut resolved)?;
+        let halts: HaltRule = record_required(read(Parameter::HaltRule)?, &mut resolved)?;
+        let market: MarketSize =
+            record_required(read(Parameter::MarketUniverseSize)?, &mut resolved)?;
+        let fold = FoldSettings {
+            point_in_time: PointInTime::new(
+                ReadDelay::from_milliseconds(u32::from(read_delay.0)),
+                EntryWindow::new(opening_settle.0, flat_before_close.0),
+                longest.0,
+                KnownAtSource::SipStamp,
+            ),
+            halts,
+            market: UniverseSize::new(market.0),
+        };
         let patience =
             Patience::new(poll.into(), open_for.into()).map_err(ParametersRefusal::Patience)?;
         let stale_after =
@@ -331,6 +430,7 @@ impl Parameters {
         let parameters = Self {
             universe,
             settings,
+            fold,
             directories: Directories::resolved(supplied, &mut resolved)?,
         };
         Ok((parameters, ConfigurationResolved::new(resolved)))
@@ -342,6 +442,10 @@ impl Parameters {
 
     pub fn settings(&self) -> SessionSettings {
         self.settings
+    }
+
+    pub fn fold(&self) -> FoldSettings {
+        self.fold
     }
 
     pub fn journal_directory(&self) -> &Path {
@@ -360,13 +464,20 @@ mod tests {
     use super::*;
     use crate::common::journal::ParameterSource;
 
-    const REQUIRED: [(Parameter, &str); 6] = [
+    const REQUIRED: [(Parameter, &str); 10] = [
         (Parameter::Universe, "SPY, QQQ"),
         (Parameter::GrossLimit, "1000"),
         (Parameter::PerNameLimit, "500.5"),
         (Parameter::DailyLossLimit, "50"),
         (Parameter::PerNameLossLimit, "20"),
         (Parameter::FlatBeforeCloseMinutes, "15"),
+        (Parameter::ReadDelayMilliseconds, "1000"),
+        (Parameter::LongestHorizonSeconds, "120"),
+        (
+            Parameter::HaltRule,
+            "conditions_and_quote_gap_milliseconds=30000",
+        ),
+        (Parameter::MarketUniverseSize, "1000"),
     ];
 
     /// The required values with `parameter`'s replaced by `value`.
@@ -421,7 +532,56 @@ mod tests {
                 ("order_poll_milliseconds", "500", ParameterSource::Default),
                 ("order_open_seconds", "30", ParameterSource::Default),
                 ("opening_settle_minutes", "10", ParameterSource::Default),
+                ("market_universe_size", "1000", ParameterSource::Environment),
+                (
+                    "read_delay_milliseconds",
+                    "1000",
+                    ParameterSource::Environment
+                ),
+                (
+                    "longest_horizon_seconds",
+                    "120",
+                    ParameterSource::Environment
+                ),
+                (
+                    "halt_rule",
+                    "conditions_and_quote_gap_milliseconds=30000",
+                    ParameterSource::Environment
+                ),
             ]
+        );
+        let fold = parameters.fold();
+        assert_eq!(
+            fold.point_in_time(),
+            PointInTime::new(
+                ReadDelay::from_milliseconds(1_000),
+                EntryWindow::new(10, 15),
+                Horizon::After(NonZeroU32::new(120).unwrap()),
+                KnownAtSource::SipStamp,
+            )
+        );
+        assert_eq!(
+            fold.market(),
+            UniverseSize::new(NonZeroU16::new(1_000).unwrap())
+        );
+        assert_eq!(
+            fold.halts().to_string(),
+            "conditions_and_quote_gap_milliseconds=30000"
+        );
+    }
+
+    /// The longest horizon reads whole seconds or `close` and writes them back as read.
+    #[test]
+    fn test_the_longest_horizon_reads_seconds_or_the_close() {
+        assert_eq!(
+            "close".parse::<LongestHorizon>(),
+            Ok(LongestHorizon(Horizon::Close))
+        );
+        assert_eq!("90".parse::<LongestHorizon>().unwrap().to_string(), "90");
+        assert_eq!("0".parse::<LongestHorizon>(), Err(CountRefusal::Zero));
+        assert_eq!(
+            "23401".parse::<LongestHorizon>(),
+            Err(CountRefusal::PastMost { most: 23_400 })
         );
     }
 

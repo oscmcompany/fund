@@ -434,29 +434,29 @@ impl DecisionQuotes for MarketState {
     }
 }
 
-/// The triggering read's touch for its own name, and the market state's quote for every other name.
+/// The triggering read's touch for its own name, and `others`' quote for every other name.
 #[derive(Debug, Clone, Copy)]
-pub struct ReadQuotes<'a> {
-    state: &'a MarketState,
+pub struct ReadQuotes<'a, Q> {
+    others: Q,
     symbol: &'a Symbol,
     touch: DecisionQuote,
 }
 
-impl<'a> ReadQuotes<'a> {
-    pub fn new(state: &'a MarketState, symbol: &'a Symbol, touch: DecisionQuote) -> Self {
+impl<'a, Q: DecisionQuotes> ReadQuotes<'a, Q> {
+    pub fn new(others: Q, symbol: &'a Symbol, touch: DecisionQuote) -> Self {
         Self {
-            state,
+            others,
             symbol,
             touch,
         }
     }
 }
 
-impl DecisionQuotes for ReadQuotes<'_> {
+impl<Q: DecisionQuotes> DecisionQuotes for ReadQuotes<'_, Q> {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
         match symbol == self.symbol {
             true => self.touch,
-            false => MarketState::decision_quote(self.state, symbol),
+            false => self.others.decision_quote(symbol),
         }
     }
 }

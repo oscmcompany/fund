@@ -66,6 +66,8 @@ pub enum Parameter {
     ReadDelayMilliseconds,
     /// Longest horizon in seconds a study or trader holds a position for, or `close`.
     LongestHorizonSeconds,
+    /// How a name reads as halted: its quote conditions alone, or those and a silence of a gap, in milliseconds.
+    HaltRule,
 }
 
 impl Parameter {
@@ -213,6 +215,7 @@ mod tests {
                 "FUND_MARKET_UNIVERSE_SIZE",
                 "FUND_READ_DELAY_MILLISECONDS",
                 "FUND_LONGEST_HORIZON_SECONDS",
+                "FUND_HALT_RULE",
             ]
         );
     }
