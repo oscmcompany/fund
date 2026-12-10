@@ -263,20 +263,14 @@ impl MinuteTape for Alpaca {
     }
 }
 
-/// A minute stream-down since `since` whose read back failed with `error`, as journaled.
-fn incomplete(since: DateTime<Utc>, error: FetchError) -> Incomplete {
+/// Why a minute's read back failed with `error`, as journaled.
+fn incomplete(error: FetchError) -> Incomplete {
     match error {
-        FetchError::Refused { status, body } => Incomplete::ReadBackRefused {
-            since,
-            status,
-            body,
-        },
-        FetchError::Exhausted { attempts, last } => Incomplete::ReadBackExhausted {
-            since,
-            attempts,
-            last,
-        },
-        FetchError::Malformed { reason } => Incomplete::ReadBackMalformed { since, reason },
+        FetchError::Refused { status, body } => Incomplete::ReadBackRefused { status, body },
+        FetchError::Exhausted { attempts, last } => {
+            Incomplete::ReadBackExhausted { attempts, last }
+        }
+        FetchError::Malformed { reason } => Incomplete::ReadBackMalformed { reason },
     }
 }
 
@@ -690,7 +684,7 @@ impl<D: Decide> Session<D> {
                     if end + self.wait(start) + READ_BACK_PATIENCE <= now =>
                 {
                     tracing::warn!(minute = %start, %since, %error, "Minute abandoned");
-                    let abandoned = MinuteAbandoned::new(start, incomplete(since, error));
+                    let abandoned = MinuteAbandoned::new(start, since, incomplete(error));
                     if let Err(error) = journal.append(now, Observation::MinuteAbandoned(abandoned))
                     {
                         self.halt(journal, journal_refused(&error));
@@ -3336,8 +3330,8 @@ mod tests {
             incomplete,
             [serde_json::json!({
                 "start": "2026-10-07T14:01:00Z",
+                "since": "2026-10-07T14:01:05Z",
                 "cause": {"read_back_exhausted": {
-                    "since": "2026-10-07T14:01:05Z",
                     "attempts": 3,
                     "last": "timed out"
                 }}

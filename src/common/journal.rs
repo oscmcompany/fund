@@ -1393,8 +1393,8 @@ mod tests {
             }),
             Observation::MinuteAbandoned(MinuteAbandoned::new(
                 "2026-10-07T14:03:00Z".parse().unwrap(),
+                "2026-10-07T14:02:31Z".parse().unwrap(),
                 Incomplete::ReadBackExhausted {
-                    since: "2026-10-07T14:02:31Z".parse().unwrap(),
                     attempts: 3,
                     last: "timed out".to_string(),
                 },
@@ -1449,7 +1449,7 @@ mod tests {
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
                 r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}}}}"#.to_string(),
-                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","cause":{"read_back_exhausted":{"since":"2026-10-07T14:02:31Z","attempts":3,"last":"timed out"}}}}"#.to_string(),
+                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","since":"2026-10-07T14:02:31Z","cause":{"read_back_exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":null}}"#.to_string(),

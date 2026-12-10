@@ -677,40 +677,35 @@ impl BarBuilt {
 }
 
 /// A minute whose trades the trader could not hold whole, journaled as `minute_abandoned` in place of its bars, which
-/// are never built, nor any decision bar spanning it.
+/// are never built, nor any decision bar spanning it: the stream was down from `since` and reading the minute back
+/// failed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MinuteAbandoned {
     start: DateTime<Utc>,
+    since: DateTime<Utc>,
     cause: Incomplete,
 }
 
 impl MinuteAbandoned {
-    pub fn new(start: DateTime<Utc>, cause: Incomplete) -> Self {
-        Self { start, cause }
+    pub fn new(start: DateTime<Utc>, since: DateTime<Utc>, cause: Incomplete) -> Self {
+        Self {
+            start,
+            since,
+            cause,
+        }
     }
 }
 
-/// Why a minute's trades could not be held whole: the stream was down from `since` and reading the minute back failed.
+/// Why reading a minute back failed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Incomplete {
     /// The read back was refused with `status`.
-    ReadBackRefused {
-        since: DateTime<Utc>,
-        status: u16,
-        body: String,
-    },
+    ReadBackRefused { status: u16, body: String },
     /// The read back still failed after `attempts`.
-    ReadBackExhausted {
-        since: DateTime<Utc>,
-        attempts: u32,
-        last: String,
-    },
+    ReadBackExhausted { attempts: u32, last: String },
     /// The read back answered a body that did not parse.
-    ReadBackMalformed {
-        since: DateTime<Utc>,
-        reason: String,
-    },
+    ReadBackMalformed { reason: String },
 }
 
 impl RollsUp for TradeBar {
