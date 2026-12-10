@@ -71,6 +71,11 @@ impl Members {
         self
     }
 
+    /// The names folded only for their quote in force, never read.
+    pub fn watched(&self) -> &BTreeSet<Symbol> {
+        &self.watched
+    }
+
     /// Every name the fold accepts: the traded, market, index and watched names, a name in two of them given twice.
     pub fn names(&self) -> impl Iterator<Item = &Symbol> {
         self.traded

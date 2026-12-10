@@ -418,6 +418,52 @@ impl TargetDecided {
             decision,
         }
     }
+
+    /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when.
+    pub fn repeats(&self, earlier: &TargetDecided) -> bool {
+        self.wanted == earlier.wanted
+            && self.barred == earlier.barred
+            && self.decision == earlier.decision
+    }
+}
+
+/// The reads of one name whose decision repeated the last one journaled, and the slowest decide step among them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepeatedReads {
+    reads: u64,
+    largest_step_microseconds: u64,
+}
+
+/// Every read whose decision repeated the last one journaled, by the read's name, tallied rather than journaled and
+/// journaled once at the session's close or halt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadsTallied {
+    repeated: BTreeMap<Symbol, RepeatedReads>,
+}
+
+impl ReadsTallied {
+    /// Counts one more repeated read of `symbol`, whose decide step took `latency`.
+    pub fn add(&mut self, symbol: &Symbol, latency: DecideLatency) {
+        let tallied = self.repeated.entry(symbol.clone()).or_default();
+        tallied.reads += 1;
+        tallied.largest_step_microseconds = tallied
+            .largest_step_microseconds
+            .max(latency.step_microseconds());
+    }
+
+    pub fn repeated(&self) -> &BTreeMap<Symbol, RepeatedReads> {
+        &self.repeated
+    }
+}
+
+impl RepeatedReads {
+    pub fn reads(self) -> u64 {
+        self.reads
+    }
+
+    pub fn largest_step_microseconds(self) -> u64 {
+        self.largest_step_microseconds
+    }
 }
 
 /// One way a solver lowered a target, with the reading that forced it.

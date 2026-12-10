@@ -26,7 +26,9 @@ use crate::common::order::{
 use crate::common::playbook::Played;
 use crate::common::problem::formulate;
 use crate::common::reconcile::rounding_allowance;
-use crate::common::risk::{DecideLatency, DecisionTrigger, Limits, NameLosses, TargetDecided};
+use crate::common::risk::{
+    DecideLatency, DecisionTrigger, Limits, NameLosses, ReadsTallied, TargetDecided,
+};
 use crate::common::solver::Solver;
 pub use crate::common::standing::Standing;
 use crate::common::standing::{BookFlattened, HaltCause, SessionHalted, backstop_at, backstop_due};
@@ -300,6 +302,10 @@ pub struct Session<D: Decide> {
     flattened: Option<BookFlattened>,
     /// What the session's decisions priced and admitted.
     viability: ViabilityTally,
+    /// The last decision journaled, which a read's decision is journaled only when it differs from.
+    last_journaled: Option<TargetDecided>,
+    /// The reads whose decision repeated the last one journaled.
+    repeated: ReadsTallied,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -412,6 +418,8 @@ impl<D: Decide> Session<D> {
             standing: Standing::Trading,
             flattened: None,
             viability: ViabilityTally::default(),
+            last_journaled: None,
+            repeated: ReadsTallied::default(),
         }
     }
 
@@ -447,6 +455,15 @@ impl<D: Decide> Session<D> {
             iso_line,
             None,
         ))
+    }
+
+    /// Journals the reads whose decision repeated the last one journaled, once, at the session's close or halt.
+    pub fn journal_repeated_reads(
+        &self,
+        now: DateTime<Utc>,
+        journal: &mut Journal,
+    ) -> std::io::Result<()> {
+        journal.append(now, Observation::ReadsTallied(self.repeated.clone()))
     }
 
     pub fn standing(&self) -> &Standing {
@@ -756,7 +773,7 @@ impl<D: Decide> Session<D> {
     }
 
     /// Takes the strategy's decision at `trigger` through risk, the guard and the broker, then reconciles, journaling
-    /// the decision with its trigger and the decide step's latency.
+    /// the decision with its trigger and the decide step's latency unless a read repeats the last one journaled.
     async fn act(
         &mut self,
         now: DateTime<Utc>,
@@ -822,11 +839,24 @@ impl<D: Decide> Session<D> {
             solver,
             solution.clone(),
         );
-        if let Err(error) = journal.append(now, Observation::TargetDecided(decided)) {
-            self.halt(journal, journal_refused(&error));
-            return Err(SessionError::Journal(JournalFailure::before_any_order(
-                error,
-            )));
+        let repeated = self
+            .last_journaled
+            .as_ref()
+            .is_some_and(|last| decided.repeats(last));
+        // A read repeating the last decision is only tallied, since a liquid name's every quote is a read; it still
+        // trades below, as an unchanged target against a moved book may.
+        match (trigger, repeated) {
+            (Trigger::Read(read), true) => self.repeated.add(read.symbol(), latency),
+            (Trigger::Read(_), false) | (Trigger::Bar { .. }, _) => {
+                if let Err(error) = journal.append(now, Observation::TargetDecided(decided.clone()))
+                {
+                    self.halt(journal, journal_refused(&error));
+                    return Err(SessionError::Journal(JournalFailure::before_any_order(
+                        error,
+                    )));
+                }
+                self.last_journaled = Some(decided);
+            }
         }
         let solution = match solution {
             Ok(solution) => solution,
@@ -1775,6 +1805,151 @@ mod tests {
             session.book.position(&aaa),
             Position::from_units(99_900_099)
         );
+    }
+
+    /// A strategy that wants one SPY share while SPY's last one-minute close is at most $700, and two above it.
+    #[derive(Clone)]
+    struct CloseShares;
+
+    impl Strategy for CloseShares {
+        fn decide(&self, state: &MarketState, _: &Book) -> Target {
+            let above = state
+                .last_close(&spy(), BarInterval::OneMinute)
+                .is_some_and(|close| close.price() > Price::from_ticks(700_000_000).unwrap());
+            let shares = match above {
+                true => 2,
+                false => 1,
+            };
+            Target::new(BTreeMap::from([(spy(), Shares::whole(shares).unwrap())]))
+        }
+    }
+
+    /// A funded session of SPY opened at 14:00 exercising `strategy`, SPY's last close $700 at 14:09.
+    fn session_reading<S: Strategy>(strategy: S) -> Session<Exercised<S>> {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let settings = SessionSettings::new(
+            DecisionInterval::FiveMinute,
+            limits,
+            Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+            Staleness::new(TimeDelta::minutes(5)).unwrap(),
+            MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            OpeningSettle::new(TimeDelta::zero()).unwrap(),
+        );
+        let mut session = session_of(
+            strategy,
+            settings,
+            vec![spy()],
+            funded,
+            dollars(10_000),
+            losses,
+            (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        session.fold_in(MarketEvent::Trades(closing("SPY", "14:09:00", 700_000_000)));
+        session
+    }
+
+    /// A read of SPY at `instant`, handed to the session a second later.
+    async fn read_spy<D: Decide>(
+        session: &mut Session<D>,
+        instant: &str,
+        broker: &Filling,
+        journal: &mut Journal,
+    ) {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let read = fixtures::read_when("SPY", at(instant), 1.0, touch);
+        session
+            .on_read(at(instant) + TimeDelta::seconds(1), &read, broker, journal)
+            .await
+            .unwrap();
+    }
+
+    /// Three reads deciding the same target journal the first decision alone, the other two only tallied, and the
+    /// tally journals with both reads and the slowest step among them, which a paused clock holds at zero.
+    #[tokio::test(start_paused = true)]
+    async fn test_reads_repeating_a_decision_are_tallied_rather_than_journaled() {
+        let mut session = session_reading(OneShare);
+        let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let (mut journal, directory) = journal();
+        for instant in ["14:10:00", "14:10:01", "14:10:02"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        session
+            .journal_repeated_reads(at("16:00:00"), &mut journal)
+            .unwrap();
+        let events = journaled(&directory);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == "target_decided")
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(events.last(), Some(&"reads_tallied"));
+        assert_eq!(
+            payloads(&directory).last().unwrap(),
+            &serde_json::json!({
+                "repeated": {"SPY": {"reads": 2, "largest_step_microseconds": 0}}
+            })
+        );
+        assert_eq!(
+            session.book.position(&spy()),
+            Position::from_units(1_000_000)
+        );
+    }
+
+    /// A read whose target moved from the last journaled decision is journaled again, a read repeating it is tallied,
+    /// and a bar's decision is journaled even when it repeats.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_changed_read_and_every_bar_are_journaled() {
+        let mut session = session_reading(CloseShares);
+        let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let (mut journal, directory) = journal();
+        read_spy(&mut session, "14:10:00", &broker, &mut journal).await;
+        read_spy(&mut session, "14:10:01", &broker, &mut journal).await;
+        session.fold_in(MarketEvent::Trades(closing("SPY", "14:10:00", 710_000_000)));
+        read_spy(&mut session, "14:11:00", &broker, &mut journal).await;
+        read_spy(&mut session, "14:11:01", &broker, &mut journal).await;
+        session
+            .act(
+                at("14:12:00"),
+                Trigger::Bar {
+                    end: at("14:10:00"),
+                },
+                &broker,
+                &mut journal,
+            )
+            .await
+            .unwrap();
+        let wanted: Vec<serde_json::Value> = records(&directory)
+            .iter()
+            .filter(|record| record.observation().event_type() == "target_decided")
+            .map(|record| serde_json::to_value(record.observation()).unwrap()["payload"].clone())
+            .map(|payload| payload["wanted"]["SPY"].clone())
+            .collect();
+        assert_eq!(
+            wanted,
+            [
+                serde_json::json!(1_000_000),
+                serde_json::json!(2_000_000),
+                serde_json::json!(2_000_000)
+            ]
+        );
+        assert_eq!(session.repeated.repeated()[&spy()].reads(), 2);
     }
 
     /// Prints fold into minute bars as each minute's wait passes; nothing is decided before the 14:05 bar is built, and

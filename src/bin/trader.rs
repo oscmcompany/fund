@@ -22,7 +22,7 @@ use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext}
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{Observation, SessionOpened};
+use fund::common::journal::{NamesWatched, Observation, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -584,6 +584,13 @@ async fn trade(
             Observation::SessionOpened(SessionOpened::new(today, &opened, opening)),
         )
         .map_err(|error| refused(StartRefusal::Journal(error)))?;
+    let watched = fold.members().watched().clone();
+    journal
+        .append(
+            started,
+            Observation::NamesWatched(NamesWatched::new(watched)),
+        )
+        .map_err(|error| refused(StartRefusal::Journal(error)))?;
     tracing::info!(
         %open,
         %close,
@@ -741,8 +748,8 @@ async fn trade(
     ran
 }
 
-/// Journals the session's viability reading from the `opened` book and every fill since the open, at a halt or the
-/// close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
+/// Journals the session's repeated reads and its viability reading from the `opened` book and every fill since the open,
+/// at a halt or the close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
 async fn journal_viability<D: Decide>(
     session: &Session<D>,
     broker: &CachedTradability<PaperAccount>,
@@ -752,6 +759,9 @@ async fn journal_viability<D: Decide>(
     coverage: CoverageRead,
     journal: &mut Journal,
 ) {
+    if let Err(error) = session.journal_repeated_reads(Utc::now(), journal) {
+        tracing::error!(%error, "Repeated reads were not journaled");
+    }
     let fills = match broker.inner().fills(today.midnight()).await {
         Ok(fills) => fills,
         Err(error) => {

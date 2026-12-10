@@ -1,7 +1,7 @@
 //! The journal's records: observations only, one record per state change, each line naming the schema version that
 //! wrote it so a reader never infers it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
@@ -25,7 +25,7 @@ use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnres
 use crate::common::parameter::Parameter;
 use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
-use crate::common::risk::TargetDecided;
+use crate::common::risk::{ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
@@ -235,6 +235,7 @@ pub enum Observation {
     BookReconciled(BookReconciled),
     TargetDecided(TargetDecided),
     SessionOpened(SessionOpened),
+    NamesWatched(NamesWatched),
     BarBuilt(BarBuilt),
     PlaybookRead(PlaybookRead),
     PlaybookUploaded(PlaybookUploaded),
@@ -243,6 +244,7 @@ pub enum Observation {
     SessionHalted(SessionHalted),
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),
+    ReadsTallied(ReadsTallied),
     SessionClosed(SessionClosed),
 }
 
@@ -287,6 +289,19 @@ impl SessionOpened {
             positions: book.positions().clone(),
             opening,
         }
+    }
+}
+
+/// The names a trading session's fold watched for their quotes and never read, as the daily ranking left them out of
+/// the traded names; journaled once as the session opens, an empty set included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamesWatched {
+    names: BTreeSet<Symbol>,
+}
+
+impl NamesWatched {
+    pub fn new(names: BTreeSet<Symbol>) -> Self {
+        Self { names }
     }
 }
 
@@ -1363,6 +1378,17 @@ mod tests {
                 ),
                 Cash::from_units(9),
             )),
+            Observation::NamesWatched(NamesWatched::new(BTreeSet::from([
+                Symbol::new("AAPL").unwrap(),
+                Symbol::new("MSFT").unwrap(),
+            ]))),
+            Observation::ReadsTallied({
+                let mut tallied = crate::common::risk::ReadsTallied::default();
+                let symbol = Symbol::new("SPY").unwrap();
+                tallied.add(&symbol, DecideLatency::new(1_200, Some(40_000)));
+                tallied.add(&symbol, DecideLatency::new(900, Some(30_000)));
+                tallied
+            }),
             Observation::PlaybookRead(crate::common::playbook::PlaybookRead::new(
                 "roll_off_minutes = 5\n".to_string(),
             )),
@@ -1411,6 +1437,8 @@ mod tests {
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
+                r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
+                r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":null}}"#.to_string(),

@@ -987,6 +987,8 @@ pub(crate) mod tests {
                         | Observation::SessionHalted(_)
                         | Observation::BookFlattened(_)
                         | Observation::ViabilityRead(_)
+                        | Observation::ReadsTallied(_)
+                        | Observation::NamesWatched(_)
                         | Observation::SessionClosed(_)
                         | Observation::PlaybookRead(_)
                         | Observation::PlaybookUploaded(_)
