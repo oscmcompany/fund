@@ -281,6 +281,7 @@ mod tests {
                 cause: QuoteAbsence::NoneFolded,
             },
             features,
+            None,
         )
     }
 

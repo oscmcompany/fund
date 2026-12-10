@@ -12,6 +12,8 @@ use crate::common::book::Side;
 use crate::common::cost::FillBound;
 use crate::common::fold::FoldEvent;
 use crate::common::fold::event::{EventNumber, QuoteSides};
+pub use crate::common::fold::halt::{HaltRule, HaltSignal, QuoteGap, QuoteGapRefusal};
+use crate::common::fold::halt::{NameHalt, Span};
 use crate::common::fold::read::{Feature, FeatureValue, IndexName, Read};
 pub use crate::common::fold::timing::Horizon;
 use crate::common::fold::timing::last_read;
@@ -20,7 +22,6 @@ use crate::common::laboratory::entry::{
     side_index, trailing_spread,
 };
 use crate::common::market::quote_bars::{Spread, StandingQuote};
-use crate::common::market::quote_conditions::Halt;
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::order::DecisionQuote;
 use crate::common::time::calendar::TradingSession;
@@ -151,86 +152,6 @@ impl HorizonLabel {
     pub fn net(&self) -> Result<f64, IndexUnquoted> {
         self.index.map(|index| self.raw - index)
     }
-}
-
-/// What tells the labeler a name is halted across a probe: its quote conditions alone, or those and a silence of a
-/// `QuoteGap` around the probe, for tapes whose quotes carry no halt codes and pauses a vendor marks only by
-/// withdrawing its quotes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HaltRule {
-    /// Conditions alone; a pause no resumption code closes ends at the first firm quote after a print of the name or
-    /// `unresumed_pause` into it.
-    Conditions { unresumed_pause: TimeDelta },
-    /// Conditions and a silence of the gap, which also bounds a pause no resumption code closes.
-    QuoteGap(QuoteGap),
-}
-
-/// How long a name must go without a firm quote or a print to read as halted, positive by construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuoteGap(TimeDelta);
-
-/// Why a quote gap was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum QuoteGapRefusal {
-    #[error("a quote gap must be positive, not {gap}")]
-    NotPositive { gap: TimeDelta },
-}
-
-impl QuoteGap {
-    pub fn new(gap: TimeDelta) -> Result<Self, QuoteGapRefusal> {
-        match gap > TimeDelta::zero() {
-            true => Ok(Self(gap)),
-            false => Err(QuoteGapRefusal::NotPositive { gap }),
-        }
-    }
-
-    pub fn span(self) -> TimeDelta {
-        self.0
-    }
-}
-
-impl HaltRule {
-    /// The setting a study journals the rule under.
-    pub fn setting(self) -> String {
-        match self {
-            Self::Conditions { unresumed_pause } => format!(
-                "conditions_unresumed_pause_milliseconds={}",
-                unresumed_pause.num_milliseconds()
-            ),
-            Self::QuoteGap(gap) => {
-                format!(
-                    "conditions_and_quote_gap_milliseconds={}",
-                    gap.span().num_milliseconds()
-                )
-            }
-        }
-    }
-
-    /// How long a pause no resumption code closes lasts before a firm quote alone ends it.
-    fn unresumed_pause(self) -> TimeDelta {
-        match self {
-            Self::Conditions { unresumed_pause } => unresumed_pause,
-            Self::QuoteGap(gap) => gap.span(),
-        }
-    }
-
-    /// Whether a silence from `last_seen` to `until` holds a probe inside it.
-    fn silent(self, last_seen: DateTime<Utc>, until: DateTime<Utc>) -> bool {
-        match self {
-            Self::Conditions { .. } => false,
-            Self::QuoteGap(gap) => until - last_seen >= gap.span(),
-        }
-    }
-}
-
-/// What marked a name halted across a probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum HaltSignal {
-    /// A quote condition paused the name and no firm quote has followed its resumption.
-    Condition,
-    /// No firm quote or print for at least the rule's gap around the probe.
-    QuoteGap,
 }
 
 /// Why a horizon's exit was read where it was.
@@ -556,41 +477,6 @@ impl Waiting {
     }
 }
 
-/// A halt or silence that has ended, as its start and end.
-type Span = (DateTime<Utc>, DateTime<Utc>);
-
-/// A name's halt as its quote conditions said: paused, or resumed and awaiting its first firm quote; a pause with no
-/// resumption code ends at the first firm quote after a print of the name or the rule's unresumed pause into it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodeHalt {
-    /// Paused at `since`; `printed` once the name has printed since, which a vendor's missing resumption code leaves
-    /// as the sign trading came back.
-    Paused {
-        since: DateTime<Utc>,
-        printed: bool,
-    },
-    Resumed {
-        since: DateTime<Utc>,
-    },
-}
-
-impl CodeHalt {
-    fn since(self) -> DateTime<Utc> {
-        match self {
-            Self::Paused { since, .. } | Self::Resumed { since } => since,
-        }
-    }
-
-    /// Whether a firm quote at `known_at` ends the halt: after a resumption, or after a print or `unresumed_pause`
-    /// into a pause no resumption code closed.
-    fn ended_by_firm_quote(self, known_at: DateTime<Utc>, unresumed_pause: TimeDelta) -> bool {
-        match self {
-            Self::Resumed { .. } => true,
-            Self::Paused { since, printed } => printed || known_at - since >= unresumed_pause,
-        }
-    }
-}
-
 /// Why a read was not tracked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TrackRefusal {
@@ -638,10 +524,8 @@ pub struct Labeler {
     before_halt: BTreeMap<Symbol, StandingQuote>,
     /// The latest instant tracked or observed, before which a read would see later quotes and miss prints.
     through: Option<DateTime<Utc>>,
-    /// Each name's latest firm quote or print, against which a silence is measured.
-    last_seen: BTreeMap<Symbol, DateTime<Utc>>,
-    /// The names a quote condition holds halted.
-    halted: BTreeMap<Symbol, CodeHalt>,
+    /// Each name's halt state, advanced as the fold advances its own over the same events.
+    halts: BTreeMap<Symbol, NameHalt>,
     /// Per name, each halt and, under the quote-gap rule, each silence that has ended, as its start and end.
     spans: BTreeMap<Symbol, Vec<Span>>,
     /// Labels that span a halt or silence, counted as `count_span` and the silences found later settle them.
@@ -689,8 +573,7 @@ impl Labeler {
                 .unwrap_or(0),
             before_halt: BTreeMap::new(),
             through: None,
-            last_seen: BTreeMap::new(),
-            halted: BTreeMap::new(),
+            halts: BTreeMap::new(),
             spans: BTreeMap::new(),
             spanning: 0,
             undecided: BTreeMap::new(),
@@ -780,16 +663,17 @@ impl Labeler {
                 if !touched {
                     return;
                 }
-                if let Some(halt) = self.halted.get(symbol).copied()
-                    && halt.ended_by_firm_quote(known_at, self.rule.unresumed_pause())
-                {
-                    self.halted.remove(symbol);
+                let ended = self
+                    .halts
+                    .entry(symbol.clone())
+                    .or_default()
+                    .firm_quote(known_at, self.rule);
+                if let Some(span) = ended.code {
                     self.before_halt.remove(symbol);
-                    self.ended(symbol, halt.since(), known_at);
+                    self.ended(symbol, span);
                 }
-                self.silence(symbol, known_at);
+                self.silence(symbol, ended.silence);
                 self.settle(symbol, known_at, true, &mut emit);
-                self.last_seen.insert(symbol.clone(), known_at);
             }
             FoldEvent::Print(print) => {
                 let known_at = print.known_at();
@@ -798,37 +682,28 @@ impl Labeler {
                 if print.sets_high_low() {
                     self.fill(print.symbol(), known_at, print.price());
                 }
-                if let Some(CodeHalt::Paused { printed, .. }) = self.halted.get_mut(print.symbol())
-                {
-                    *printed = true;
-                }
-                self.silence(print.symbol(), known_at);
+                let silence = self
+                    .halts
+                    .entry(print.symbol().clone())
+                    .or_default()
+                    .printed(known_at, self.rule);
+                self.silence(print.symbol(), silence);
                 self.settle(print.symbol(), known_at, false, &mut emit);
-                self.last_seen.insert(print.symbol().clone(), known_at);
             }
             FoldEvent::Halt(update) => {
                 let known_at = update.known_at();
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
-                // A halt already open keeps the instant it opened at, and the firm quote in force when it did.
-                if !self.halted.contains_key(update.symbol())
-                    && let Some(quote) = self.quotes.get(update.symbol())
-                {
+                // A halt already open keeps the firm quote in force when it opened.
+                let opened = self
+                    .halts
+                    .entry(update.symbol().clone())
+                    .or_default()
+                    .halt(known_at, update.halt());
+                if opened && let Some(quote) = self.quotes.get(update.symbol()) {
                     self.before_halt
                         .insert(update.symbol().clone(), quote.clone());
                 }
-                let since = self
-                    .halted
-                    .get(update.symbol())
-                    .map_or(known_at, |halt| halt.since());
-                let halt = match update.halt() {
-                    Halt::Paused => CodeHalt::Paused {
-                        since,
-                        printed: false,
-                    },
-                    Halt::Resumed => CodeHalt::Resumed { since },
-                };
-                self.halted.insert(update.symbol().clone(), halt);
             }
             FoldEvent::Depth(update) => {
                 let known_at = update.known_at();
@@ -865,26 +740,26 @@ impl Labeler {
         }
     }
 
-    fn ended(&mut self, symbol: &Symbol, since: DateTime<Utc>, until: DateTime<Utc>) {
-        self.spans
-            .entry(symbol.clone())
-            .or_default()
-            .push((since, until));
+    fn ended(&mut self, symbol: &Symbol, span: Span) {
+        self.spans.entry(symbol.clone()).or_default().push(span);
     }
 
-    /// Records the silence an event of `symbol` at `known_at` ends, where the rule reads one.
-    fn silence(&mut self, symbol: &Symbol, known_at: DateTime<Utc>) {
-        let last = self.last_seen.get(symbol).copied();
-        let silent = last.is_some_and(|last| self.rule.silent(last, known_at));
-        if let Some(last) = last.filter(|_| silent) {
-            self.ended(symbol, last, known_at);
+    /// Records the `silence` an event of `symbol` ended, where the rule read one.
+    fn silence(&mut self, symbol: &Symbol, silence: Option<Span>) {
+        if let Some(span) = silence {
+            self.ended(symbol, span);
         }
         // Labels emitted inside this stretch span it if it was a silence.
         if let Some(undecided) = self.undecided.remove(symbol)
-            && silent
+            && silence.is_some()
         {
             self.spanning += undecided.len() as u64;
         }
+    }
+
+    /// `symbol`'s latest firm quote or print.
+    fn last_seen(&self, symbol: &Symbol) -> Option<DateTime<Utc>> {
+        self.halts.get(symbol).and_then(NameHalt::last_seen)
     }
 
     /// Counts `labeled` if its span overlaps a halt or silence of its name, now or once its name's open stretch since
@@ -905,7 +780,7 @@ impl Labeler {
         }
         let open = match self.rule {
             HaltRule::Conditions { .. } => false,
-            HaltRule::QuoteGap(_) => self.last_seen.get(symbol).is_some_and(|last| *last < to),
+            HaltRule::QuoteGap(_) => self.last_seen(symbol).is_some_and(|last| last < to),
         };
         if open {
             self.undecided
@@ -920,9 +795,8 @@ impl Labeler {
         let last_read = self.last_read;
         for (symbol, undecided) in std::mem::take(&mut self.undecided) {
             if self
-                .last_seen
-                .get(&symbol)
-                .is_some_and(|last| self.rule.silent(*last, last_read))
+                .last_seen(&symbol)
+                .is_some_and(|last| self.rule.silent(last, last_read))
             {
                 self.spanning += undecided.len() as u64;
             }
@@ -930,14 +804,14 @@ impl Labeler {
         self.spanning
     }
 
-    /// Whether `symbol` is halted at `at`, so a read of it may not enter: a quote condition holds it, or the rule
-    /// already reads its silence since its last firm quote or print as one.
-    pub fn halted(&self, symbol: &Symbol, at: DateTime<Utc>) -> bool {
-        self.halted.contains_key(symbol)
-            || self
-                .last_seen
-                .get(symbol)
-                .is_some_and(|last| self.rule.silent(*last, at))
+    /// `symbol`'s halt state, the same the fold holds at a read of it.
+    pub fn halt(&self, symbol: &Symbol) -> NameHalt {
+        self.halts.get(symbol).copied().unwrap_or_default()
+    }
+
+    /// Whether `symbol` is halted at `at` under the labeler's rule, and what says so.
+    pub fn halted(&self, symbol: &Symbol, at: DateTime<Utc>) -> Option<HaltSignal> {
+        self.halt(symbol).at(at, self.rule)
     }
 
     /// Whether a horizon or resting label's span, from its read to its exit or its window's end, overlaps a halt or
@@ -953,14 +827,13 @@ impl Labeler {
             Labeled::AwaitingClose(_) | Labeled::Close(_) => return false,
         };
         let open = self
-            .halted
-            .get(symbol)
+            .halt(symbol)
+            .code()
             .is_some_and(|halt| halt.since() < to);
         // A silence no event has ended yet, as one a held probe is booked through at the last read.
         let silent = self
-            .last_seen
-            .get(symbol)
-            .is_some_and(|last| *last < to && self.rule.silent(*last, to));
+            .last_seen(symbol)
+            .is_some_and(|last| last < to && self.rule.silent(last, to));
         open || silent
             || self
                 .spans
@@ -981,7 +854,7 @@ impl Labeler {
         let Some(waiting) = self.waiting.remove(symbol) else {
             return;
         };
-        let free = !self.halted.contains_key(symbol);
+        let free = self.halt(symbol).code().is_none();
         let mut still = Vec::new();
         for mut probe in waiting {
             if touched {
@@ -1063,8 +936,7 @@ impl Labeler {
             closing,
             closed,
             resting_open,
-            last_seen,
-            halted,
+            halts,
             extremes,
             before_halt,
             waiting,
@@ -1084,6 +956,7 @@ impl Labeler {
                     break;
                 }
                 let quote = &quotes[&read.symbol];
+                let halt = halts.get(&read.symbol).copied().unwrap_or_default();
                 emit(match (*probe, past) {
                     (Probe::After(seconds), true) => Labeled::Horizon(read.forward(AtHorizon {
                         horizon: Horizon::After(seconds),
@@ -1092,7 +965,7 @@ impl Labeler {
                         cause: ExitCause::Horizon,
                     })),
                     (Probe::After(seconds), false)
-                        if !halted.contains_key(&read.symbol)
+                        if halt.code().is_none()
                             && matches!(rule, HaltRule::Conditions { .. }) =>
                     {
                         Labeled::Horizon(read.forward(AtHorizon {
@@ -1118,13 +991,8 @@ impl Labeler {
                                 probed_at: instant,
                                 quote: quote.clone(),
                                 index: index_mid,
-                                last_seen: last_seen
-                                    .get(&read.symbol)
-                                    .copied()
-                                    .unwrap_or(read.touch.since()),
-                                halted: halted
-                                    .contains_key(&read.symbol)
-                                    .then_some(HaltSignal::Condition),
+                                last_seen: halt.last_seen().unwrap_or(read.touch.since()),
+                                halted: halt.code().map(|_| HaltSignal::Condition),
                                 adverse: extremes.get(&read.symbol).map_or_else(
                                     Adverse::default,
                                     |seconds| {
@@ -1337,6 +1205,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::common::market::quote_conditions::Halt;
     use crate::common::fold::event::{PrintUpdate, PrintVenue, QuoteUpdate};
     use crate::common::fold::read::Features;
     use crate::common::laboratory::entry::Resting;
@@ -1412,6 +1281,7 @@ mod tests {
             instant(milliseconds),
             DecisionQuote::Quoted(LastQuote::of_standing(&standing(quoted_at, bid, ask))),
             Features::measure(|_| Ok(20.0)),
+            None,
         )
     }
 
@@ -1653,9 +1523,9 @@ mod tests {
         );
         labeler.observe(&halt("AAA", 1_000, Halt::Paused), |_| {});
         labeler.observe(&quote("AAA", 62_000, two_sided(990, 992)), |_| {});
-        assert!(labeler.halted(&symbol("AAA"), instant(0)));
+        assert!(labeler.halted(&symbol("AAA"), instant(0)).is_some());
         labeler.observe(&quote("AAA", 121_500, two_sided(990, 992)), |_| {});
-        assert!(!labeler.halted(&symbol("AAA"), instant(0)));
+        assert!(!labeler.halted(&symbol("AAA"), instant(0)).is_some());
     }
 
     /// A pause no resumption code closes ends at the first firm quote after a print of the name, or after
@@ -1676,11 +1546,11 @@ mod tests {
             labeler.observe(&halt("AAA", 1_000, Halt::Paused), |labeled| {
                 labels.push(labeled)
             });
-            assert!(labeler.halted(&symbol("AAA"), instant(0)));
+            assert!(labeler.halted(&symbol("AAA"), instant(0)).is_some());
             for event in events {
                 labeler.observe(&event, |labeled| labels.push(labeled));
             }
-            let still = labeler.halted(&symbol("AAA"), instant(0));
+            let still = labeler.halted(&symbol("AAA"), instant(0)).is_some();
             labeler.close(|labeled| labels.push(labeled));
             let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
             (five.exit_at(), still)
@@ -1780,9 +1650,9 @@ mod tests {
     fn test_a_silence_already_long_enough_at_a_read_halts_the_name() {
         let mut labeler = gapped(60);
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        assert!(!labeler.halted(&symbol("AAA"), instant(30_000)));
-        assert!(labeler.halted(&symbol("AAA"), instant(61_000)));
-        assert!(!labeler.halted(&symbol("BBB"), instant(61_000)));
+        assert!(!labeler.halted(&symbol("AAA"), instant(30_000)).is_some());
+        assert!(labeler.halted(&symbol("AAA"), instant(61_000)).is_some());
+        assert!(!labeler.halted(&symbol("BBB"), instant(61_000)).is_some());
     }
 
     /// A label emitted inside a stretch later found to be a silence is counted once the silence ends, not missed for
@@ -2647,6 +2517,7 @@ mod tests {
             instant(500),
             crossed,
             Features::measure(|_| Ok(1.0)),
+            None,
         );
         assert_eq!(
             event_row(&untouched, &exit, &resting),
@@ -2660,6 +2531,7 @@ mod tests {
                 instant(500),
                 first.touch(),
                 Features::measure(|_| Ok(basis_points)),
+                None,
             );
             assert_eq!(
                 event_row(&negative, &exit, &resting),

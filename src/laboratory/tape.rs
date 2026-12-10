@@ -1278,6 +1278,11 @@ pub(crate) mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
+    const HALTS: crate::common::fold::halt::HaltRule = crate::common::fold::halt::HaltRule::Conditions {
+        unresumed_pause: TimeDelta::seconds(60),
+    };
     use parquet::data_type::ByteArray;
     use parquet::file::statistics::ValueStatistics;
 
@@ -2141,7 +2146,7 @@ pub(crate) mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let mut fold = EventFold::open(&session(), point_in_time, members()).unwrap();
+        let mut fold = EventFold::open(&session(), point_in_time, members(), HALTS).unwrap();
         let mut reads = Vec::new();
         for event in tape.events() {
             fold.apply(event, |read| reads.push(read)).unwrap();

@@ -5,6 +5,7 @@ pub mod context;
 pub mod decay;
 pub mod depth;
 pub mod event;
+pub mod halt;
 pub mod lookback;
 pub mod market;
 pub mod name;
@@ -18,6 +19,7 @@ use chrono::{DateTime, Utc};
 
 use self::context::SessionContext;
 use self::event::{DepthUpdate, EventNumber, HaltUpdate, PrintUpdate, QuoteUpdate};
+use self::halt::HaltRule;
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
@@ -135,7 +137,7 @@ pub enum Applied {
     Print,
     /// A traded name's venue book, folded into its name's depth; depth never schedules a read.
     Depth,
-    /// A name's halt or resumption, which moves nothing the fold holds and schedules no read.
+    /// A name's halt or resumption, which moves its halt state and schedules no read.
     Halt,
     /// A traded name's valid update whose read falls due at `at`, taking over any read of the name at that instant.
     Scheduled {
@@ -188,6 +190,7 @@ pub enum ReadRefusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventFold {
     point_in_time: PointInTime,
+    halts: HaltRule,
     hours: (DateTime<Utc>, DateTime<Utc>),
     entry_window: (DateTime<Utc>, DateTime<Utc>),
     members: Members,
@@ -201,12 +204,13 @@ pub struct EventFold {
 }
 
 impl EventFold {
-    /// A fold of `session`, refusing an empty entry window on the session, a context built for another session, whose
-    /// daily closes may include this one's, or a market set selected for another session.
+    /// A fold of `session` reading halts under `halts`, refusing an empty entry window on the session, a context built
+    /// for another session, whose daily closes may include this one's, or a market set selected for another session.
     pub fn open(
         session: &TradingSession,
         point_in_time: PointInTime,
         members: Members,
+        halts: HaltRule,
     ) -> Result<Self, OpenRefusal> {
         let (open, close) = session.hours();
         let entry_window = point_in_time.instants(session)?;
@@ -230,6 +234,7 @@ impl EventFold {
         }
         Ok(Self {
             point_in_time,
+            halts,
             hours: (open, close),
             entry_window,
             members,
@@ -243,6 +248,10 @@ impl EventFold {
 
     pub fn point_in_time(&self) -> PointInTime {
         self.point_in_time
+    }
+
+    pub fn halts(&self) -> HaltRule {
+        self.halts
     }
 
     /// Emits each read due strictly before the event's `known_at` (or, for a `Clock`, at or before its instant), then
@@ -273,6 +282,11 @@ impl EventFold {
                     Opening::Refused,
                     &mut emit,
                 )?;
+                self.names
+                    .entry(update.symbol().clone())
+                    .or_default()
+                    .halt_mut()
+                    .halt(update.known_at(), update.halt());
                 Ok(Applied::Halt)
             }
             FoldEvent::Depth(update) => {
@@ -293,11 +307,9 @@ impl EventFold {
                     Opening::Refused,
                     &mut emit,
                 )?;
-                let side = self
-                    .names
-                    .entry(print.symbol().clone())
-                    .or_default()
-                    .apply_print(print);
+                let name = self.names.entry(print.symbol().clone()).or_default();
+                let side = name.apply_print(print);
+                name.halt_mut().printed(print.known_at(), self.halts);
                 if self.members.market.contains(print.symbol()) {
                     let dollars = DollarVolume::of(print.price(), print.shares());
                     self.market.add(print.known_at(), side, dollars);
@@ -345,7 +357,12 @@ impl EventFold {
 
     fn fold_quote(&mut self, update: &QuoteUpdate) -> Applied {
         let (known_at, symbol) = (update.known_at(), update.symbol());
-        let number = self.names.entry(symbol.clone()).or_default().apply(update);
+        let name = self.names.entry(symbol.clone()).or_default();
+        let number = name.apply(update);
+        // A valid quote is a firm two-sided one, the only kind that ends a halt or a silence.
+        if number.is_ok() {
+            name.halt_mut().firm_quote(known_at, self.halts);
+        }
         let at = known_at + self.point_in_time.read_delay().duration();
         match (number, self.unread(symbol, known_at, at)) {
             (Err(cause), _) => Applied::Unread(Unread::InvalidQuote(cause)),
@@ -435,6 +452,7 @@ impl EventFold {
                 due.at,
                 name.touch(),
                 features,
+                name.halt().at(due.at, self.halts),
             ));
         }
     }
@@ -472,7 +490,14 @@ impl EventFold {
             .latest()
             .zip(name.features(at, context, &self.surroundings()))
             .ok_or_else(no_quote)?;
-        Ok(Read::new(symbol.clone(), quote, at, name.touch(), features))
+        Ok(Read::new(
+            symbol.clone(),
+            quote,
+            at,
+            name.touch(),
+            features,
+            name.halt().at(at, self.halts),
+        ))
     }
 
     /// Emits the reads still due and ends the fold.
@@ -489,10 +514,16 @@ mod tests {
     use chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone};
     use proptest::prelude::*;
 
+    /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
+    const HALTS: HaltRule = HaltRule::Conditions {
+        unresumed_pause: TimeDelta::seconds(60),
+    };
+
     use super::context::{SessionContext, weekdays_before};
     use super::decay::HalfLife;
     use super::depth::{DepthFeature, DepthFlow, DepthWindow};
     use super::event::{PrintVenue, QuoteSides};
+    use super::halt::HaltSignal;
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use super::market::{market_set, market_set_for};
     use super::read::{Feature, FeatureSet, Unmeasured};
@@ -552,7 +583,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
-        EventFold::open(&session(), point_in_time, members).unwrap()
+        EventFold::open(&session(), point_in_time, members, HALTS).unwrap()
     }
 
     /// A fold like `fold` drawing from the first ten minutes, which every generated tape lies inside.
@@ -564,7 +595,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
-        EventFold::open(&session(), point_in_time, members).unwrap()
+        EventFold::open(&session(), point_in_time, members, HALTS).unwrap()
     }
 
     fn two_sided(bid_cents: i64, ask_cents: i64, bid_shares: u64, ask_shares: u64) -> QuoteSides {
@@ -946,7 +977,7 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"])).unwrap();
+        let fold = EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), HALTS).unwrap();
         let reads = closed(
             fold,
             &[
@@ -1003,7 +1034,7 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(&session(), point_in_time, members).unwrap();
+        let fold = EventFold::open(&session(), point_in_time, members, HALTS).unwrap();
         let reads = closed(
             fold,
             &[
@@ -1102,7 +1133,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA"], &["ZZZ"]);
-        let fold = EventFold::open(&session(), point_in_time, members).unwrap();
+        let fold = EventFold::open(&session(), point_in_time, members, HALTS).unwrap();
         let reads = closed(
             fold,
             &[
@@ -1167,7 +1198,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let mut late =
-            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"])).unwrap();
+            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), HALTS).unwrap();
         assert_eq!(
             late.apply(
                 &quote("AAA", 23_397_501, two_sided(1000, 1001, 1, 1)),
@@ -1374,7 +1405,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         assert_eq!(
-            EventFold::open(&session(), squeezed, members(&[], &["ZZZ"])),
+            EventFold::open(&session(), squeezed, members(&[], &["ZZZ"]), HALTS),
             Err(OpenRefusal::EmptyEntryWindow(EmptyWindow {
                 start: instant(23_340_000),
                 end: instant(23_340_000),
@@ -1402,6 +1433,7 @@ mod tests {
                         KnownAtSource::SipStamp,
                     ),
                     Members::new([context], market_set(&["ZZZ"])),
+                    HALTS,
                 ),
                 Err(OpenRefusal::ContextOfAnotherSession {
                     symbol: symbol("AAA"),
@@ -1422,6 +1454,7 @@ mod tests {
                     KnownAtSource::SipStamp,
                 ),
                 Members::new([], market_set_for(tomorrow, &["ZZZ"])),
+                HALTS,
             ),
             Err(OpenRefusal::MarketOfAnotherSession {
                 selected_for: tomorrow,
@@ -1714,6 +1747,107 @@ mod tests {
         assert_eq!(fold.names.get(&symbol("SPY")), None);
     }
 
+    fn halt(raw: &str, milliseconds: i64, halt: crate::common::market::quote_conditions::Halt) -> FoldEvent {
+        FoldEvent::Halt(event::HaltUpdate::new(symbol(raw), instant(milliseconds), halt))
+    }
+
+    /// A read carries the halt the fold's own events put its name in: paused by a condition until a firm quote after
+    /// the resumption, and under a quote gap, silent for the gap since the name's last firm quote or print.
+    #[test]
+    fn test_a_read_carries_its_names_halt() {
+        use crate::common::market::quote_conditions::Halt;
+        let fold_under = |halts: HaltRule| {
+            let point_in_time = PointInTime::new(
+                ReadDelay::from_milliseconds(500),
+                EntryWindow::new(0, 389),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            );
+            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), halts).unwrap()
+        };
+        let tape = [
+            quote("AAA", 0, two_sided(1000, 1001, 100, 100)),
+            halt("AAA", 1_000, Halt::Paused),
+            quote("AAA", 2_000, two_sided(1000, 1001, 100, 100)),
+            halt("AAA", 3_000, Halt::Resumed),
+            quote("AAA", 4_000, two_sided(1000, 1001, 100, 100)),
+            quote("AAA", 50_000, two_sided(1000, 1001, 100, 100)),
+        ];
+        let halted = |reads: Vec<Read>| -> Vec<(i64, Option<HaltSignal>)> {
+            reads
+                .iter()
+                .map(|read| ((read.at() - instant(0)).num_milliseconds(), read.halted()))
+                .collect()
+        };
+        assert_eq!(
+            halted(closed(fold_under(HALTS), &tape)),
+            [
+                (500, None),
+                (2_500, Some(HaltSignal::Condition)),
+                (4_500, None),
+                (50_500, None),
+            ]
+        );
+        let gap = HaltRule::QuoteGap(halt::QuoteGap::new(TimeDelta::seconds(30)).unwrap());
+        let silent = [
+            quote("AAA", 0, two_sided(1000, 1001, 100, 100)),
+            quote("AAA", 29_000, two_sided(1000, 1001, 100, 100)),
+            quote("AAA", 58_000, two_sided(1000, 1001, 100, 100)),
+        ];
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(500),
+            EntryWindow::new(0, 389),
+            Horizon::Close,
+            KnownAtSource::SipStamp,
+        );
+        let mut fold =
+            EventFold::open(&session(), point_in_time, members(&["AAA"], &["AAA"]), gap).unwrap();
+        let mut reads = Vec::new();
+        for event in &silent {
+            fold.apply(event, |read| reads.push(read)).unwrap();
+        }
+        // A read taken off the schedule 30 s after the last quote is inside the gap's silence.
+        let off = fold.read(&symbol("AAA"), instant(88_000)).unwrap();
+        fold.close(|read| reads.push(read));
+        assert_eq!(
+            halted(reads),
+            [(500, None), (29_500, None), (58_500, None)]
+        );
+        assert_eq!(off.halted(), Some(HaltSignal::QuoteGap));
+    }
+
+    fn any_halts() -> impl Strategy<Value = HaltRule> {
+        prop_oneof![
+            (0..5_000i64).prop_map(|milliseconds| HaltRule::Conditions {
+                unresumed_pause: TimeDelta::milliseconds(milliseconds)
+            }),
+            (1..5_000i64).prop_map(|milliseconds| HaltRule::QuoteGap(
+                halt::QuoteGap::new(TimeDelta::milliseconds(milliseconds)).unwrap()
+            )),
+        ]
+    }
+
+    /// `tape` with a pause or resumption of a name inserted after each chosen position, at that event's instant.
+    fn with_halts(tape: Vec<FoldEvent>, halts: Vec<(usize, usize, bool)>) -> Vec<FoldEvent> {
+        use crate::common::market::quote_conditions::Halt;
+        let names = ["AAA", "BBB", "SPY", "QQQ"];
+        let mut tape = tape;
+        let mut halts = halts;
+        halts.sort_by_key(|halt| std::cmp::Reverse(halt.0));
+        for (position, name, paused) in halts {
+            let position = position.min(tape.len() - 1);
+            let at = known_at(&tape[position]);
+            let kind = match paused {
+                true => Halt::Paused,
+                false => Halt::Resumed,
+            };
+            tape.insert(
+                position + 1,
+                FoldEvent::Halt(event::HaltUpdate::new(symbol(names[name]), at, kind)),
+            );
+        }
+        tape
+    }
     fn any_tape() -> impl Strategy<Value = Vec<FoldEvent>> {
         any_tape_of(&["AAA", "BBB", "SPY", "QQQ"])
     }
@@ -1796,6 +1930,50 @@ mod tests {
             prop_assert_eq!(read, scheduled);
         }
 
+        /// The fold's halt at each read is the labeler's at that read, the labeler advanced over the same events as a
+        /// walk advances it, under either rule: one halt rule, whichever copy reads it.
+        #[test]
+        fn property_the_fold_and_the_labeler_read_one_halt(
+            tape in any_tape(),
+            halts in prop::collection::vec((0..120usize, 0..4usize, any::<bool>()), 0..12),
+            rule in any_halts(),
+            delay in 0..2_000u32,
+        ) {
+            use crate::common::laboratory::forward::{ForwardHorizons, Labeler, RestingWindow};
+            let tape = with_halts(tape, halts);
+            let point_in_time = PointInTime::new(
+                ReadDelay::from_milliseconds(delay),
+                EntryWindow::new(0, 380),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            );
+            let mut fold =
+                EventFold::open(&session(), point_in_time, members(&["AAA", "BBB"], &["AAA", "BBB"]), rule).unwrap();
+            let mut labeler = Labeler::new(
+                &ForwardHorizons::from_seconds(BTreeSet::from([std::num::NonZeroU32::new(30).unwrap()])),
+                RestingWindow::from_seconds(std::num::NonZeroU32::new(60).unwrap()),
+                &session(),
+                rule,
+            );
+            let (mut reads, mut halted) = (0, 0);
+            for event in &tape {
+                let mut emitted = Vec::new();
+                fold.apply(event, |read| emitted.push(read)).unwrap();
+                for read in &emitted {
+                    reads += 1;
+                    halted += usize::from(read.halted().is_some());
+                    prop_assert_eq!(read.halted(), labeler.halted(read.symbol(), read.at()));
+                }
+                labeler.observe(event, |_| {});
+            }
+            let mut emitted = Vec::new();
+            fold.close(|read| emitted.push(read));
+            for read in &emitted {
+                prop_assert_eq!(read.halted(), labeler.halted(read.symbol(), read.at()));
+            }
+            prop_assert!(halted <= reads);
+        }
+
         /// Law 2: events after a read's instant never change it.
         #[test]
         fn property_later_events_leave_earlier_reads_alone(
@@ -1864,7 +2042,7 @@ mod tests {
                     Horizon::Close,
                     KnownAtSource::SipStamp,
                 );
-                EventFold::open(&session(), point_in_time, members(traded, &["AAA", "BBB"])).unwrap()
+                EventFold::open(&session(), point_in_time, members(traded, &["AAA", "BBB"]), HALTS).unwrap()
             };
             let without_ccc: Vec<FoldEvent> = tape
                 .iter()

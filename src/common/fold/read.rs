@@ -9,6 +9,7 @@ use strum::IntoEnumIterator;
 use super::decay::HalfLife;
 use super::depth::DepthFeature;
 use super::event::EventNumber;
+use super::halt::HaltSignal;
 use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
 pub use crate::common::market::IndexName;
 use crate::common::market::Symbol;
@@ -335,7 +336,7 @@ impl Features {
     }
 }
 
-/// A name's state at one read: the decision's touch and every feature.
+/// A name's state at one read: the decision's touch, every feature, and whether the name was halted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Read {
     symbol: Symbol,
@@ -343,6 +344,7 @@ pub struct Read {
     at: DateTime<Utc>,
     touch: DecisionQuote,
     features: Features,
+    halted: Option<HaltSignal>,
 }
 
 impl Read {
@@ -352,6 +354,7 @@ impl Read {
         at: DateTime<Utc>,
         touch: DecisionQuote,
         features: Features,
+        halted: Option<HaltSignal>,
     ) -> Self {
         Self {
             symbol,
@@ -359,7 +362,13 @@ impl Read {
             at,
             touch,
             features,
+            halted,
         }
+    }
+
+    /// What held the name halted at the read, if anything did; no entry is made on a halted read.
+    pub fn halted(&self) -> Option<HaltSignal> {
+        self.halted
     }
 
     pub fn symbol(&self) -> &Symbol {

@@ -7,6 +7,7 @@ use super::context::{SessionContext, industry_number};
 use super::decay::{Decayed, DecayedMean, HalfLife};
 use super::depth::DepthBook;
 use super::event::{CrossedSides, DepthUpdate, EventNumber, PrintUpdate, QuoteSides, QuoteUpdate};
+use super::halt::NameHalt;
 use super::lookback::{
     LargestStep, Mid, PrintWindow, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail, UpdatesBack,
 };
@@ -145,6 +146,7 @@ pub struct NameState {
     outdated: Option<(DateTime<Utc>, InvalidQuote)>,
     prints: Option<PrintHistory>,
     depth: DepthBook,
+    halt: NameHalt,
 }
 
 /// What a read takes from beyond its own name: the session's hours, the index names' states and market flow.
@@ -302,6 +304,15 @@ impl NameState {
     /// Folds one venue's sampled book, `open` being the session's.
     pub fn apply_depth(&mut self, update: &DepthUpdate, open: DateTime<Utc>) {
         self.depth.apply(update, open);
+    }
+
+    /// Whether the name's conditions or silence hold it halted, as its events have moved it.
+    pub fn halt(&self) -> NameHalt {
+        self.halt
+    }
+
+    pub(super) fn halt_mut(&mut self) -> &mut NameHalt {
+        &mut self.halt
     }
 
     /// The number of the latest valid update, or `None` before the first.

@@ -359,6 +359,7 @@ pub enum WalkDecisionRefusal {
 impl From<&Declined> for WalkDecisionRefusal {
     fn from(declined: &Declined) -> Self {
         match declined {
+            Declined::Halted { .. } => Self::Halted,
             Declined::Untouched => Self::Untouched,
             Declined::UnmeasuredTrailingSpread => Self::UnmeasuredTrailingSpread,
             Declined::Unscored => Self::Unscored,
@@ -718,13 +719,8 @@ impl<'a> WalkState<'a> {
         let trailing = touch
             .as_ref()
             .and_then(|touch| read_trailing_spread(&read, touch));
-        let halted = labeler.halted(read.symbol(), read.at());
         let mut decisions = Vec::new();
         for (arm_index, arm) in self.arms.iter().enumerate() {
-            if halted {
-                self.tally_refusal(&arm.name, WalkDecisionRefusal::Halted);
-                continue;
-            }
             let expected = match assess(&arm.model, &arm.cost, &read, &mut self.score_buffer) {
                 Ok(admitted) => admitted.expected().clone(),
                 Err(declined) => {
@@ -985,7 +981,7 @@ pub fn walk<S: Write + Send, L: Write + Send>(
         FeatureSet::WithDepth => DepthStream::InTape,
         FeatureSet::WithoutDepth => DepthStream::Absent,
     };
-    let fold = EventFold::open(session, point_in_time, members)?;
+    let fold = EventFold::open(session, point_in_time, members, halts)?;
     let labeler = Labeler::new(horizons, resting, session, halts);
     let mut walk = Walk::folded(
         session.date(),
@@ -1027,7 +1023,7 @@ impl<'a> Walk<'a> {
         design: &'a SampleDesign,
         halts: HaltRule,
     ) -> Result<Self, WalkRefusal> {
-        let fold = EventFold::open(session, point_in_time, members)?;
+        let fold = EventFold::open(session, point_in_time, members, halts)?;
         let labeler = Labeler::new(horizons, resting, session, halts);
         Self::folded(
             session.date(),
@@ -1057,7 +1053,7 @@ impl<'a> Walk<'a> {
         depth: DepthTape,
         halts: HaltRule,
     ) -> Result<Self, WalkRefusal> {
-        let fold = EventFold::open(session, point_in_time, members)?;
+        let fold = EventFold::open(session, point_in_time, members, halts)?;
         let labeler = Labeler::new(horizons, resting, session, halts);
         Self::folded(
             session.date(),
@@ -1528,6 +1524,7 @@ mod tests {
             &trading,
             point_in_time,
             members(&trading, market_set(&["AAA"])),
+            HALTS,
         )
         .unwrap();
         // Imbalance (900 - 100) / 1000 = 0.8, which the ridge scores 160 bp.
@@ -1561,6 +1558,7 @@ mod tests {
             &trading,
             point_in_time,
             members(&trading, market_set(&["AAA"])),
+            HALTS,
         )
         .unwrap();
         // Imbalance 0.8 again, gated on itself.
@@ -1831,6 +1829,7 @@ mod tests {
                     true => spread,
                     false => Err(Unmeasured::BeforeFirstLookback),
                 }),
+                None,
             )
         };
         // Twenty basis points of a 10.01 mid is 20,020 millionths.
@@ -2849,7 +2848,7 @@ mod tests {
             HALTS,
         );
         stale_labeler.observe(&sided_quote("AAA", 0, 990, 992, 100, 100), |_| {});
-        let mut fold = EventFold::open(&trading, thirty_point_in_time, members_one).unwrap();
+        let mut fold = EventFold::open(&trading, thirty_point_in_time, members_one, HALTS).unwrap();
         // Pre-seed the fold at t=0 with 10.00 x 10.02 so its read at t=1 differs from stale_labeler's 9.90 x 9.92.
         fold.apply(&sided_quote("AAA", 0, 1_000, 1_002, 900, 100), |_| {})
             .unwrap();
@@ -2895,6 +2894,7 @@ mod tests {
             &trading,
             point_in_time,
             members(&trading, market_set(&["AAA"])),
+            HALTS,
         )
         .unwrap();
         let horizons =
@@ -2987,6 +2987,7 @@ mod tests {
             instant(1),
             DecisionQuote::Quoted(LastQuote::of_standing(&touch)),
             Features::measure(|_| Err(Unmeasured::NoDailyHistory)),
+            None,
         );
         other.track(&other_read).unwrap();
         let mut closes = Vec::new();

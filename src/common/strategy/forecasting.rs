@@ -153,7 +153,8 @@ impl Forecasting {
                     Declined::Admission(AdmissionRefusal::InsideFloor { floor, .. }) => {
                         decided.priced(floor)
                     }
-                    Declined::Untouched
+                    Declined::Halted { .. }
+                    | Declined::Untouched
                     | Declined::UnmeasuredTrailingSpread
                     | Declined::Unscored
                     | Declined::ForecastOutOfRange { .. }
