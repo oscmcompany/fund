@@ -1241,6 +1241,11 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records() {
             ),
             (
                 "s3:GetObject".to_string(),
+                format!("{records}/configuration/models/*"),
+                unconditioned.clone()
+            ),
+            (
+                "s3:GetObject".to_string(),
                 format!("{records}/configuration/playbook.toml"),
                 unconditioned.clone()
             ),

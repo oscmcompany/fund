@@ -293,6 +293,8 @@ JSON
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/playbook.toml"},
     {"Sid": "ReadPinnedCostModels", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/costs/*"},
+    {"Sid": "ReadPinnedModels", "Effect": "Allow", "Action": ["s3:GetObject"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/models/*"},
     {"Sid": "ReadBackOwnRecords", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": ["arn:aws:s3:::${PROFILE_BUCKET}/records/journal/producer=${ROLE}/*",
                   "arn:aws:s3:::${PROFILE_BUCKET}/records/logs/producer=${ROLE}/*"]},
