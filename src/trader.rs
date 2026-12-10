@@ -1347,7 +1347,7 @@ mod tests {
     };
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::order::{
-        ClientOrderId, OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
+        ClientOrderId, Marked, OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
     use crate::common::strategy::{Exercised, Paper, Strategy, Target};
@@ -2526,6 +2526,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(journaled(&directory).len(), 10);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A session holding the fill of `SPY` at 14:05:02, with its journal's directory.
+    async fn filled_session() -> (Session<Exercised<OneShare>>, std::path::PathBuf) {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let mut session = session(TimeDelta::minutes(5), funded);
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:01:10", 700_000_000));
+        tape.file(print("14:04:30", 701_000_000));
+        for now in ["14:03:00", "14:05:02"] {
+            session
+                .advance_unstreamed(&|| at(now), &tape, &broker, &mut journal)
+                .await
+                .unwrap();
+        }
+        assert_eq!(session.book.position(&spy()).units(), 1_000_000);
+        (session, directory)
+    }
+
+    /// A fill waits for its markout until the fold passes a minute after it, and is then read once.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_is_marked_out_once_the_fold_passes_its_horizon() {
+        let (mut session, directory) = filled_session().await;
+        assert_eq!(session.markouts(), []);
+        session.tick(at("14:10:00"));
+        let markouts = session.markouts();
+        assert_eq!(markouts.len(), 1);
+        assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
+        assert_eq!(session.markouts(), []);
+        assert_eq!(session.end_markouts(), []);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A fill still waiting when the session stops folding is marked out as ended.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_still_waiting_at_the_end_is_marked_out_ended() {
+        let (mut session, directory) = filled_session().await;
+        let ended = session.end_markouts();
+        assert_eq!(
+            ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
+            [Marked::Ended]
+        );
+        assert_eq!(session.end_markouts(), []);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

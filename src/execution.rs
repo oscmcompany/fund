@@ -794,6 +794,8 @@ mod tests {
         fills_short: u64,
         /// Whether reading the account's fills fails.
         fills_fail: bool,
+        /// The instant each read of the account's fills asked for fills after.
+        fills_asked: Mutex<Vec<DateTime<Utc>>>,
     }
 
     impl Scripted {
@@ -815,6 +817,7 @@ mod tests {
                 executed: Mutex::new(0),
                 fills_short: 0,
                 fills_fail: false,
+                fills_asked: Mutex::new(Vec::new()),
             }
         }
 
@@ -860,8 +863,9 @@ mod tests {
     }
 
     impl Broker for Scripted {
-        async fn fills_after(&self, _: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
+        async fn fills_after(&self, after: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
             self.calls.lock().unwrap().push("fills");
+            self.fills_asked.lock().unwrap().push(after);
             if self.fills_fail {
                 return Err(BrokerError::Unanswered {
                     cause: "timed out".to_string(),
@@ -1190,6 +1194,10 @@ mod tests {
                 .unwrap()
         };
         assert!(instant("sent_at") <= instant("answered_at"));
+        assert_eq!(
+            *broker.fills_asked.lock().unwrap(),
+            [instant("sent_at") - TimeDelta::seconds(1)]
+        );
         let filled = payload("order_filled");
         assert_eq!(filled["client_order_id"], submitted["client_order_id"]);
         assert_eq!(
@@ -1208,7 +1216,13 @@ mod tests {
     async fn test_fills_short_of_the_execution_are_journaled_unmatched() {
         let mut broker = Scripted::new(&[Answer::Stands(FILLED, 3)], &[]);
         broker.fills_short = 1;
-        let (_, records) = run_journaled(&broker, &buying(&["SPY"], 3), patient()).await;
+        // Bounded, so a loop that never counts its reads fails here rather than hanging the suite.
+        let (_, records) = tokio::time::timeout(
+            Duration::from_secs(3_600),
+            run_journaled(&broker, &buying(&["SPY"], 3), patient()),
+        )
+        .await
+        .expect("the fill reads stop after their allowance");
         let events: Vec<&str> = records
             .iter()
             .map(|record| record.observation().event_type())
@@ -2143,6 +2157,27 @@ mod tests {
         );
         assert_eq!(calls, ["close_all", "book"]);
         assert_eq!(elapsed, Duration::from_secs(120));
+    }
+
+    /// The cache keeps only tradability, so the account's fills read through it as the broker reports them.
+    #[tokio::test(start_paused = true)]
+    async fn test_fills_read_through_the_tradability_cache() {
+        let broker = Scripted::new(&[], &[]);
+        *broker.executed.lock().unwrap() = 2;
+        let cached = CachedTradability::new(broker);
+        let after: DateTime<Utc> = "2026-10-06T13:59:59Z".parse().unwrap();
+        let fills = cached.fills_after(after).await.unwrap();
+        assert_eq!(
+            fills
+                .iter()
+                .map(|fill| (fill.id().clone(), fill.fill().shares()))
+                .collect::<Vec<_>>(),
+            [(
+                crate::common::order::FillId::new("fill-1".to_string()),
+                Shares::whole(2).unwrap()
+            )]
+        );
+        assert_eq!(*cached.broker.fills_asked.lock().unwrap(), [after]);
     }
 
     /// Each symbol is read once and keeps the time it was read: a second ask reads nothing, an ask adding a name reads

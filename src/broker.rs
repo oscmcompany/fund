@@ -521,7 +521,7 @@ impl Broker for PaperAccount {
 
     /// Asks Alpaca to cancel `id`; a 422 means the order is past canceling, which is not proof it has closed.
     async fn cancel(&self, id: &BrokerOrderId) -> Result<(), BrokerError> {
-        let path = format!("/v2/orders/{}", id.as_str());
+        let path = order_path(id);
         canceled(with_retries(|| send(self.alpaca.trading(Method::DELETE, &path))).await)
     }
 
@@ -589,6 +589,11 @@ fn submitted(outcome: Outcome) -> Result<BrokerOrder, BrokerError> {
         Outcome::Transient(cause) => Err(BrokerError::Unanswered { cause }),
         Outcome::Refused { status, body } => Err(FetchError::Refused { status, body }.into()),
     }
+}
+
+/// The trading path that names the order Alpaca knows as `id`.
+fn order_path(id: &BrokerOrderId) -> String {
+    format!("/v2/orders/{}", id.as_str())
 }
 
 /// A cancel's answer, a 422 being Alpaca's refusal of an order past canceling.
@@ -1232,6 +1237,14 @@ mod tests {
                 Err(BrokerError::Unanswered { cause }) if cause.starts_with("accepted, then unreadable")
             ));
         }
+    }
+
+    #[test]
+    fn test_a_cancel_names_the_order_by_the_brokers_id() {
+        assert_eq!(
+            order_path(&BrokerOrderId::new("61e69015-8549".to_string())),
+            "/v2/orders/61e69015-8549"
+        );
     }
 
     #[test]

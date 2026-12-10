@@ -632,10 +632,6 @@ impl MarkoutHorizon {
         Self(seconds)
     }
 
-    pub fn seconds(self) -> u32 {
-        self.0
-    }
-
     /// The instant this horizon after `filled_at`.
     pub fn after(self, filled_at: DateTime<Utc>) -> DateTime<Utc> {
         filled_at + chrono::TimeDelta::seconds(i64::from(self.0))

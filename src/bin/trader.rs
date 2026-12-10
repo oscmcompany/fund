@@ -1287,4 +1287,92 @@ mod tests {
             ]
         );
     }
+
+    fn cost_model(millionths: i64) -> CostModel {
+        use fund::common::cost::PerShare;
+        use fund::common::cost::fees::{FeeRegime, RegulatoryFees};
+        use fund::common::cost::model::{CostBasis, CostEstimate};
+        use fund::common::market::Dollars;
+        let regulatory = RegulatoryFees::new(
+            Dollars::from_millionths(27_800_000),
+            PerShare::from_millionths(166).unwrap(),
+        )
+        .unwrap();
+        CostModel::new(
+            CostBasis::ByName(BTreeMap::from([(
+                symbol("AAA"),
+                CostEstimate::of(PerShare::from_millionths(millionths).unwrap()),
+            )])),
+            FeeRegime::CommissionFree { regulatory },
+        )
+    }
+
+    fn cost_version(number: u32) -> CostKey {
+        CostKey::new(
+            fund::common::learning::registry::ModelName::new("by_name").unwrap(),
+            std::num::NonZeroU32::new(number).unwrap(),
+        )
+    }
+
+    /// The refit builds on the newest version from the pinned one on: a later version opens as the bytes read, the
+    /// pinned one only as the bytes its pin names, and an earlier one never.
+    #[test]
+    fn test_the_refit_builds_on_the_newest_version_from_the_pinned_one_on() {
+        let versions: Vec<(CostKey, Vec<u8>)> = [(1, 1_000), (2, 2_000), (3, 3_000)]
+            .map(|(number, cost)| (cost_version(number), cost_model(cost).encode()))
+            .into();
+        let pin = CostPin::of(cost_version(2), &versions[1].1);
+        assert_eq!(
+            newest_cost(&versions, &pin),
+            Ok((
+                CostPin::of(cost_version(3), &versions[2].1),
+                cost_model(3_000)
+            ))
+        );
+        assert_eq!(
+            newest_cost(&versions[..2], &pin),
+            Ok((pin.clone(), cost_model(2_000)))
+        );
+        let rewritten = [(cost_version(2), cost_model(9_000).encode())];
+        assert!(newest_cost(&rewritten, &pin).is_err());
+        assert!(newest_cost(&versions[..1], &pin).is_err());
+    }
+
+    /// Every markout handed over is journaled, one record each.
+    #[test]
+    fn test_each_markout_is_journaled() {
+        use fund::common::order::{ClientOrderId, FillId, MARKOUT_HORIZON, Marked, OrderFilled};
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-markouts-{}", uuid::Uuid::new_v4()));
+        let run = RunId::new(uuid::Uuid::from_u128(2));
+        let mut journal = Journal::open(&directory, run).unwrap();
+        let filled = |fill: &str| {
+            OrderFilled::new(
+                ClientOrderId::new(run, 7),
+                FillId::new(fill.to_string()),
+                "2026-10-06T14:00:01Z".parse().unwrap(),
+                fund::common::market::Shares::whole(2).unwrap(),
+                Price::from_ticks(10_000_000).unwrap(),
+            )
+        };
+        journal_markouts(
+            vec![
+                MarkoutRead::new(&filled("fill-1"), MARKOUT_HORIZON, Marked::Ended),
+                MarkoutRead::new(&filled("fill-2"), MARKOUT_HORIZON, Marked::Ended),
+            ],
+            &mut journal,
+        );
+        let mut journaled = Vec::new();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let contents = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            journaled.extend(
+                contents
+                    .lines()
+                    .filter(|line| line.contains("\"markout_read\""))
+                    .map(|line| ["fill-1", "fill-2"].map(|fill| line.contains(fill))),
+            );
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(journaled, [[true, false], [false, true]]);
+    }
 }
