@@ -94,7 +94,8 @@ This is a collection of guidelines and references.
   associative combine, a round trip that returns the original — and test those laws with proptest rather than
   hand-picked examples
 - Time has exactly two kinds and they never mix: an instant is a moment on the timeline and is always UTC
-  (`DateTime<Utc>`, and a UTC timestamp wherever it is stored), while a session is a trading day, always an
+  (`DateTime<Utc>`, and a UTC timestamp wherever it is stored, save a nanosecond instant written for DuckDB, which
+  is a zone-less `TIMESTAMP_NS` holding the UTC value), while a session is a trading day, always an
   `America/New_York` calendar date held as a `SessionDate` and never a bare `NaiveDate`, because that is the
   exchange's day rather than a display preference; cross between them with `SessionDate::at` and
   `.midnight()`/`.bounds()`, never via `Utc::now().date_naive()` or a hardcoded offset, and write `Eastern` or
