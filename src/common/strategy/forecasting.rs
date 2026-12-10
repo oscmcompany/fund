@@ -42,7 +42,7 @@ impl Until {
 
 /// One name's open position: the shares entered under the admission that licensed them, until when it is held, and
 /// whether it still tops up to them, which it does only until the name's next read that does not renew it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Opened {
     shares: Shares,
     admitted: Admitted,
@@ -70,7 +70,7 @@ fn held_want(decided: Decided, book: &Book, symbol: &Symbol, opened: &Opened) ->
         (true, true) => {
             match decided
                 .clone()
-                .hold(book, symbol.clone(), opened.shares, opened.admitted)
+                .hold(book, symbol.clone(), opened.shares, opened.admitted.clone())
             {
                 Ok(holding) => holding,
                 // Unreachable while the side is checked and shorts are whole, but never exit on a refusal.
@@ -169,11 +169,12 @@ impl Forecasting {
         let held_on_side = holds_on(decision.book.position(&symbol), admitted.side());
         match self.open.get_mut(&symbol) {
             Some(opened) if opened.admitted.side() == admitted.side() && held_on_side => {
+                let floor = admitted.floor();
                 opened.admitted = admitted;
                 opened.until = until;
                 opened.topping_up = true;
                 let renewed = held_want(decided, decision.book, &symbol, opened);
-                return renewed.priced(admitted.floor());
+                return renewed.priced(floor);
             }
             Some(_) | None => {}
         }
@@ -198,9 +199,10 @@ impl Forecasting {
             self.unentered.add(Unentered::Unsized);
             return decided.priced(admitted.floor());
         };
+        let floor = admitted.floor();
         match decided
             .clone()
-            .enter(decision.book, symbol.clone(), shares, admitted)
+            .enter(decision.book, symbol.clone(), shares, admitted.clone())
         {
             Ok(entered) => {
                 self.open.insert(
@@ -216,7 +218,7 @@ impl Forecasting {
             }
             Err(_) => {
                 self.unentered.add(Unentered::Refused);
-                decided.priced(admitted.floor())
+                decided.priced(floor)
             }
         }
     }
@@ -308,7 +310,7 @@ mod tests {
     fn test_an_admitted_read_enters_on_its_side_sized_at_the_touch() {
         let mut strategy = forecasting();
         let decided = on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
-        let want = decided.wants()[&symbol("AAA")];
+        let want = decided.wants()[&symbol("AAA")].clone();
         let Want::Enter { holding, admitted } = want else {
             panic!("{want:?}");
         };
@@ -374,7 +376,7 @@ mod tests {
     fn test_an_admitted_sell_enters_whole_shares_short() {
         let mut strategy = forecasting();
         let decided = on_read(&mut strategy, &book(&[]), "AAA", 1, -1.0);
-        let want = decided.wants()[&symbol("AAA")];
+        let want = decided.wants()[&symbol("AAA")].clone();
         let Want::Enter { holding, .. } = want else {
             panic!("{want:?}");
         };
@@ -445,7 +447,7 @@ mod tests {
     /// tops up to the entered size again, after a declining read stopped it.
     #[test]
     fn test_a_renewal_keeps_the_entered_size_under_the_fresh_admission() {
-        let admission = |decided: &Decided| match decided.wants()[&symbol("AAA")] {
+        let admission = |decided: &Decided| match decided.wants()[&symbol("AAA")].clone() {
             Want::Enter { holding, admitted } => (holding, admitted),
             want @ (Want::Keep(_) | Want::Exercise { .. }) => panic!("{want:?}"),
         };

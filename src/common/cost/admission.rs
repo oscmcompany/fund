@@ -31,10 +31,11 @@ impl Threshold {
     }
 }
 
-/// A candidate's trade: its entry side, the mid of the touch it was read at, its edge per share net of the entry,
-/// and the priced cost of its exit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A candidate's trade: the name it prices, its entry side, the mid of the touch it was read at, its edge per share net
+/// of the entry, and the priced cost of its exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
+    symbol: Symbol,
     side: Side,
     mid: Price,
     edge: PerShare,
@@ -53,26 +54,31 @@ pub enum ExpectRefusal {
 }
 
 impl Expected {
-    pub fn side(self) -> Side {
+    /// The name the candidate was priced for, which its admission carries.
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn side(&self) -> Side {
         self.side
     }
 
     /// The touch's midpoint, rounded down to the millionth; a threshold is read against it.
-    pub fn mid(self) -> Price {
+    pub fn mid(&self) -> Price {
         self.mid
     }
 
     /// The forecast's magnitude less the entry's half spread, rounded up, and its fees.
-    pub fn edge(self) -> PerShare {
+    pub fn edge(&self) -> PerShare {
         self.edge
     }
 
-    pub fn priced(self) -> PricedCost {
+    pub fn priced(&self) -> PricedCost {
         self.priced
     }
 
     /// The edge net of the exit's priced cost.
-    pub fn net(self) -> PerShare {
+    pub fn net(&self) -> PerShare {
         self.edge
             .minus(self.priced.point())
             .expect("the net is checked in range when expected")
@@ -88,48 +94,55 @@ impl Expected {
     }
 
     /// Whether the net is admitted and lies strictly above `threshold`'s share of the mid.
-    pub fn clears(self, threshold: Threshold) -> bool {
-        self.admit()
-            .is_ok_and(|admitted| threshold.clears(admitted.net, self.mid))
+    pub fn clears(&self, threshold: Threshold) -> bool {
+        self.priced
+            .admit(self.edge)
+            .is_ok_and(|net| threshold.clears(net, self.mid))
     }
 }
 
-/// A candidate whose net cleared its cost's floor; built only by `Expected::admit`, so holding one proves it was priced.
+/// A candidate whose net cleared its cost's floor, bound to the name it priced; built only by `Expected::admit`, so
+/// holding one proves that name was priced.
 ///
 /// ```compile_fail,E0451
 /// let net = fund::common::cost::PerShare::ZERO;
 /// let forged = fund::common::cost::admission::Admitted { expected: todo!(), net };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admitted {
     expected: Expected,
     net: PerShare,
 }
 
 impl Admitted {
-    pub fn expected(self) -> Expected {
-        self.expected
+    pub fn expected(&self) -> &Expected {
+        &self.expected
     }
 
-    pub fn side(self) -> Side {
+    /// The name this admission priced, and the only one it licenses.
+    pub fn symbol(&self) -> &Symbol {
+        &self.expected.symbol
+    }
+
+    pub fn side(&self) -> Side {
         self.expected.side
     }
 
-    pub fn mid(self) -> Price {
+    pub fn mid(&self) -> Price {
         self.expected.mid
     }
 
     /// The edge net of the exit's priced cost, strictly above the floor.
-    pub fn net(self) -> PerShare {
+    pub fn net(&self) -> PerShare {
         self.net
     }
 
-    pub fn floor(self) -> PerShare {
+    pub fn floor(&self) -> PerShare {
         self.expected.priced.floor()
     }
 
     /// The tightest threshold the net clears at the mid, saturating at `i32::MAX` hundredths.
-    pub fn bar(self) -> Threshold {
+    pub fn bar(&self) -> Threshold {
         tightest(self.net, self.expected.mid)
     }
 }
@@ -178,6 +191,7 @@ pub fn expect(
     let mid = Price::from_ticks((touch.bid().ticks() + touch.ask().ticks()) / 2)
         .expect("a midpoint lies between two prices");
     Ok(Expected {
+        symbol: symbol.clone(),
         side,
         mid,
         edge,
@@ -267,9 +281,9 @@ mod tests {
             error in 1i64..2_000,
         ) {
             let candidate = expected(forecast, mid - half, mid + half, point, error);
-            let admitted = candidate.admit();
+            let admitted = candidate.clone().admit();
             prop_assert_eq!(
-                admitted.map(Admitted::net),
+                admitted.as_ref().map(|admitted| admitted.net()).map_err(Clone::clone),
                 candidate.priced().admit(candidate.edge())
             );
             if let Ok(admitted) = admitted {

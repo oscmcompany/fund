@@ -102,7 +102,7 @@ impl<S: Strategy> Decide for Exercised<S> {
 }
 
 /// One name's live want and what licenses any exposure it adds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Want {
     /// No more than the book holds on that side: keeping or reducing needs no licence.
     Keep(Holding),
@@ -130,7 +130,7 @@ impl Want {
         match self {
             Self::Keep(_) => None,
             Self::Enter { holding, admitted } => {
-                on_side(holding).then_some(Licence::Admitted(*admitted))
+                on_side(holding).then(|| Licence::Admitted(admitted.clone()))
             }
             Self::Exercise { holding, paper } => on_side(holding).then_some(Licence::Paper(*paper)),
         }
@@ -138,7 +138,7 @@ impl Want {
 }
 
 /// What lets a want add exposure.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Licence {
     Admitted(Admitted),
     Paper(Paper),
@@ -153,13 +153,16 @@ fn holding_side(holding: Holding) -> Option<Side> {
     }
 }
 
-/// Why a live entry was not made, with the holding or count that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Why a live entry was not made, with the holding, count or names that refused it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EntryRefusal {
     #[error(transparent)]
     Opposes(#[from] OpposesHolding),
     #[error(transparent)]
     Holding(#[from] HoldingRefusal),
+    /// The admission priced another name, so it licenses nothing in this one.
+    #[error("an admission priced for {admitted} cannot enter {entered}")]
+    OtherSymbol { entered: Symbol, admitted: Symbol },
 }
 
 /// The holdings a live decision wants, every exposure it adds licensed, and what it priced along the way; a name
@@ -183,8 +186,8 @@ impl Decided {
         self
     }
 
-    /// Enters `shares` of `symbol` on the side `admitted` priced, refused against an opposing holding in `book`, as
-    /// the laboratory's ledger refuses it, or for a fractional short.
+    /// Enters `shares` of `symbol` on the side `admitted` priced, refused for an admission of another name, against an
+    /// opposing holding in `book`, as the laboratory's ledger refuses it, or for a fractional short.
     pub fn enter(
         self,
         book: &Book,
@@ -192,10 +195,9 @@ impl Decided {
         shares: Shares,
         admitted: Admitted,
     ) -> Result<Self, EntryRefusal> {
+        let tally = ViabilityTally::admitted(&admitted, shares);
         let mut entered = self.hold(book, symbol, shares, admitted)?;
-        entered.tally = entered
-            .tally
-            .combine(ViabilityTally::admitted(&admitted, shares));
+        entered.tally = entered.tally.combine(tally);
         Ok(entered)
     }
 
@@ -208,6 +210,12 @@ impl Decided {
         shares: Shares,
         admitted: Admitted,
     ) -> Result<Self, EntryRefusal> {
+        if *admitted.symbol() != symbol {
+            return Err(EntryRefusal::OtherSymbol {
+                entered: symbol,
+                admitted: admitted.symbol().clone(),
+            });
+        }
         admits_entry(book.position(&symbol), admitted.side())?;
         let holding = match admitted.side() {
             Side::Buy => Holding::Long(shares),
@@ -878,6 +886,32 @@ mod tests {
         assert_eq!(
             entered.target(),
             Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(2).unwrap())]))
+        );
+    }
+
+    /// An admission priced for one name enters no other, whether entered or held, and the refusal names both.
+    #[test]
+    fn test_an_admission_enters_only_the_name_it_priced() {
+        let refused = Err(EntryRefusal::OtherSymbol {
+            entered: symbol("BBB"),
+            admitted: symbol("AAA"),
+        });
+        let shares = Shares::whole(2).unwrap();
+        assert_eq!(
+            Decided::flat().enter(&Book::default(), symbol("BBB"), shares, admitted_buy()),
+            refused
+        );
+        assert_eq!(
+            Decided::flat().hold(&Book::default(), symbol("BBB"), shares, admitted_buy()),
+            refused
+        );
+        assert_eq!(
+            EntryRefusal::OtherSymbol {
+                entered: symbol("BBB"),
+                admitted: symbol("AAA"),
+            }
+            .to_string(),
+            "an admission priced for AAA cannot enter BBB"
         );
     }
 

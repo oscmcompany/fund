@@ -726,7 +726,7 @@ impl<'a> WalkState<'a> {
                 continue;
             }
             let expected = match assess(&arm.model, &arm.cost, &read, &mut self.score_buffer) {
-                Ok(admitted) => admitted.expected(),
+                Ok(admitted) => admitted.expected().clone(),
                 Err(declined) => {
                     self.tally_refusal(&arm.name, WalkDecisionRefusal::from(&declined));
                     continue;

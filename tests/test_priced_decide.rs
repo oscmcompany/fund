@@ -1,6 +1,6 @@
-//! Fails when the trader could decide without a priced cost: an `Admitted` built outside its admission, a want that
-//! adds exposure without a licence, a decide or session without the cost model, or a paper licence the broker did not
-//! attest.
+//! Fails when the trader could decide without a priced cost: an `Admitted` built outside its admission or unbound to
+//! the name it priced, a want that adds exposure without a licence, a decide or session without the cost model, or a
+//! paper licence the broker did not attest.
 #![expect(
     clippy::wildcard_enum_match_arm,
     reason = "`syn`'s enums are non-exhaustive, so a catch-all arm is required"
@@ -57,6 +57,7 @@ fn quote_like(expression: &syn::Expr) -> String {
 #[derive(Default)]
 struct Builders {
     admitted: usize,
+    expected: usize,
     attested: usize,
 }
 
@@ -87,6 +88,14 @@ impl<'ast> Visit<'ast> for Builders {
             .is_some_and(|segment| segment.ident == "Admitted")
         {
             self.admitted += 1;
+        }
+        if expression
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Expected")
+        {
+            self.expected += 1;
         }
         visit::visit_expr_struct(self, expression);
     }
@@ -157,6 +166,7 @@ fn argument_types(signature: &syn::Signature) -> Vec<String> {
 fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut admitted = Vec::new();
+    let mut expected = Vec::new();
     let mut attested = Vec::new();
     let files = rust_files(&root);
     for file in &files {
@@ -170,6 +180,9 @@ fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper(
         if found.admitted > 0 {
             admitted.push((relative.clone(), found.admitted));
         }
+        if found.expected > 0 {
+            expected.push((relative.clone(), found.expected));
+        }
         if found.attested > 0 {
             attested.push((relative, found.attested));
         }
@@ -177,7 +190,78 @@ fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper(
     println!("checked {} files", files.len());
     assert!(files.len() > 50, "only {} files found", files.len());
     assert_eq!(admitted, [(ADMISSION.to_string(), 1)]);
+    assert_eq!(expected, [(ADMISSION.to_string(), 1)]);
     assert_eq!(attested, [(BROKER.to_string(), 1)]);
+}
+
+/// An admission is bound to the name it priced: `Expected` holds that name in a private field, so an `Admitted` built
+/// from it carries the name, and the entry path refuses an admission of another name.
+#[test]
+fn test_an_admission_is_bound_to_the_name_it_priced() {
+    let admission = source(ADMISSION);
+    let fields: Vec<(String, String, bool)> = admission
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Struct(item) if item.ident == "Expected" => Some(item),
+            _ => None,
+        })
+        .expect("admission.rs declares `Expected`")
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field.ident.as_ref().map(ToString::to_string).unwrap_or_default(),
+                type_names(&field.ty),
+                matches!(field.vis, syn::Visibility::Inherited),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields.first(),
+        Some(&("symbol".to_string(), "Symbol".to_string(), true))
+    );
+    assert!(fields.iter().all(|(_, _, private)| *private), "{fields:?}");
+    let strategy = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/common/strategy.rs"),
+    )
+    .unwrap();
+    let hold = syn::parse_file(&strategy)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            syn::Item::Impl(item) if type_names(&item.self_ty) == "Decided" => Some(item),
+            _ => None,
+        })
+        .flat_map(|item| item.items)
+        .find_map(|item| match item {
+            syn::ImplItem::Fn(function) if function.sig.ident == "hold" => Some(function),
+            _ => None,
+        })
+        .expect("strategy.rs declares `Decided::hold`");
+    let mut refusals = Refusals::default();
+    refusals.visit_impl_item_fn(&hold);
+    assert_eq!(refusals.other_symbol, 1);
+}
+
+/// Every path naming `OtherSymbol`, the refusal of an admission entered under another name.
+#[derive(Default)]
+struct Refusals {
+    other_symbol: usize,
+}
+
+impl<'ast> Visit<'ast> for Refusals {
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "OtherSymbol")
+        {
+            self.other_symbol += 1;
+        }
+        visit::visit_path(self, path);
+    }
 }
 
 #[test]
@@ -286,9 +370,10 @@ fn test_the_decide_and_the_session_take_the_cost_model() {
 /// either inside a test module is not.
 #[test]
 fn test_the_checks_see_a_builder() {
-    let outside =
-        builders("fn f() { let a = Admitted { expected, net }; let p = Paper::attested(); }");
-    assert_eq!((outside.admitted, outside.attested), (1, 1));
+    let outside = builders(
+        "fn f() { let a = Admitted { expected, net }; let e = Expected { symbol }; let p = Paper::attested(); }",
+    );
+    assert_eq!((outside.admitted, outside.expected, outside.attested), (1, 1, 1));
     assert_eq!(
         builders("fn f() { strategy::Paper(()); Paper(()); Licence::Paper(paper); }").attested,
         2
