@@ -676,15 +676,15 @@ impl BarBuilt {
     }
 }
 
-/// A minute whose trades the trader could not hold whole, journaled as `minute_incomplete` in place of its bars, which
+/// A minute whose trades the trader could not hold whole, journaled as `minute_abandoned` in place of its bars, which
 /// are never built, nor any decision bar spanning it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MinuteIncomplete {
+pub struct MinuteAbandoned {
     start: DateTime<Utc>,
     cause: Incomplete,
 }
 
-impl MinuteIncomplete {
+impl MinuteAbandoned {
     pub fn new(start: DateTime<Utc>, cause: Incomplete) -> Self {
         Self { start, cause }
     }

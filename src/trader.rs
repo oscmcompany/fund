@@ -18,7 +18,7 @@ use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{
-    BarBuilt, Incomplete, MinuteIncomplete, TradeBar, TradeConditions, TradeFold,
+    BarBuilt, Incomplete, MinuteAbandoned, TradeBar, TradeConditions, TradeFold,
 };
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
@@ -346,7 +346,7 @@ pub struct Session<D: Decide> {
     rechecks: VecDeque<Recheck>,
     /// On five-minute decisions, the built minute bars of the decision bar not yet ended, rolled up into it once it ends.
     unrolled: Vec<TradeBar>,
-    /// The first minute of the decision bar not yet ended journaled incomplete, which keeps that bar from being rolled up.
+    /// The first minute of the decision bar not yet ended journaled abandoned, which keeps that bar from being rolled up.
     unrolled_incomplete: Option<DateTime<Utc>>,
     state: MarketState,
     book: Book,
@@ -671,7 +671,7 @@ impl<D: Decide> Session<D> {
     /// Reads and folds in each minute in turn whose wait has passed by `now`, journaling its bars as built; a minute
     /// that cannot be read, or that no name printed in with no print served after it, stops the building until the next
     /// call retries it, save a minute the stream was down across whose read back still fails `READ_BACK_PATIENCE` past
-    /// its first read, which is journaled incomplete and builds no bars.
+    /// its first read, which is journaled abandoned and builds no bars.
     async fn build(
         &mut self,
         now: DateTime<Utc>,
@@ -689,10 +689,9 @@ impl<D: Decide> Session<D> {
                 Err(MinuteUnread::Unfilled { since, error })
                     if end + self.wait(start) + READ_BACK_PATIENCE <= now =>
                 {
-                    tracing::warn!(minute = %start, %since, %error, "Minute incomplete");
-                    let incomplete = MinuteIncomplete::new(start, incomplete(since, error));
-                    if let Err(error) =
-                        journal.append(now, Observation::MinuteIncomplete(incomplete))
+                    tracing::warn!(minute = %start, %since, %error, "Minute abandoned");
+                    let abandoned = MinuteAbandoned::new(start, incomplete(since, error));
+                    if let Err(error) = journal.append(now, Observation::MinuteAbandoned(abandoned))
                     {
                         self.halt(journal, journal_refused(&error));
                         return Err(SessionError::Journal(JournalFailure::before_any_order(
@@ -3297,7 +3296,7 @@ mod tests {
     }
 
     /// A minute the stream was down across whose read back keeps failing is held until two minutes past its first
-    /// read, then journaled incomplete and built no bar, nor the decision bar spanning it, though the stream kept one of
+    /// read, then journaled abandoned and built no bar, nor the decision bar spanning it, though the stream kept one of
     /// its prints; the minutes after it build.
     #[tokio::test(start_paused = true)]
     async fn test_an_unreadable_gap_minute_is_journaled_incomplete_and_never_built() {
@@ -3330,7 +3329,7 @@ mod tests {
             .unwrap();
         let incomplete: Vec<serde_json::Value> = records(&directory)
             .iter()
-            .filter(|record| record.observation().event_type() == "minute_incomplete")
+            .filter(|record| record.observation().event_type() == "minute_abandoned")
             .map(|record| serde_json::to_value(record.observation()).unwrap()["payload"].clone())
             .collect();
         assert_eq!(
