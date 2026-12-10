@@ -16,14 +16,14 @@ use tracing::Instrument;
 use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
-use fund::common::cost::refit::{CostModelRefitted, costed, folded};
+use fund::common::cost::refit::{CostModelRefitted, costed, ends_walk, folded, session_runs};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{NamesWatched, Observation, SessionOpened};
+use fund::common::journal::{NamesWatched, Observation, RunId, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -841,7 +841,7 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
             return;
         }
     };
-    let versions = match stored_costs(profile, pin).await {
+    let versions = match stored_costs(profile, pin, &session_runs(&lines)).await {
         Ok(versions) => versions,
         Err(error) => {
             tracing::error!(%error, "Cost model not refit: its versions were not read");
@@ -895,23 +895,34 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
     }
 }
 
-/// Every stored version under `pin`'s name with its bytes, listed so the read does not probe version by version.
+/// The stored versions under `pin`'s name with their bytes, newest first, read down to the first that `ends_walk` for
+/// the runs of `session`, so the reads grow with the session's refits rather than with every version stored.
 async fn stored_costs(
     profile: &Bucket,
     pin: &CostPin,
+    session: &BTreeSet<RunId>,
 ) -> Result<Vec<(CostKey, Vec<u8>)>, String> {
     let listed = profile
         .list(&SeriesPrefix::cost_versions(pin.key().name()))
         .await
         .map_err(|error| error.to_string())?;
+    let mut keys: Vec<CostKey> = listed
+        .iter()
+        .filter_map(|path| ConfigurationKey::cost_model(path))
+        .collect();
+    keys.sort_by_key(|key| std::cmp::Reverse(key.version()));
     let mut versions = Vec::new();
-    for key in listed.iter().filter_map(|path| ConfigurationKey::cost_model(path)) {
+    for key in keys {
         let bytes = profile
             .get(&ConfigurationKey::CostModel(key.clone()))
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("version {} is absent", key.version()))?;
+        let ended = ends_walk(&bytes, session);
         versions.push((key, bytes));
+        if ended {
+            break;
+        }
     }
     Ok(versions)
 }

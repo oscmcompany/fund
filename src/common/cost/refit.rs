@@ -119,6 +119,27 @@ pub fn folded(versions: &[(CostKey, Vec<u8>)]) -> Result<BTreeSet<RunId>, Unread
     Ok(runs)
 }
 
+/// Every run that journaled a readable line of `lines`.
+pub fn session_runs(lines: &[ReadLine]) -> BTreeSet<RunId> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            ReadLine::Read(line) => Some(line.run_id()),
+            ReadLine::Unreadable { .. } => None,
+        })
+        .collect()
+}
+
+/// Whether the stored version `bytes` ends a newest-first walk for the runs of `session`: it names a run outside it,
+/// so a refit of an earlier session wrote it, or it does not read, so `folded` refuses it. Assumes versions are
+/// numbered in the order they were written, so every version before it names none of `session`.
+pub fn ends_walk(bytes: &[u8], session: &BTreeSet<RunId>) -> bool {
+    match CostModel::folded(bytes) {
+        Ok(named) => !named.is_subset(session),
+        Err(_) => true,
+    }
+}
+
 /// Costs every fill in `lines` of a run not in `folded` against its order's decision quote, in the order the fills
 /// were journaled, naming each run that journaled a fill so the version the refit writes names it.
 pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
@@ -401,7 +422,10 @@ mod tests {
             ModelName::new("by_name").unwrap(),
             NonZeroU32::new(number).unwrap(),
         );
-        (key, by_name().encode_folding(&runs.iter().copied().collect()))
+        (
+            key,
+            by_name().encode_folding(&runs.iter().copied().collect()),
+        )
     }
 
     /// A run that crashed before its close journaled fills and no refit, so the closing run's refit folds both runs'
@@ -479,6 +503,32 @@ mod tests {
             folded(&[version(1, &[run(1)]), version(2, &[run(2)])]),
             Ok(BTreeSet::from([run(1), run(2)]))
         );
+    }
+
+    /// A newest-first walk passes this session's refits and versions naming no run, and ends at the first version an
+    /// earlier session's refit wrote, or at one that does not read.
+    #[test]
+    fn test_a_walk_ends_at_an_earlier_sessions_version() {
+        let (yesterday, crashed, closing) = (run(1), run(2), run(3));
+        let lines = [
+            line(crashed, 1, submitted(crashed, 0, "AAA", touch())),
+            line(closing, 1, submitted(closing, 0, "AAA", touch())),
+        ]
+        .join("\n");
+        let session = session_runs(&read(&lines));
+        assert_eq!(session, BTreeSet::from([crashed, closing]));
+        let ends = |runs: &[RunId]| ends_walk(&version(1, runs).1, &session);
+        assert_eq!(
+            (
+                ends(&[closing]),
+                ends(&[crashed, closing]),
+                ends(&[]),
+                ends(&[yesterday]),
+                ends(&[yesterday, closing]),
+            ),
+            (false, false, false, true, true)
+        );
+        assert!(ends_walk(b"{}", &session));
     }
 
     fn by_bin() -> CostModel {
