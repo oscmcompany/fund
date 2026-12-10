@@ -20,7 +20,6 @@ use crate::common::monoid::Tally;
 use crate::common::order::{
     DecisionQuote, DecisionQuotes, Marked, MarkoutHorizon, MarkoutRead, OrderFilled, QuoteAbsence,
 };
-use crate::ingest::FetchError;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 

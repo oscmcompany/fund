@@ -1220,7 +1220,7 @@ fn test_an_unreadable_schedule_stops_the_researcher_before_any_delete() {
 }
 
 #[test]
-fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records() {
+fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost_models() {
     let provisioned = Provisioned::run_role("trader", "development/a.b", &[]);
     assert_eq!(provisioned.code, 0, "{}", provisioned.output);
     let grant = provisioned.json("policy-trader.json");
@@ -1263,6 +1263,16 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records() {
                 "s3:ListBucket".to_string(),
                 "arn:aws:s3:::oscm-fund-archive".to_string(),
                 r#"{"StringLike":{"s3:prefix":["data/equity/*"]}}"#.to_string()
+            ),
+            (
+                "s3:ListBucket".to_string(),
+                records.to_string(),
+                r#"{"StringLike":{"s3:prefix":["configuration/costs/*"]}}"#.to_string()
+            ),
+            (
+                "s3:PutObject".to_string(),
+                format!("{records}/configuration/costs/*"),
+                unconditioned.clone()
             ),
             (
                 "s3:PutObject".to_string(),
