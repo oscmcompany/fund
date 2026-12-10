@@ -1,6 +1,6 @@
 //! One session's quotes and prints from the archive's ticks family read as the fold's events: the provider's spelling, condition
-//! codes included, decoded here rather than in SQL, the members' rows inside the session kept, and each instant's
-//! events in the order the event table numbers them.
+//! codes included, decoded here, the members' rows inside the session kept, and each instant's events in one fixed
+//! order: quotes by bid, ask and sizes, and prints after a name's quotes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,9 +20,6 @@ use crate::common::fold::event::{
 };
 use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
-use crate::common::laboratory::event_table::{
-    ALPACA_OFF_EXCHANGE, ALPACA_SWEEP, MASSIVE_OFF_EXCHANGE, MASSIVE_SWEEP,
-};
 use crate::common::market::order_book::DepthStateRefusal;
 use crate::common::market::quote_conditions::{QuoteClass, QuoteCondition, QuoteLetters, classify};
 use crate::common::market::trade_bars::{
@@ -37,6 +34,16 @@ use crate::storage::{Bucket, BucketError};
 
 pub mod depth;
 pub mod stream;
+
+/// Massive's code, and Alpaca's letter, for an intermarket sweep.
+const MASSIVE_SWEEP: ConditionCode = ConditionCode::new(14);
+
+const ALPACA_SWEEP: ConditionLetter = ConditionLetter::of('F');
+
+/// The exchange Massive, and Alpaca, report an off-exchange print on (the trade reporting facilities), read alike.
+const MASSIVE_OFF_EXCHANGE: &str = "4";
+
+const ALPACA_OFF_EXCHANGE: &str = "D";
 
 /// The quote columns every provider spells alike, in the order an instant's updates are put in.
 const SIDES: [&str; 4] = ["bid_price", "ask_price", "bid_size", "ask_size"];
@@ -892,7 +899,7 @@ impl QuoteEvent {
     }
 }
 
-/// `rows` as events in the event table's order (bid, ask, bid size, ask size at an instant): a touch as an update,
+/// `rows` as events in the tape's order (bid, ask, bid size, ask size at an instant): a touch as an update,
 /// the unreadable refused, a pause or resumption as a halt, and a withdrawn quote counted against its name.
 fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteEvent> {
     rows.sort_unstable();
@@ -1011,8 +1018,7 @@ fn print_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
 }
 
 /// The members' prints of one batch stamped inside `hours`, each classified by `table`, in the batch's order; no
-/// correction or update label is read, so a print later withdrawn (or labelled `incorrect`) is kept as live sees it,
-/// where the event table drops the withdrawn ones.
+/// correction or update label is read, so a print later withdrawn (or labelled `incorrect`) is kept as live sees it.
 fn print_rows(
     batch: &RecordBatch,
     provider: TickProvider,
@@ -1111,7 +1117,7 @@ fn print_rows(
     Ok(prints)
 }
 
-/// The event table's order of prints: by instant and name, then price, shares, sweep, off-exchange and whether it may
+/// The tape's order of prints: by instant and name, then price, shares, sweep, off-exchange and whether it may
 /// set the high and low.
 fn print_order(print: &PrintUpdate) -> (DateTime<Utc>, &Symbol, Price, Shares, bool, bool, bool) {
     (
@@ -1130,7 +1136,7 @@ fn spelled(members: &Members) -> BTreeSet<Symbol> {
     members.names().cloned().collect()
 }
 
-/// `updates` in the event table's order with `prints` merged in by `print_order`: at one instant names in symbol order,
+/// `updates` in the tape's order with `prints` merged in by `print_order`: at one instant names in symbol order,
 /// and a name's quotes before its prints, which the fold signs alike in either order.
 fn merged(updates: Vec<QuoteEvent>, mut prints: Vec<PrintUpdate>) -> Vec<FoldEvent> {
     prints.sort_by(|left, right| print_order(left).cmp(&print_order(right)));
@@ -1169,7 +1175,7 @@ impl TapeConditions {
     }
 }
 
-/// The quotes of `file`, as `quote_rows` reads them, in the event table's order.
+/// The quotes of `file`, as `quote_rows` reads them, in the tape's order.
 fn whole_quotes(
     file: Bytes,
     provider: TickProvider,
@@ -1195,7 +1201,7 @@ fn whole_quotes(
 
 /// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
 /// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the
-/// SIP's), an instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the
+/// SIP's), an instant's updates in the tape's order (bid, ask, bid size, ask size), closed by a `Clock` at the
 /// close.
 pub fn quote_tape(
     file: Bytes,
@@ -1746,7 +1752,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_massive_quotes_become_the_members_events_in_the_event_tables_order() {
+    fn test_massive_quotes_become_the_members_events_in_the_tapes_order() {
         let rows: [Row; 17] = [
             // At the open, so inside the session.
             (
@@ -1755,7 +1761,7 @@ pub(crate) mod tests {
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
-            // An instant's three updates, stored out of order: the event table numbers them by bid, then ask.
+            // An instant's three updates, stored out of order: the tape numbers them by bid, then ask.
             (
                 "AAA",
                 Some(1_000),
@@ -2083,11 +2089,10 @@ pub(crate) mod tests {
         assert_eq!(holding(builder.metadata(), &names), vec![0, 2]);
     }
 
-    /// The event table's SQL drops a locked or crossed quote, and the fold holds both, so where one sorts last at its
-    /// instant the fold's read differs from the SQL's `quote_states`, which keeps the update before it: a declared
-    /// parity difference, so a parity check joins on (ticker, instant), never on the quote number.
+    /// The fold holds a locked or crossed quote, so where one sorts last at its instant it is the touch the read takes
+    /// and its number keys the read.
     #[test]
-    fn test_an_instants_last_update_may_be_one_the_sql_drops() {
+    fn test_an_instants_last_update_may_be_locked_or_crossed() {
         let rows: [Row; 5] = [
             (
                 "AAA",
@@ -2095,7 +2100,7 @@ pub(crate) mod tests {
                 None,
                 [Some(1000), Some(1002), Some(100), Some(200)],
             ),
-            // The locked bid is above the kept one, so it sorts last and is the touch; the SQL reads 10.00 by 10.02.
+            // The locked bid is above the other, so it sorts last and is the touch.
             (
                 "AAA",
                 Some(1_000),
@@ -2108,7 +2113,7 @@ pub(crate) mod tests {
                 None,
                 [Some(1000), Some(1002), Some(100), Some(200)],
             ),
-            // The crossed bid sorts last, so the read touches it crossed; the SQL drops it and reads 10.00 by 10.03.
+            // The crossed bid sorts last, so the read touches it crossed.
             (
                 "AAA",
                 Some(2_000),
@@ -2398,7 +2403,7 @@ pub(crate) mod tests {
             ),
         ];
         let prints: [PrintRow; 7] = [
-            // Stored before a cheaper print at its instant, which the event table numbers first.
+            // Stored before a cheaper print at its instant, which the tape orders first.
             (
                 "AAA",
                 Some(1_000),

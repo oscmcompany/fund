@@ -417,7 +417,7 @@ impl NameState {
                 ratio(now.cumulative.squared_return, minutes_since_open)
                     .map(|per_minute| 10_000.0 * per_minute.sqrt())
             }
-            // The event table reads no step in the window as zero while a quote stands.
+            // No step in the window reads as zero while a quote stands.
             Feature::LargestMidStepSecondsFive => Ok(history.steps.at(at).unwrap_or(0.0)),
             Feature::DecayedMeanDistance(half_life) => history.decayed.mean_mid[index(half_life)]
                 .mean()

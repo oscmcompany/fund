@@ -1,5 +1,5 @@
-//! A read's forward labels, resolved from the events after it as the event table's SQL reads them save that a locked
-//! quote stands, as the fold holds: each horizon's exit quote and returns, and each side's order resting at the touch.
+//! A read's forward labels, resolved from the events after it, a locked quote standing as the fold holds it: each
+//! horizon's exit quote and returns, and each side's order resting at the touch.
 //! Replay only, and kept apart from every `Read`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

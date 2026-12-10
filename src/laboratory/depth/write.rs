@@ -1,5 +1,5 @@
-//! Sampled book states written as the scratch depth table: prices in ticks and shares in millionths, so every sum the
-//! event table takes over them is exact until it divides.
+//! Sampled book states written as the scratch depth table: prices in ticks and shares in millionths, so every sum
+//! taken over them is exact until it divides.
 
 use std::sync::Arc;
 

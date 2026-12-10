@@ -1180,8 +1180,7 @@ mod tests {
         );
     }
 
-    /// The event table rounds the spread to four decimals, half away from zero as DuckDB does, before comparing it
-    /// with a cent.
+    /// The spread is rounded to four decimals, half away from zero, before it is compared with a cent.
     #[test]
     fn test_a_spread_one_tick_wide_is_rounded_to_hundredths_of_a_cent_first() {
         let spread = |ticks: i64| {
@@ -1676,7 +1675,7 @@ mod tests {
         assert_near(&reads[0], Feature::Depth(DepthFeature::ImbalanceTouch), 0.5);
     }
 
-    /// As the event table's as-of join takes a state known at the arrival, a read takes a book of its own instant
+    /// As an as-of join takes a state known at the arrival, a read takes a book of its own instant
     /// folded after the quote it reads.
     #[test]
     fn test_a_read_takes_a_book_known_at_its_instant() {

@@ -76,7 +76,7 @@ pub struct PrintCumulative {
 
 /// The side an off-exchange price marks a retail order on, by the hundredths of a cent it ends in.
 fn retail_side(print: &PrintUpdate) -> Option<Side> {
-    // Half a hundredth of a cent rounds up, where the event table's float cast may round either way.
+    // Half a hundredth of a cent rounds up, on the exact price rather than a float.
     let hundredths =
         u8::try_from((print.price().ticks() + 50) / 100 % 100).expect("below a hundred");
     match print.venue() {

@@ -211,7 +211,7 @@ impl DepthKey {
         Self { dataset, session }
     }
 
-    /// The path under `scratch/ticks/`, which the event table reads relative to its binding of scratch.
+    /// The path under `scratch/ticks/`.
     pub fn scratch_path(&self) -> String {
         format!(
             "kind=depth/provider=databento/dataset={}/session={}/data.parquet",
@@ -269,7 +269,7 @@ impl ScratchTicksKey {
         }
     }
 
-    /// The path under `scratch/ticks/`, which the event table reads relative to its binding of scratch.
+    /// The path under `scratch/ticks/`.
     pub fn scratch_path(&self) -> String {
         format!(
             "kind={}/provider={}/session={}/data.parquet",

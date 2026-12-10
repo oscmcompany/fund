@@ -86,7 +86,7 @@ pub enum DepthFeature {
 }
 
 impl DepthFeature {
-    /// Every depth feature, in the event table's column order.
+    /// Every depth feature, in its columns' fixed order.
     pub fn all() -> impl Iterator<Item = Self> {
         [Self::ImbalanceTouch]
             .into_iter()
@@ -682,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn test_depth_columns_spell_the_event_tables() {
+    fn test_depth_columns_keep_their_spelling() {
         let columns: Vec<String> = DepthFeature::all().map(DepthFeature::column).collect();
         assert_eq!(
             columns,
@@ -715,7 +715,7 @@ mod tests {
     }
 
     /// Every depth feature from the whole history of `states`, each venue's state at an instant found by scanning
-    /// every state, as the event table's as-of join finds it.
+    /// every state, as an as-of join finds it.
     fn scanned(
         states: &[(usize, DepthState)],
         at: DateTime<Utc>,

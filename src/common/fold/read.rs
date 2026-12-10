@@ -231,7 +231,7 @@ impl Feature {
             .find(|feature| feature.column() == column)
     }
 
-    /// The feature's column name, the event table's spelling where it has one.
+    /// The feature's column name, which samples and studies read it under.
     pub fn column(self) -> String {
         let seconds = |back: SecondsBack| back.seconds().get();
         let window = |window: QuoteWindow| match window {
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn test_every_feature_has_one_column_and_the_event_tables_spelling() {
+    fn test_every_feature_has_one_column_and_its_fixed_spelling() {
         let columns: Vec<String> = FeatureSet::WithDepth
             .features()
             .iter()

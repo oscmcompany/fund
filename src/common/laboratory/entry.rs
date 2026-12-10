@@ -1,4 +1,4 @@
-//! Entering an event row's trade: crossing the touch at arrival, resting at it for the event table's window and
+//! Entering an event row's trade: crossing the touch at arrival, resting at it for the resting window and
 //! crossing at the window's end unfilled, or choosing between the two by the execution pair's forecast.
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -229,7 +229,7 @@ pub enum ExitUnread {
     PastLastRead,
 }
 
-/// One event table row read at one horizon: the touch in force at arrival, the session's trailing spread, the exit
+/// One read's event row at one horizon: the touch in force at arrival, the session's trailing spread, the exit
 /// at the horizon and the resting labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRow {

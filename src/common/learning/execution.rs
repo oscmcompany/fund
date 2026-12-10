@@ -21,7 +21,7 @@ use crate::common::learning::registry::{
 use crate::common::market::Price;
 use crate::common::monoid::Fold;
 
-/// The event table's inputs whose direction is the side's, so a buy and a sell read the book each its own way.
+/// The execution pair's inputs whose direction is the side's, so a buy and a sell read the book each its own way.
 pub const SIDE_SIGNED_INPUTS: [&str; 6] = [
     "quote_imbalance",
     "microprice_offset",
