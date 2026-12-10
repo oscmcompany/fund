@@ -58,6 +58,14 @@ finish() {
   sudo systemctl poweroff
 }
 trap finish EXIT
+# A run stopped by a signal fails whatever the role's own exit status.
+trap 'echo "Run stopped by a signal"; exit 143' TERM INT HUP
+
+# Upgrades run here rather than mid-run, and needrestart only lists restarts, an upgrade already under way included.
+sudo tee /etc/needrestart/conf.d/fund-host.conf <<<"\$nrconf{restart} = 'l';" >/dev/null \
+  || echo "Error: needrestart could not be set to list restarts"
+sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer || echo "Error: apt's timers could not be stopped"
+sudo timeout 900 unattended-upgrade || echo "Error: unattended-upgrade failed; running on the installed packages"
 
 role="$(metadata tags/instance/fund-role || true)"
 profile="$(metadata tags/instance/fund-profile || true)"
