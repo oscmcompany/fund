@@ -434,7 +434,8 @@ type Place = (DateTime<Utc>, u64);
 /// it; an id is unique only within one name's prints on one exchange.
 type Named = (Symbol, Option<String>, u64);
 
-/// A span the stream was down: from the latest stamp it had delivered until it subscribed again, open while down.
+/// A span the stream was down: from the start of the minute holding the latest stamp it had delivered, so a trade of
+/// that minute in flight at the loss is read back, until it subscribed again, open while down.
 #[derive(Debug, Clone, Copy)]
 struct Down {
     since: DateTime<Utc>,
@@ -476,7 +477,7 @@ pub struct StreamedTape {
 }
 
 impl StreamedTape {
-    /// A tape keeping `retain` of trades, down from `since` until the stream first subscribes.
+    /// A tape keeping `retain` of trades, down from the start of `since`'s minute until the stream first subscribes.
     pub fn new(retain: TimeDelta, since: DateTime<Utc>) -> Self {
         Self {
             prints: Mutex::new(Prints {
@@ -485,7 +486,10 @@ impl StreamedTape {
                 arrivals: 0,
                 unmatched: Tally::default(),
                 refused: 0,
-                down: vec![Down { since, until: None }],
+                down: vec![Down {
+                    since: minute_of(since),
+                    until: None,
+                }],
                 delivered: None,
             }),
             retain,
@@ -498,12 +502,13 @@ impl StreamedTape {
         prints.delivered = prints.delivered.max(Some(at));
     }
 
-    /// Opens a down span from the latest stamp delivered, or from `now` before any, unless one is open.
+    /// Opens a down span from the start of the minute holding the latest stamp delivered, or `now` before any, unless
+    /// one is open.
     pub fn lost(&self, now: DateTime<Utc>) {
         let mut prints = self.lock();
         let open = prints.down.last().is_some_and(|down| down.until.is_none());
         if !open {
-            let since = prints.delivered.unwrap_or(now);
+            let since = minute_of(prints.delivered.unwrap_or(now));
             prints.down.push(Down { since, until: None });
         }
     }
@@ -520,9 +525,8 @@ impl StreamedTape {
     /// How much of `[start, end)` the stream holds; a down span touches every minute it overlaps in any part.
     fn coverage(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Coverage {
         let prints = self.lock();
-        let minute_of = |instant| decision_before(instant, DecisionInterval::OneMinute);
         let touched = prints.down.iter().find(|down| {
-            minute_of(down.since) < end
+            down.since < end
                 && down
                     .until
                     .is_none_or(|until| start < minute_of(until) + MINUTE)
@@ -692,6 +696,11 @@ impl StreamedTape {
     pub fn refused(&self) -> u64 {
         self.lock().refused
     }
+}
+
+/// The start of the minute holding `instant`.
+fn minute_of(instant: DateTime<Utc>) -> DateTime<Utc> {
+    decision_before(instant, DecisionInterval::OneMinute)
 }
 
 /// The streamed tape with the minutes the stream was down across read back from `rest`, so no minute missing the

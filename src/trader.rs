@@ -3378,6 +3378,54 @@ mod tests {
         );
     }
 
+    /// A trade of the minute the stream was lost in, stamped after the last one it delivered and never streamed, is
+    /// read back with the rest of its minute and stands in that minute's bar.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_trade_in_flight_at_the_loss_appears_in_its_rebuilt_minute() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let mut session = session(TimeDelta::minutes(5), funded);
+        let (mut journal, directory) = journal();
+        let rest = Scripted::default();
+        for (stamp, price) in [
+            ("14:00:30", 700_000_000),
+            ("14:01:10", 701_000_000),
+            ("14:01:50", 709_000_000),
+            ("14:02:20", 702_000_000),
+        ] {
+            rest.file(print(stamp, price));
+        }
+        let streamed = live::StreamedTape::new(TimeDelta::minutes(15), at("13:58:00"));
+        streamed.subscribed(at("13:58:00"));
+        for (stamp, price) in [("14:00:30", 700_000_000), ("14:01:10", 701_000_000)] {
+            streamed.push(None, print(stamp, price));
+            streamed.delivered(at(stamp));
+        }
+        streamed.lost(at("14:01:55"));
+        streamed.subscribed(at("14:02:05"));
+        streamed.push(None, print("14:02:20", 702_000_000));
+        streamed.delivered(at("14:03:30"));
+        session
+            .advance_unstreamed(
+                &|| at("14:03:30"),
+                &live::GapFilled::new(&streamed, &rest),
+                &broker,
+                &mut journal,
+            )
+            .await
+            .unwrap();
+        let minute = bars_built(&directory)
+            .into_iter()
+            .find(|bar| bar["timestamp"] == "2026-10-07T14:01:00Z")
+            .expect("the 14:01 minute is built");
+        assert_eq!(
+            (minute["trade_count"].clone(), minute["close"].clone()),
+            (serde_json::json!(2), serde_json::json!(709_000_000))
+        );
+        assert_eq!(rest.times_asked("14:01:00", "14:02:00"), 1);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// A minute the stream was down across whose read back keeps failing is held until two minutes past its first
     /// read, then journaled abandoned and built no bar, nor the decision bar spanning it, though the stream kept one of
     /// its prints; the minutes after it build, and the decision bar holding it decides nothing and journals why.
@@ -3419,7 +3467,7 @@ mod tests {
             incomplete,
             [serde_json::json!({
                 "start": "2026-10-07T14:01:00Z",
-                "since": "2026-10-07T14:01:05Z",
+                "since": "2026-10-07T14:01:00Z",
                 "cause": {"read_back_exhausted": {
                     "attempts": 3,
                     "last": "timed out"
