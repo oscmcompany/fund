@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
 use crate::broker::{Broker, BrokerError, BrokerOrder, BrokerOrderId};
+use crate::common::book::Side;
 use crate::common::book::{Book, Fill};
 use crate::common::guard::{
     GuardCause, OrderGuarded, TradabilityRead, TradabilityUnread, Unclosed, guard,
@@ -21,12 +22,12 @@ use crate::common::monoid::Monoid;
 use crate::common::order::{
     BrokerFailure, ClientOrderId, DecisionQuotes, OrderClosed, OrderExecution, OrderRefused,
     OrderRequest, OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved,
-    UnresolvedCause,
+    Pricing, UnresolvedCause,
 };
 use crate::common::reconcile::{Allowance, BookReconciled, reconcile};
 use crate::common::risk::DollarLimit;
 use crate::common::standing::{BookFlattened, FlatReading, FlattenCause};
-use crate::common::strategy::{Holding, Target, orders};
+use crate::common::strategy::{Holding, Leg, Order, Target, orders};
 use crate::ingest::FetchError;
 use crate::journal::Journal;
 
@@ -150,10 +151,12 @@ impl JournalFailure {
     }
 }
 
-/// Sends the orders that take `book` to `target` that the guard passes at `prices`, sells first, journaling the
-/// held-back ones first and stopping after an unresolved order so none overlaps it. Ids are drawn from `sequence`, and
-/// an open beyond zero is held unless the close before it filled whole. A failed tradability read is journaled and
-/// holds every order as unread; each submission carries its symbol's top of book from `quotes`, or why it had none.
+/// Sends the orders that take `book` to `target` that the guard passes at `prices`, journaling the held-back ones
+/// first. Orders go in waves, sells then buys and each side's reducing legs before its increasing ones, every order of
+/// a wave followed at once so no name waits on another's fill or cancel; execution stops after a wave with an
+/// unresolved order so none overlaps it. Ids are drawn from `sequence`, and an open beyond zero is held unless the close
+/// before it filled whole. A failed tradability read is journaled and holds every order as unread; each submission
+/// carries its symbol's top of book from `quotes`, or why it had none, and is priced from it by `Pricing::of`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -201,40 +204,77 @@ pub async fn execute(
             return Err(JournalFailure::new(outcomes, error));
         }
     }
-    for order in guarded.passed() {
-        if unclosed.holds(order) {
-            let held = OrderGuarded::new(order, GuardCause::Unclosed);
-            outcomes.push(OrderOutcome::Guarded(held.cause()));
-            if let Err(error) = journal.append(Utc::now(), Observation::OrderGuarded(held)) {
+    for wave in waves(guarded.passed()) {
+        let mut requests = Vec::new();
+        for order in wave {
+            if unclosed.holds(order) {
+                let held = OrderGuarded::new(order, GuardCause::Unclosed);
+                outcomes.push(OrderOutcome::Guarded(held.cause()));
+                if let Err(error) = journal.append(Utc::now(), Observation::OrderGuarded(held)) {
+                    return Err(JournalFailure::new(outcomes, error));
+                }
+                continue;
+            }
+            let quote = quotes.decision_quote(order.symbol());
+            let request = OrderRequest::priced(
+                order.clone(),
+                sequence.draw(journal.run_id()),
+                Pricing::of(order, quote),
+            );
+            if let Err(error) = journal.append(
+                Utc::now(),
+                Observation::OrderSubmitted(OrderSubmitted::of(&request, quote)),
+            ) {
                 return Err(JournalFailure::new(outcomes, error));
             }
-            continue;
+            requests.push(request);
         }
-        let request = OrderRequest::new(order.clone(), sequence.draw(journal.run_id()));
-        let quote = quotes.decision_quote(request.order().symbol());
-        if let Err(error) = journal.append(
-            Utc::now(),
-            Observation::OrderSubmitted(OrderSubmitted::of(&request, quote)),
-        ) {
-            return Err(JournalFailure::new(outcomes, error));
-        }
-        let (observation, outcome) = follow(broker, &request, patience).await;
-        let whole =
-            matches!(&outcome, OrderOutcome::Closed(Some(fill)) if fill.shares() == order.shares());
-        unclosed.record(order, whole);
-        let stop = match outcome {
-            OrderOutcome::Guarded(_) | OrderOutcome::Closed(_) | OrderOutcome::Refused => false,
-            OrderOutcome::Unresolved { .. } => true,
-        };
-        outcomes.push(outcome);
-        if let Err(error) = journal.append(Utc::now(), observation) {
-            return Err(JournalFailure::new(outcomes, error));
+        let followed = futures_util::future::join_all(
+            requests
+                .iter()
+                .map(|request| follow(broker, request, patience)),
+        )
+        .await;
+        let mut stop = false;
+        for (request, (observation, outcome)) in requests.iter().zip(followed) {
+            let order = request.order();
+            let whole = matches!(&outcome, OrderOutcome::Closed(Some(fill)) if fill.shares() == order.shares());
+            unclosed.record(order, whole);
+            stop |= match outcome {
+                OrderOutcome::Guarded(_) | OrderOutcome::Closed(_) | OrderOutcome::Refused => false,
+                OrderOutcome::Unresolved { .. } => true,
+            };
+            outcomes.push(outcome);
+            if let Err(error) = journal.append(Utc::now(), observation) {
+                return Err(JournalFailure::new(outcomes, error));
+            }
         }
         if stop {
             break;
         }
     }
     Ok(outcomes)
+}
+
+/// `orders` in the waves they go out in: sells then buys, and on each side the reducing legs before the increasing
+/// ones, so a sale frees cash before a buy spends it and a name's open beyond zero follows its close; each wave keeps
+/// the orders' own order.
+fn waves(orders: &[Order]) -> Vec<Vec<&Order>> {
+    let wave = |side: Side, leg: Leg| -> Vec<&Order> {
+        orders
+            .iter()
+            .filter(|order| order.side() == side && order.leg() == leg)
+            .collect()
+    };
+    [
+        wave(Side::Sell, Leg::Reducing),
+        wave(Side::Sell, Leg::Increasing),
+        wave(Side::Buy, Leg::Reducing),
+        wave(Side::Buy, Leg::Increasing),
+    ]
+    .into_iter()
+    .filter(|wave| !wave.is_empty())
+    .collect()
 }
 
 /// Why reconciliation stopped: the broker's book could not be read, or the journal refused a write.
@@ -839,6 +879,16 @@ mod tests {
         target: &Target,
         patience: Patience,
     ) -> (Vec<OrderOutcome>, Vec<Record>) {
+        run_from(broker, &Book::default(), target, patience).await
+    }
+
+    /// As `run_journaled`, from `book`.
+    async fn run_from(
+        broker: &Scripted,
+        book: &Book,
+        target: &Target,
+        patience: Patience,
+    ) -> (Vec<OrderOutcome>, Vec<Record>) {
         let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
         let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
         let mut sequence = OrderSequence::default();
@@ -846,7 +896,7 @@ mod tests {
             broker,
             &mut journal,
             &mut sequence,
-            &Book::default(),
+            book,
             target,
             &BTreeMap::new(),
             &MarketState::empty(),
@@ -950,7 +1000,8 @@ mod tests {
         assert_eq!(events, Vec::<&str>::new());
     }
 
-    /// A refusal is the broker's answer, so the next order still goes out.
+    /// A refusal is the broker's answer, so the other orders still go out; two buys go out together, each
+    /// submission journaled before either answer.
     #[tokio::test(start_paused = true)]
     async fn test_a_refused_order_is_journaled_and_the_next_one_sent() {
         let broker = Scripted::new(&[Answer::Refused, Answer::Refused], &[]);
@@ -962,11 +1013,36 @@ mod tests {
             [
                 "tradability_read",
                 "order_submitted",
-                "order_refused",
                 "order_submitted",
+                "order_refused",
                 "order_refused"
             ]
         );
+    }
+
+    /// The orders of one wave are followed at once, so two buys each taking ten seconds to answer close in ten; a
+    /// sale goes first, in a wave of its own.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_waves_orders_are_followed_at_once() {
+        let mut broker = Scripted::new(&[Answer::Stands(FILLED, 1); 4], &[]);
+        broker.submit_takes = Duration::from_secs(10);
+        let started = Instant::now();
+        let (outcomes, _) = run(&broker, &buying(&["AAPL", "SPY"], 1), patient()).await;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        let held = holding(0, &[("QQQ", 1_000_000)]);
+        let started = Instant::now();
+        let (outcomes, records) = run_from(&broker, &held, &buying(&["SPY"], 1), patient()).await;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        let sides: Vec<serde_json::Value> = records
+            .iter()
+            .filter(|record| record.observation().event_type() == "order_submitted")
+            .map(|record| {
+                serde_json::to_value(record.observation()).unwrap()["payload"]["side"].clone()
+            })
+            .collect();
+        assert_eq!(sides, [serde_json::json!("sell"), serde_json::json!("buy")]);
     }
 
     /// Each submission carries its own symbol's quote, and a symbol with none carries why.
@@ -1045,15 +1121,15 @@ mod tests {
         );
     }
 
-    /// An order that may be working and cannot be found stops the run, so no later order overlaps it.
+    /// An order that may be working and cannot be found stops the run, so no order of a later wave overlaps it.
     #[tokio::test(start_paused = true)]
     async fn test_an_unanswered_submission_that_cannot_be_read_stops_the_run() {
         let broker = Scripted::new(
             &[Answer::Unanswered, Answer::Unanswered],
             &[Answer::Unreadable],
         );
-        let (outcomes, records) =
-            run_journaled(&broker, &buying(&["AAPL", "SPY"], 1), patient()).await;
+        let held = holding(0, &[("AAPL", 1_000_000)]);
+        let (outcomes, records) = run_from(&broker, &held, &buying(&["SPY"], 1), patient()).await;
         let [
             OrderOutcome::Unresolved {
                 client_order_id,
@@ -1201,14 +1277,14 @@ mod tests {
     }
 
     /// An order that never closes is canceled once, read twenty times, left unresolved with what it executed, and
-    /// stops the run.
+    /// stops the run before the next wave.
     #[tokio::test(start_paused = true)]
     async fn test_an_order_that_never_closes_is_unresolved_and_stops_the_run() {
         let mut broker = Scripted::new(&[Answer::Stands(OPEN, 1)], &[Answer::Stands(OPEN, 1)]);
         broker.submit_takes = Duration::from_secs(1);
         let patience = patience((1_000, 1_000));
-        let (outcomes, records) =
-            run_journaled(&broker, &buying(&["AAPL", "SPY"], 2), patience).await;
+        let held = holding(0, &[("AAPL", 2_000_000)]);
+        let (outcomes, records) = run_from(&broker, &held, &buying(&["SPY"], 2), patience).await;
         assert!(matches!(
             outcomes.as_slice(),
             [OrderOutcome::Unresolved { executed: Some(execution), .. }] if execution.shares() == Shares::whole(1).unwrap()

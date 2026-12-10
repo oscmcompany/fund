@@ -10,7 +10,7 @@ use crate::common::journal::RunId;
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
-use crate::common::strategy::Order;
+use crate::common::strategy::{Leg, Order};
 
 /// Alpaca's limit, measured against the paper account on 2026-09-25: 128 characters accepted, 129 refused.
 const CLIENT_ORDER_ID_MAXIMUM_LENGTH: usize = 128;
@@ -377,6 +377,9 @@ pub struct OrderSubmitted {
     /// `None` on a record journaled before the decision's quote was.
     #[serde(default)]
     quote: Option<DecisionQuote>,
+    /// The order's limit, absent at the market and on a record journaled before orders were limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<Price>,
 }
 
 impl OrderSubmitted {
@@ -388,6 +391,7 @@ impl OrderSubmitted {
             side: request.order.side(),
             shares: request.order.shares(),
             quote: Some(quote),
+            limit: request.pricing.limit(),
         }
     }
 }
@@ -592,13 +596,20 @@ pub enum BrokerFailure {
 pub struct OrderRequest {
     order: Order,
     client_order_id: ClientOrderId,
+    pricing: Pricing,
 }
 
 impl OrderRequest {
+    /// A request at the market.
     pub fn new(order: Order, client_order_id: ClientOrderId) -> Self {
+        Self::priced(order, client_order_id, Pricing::Market)
+    }
+
+    pub fn priced(order: Order, client_order_id: ClientOrderId, pricing: Pricing) -> Self {
         Self {
             order,
             client_order_id,
+            pricing,
         }
     }
 
@@ -608,6 +619,42 @@ impl OrderRequest {
 
     pub fn client_order_id(&self) -> ClientOrderId {
         self.client_order_id
+    }
+
+    pub fn pricing(&self) -> Pricing {
+        self.pricing
+    }
+}
+
+/// How an order is priced: at the market, or no worse than a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pricing {
+    Market,
+    Limit(LimitPrice),
+}
+
+impl Pricing {
+    /// How `order` goes out given the decision's `quote` for its symbol: a leg adding exposure is limited to the far
+    /// side of a standing quote, so it crosses at no worse than the touch it was decided on, and goes at the market
+    /// when none stands or the touch is off the broker's increment; a reducing leg always goes at the market, so a
+    /// position is never left held for want of a fill at its price.
+    pub fn of(order: &Order, quote: DecisionQuote) -> Self {
+        let touch = match (order.leg(), quote.standing()) {
+            (Leg::Increasing, Some(standing)) => match order.side() {
+                Side::Buy => standing.ask(),
+                Side::Sell => standing.bid(),
+            },
+            (Leg::Increasing, None) | (Leg::Reducing, Some(_) | None) => return Self::Market,
+        };
+        LimitPrice::try_from(touch).map_or(Self::Market, Self::Limit)
+    }
+
+    /// The limit, `None` at the market.
+    pub fn limit(self) -> Option<Price> {
+        match self {
+            Self::Market => None,
+            Self::Limit(limit) => Some(limit.price()),
+        }
     }
 }
 
@@ -780,6 +827,71 @@ mod tests {
         );
     }
 
+    /// A leg adding exposure is limited to the far side of the touch it was decided on, a reducing leg or one with no
+    /// standing quote goes at the market, and a touch off the broker's increment leaves it at the market too.
+    #[test]
+    fn test_an_increasing_leg_is_limited_to_its_decision_touch() {
+        use crate::common::market::state::LastQuote;
+        use crate::common::strategy::{Holding, Target, orders};
+
+        let quoted = |bid: i64, ask: i64| {
+            DecisionQuote::Quoted(LastQuote::of_standing(
+                &crate::common::market::quote_bars::StandingQuote::new(
+                    "2026-10-05T14:00:00Z".parse().unwrap(),
+                    Price::from_ticks(bid).unwrap(),
+                    Price::from_ticks(ask).unwrap(),
+                    whole(1),
+                    whole(1),
+                )
+                .unwrap(),
+            ))
+        };
+        let book = crate::common::book::Book::reported(
+            crate::common::book::Cash::from_units(0),
+            [(
+                symbol("AAA"),
+                crate::common::book::Position::from_units(2_000_000),
+            )],
+        );
+        let target = |holding: Holding| Target::new(BTreeMap::from([(symbol("AAA"), holding)]));
+        let buy = orders(&book, &target(Holding::from(whole(3)))).remove(0);
+        let sell_through = orders(&book, &target(Holding::short(whole(1)).unwrap()));
+        let (reduce, short) = (&sell_through[0], &sell_through[1]);
+        let limit = |ticks: i64| {
+            Pricing::Limit(LimitPrice::try_from(Price::from_ticks(ticks).unwrap()).unwrap())
+        };
+        assert_eq!(
+            Pricing::of(&buy, quoted(10_000_000, 10_010_000)),
+            limit(10_010_000)
+        );
+        assert_eq!(
+            Pricing::of(short, quoted(10_000_000, 10_010_000)),
+            limit(10_000_000)
+        );
+        assert_eq!(
+            Pricing::of(reduce, quoted(10_000_000, 10_010_000)),
+            Pricing::Market
+        );
+        assert_eq!(
+            Pricing::of(
+                &buy,
+                DecisionQuote::Unquoted {
+                    cause: QuoteAbsence::NoneFolded
+                }
+            ),
+            Pricing::Market
+        );
+        assert_eq!(
+            Pricing::of(&buy, quoted(10_000_000, 10_005_000)),
+            Pricing::Market
+        );
+        assert_eq!(
+            limit(10_010_000).limit(),
+            Some(Price::from_ticks(10_010_000).unwrap())
+        );
+        assert_eq!(Pricing::Market.limit(), None);
+    }
+
     /// A submission journaled before the decision's quote was reads it back as unmeasured.
     #[test]
     fn test_a_submission_without_its_quote_reads_it_as_unmeasured() {
@@ -796,6 +908,7 @@ mod tests {
                 side: Side::Buy,
                 shares: whole(5),
                 quote: None,
+                limit: None,
             }
         );
     }

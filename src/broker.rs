@@ -14,8 +14,8 @@ use crate::common::market::DollarVolume;
 use crate::common::market::{PRICE_SCALE, Price, SHARE_SCALE, Shares, Symbol, SymbolRefusal};
 use crate::common::monoid::Monoid;
 use crate::common::order::{
-    BrokerFailure, ClientOrderId, LimitPrice, OrderEnding, OrderExecution, OrderReport,
-    OrderRequest, OrderStatus,
+    BrokerFailure, ClientOrderId, OrderEnding, OrderExecution, OrderReport, OrderRequest,
+    OrderStatus, Pricing,
 };
 use crate::ingest::FetchError;
 use crate::ingest::alpaca::{Account, Alpaca};
@@ -23,7 +23,8 @@ use crate::ingest::retry::{Outcome, send, with_retries};
 
 /// What execution asks of a broker, so the order loop runs alike against the paper account and a scripted one.
 pub trait Broker {
-    /// Sends `request` once, never retried; an answer that may have been lost is `BrokerError::Unanswered`.
+    /// Sends `request` once at its pricing, never retried; an answer that may have been lost is
+    /// `BrokerError::Unanswered`.
     fn submit(
         &self,
         request: &OrderRequest,
@@ -317,13 +318,6 @@ struct OrderBody<'a> {
     client_order_id: String,
 }
 
-/// How an order is priced: at the market, or no worse than a limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pricing {
-    Market,
-    Limit(LimitPrice),
-}
-
 /// The JSON body that sends `request` for the day, priced by `pricing`.
 fn order_body(request: &OrderRequest, pricing: Pricing) -> Vec<u8> {
     let order = request.order();
@@ -360,15 +354,6 @@ impl PaperAccount {
     /// The attestation that orders go to the paper account, which alone licenses holdings no cost priced.
     pub fn paper(&self) -> Paper {
         Paper::attested()
-    }
-
-    /// Sends `request` once as a limit order for the day at `limit`, never retried, as `Broker::submit` explains.
-    pub async fn submit_limit(
-        &self,
-        request: &OrderRequest,
-        limit: LimitPrice,
-    ) -> Result<BrokerOrder, BrokerError> {
-        self.send_order(request, Pricing::Limit(limit)).await
     }
 
     async fn send_order(
@@ -482,7 +467,7 @@ impl Broker for PaperAccount {
     /// Sends `request` once as a market order for the day. Never retried: a lost response is answered by reading the
     /// order back by its client order id, and a resend under the same id is refused by Alpaca as a duplicate.
     async fn submit(&self, request: &OrderRequest) -> Result<BrokerOrder, BrokerError> {
-        self.send_order(request, Pricing::Market).await
+        self.send_order(request, request.pricing()).await
     }
 
     /// The order sent under `id`, read through transient failures.
@@ -876,7 +861,8 @@ mod tests {
         assert_eq!(market["time_in_force"], "day");
         assert!(market.get("limit_price").is_none());
         let limit = read(Pricing::Limit(
-            LimitPrice::try_from(Price::from_ticks(45_120_000).unwrap()).unwrap(),
+            crate::common::order::LimitPrice::try_from(Price::from_ticks(45_120_000).unwrap())
+                .unwrap(),
         ));
         assert_eq!(limit["type"], "limit");
         assert_eq!(limit["limit_price"], "45.12");
