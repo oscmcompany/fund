@@ -391,11 +391,17 @@ pub enum Unmatched {
     Unheld,
 }
 
+/// Where a kept trade stands: its stamp, then its arrival.
+type Place = (DateTime<Utc>, u64);
+
+/// A trade's name and the id the stream gave it, by which a cancel or correction names it.
+type Named = (Symbol, u64);
+
 /// The stream's trades of the bars' names by stamp and arrival, with each trade's place by its id.
 #[derive(Debug, Default)]
 struct Prints {
-    by_stamp: BTreeMap<(DateTime<Utc>, u64), (Option<(Symbol, u64)>, AlpacaTradeOutcome)>,
-    by_id: BTreeMap<(Symbol, u64), (DateTime<Utc>, u64)>,
+    by_stamp: BTreeMap<Place, (Option<Named>, AlpacaTradeOutcome)>,
+    by_id: BTreeMap<Named, Place>,
     arrivals: u64,
     unmatched: Tally<Unmatched>,
     refused: u64,

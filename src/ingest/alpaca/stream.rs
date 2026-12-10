@@ -571,11 +571,11 @@ mod tests {
         let StreamMessage::Trade(streamed) = &read_frame(&frame).unwrap()[0] else {
             panic!("not a trade");
         };
-        assert_eq!(rest, [streamed.outcome.clone()]);
+        assert_eq!(rest, std::slice::from_ref(&streamed.outcome));
         let cast = super::super::ticks::trade_ticks(page.as_bytes())
             .unwrap()
             .ticks;
-        assert_eq!(cast, [streamed.tick.clone()]);
+        assert_eq!(cast, std::slice::from_ref(&streamed.tick));
     }
 
     /// The handshake's replies read as the live stream words them, a refusal with its code.

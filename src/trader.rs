@@ -4084,7 +4084,7 @@ mod tests {
         use live::{Decoder, StreamedTape, Undecoded};
 
         let (calendar, date, symbols) = index_session();
-        let trading = calendar.session(date).unwrap().clone();
+        let trading = *calendar.session(date).unwrap();
         let mut live = live_fold(&calendar, date, &symbols);
         let names: BTreeSet<Symbol> = live.fold().names().cloned().collect();
         let conditions = TradeConditions::new(BTreeMap::new());
