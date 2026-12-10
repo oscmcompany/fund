@@ -4578,6 +4578,7 @@ mod tests {
             symbols.iter().cloned().collect(),
             quote_letters(),
             conditions.clone(),
+            trading.hours().0,
         );
         let streamed_tape = StreamedTape::new(TimeDelta::minutes(15), at("14:00:00"));
         let mut undecoded: Tally<Undecoded> = Tally::default();

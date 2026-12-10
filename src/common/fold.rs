@@ -94,11 +94,29 @@ impl Members {
 }
 
 /// Whether an event known before the open is folded: a venue's book then is what its flow since the open is read
-/// against, while a quote or print then is outside the session.
+/// against, and a pause or resumption then is the halt state a name opens in, while a quote or print then is outside
+/// the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opening {
     Refused,
     Kept,
+}
+
+impl Opening {
+    fn of(event: &FoldEvent) -> Self {
+        match event {
+            FoldEvent::Depth(_) | FoldEvent::Halt(_) | FoldEvent::Clock(_) => Self::Kept,
+            FoldEvent::Quote(_) | FoldEvent::Print(_) => Self::Refused,
+        }
+    }
+}
+
+/// Whether the fold takes `event` when it is known before the open.
+pub fn kept_before_open(event: &FoldEvent) -> bool {
+    match Opening::of(event) {
+        Opening::Kept => true,
+        Opening::Refused => false,
+    }
 }
 
 /// A read waiting for its instant.
@@ -296,7 +314,7 @@ impl EventFold {
                 self.admit(
                     update.known_at(),
                     update.symbol(),
-                    Opening::Refused,
+                    Opening::of(event),
                     &mut emit,
                 )?;
                 Ok(self.fold_quote(update))
@@ -305,18 +323,24 @@ impl EventFold {
                 self.admit(
                     update.known_at(),
                     update.symbol(),
-                    Opening::Refused,
+                    Opening::of(event),
                     &mut emit,
                 )?;
+                let open = self.hours.0;
                 self.names
                     .entry(update.symbol().clone())
                     .or_default()
                     .halt_mut()
-                    .halt(update.known_at(), update.halt());
+                    .halt(update.known_at(), open, update.halt());
                 Ok(Applied::Halt)
             }
             FoldEvent::Depth(update) => {
-                self.admit(update.known_at(), update.symbol(), Opening::Kept, &mut emit)?;
+                self.admit(
+                    update.known_at(),
+                    update.symbol(),
+                    Opening::of(event),
+                    &mut emit,
+                )?;
                 if !self.members.traded.contains_key(update.symbol()) {
                     return Ok(Applied::Unread(Unread::NotTraded));
                 }
@@ -330,7 +354,7 @@ impl EventFold {
                 self.admit(
                     print.known_at(),
                     print.symbol(),
-                    Opening::Refused,
+                    Opening::of(event),
                     &mut emit,
                 )?;
                 let name = self.names.entry(print.symbol().clone()).or_default();
@@ -1874,6 +1898,55 @@ mod tests {
         assert_eq!(off.halted(), Some(HaltSignal::QuoteGap));
     }
 
+    /// A pause known before the open with no resumption refuses the name's first read, its unresumed pause counted
+    /// from the open; a pause resumed before the open leaves the first read free; a quote before the open is refused.
+    #[test]
+    fn test_a_pause_before_the_open_carries_into_the_first_read() {
+        use crate::common::market::quote_conditions::Halt;
+        let fold = || {
+            let point_in_time = PointInTime::new(
+                ReadDelay::from_milliseconds(500),
+                EntryWindow::new(0, 389),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            );
+            EventFold::open(
+                &session(),
+                point_in_time,
+                members(&["AAA"], &["AAA"]),
+                HALTS,
+            )
+            .unwrap()
+        };
+        let halted = |tape: &[FoldEvent]| -> Vec<(i64, Option<HaltSignal>)> {
+            closed(fold(), tape)
+                .iter()
+                .map(|read| ((read.at() - instant(0)).num_milliseconds(), read.halted()))
+                .collect()
+        };
+        let first_quote = quote("AAA", 1_000, two_sided(1000, 1001, 100, 100));
+        assert_eq!(
+            halted(&[halt("AAA", -600_000, Halt::Paused), first_quote.clone()]),
+            [(1_500, Some(HaltSignal::Condition))]
+        );
+        assert_eq!(
+            halted(&[
+                halt("AAA", -600_000, Halt::Paused),
+                halt("AAA", -300_000, Halt::Resumed),
+                first_quote.clone(),
+            ]),
+            [(1_500, None)]
+        );
+        assert_eq!(
+            fold().apply(&quote("AAA", -1, two_sided(1000, 1001, 100, 100)), |_| {}),
+            Err(FoldRefusal::OutsideSession {
+                known_at: instant(-1),
+                open: instant(0),
+                close: instant(23_400_000),
+            })
+        );
+    }
+
     fn any_halts() -> impl Strategy<Value = HaltRule> {
         prop_oneof![
             (0..5_000i64).prop_map(|milliseconds| HaltRule::Conditions {
@@ -1990,16 +2063,32 @@ mod tests {
         }
 
         /// The fold's halt at each read is the labeler's at that read, the labeler advanced over the same events as a
-        /// walk advances it, under either rule: one halt rule, whichever copy reads it.
+        /// walk advances it, pauses and resumptions before the open among them, under either rule: one halt rule,
+        /// whichever copy reads it.
         #[test]
         fn property_the_fold_and_the_labeler_read_one_halt(
             tape in any_tape(),
             halts in prop::collection::vec((0..120usize, 0..4usize, any::<bool>()), 0..12),
             rule in any_halts(),
             delay in 0..2_000u32,
+            before_open in prop::collection::vec((1..3_600_000i64, 0..4usize, any::<bool>()), 0..6),
         ) {
             use crate::common::laboratory::forward::{ForwardHorizons, Labeler, RestingWindow};
-            let tape = with_halts(tape, halts);
+            use crate::common::market::quote_conditions::Halt;
+            let names = ["AAA", "BBB", "SPY", "QQQ"];
+            let mut before_open = before_open;
+            before_open.sort_by_key(|(milliseconds, ..)| std::cmp::Reverse(*milliseconds));
+            let tape: Vec<FoldEvent> = before_open
+                .into_iter()
+                .map(|(milliseconds, name, paused)| {
+                    let kind = match paused {
+                        true => Halt::Paused,
+                        false => Halt::Resumed,
+                    };
+                    halt(names[name], -milliseconds, kind)
+                })
+                .chain(with_halts(tape, halts))
+                .collect();
             let point_in_time = PointInTime::new(
                 ReadDelay::from_milliseconds(delay),
                 EntryWindow::new(0, 380),

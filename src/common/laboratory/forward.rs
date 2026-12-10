@@ -533,6 +533,8 @@ pub struct Labeler {
     /// Per name, labels emitted while its stretch since its last event was still open, settled by its next event.
     undecided: BTreeMap<Symbol, Vec<Span>>,
     rule: HaltRule,
+    /// The session's open, from which a halt known before it counts.
+    open: DateTime<Utc>,
     /// Per name, the horizon probes waiting on its next event.
     waiting: BTreeMap<Symbol, Vec<Waiting>>,
 }
@@ -545,8 +547,9 @@ impl Labeler {
         session: &TradingSession,
         halts: HaltRule,
     ) -> Self {
-        let (_, close) = session.hours();
+        let (open, close) = session.hours();
         Self {
+            open,
             resting,
             last_read: last_read(close),
             index: IndexName::Spy.symbol(),
@@ -695,11 +698,11 @@ impl Labeler {
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
                 // A halt already open keeps the firm quote in force when it opened.
-                let opened = self
-                    .halts
-                    .entry(update.symbol().clone())
-                    .or_default()
-                    .halt(known_at, update.halt());
+                let opened = self.halts.entry(update.symbol().clone()).or_default().halt(
+                    known_at,
+                    self.open,
+                    update.halt(),
+                );
                 if opened && let Some(quote) = self.quotes.get(update.symbol()) {
                     self.before_halt
                         .insert(update.symbol().clone(), quote.clone());

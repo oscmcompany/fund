@@ -12,7 +12,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::common::fold::event::PrintVenue;
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::read::Read;
-use crate::common::fold::{EventFold, FoldEvent, FoldRefusal};
+use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, kept_before_open};
 use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
 use crate::common::market::ticks::Millionths;
 use crate::common::market::trade_bars::{Correction, Print, TradeConditions};
@@ -75,6 +75,8 @@ pub enum Undecoded {
     Withdrawn,
     /// A tick the decoding refused, as the tape refuses its row.
     Refused,
+    /// Stamped before the open and of a kind the fold takes only in session, so never held.
+    BeforeOpen,
 }
 
 /// What the stream sends the session: a frame's events, or the stream's loss at an instant.
@@ -95,22 +97,25 @@ pub struct Decoder {
     bars: BTreeSet<Symbol>,
     letters: QuoteLetters,
     conditions: TradeConditions,
+    open: DateTime<Utc>,
 }
 
 impl Decoder {
-    /// A decoder of the fold's `names`, keeping `bars`' trades, reading quote letters through `letters` and trade
-    /// letters through `conditions`, the tables the tape reads them by.
+    /// A decoder of the fold's `names` for a session opening at `open`, keeping `bars`' trades, reading quote letters
+    /// through `letters` and trade letters through `conditions`, the tables the tape reads them by.
     pub fn new(
         names: BTreeSet<Symbol>,
         bars: BTreeSet<Symbol>,
         letters: QuoteLetters,
         conditions: TradeConditions,
+        open: DateTime<Utc>,
     ) -> Self {
         Self {
             names,
             bars,
             letters,
             conditions,
+            open,
         }
     }
 
@@ -119,8 +124,9 @@ impl Decoder {
         self.names.union(&self.bars).cloned().collect()
     }
 
-    /// A frame's events for the fold, in the order sent, with each message that became none tallied; trades,
-    /// cancels and corrections of the bars' names go to `tape`, and the latest stamp among its quotes and trades.
+    /// A frame's events for the fold, in the order sent, with each message that became none tallied, a quote or print
+    /// before the open among them; trades, cancels and corrections of the bars' names go to `tape`, and the latest
+    /// stamp among its quotes and trades.
     pub fn frame(
         &self,
         messages: Vec<StreamMessage>,
@@ -214,6 +220,12 @@ impl Decoder {
         }
         if let Some(delivered) = delivered {
             tape.delivered(delivered);
+        }
+        // Before the open only what the fold keeps is held, so a stream opened early holds no backlog of quotes.
+        let decoded = events.len();
+        events.retain(|keyed| keyed.key.known_at >= self.open || kept_before_open(&keyed.event));
+        for _ in events.len()..decoded {
+            undecoded.add(Undecoded::BeforeOpen);
         }
         events
     }
@@ -1032,6 +1044,7 @@ mod tests {
             BTreeSet::from([symbol("AAA")]),
             quote_letters(),
             TradeConditions::new(BTreeMap::new()),
+            at("13:30:00"),
         );
         let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
         let mut undecoded = Tally::default();
@@ -1079,6 +1092,56 @@ mod tests {
             reads[1].touch().standing().map(|touch| touch.since()),
             Some(at("14:00:01"))
         );
+    }
+
+    /// Before the open a frame's pause is held, for the fold to carry into the session, and its firm quote is dropped
+    /// and counted; the name's first read after the open is refused as halted, as the walk's tape refuses it.
+    #[test]
+    fn test_a_pause_streamed_before_the_open_halts_the_first_read() {
+        let decoder = Decoder::new(
+            BTreeSet::from([symbol("AAA")]),
+            BTreeSet::new(),
+            quote_letters(),
+            TradeConditions::new(BTreeMap::new()),
+            at("13:30:00"),
+        );
+        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:30:00"));
+        let mut undecoded = Tally::default();
+        let frame = r#"[
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["M"],"z":"C","t":"2026-10-07T13:20:00Z"},
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T13:25:00Z"},
+            {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T13:30:05Z"}
+        ]"#;
+        let events = decoder.frame(read_frame(frame).unwrap(), &tape, &mut undecoded);
+        assert_eq!(
+            events
+                .iter()
+                .map(|keyed| (
+                    keyed.known_at(),
+                    matches!(keyed.event(), FoldEvent::Halt(_))
+                ))
+                .collect::<Vec<_>>(),
+            [(at("13:20:00"), true), (at("13:30:05"), false)]
+        );
+        assert_eq!(
+            undecoded
+                .counts()
+                .iter()
+                .map(|(kind, count)| (*kind, count.get()))
+                .collect::<Vec<_>>(),
+            [(Undecoded::BeforeOpen, 1)]
+        );
+        let mut live = LiveFold::new(fold());
+        let mut reads = Vec::new();
+        live.receive(events, at("13:30:10"), |read| reads.push(read));
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| (read.at(), read.halted()))
+                .collect::<Vec<_>>(),
+            [(at("13:30:06"), Some(HaltSignal::Condition))]
+        );
+        assert_eq!(live.late().total(), 0);
     }
 
     /// A trade of AAA printed off exchange.
@@ -1143,6 +1206,7 @@ mod tests {
             BTreeSet::from([symbol("AAA")]),
             quote_letters(),
             TradeConditions::new(BTreeMap::new()),
+            at("13:30:00"),
         );
         decoder.frame(read_frame(frame).unwrap(), &tape, &mut Tally::default());
         assert_eq!(

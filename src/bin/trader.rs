@@ -576,6 +576,7 @@ async fn trade(
         symbols.clone(),
         letters,
         conditions.clone(),
+        open,
     );
     let started = Utc::now();
     journal
@@ -617,6 +618,11 @@ async fn trade(
             )
         }
     };
+    // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
+    // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
+    let tape = Arc::new(StreamedTape::new(TRADES_KEPT, open));
+    let (sender, mut receiver) = unbounded_channel();
+    let streaming = tokio::spawn(stream_ticks(streaming, decoder, Arc::clone(&tape), sender));
     sleep_until(open).await;
     let broker = CachedTradability::new(broker);
     // Each traded name's tradability and borrow are read once, before the first decision needs them.
@@ -624,10 +630,6 @@ async fn trade(
     if let Err(error) = fund::broker::Broker::tradability(&broker, &traded).await {
         tracing::warn!(%error, "Tradability not read ahead, read at the first decision");
     }
-    // The stream counts as down from the open until it first subscribes, so a run started late reads back what it missed.
-    let tape = Arc::new(StreamedTape::new(TRADES_KEPT, open));
-    let (sender, mut receiver) = unbounded_channel();
-    let streaming = tokio::spawn(stream_ticks(streaming, decoder, Arc::clone(&tape), sender));
     let forecasts = playbook.forecasts();
     let mut session = Session::new(
         strategy,

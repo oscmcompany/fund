@@ -771,7 +771,8 @@ fn lettered_class(
     })
 }
 
-/// The members' quotes of one batch stamped inside `hours`, in the batch's order.
+/// The members' quotes of one batch stamped inside `hours`, and their pauses and resumptions stamped before the open,
+/// in the batch's order.
 fn quote_rows(
     batch: &RecordBatch,
     provider: TickProvider,
@@ -786,7 +787,14 @@ fn quote_rows(
         millionths(batch, SIDES[2])?,
         millionths(batch, SIDES[3])?,
     ];
-    let stamped = stamped_rows(batch, provider, hours, names, &mut noted.unstamped)?;
+    let (open, close) = hours;
+    let stamped = stamped_rows(
+        batch,
+        provider,
+        (DateTime::<Utc>::MIN_UTC, close),
+        names,
+        &mut noted.unstamped,
+    )?;
     let conditions = match provider {
         TickProvider::Massive => {
             QuoteConditions::Codes(typed::<StringArray>(batch, "conditions", "a string")?)
@@ -806,9 +814,14 @@ fn quote_rows(
                 lettered_class(letters, tapes, row, listing)
             }
         };
-        let class = match class {
-            Ok(class) => class,
-            Err(unread) => {
+        // Before the open only a pause or resumption is kept, the halt state a name opens in, as the fold keeps it.
+        let class = match (class, stamped.known_at < open) {
+            (Ok(class @ QuoteClass::Halt(_)), true) | (Ok(class), false) => class,
+            (
+                Ok(QuoteClass::Touch | QuoteClass::NotFirm(_) | QuoteClass::Unqualified) | Err(_),
+                true,
+            ) => continue,
+            (Err(unread), false) => {
                 let (symbol, known_at) = (stamped.symbol.clone(), stamped.known_at);
                 noted.refuse(match unread {
                     UnreadQuote::Absent => RowRefusal::NoQuoteCondition { symbol, known_at },
@@ -1169,10 +1182,10 @@ fn whole_quotes(
     Ok(quote_events(rows, noted))
 }
 
-/// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
-/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the
-/// SIP's), an instant's updates in the tape's order (bid, ask, bid size, ask size), closed by a `Clock` at the
-/// close.
+/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions before the open, from a
+/// cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue at the
+/// participant's where one is kept and usable (else the SIP's), an instant's updates in the tape's order (bid, ask, bid
+/// size, ask size), closed by a `Clock` at the close.
 pub fn quote_tape(
     file: Bytes,
     provider: TickProvider,
@@ -1589,6 +1602,64 @@ pub(crate) mod tests {
                 spelled: "Z".to_string(),
             })
         );
+    }
+
+    /// Before the open only a pause or resumption is read, the halt state a name opens in: a firm quote then is left
+    /// out, and an unreadable one is neither read nor refused.
+    #[test]
+    fn test_only_halts_are_read_before_the_open() {
+        let row = |raw: &'static str, milliseconds: i64| -> Row {
+            (
+                raw,
+                Some(milliseconds),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows = [
+            row("AAA", -60_000),
+            row("AAA", -30_000),
+            row("BBB", -20_000),
+            row("BBB", -10_000),
+            row("AAA", 1_000),
+        ];
+        let conditions = [Some("43"), Some("1"), Some("999"), Some("16"), Some("1")];
+        let tape = quote_tape(
+            conditioned_file(TickProvider::Massive, &rows, 2, &conditions),
+            TickProvider::Massive,
+            &session(),
+            &members(),
+            &quote_letters(),
+        )
+        .unwrap();
+        let shape: Vec<(&str, &str, i64)> = tape
+            .events()
+            .iter()
+            .map(|event| match event {
+                FoldEvent::Quote(update) => (
+                    "quote",
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Halt(update) => (
+                    <&str>::from(update.halt()),
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Print(_) | FoldEvent::Depth(_) => ("other", "", 0),
+                FoldEvent::Clock(_) => ("clock", "", 0),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("paused", "AAA", -60_000),
+                ("resumed", "BBB", -10_000),
+                ("quote", "AAA", 1_000),
+                ("clock", "", 0),
+            ]
+        );
+        assert_eq!(tape.refused().count(), 0);
     }
 
     /// A Massive quote is a touch only when firm: a withdrawn or unqualified one updates nothing and is counted

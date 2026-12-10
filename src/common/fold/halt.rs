@@ -202,10 +202,11 @@ impl NameHalt {
         self.seen(known_at, rule)
     }
 
-    /// A pause or resumption at `known_at`; a halt already open keeps the instant it opened at. Returns whether it
-    /// opened one.
-    pub fn halt(&mut self, known_at: DateTime<Utc>, halt: Halt) -> bool {
-        let since = self.code.map_or(known_at, CodeHalt::since);
+    /// A pause or resumption at `known_at`, one before the session's `open` counted from the open, so a pause carried
+    /// into the session runs its unresumed pause from there; a halt already open keeps the instant it opened at.
+    /// Returns whether it opened one.
+    pub fn halt(&mut self, known_at: DateTime<Utc>, open: DateTime<Utc>, halt: Halt) -> bool {
+        let since = self.code.map_or(known_at.max(open), CodeHalt::since);
         let opened = self.code.is_none();
         self.code = Some(match halt {
             Halt::Paused => CodeHalt::Paused {
@@ -268,9 +269,9 @@ mod tests {
         };
         let mut halt = NameHalt::default();
         halt.firm_quote(instant(0), rule);
-        assert!(halt.halt(instant(10), Halt::Paused));
+        assert!(halt.halt(instant(10), instant(0), Halt::Paused));
         assert_eq!(halt.at(instant(11), rule), Some(HaltSignal::Condition));
-        assert!(!halt.halt(instant(20), Halt::Resumed));
+        assert!(!halt.halt(instant(20), instant(0), Halt::Resumed));
         assert_eq!(halt.code(), Some(CodeHalt::Resumed { since: instant(10) }));
         assert_eq!(halt.at(instant(21), rule), Some(HaltSignal::Condition));
         let ended = halt.firm_quote(instant(25), rule);
@@ -287,19 +288,47 @@ mod tests {
             unresumed_pause: TimeDelta::seconds(60),
         };
         let mut halt = NameHalt::default();
-        halt.halt(instant(0), Halt::Paused);
+        halt.halt(instant(0), instant(0), Halt::Paused);
         assert_eq!(halt.firm_quote(instant(59), rule).code, None);
         assert_eq!(
             halt.firm_quote(instant(60), rule).code,
             Some((instant(0), instant(60)))
         );
         let mut printed = NameHalt::default();
-        printed.halt(instant(0), Halt::Paused);
+        printed.halt(instant(0), instant(0), Halt::Paused);
         printed.printed(instant(5), rule);
         assert_eq!(
             printed.firm_quote(instant(6), rule).code,
             Some((instant(0), instant(6)))
         );
+    }
+
+    /// A pause known before the open counts from the open, so its unresumed pause runs from there, and a resumption
+    /// before the open leaves only the first firm quote to end it.
+    #[test]
+    fn test_a_pause_before_the_open_counts_from_the_open() {
+        let rule = HaltRule::Conditions {
+            unresumed_pause: TimeDelta::seconds(60),
+        };
+        let mut carried = NameHalt::default();
+        assert!(carried.halt(instant(-600), instant(0), Halt::Paused));
+        assert_eq!(
+            carried.code(),
+            Some(CodeHalt::Paused {
+                since: instant(0),
+                printed: false
+            })
+        );
+        assert_eq!(carried.firm_quote(instant(59), rule).code, None);
+        assert_eq!(carried.at(instant(59), rule), Some(HaltSignal::Condition));
+        let mut resumed = NameHalt::default();
+        resumed.halt(instant(-600), instant(0), Halt::Paused);
+        resumed.halt(instant(-300), instant(0), Halt::Resumed);
+        assert_eq!(
+            resumed.firm_quote(instant(1), rule).code,
+            Some((instant(0), instant(1)))
+        );
+        assert_eq!(resumed.at(instant(2), rule), None);
     }
 
     /// Under the quote gap a name unseen for the gap reads halted from then, and the event that ends the silence
