@@ -398,8 +398,6 @@ mod tests {
     use crate::common::fold::read::Unmeasured;
     use crate::common::order::{DecisionQuote, QuoteAbsence};
 
-    /// An imbalance of one forecasts 200 basis points of a 10.00 mid, 200,000 millionths a share; less the 10,000 half
-    /// spread and the 10,000 exit cost it nets 180,000 on a buy, exactly what pricing the forecast by hand admits.
     /// A read that would be admitted is declined when its name was halted at it, by either signal.
     #[test]
     fn test_a_halted_read_is_declined_before_it_is_scored() {
@@ -422,6 +420,8 @@ mod tests {
         }
     }
 
+    /// An imbalance of one forecasts 200 basis points of a 10.00 mid, 200,000 millionths a share; less the 10,000 half
+    /// spread and the 10,000 exit cost it nets 180,000 on a buy, exactly what pricing the forecast by hand admits.
     #[test]
     fn test_a_read_is_scored_priced_and_admitted_as_its_parts_compose() {
         let assessed = assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap();

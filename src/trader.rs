@@ -457,17 +457,20 @@ impl<D: Decide> Session<D> {
         &self.live
     }
 
-    /// Folds what the stream sent at `now`, returning each read it released in instant order.
-    pub fn receive(&mut self, now: DateTime<Utc>, streamed: Streamed) -> Vec<Read> {
-        let mut reads = Vec::new();
-        match streamed {
-            Streamed::Events(events) => self.live.receive(events, now, |read| reads.push(read)),
-            Streamed::Lost { at } => {
-                self.live.lost(at);
-                self.live.tick(now, |read| reads.push(read));
+    /// Holds everything the stream sent by `now` and then folds once, returning each read it released in instant
+    /// order, so no frame waiting behind another is folded after a read it precedes.
+    pub fn receive(
+        &mut self,
+        now: DateTime<Utc>,
+        streamed: impl IntoIterator<Item = Streamed>,
+    ) -> Vec<Read> {
+        for sent in streamed {
+            match sent {
+                Streamed::Events(events) => self.live.hold(events),
+                Streamed::Lost { at } => self.live.lost(at),
             }
         }
-        reads
+        self.tick(now)
     }
 
     /// Folds the events held past their window at `now` and releases the reads due behind them.
@@ -1103,7 +1106,7 @@ mod tests {
             let event = live::keyed(crate::common::fold::FoldEvent::Quote(update));
             self.receive(
                 quote.timestamp() + TimeDelta::seconds(1),
-                Streamed::Events(vec![event]),
+                [Streamed::Events(vec![event])],
             );
         }
     }

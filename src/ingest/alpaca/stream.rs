@@ -80,6 +80,8 @@ enum Wire {
         ticker: String,
         #[serde(rename = "i")]
         id: Option<u64>,
+        #[serde(rename = "x")]
+        exchange: Option<String>,
         #[serde(rename = "a")]
         action: Option<String>,
     },
@@ -104,11 +106,12 @@ pub struct StreamedCorrection {
     pub corrected: StreamedTrade,
 }
 
-/// A cancel or error withdrawing the trade `id`, with the stream's action code as sent.
+/// A cancel or error withdrawing the trade `id` printed on `exchange`, with the stream's action code as sent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamedCancel {
     pub ticker: String,
     pub id: Option<u64>,
+    pub exchange: Option<String>,
     pub action: Option<String>,
 }
 
@@ -216,9 +219,17 @@ pub fn read_frame(text: &str) -> Result<Vec<StreamMessage>, StreamError> {
                 ),
                 ticker,
             }),
-            Wire::Cancel { ticker, id, action } => {
-                StreamMessage::Cancel(StreamedCancel { ticker, id, action })
-            }
+            Wire::Cancel {
+                ticker,
+                id,
+                exchange,
+                action,
+            } => StreamMessage::Cancel(StreamedCancel {
+                ticker,
+                id,
+                exchange,
+                action,
+            }),
             Wire::Unread => StreamMessage::Unread,
         })
         .collect())
@@ -546,6 +557,7 @@ mod tests {
             StreamMessage::Cancel(StreamedCancel {
                 ticker: "ABC".to_string(),
                 id: Some(304_931),
+                exchange: Some("D".to_string()),
                 action: Some("C".to_string()),
             })
         );

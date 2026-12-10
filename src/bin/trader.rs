@@ -61,7 +61,7 @@ use fund::trader::{
     DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
     resumed, warm,
 };
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const SERVICE: &str = "trader";
 /// Calendar days read back for the daily lookback's sessions and the previous session, past holidays and weekends.
@@ -690,9 +690,12 @@ async fn trade(
                     }
                     Vec::new()
                 }
-                () = sleep_until_wake(wake) => session.tick(Utc::now()),
+                () = sleep_until_wake(wake) => session.receive(Utc::now(), queued(&mut receiver)),
                 received = receiver.recv(), if !streaming_ended => match received {
-                    Some(streamed) => session.receive(Utc::now(), streamed),
+                    Some(streamed) => session.receive(
+                        Utc::now(),
+                        std::iter::once(streamed).chain(queued(&mut receiver)),
+                    ),
                     None => {
                         tracing::error!("Stream task ended");
                         streaming_ended = true;
@@ -731,6 +734,7 @@ async fn trade(
     tracing::info!(
         late = ?session.live().late(),
         unmatched = ?tape.unmatched(),
+        refused = tape.refused(),
         "Stream folded"
     );
     streaming.abort();
@@ -842,6 +846,11 @@ async fn stream_ticks(
         }
         tokio::time::sleep(RECONNECT_WAIT).await;
     }
+}
+
+/// Everything the stream has sent and the session not yet taken, so a backlog behind a long decision folds as one.
+fn queued(receiver: &mut UnboundedReceiver<Streamed>) -> Vec<Streamed> {
+    std::iter::from_fn(|| receiver.try_recv().ok()).collect()
 }
 
 /// Waits for `wake`, at once when it has passed, and forever when there is none.

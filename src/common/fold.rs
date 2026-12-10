@@ -1901,6 +1901,7 @@ mod tests {
         }
         tape
     }
+
     fn any_tape() -> impl Strategy<Value = Vec<FoldEvent>> {
         any_tape_of(&["AAA", "BBB", "SPY", "QQQ"])
     }
@@ -2008,13 +2009,10 @@ mod tests {
                 &session(),
                 rule,
             );
-            let (mut reads, mut halted) = (0, 0);
             for event in &tape {
                 let mut emitted = Vec::new();
                 fold.apply(event, |read| emitted.push(read)).unwrap();
                 for read in &emitted {
-                    reads += 1;
-                    halted += usize::from(read.halted().is_some());
                     prop_assert_eq!(read.halted(), labeler.halted(read.symbol(), read.at()));
                 }
                 labeler.observe(event, |_| {});
@@ -2024,7 +2022,6 @@ mod tests {
             for read in &emitted {
                 prop_assert_eq!(read.halted(), labeler.halted(read.symbol(), read.at()));
             }
-            prop_assert!(halted <= reads);
         }
 
         /// Law 2: events after a read's instant never change it.

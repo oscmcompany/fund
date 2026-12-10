@@ -239,7 +239,7 @@ impl PartialOrd for Held {
 pub enum Late {
     /// Arrived after the reorder window had passed an event stamped after it, so it was refused.
     OutOfOrder,
-    /// Stamped at or before a read already taken, which it would have changed had it come in time.
+    /// Folded, but stamped at or before a read already taken, which it would have changed had it come in time.
     AfterRead,
     /// Stamped outside the session's hours.
     OutsideSession,
@@ -275,6 +275,12 @@ impl LiveFold {
 
     /// Holds `events` and then folds, as `tick` does at `now`.
     pub fn receive(&mut self, events: Vec<Keyed>, now: DateTime<Utc>, emit: impl FnMut(Read)) {
+        self.hold(events);
+        self.tick(now, emit);
+    }
+
+    /// Holds `events` for the window, folding none of them until the next `tick`.
+    pub fn hold(&mut self, events: Vec<Keyed>) {
         for keyed in events {
             self.arrivals += 1;
             self.held.push(Reverse(Held {
@@ -282,7 +288,6 @@ impl LiveFold {
                 arrival: self.arrivals,
             }));
         }
-        self.tick(now, emit);
     }
 
     /// Folds every held event stamped at least the window before `now`, in the tape's order, then a clock at that
@@ -295,15 +300,12 @@ impl LiveFold {
             let Some(Reverse(held)) = self.held.pop() else {
                 break;
             };
-            let event = held.keyed.event;
-            if self
+            let after_read = self
                 .fold
                 .released_through()
-                .is_some_and(|released| held.keyed.key.known_at <= released)
-            {
-                self.late.add(Late::AfterRead);
-            }
-            match self.fold.apply(&event, &mut emit) {
+                .is_some_and(|released| held.keyed.key.known_at <= released);
+            match self.fold.apply(&held.keyed.event, &mut emit) {
+                Ok(_) if after_read => self.late.add(Late::AfterRead),
                 Ok(_) => {}
                 Err(FoldRefusal::OutOfOrder { .. }) => self.late.add(Late::OutOfOrder),
                 Err(FoldRefusal::OutsideSession { .. }) => self.late.add(Late::OutsideSession),
@@ -394,8 +396,9 @@ pub enum Unmatched {
 /// Where a kept trade stands: its stamp, then its arrival.
 type Place = (DateTime<Utc>, u64);
 
-/// A trade's name and the id the stream gave it, by which a cancel or correction names it.
-type Named = (Symbol, u64);
+/// A trade's name, the exchange it printed on and the id that exchange gave it, by which a cancel or correction names
+/// it; an id is unique only within one name's prints on one exchange.
+type Named = (Symbol, Option<String>, u64);
 
 /// The stream's trades of the bars' names by stamp and arrival, with each trade's place by its id.
 #[derive(Debug, Default)]
@@ -431,14 +434,18 @@ impl StreamedTape {
     /// Keeps a streamed trade of id `id`; a refused one is counted, since it has no stamp to serve it at.
     pub fn push(&self, id: Option<u64>, outcome: AlpacaTradeOutcome) {
         let mut prints = self.lock();
-        let (symbol, stamp) = match &outcome {
-            AlpacaTradeOutcome::Print { print, .. } => (print.symbol().clone(), print.timestamp()),
+        let (symbol, exchange, stamp) = match &outcome {
+            AlpacaTradeOutcome::Print { print, origin, .. } => (
+                print.symbol().clone(),
+                origin.exchange.clone(),
+                print.timestamp(),
+            ),
             AlpacaTradeOutcome::Refused(_) => {
                 prints.refused += 1;
                 return;
             }
         };
-        let named = id.map(|id| (symbol, id));
+        let named = id.map(|id| (symbol, exchange, id));
         Self::keep(&mut prints, stamp, named, outcome);
         let before = stamp - self.retain;
         while let Some(((oldest, _), _)) = prints.by_stamp.first_key_value()
@@ -458,7 +465,7 @@ impl StreamedTape {
     fn keep(
         prints: &mut Prints,
         stamp: DateTime<Utc>,
-        named: Option<(Symbol, u64)>,
+        named: Option<Named>,
         outcome: AlpacaTradeOutcome,
     ) {
         prints.arrivals += 1;
@@ -469,9 +476,9 @@ impl StreamedTape {
         prints.by_stamp.insert(place, (named, outcome));
     }
 
-    /// Withdraws the trade `symbol`'s `id` names, returning where it stood.
-    fn withdraw(prints: &mut Prints, symbol: Symbol, id: u64) -> Option<Place> {
-        let place = prints.by_id.get(&(symbol, id)).copied()?;
+    /// Withdraws the trade `named` names, returning where it stood.
+    fn withdraw(prints: &mut Prints, named: &Named) -> Option<Place> {
+        let place = prints.by_id.get(named).copied()?;
         match prints.by_stamp.get_mut(&place) {
             Some((_, AlpacaTradeOutcome::Print { correction, .. })) => {
                 *correction = Correction::Withdrawn;
@@ -483,11 +490,14 @@ impl StreamedTape {
 
     pub fn cancel(&self, cancel: &StreamedCancel) {
         let mut prints = self.lock();
-        let named = Symbol::new(&cancel.ticker).ok().zip(cancel.id);
+        let named = Symbol::new(&cancel.ticker)
+            .ok()
+            .zip(cancel.id)
+            .map(|(symbol, id)| (symbol, cancel.exchange.clone(), id));
         let unmatched = match named {
             None => Some(Unmatched::Unnamed),
-            Some((symbol, id)) => {
-                Self::withdraw(&mut prints, symbol, id).map_or(Some(Unmatched::Unheld), |_| None)
+            Some(named) => {
+                Self::withdraw(&mut prints, &named).map_or(Some(Unmatched::Unheld), |_| None)
             }
         };
         if let Some(unmatched) = unmatched {
@@ -504,7 +514,10 @@ impl StreamedTape {
             prints.unmatched.add(Unmatched::Unnamed);
             return;
         };
-        let Some((stamp, _)) = Self::withdraw(&mut prints, symbol.clone(), original) else {
+        // A correction is reported by the exchange the original printed on.
+        let exchange = correction.corrected.tick.exchange.clone();
+        let original = (symbol.clone(), exchange.clone(), original);
+        let Some((stamp, _)) = Self::withdraw(&mut prints, &original) else {
             prints.unmatched.add(Unmatched::Unheld);
             return;
         };
@@ -535,13 +548,22 @@ impl StreamedTape {
                 return;
             }
         };
-        let named = correction.corrected.tick.id.map(|id| (symbol, id));
+        let named = correction
+            .corrected
+            .tick
+            .id
+            .map(|id| (symbol, exchange, id));
         Self::keep(&mut prints, stamp, named, corrected);
     }
 
     /// Cancels and corrections that withdrew nothing, by kind.
     pub fn unmatched(&self) -> Tally<Unmatched> {
         self.lock().unmatched.clone()
+    }
+
+    /// Streamed trades and corrected records refused as REST rows, which no minute bar holds.
+    pub fn refused(&self) -> u64 {
+        self.lock().refused
     }
 }
 
@@ -741,8 +763,8 @@ mod tests {
         assert_eq!(live.late().total(), 0);
     }
 
-    /// An event arriving past the window of its stamp, behind one already folded, is refused and counted late, and
-    /// one stamped at or before a read already taken is counted as after the read.
+    /// An event arriving past the window of its stamp, behind one already folded, is refused and counted late once;
+    /// one folded though stamped at or before a read already taken is counted as after the read.
     #[test]
     fn test_an_event_past_the_window_is_counted_late() {
         let mut live = LiveFold::new(fold());
@@ -753,25 +775,49 @@ mod tests {
             |read| reads.push(read),
         );
         assert_eq!(reads.len(), 1);
+        let counts = |live: &LiveFold| {
+            live.late()
+                .counts()
+                .iter()
+                .map(|(late, count)| (*late, count.get()))
+                .collect::<Vec<_>>()
+        };
         live.receive(
             vec![quote("AAA", at("14:00:00"), 999)],
             at("14:00:04"),
             |read| reads.push(read),
         );
-        assert_eq!(
-            live.late()
-                .counts()
-                .iter()
-                .map(|(late, count)| (*late, count.get()))
-                .collect::<Vec<_>>(),
-            [(Late::OutOfOrder, 1), (Late::AfterRead, 1)]
-        );
+        assert_eq!(counts(&live), [(Late::OutOfOrder, 1)]);
         live.receive(
-            vec![quote("AAA", at("13:00:00"), 999)],
+            vec![quote("AAA", at("14:00:02"), 1001)],
             at("14:00:05"),
             |read| reads.push(read),
         );
-        assert_eq!(live.late().total(), 4);
+        assert_eq!(counts(&live), [(Late::OutOfOrder, 1), (Late::AfterRead, 1)]);
+        live.receive(
+            vec![quote("AAA", at("13:00:00"), 999)],
+            at("14:00:06"),
+            |read| reads.push(read),
+        );
+        assert_eq!(live.late().total(), 3);
+    }
+
+    /// Events held apart fold together at the next tick, in stamp order whichever was held first.
+    #[test]
+    fn test_held_events_fold_together_at_the_next_tick() {
+        let mut live = LiveFold::new(fold());
+        let mut reads = Vec::new();
+        live.hold(vec![quote("AAA", at("14:00:05"), 1001)]);
+        live.hold(vec![quote("AAA", at("14:00:01"), 1000)]);
+        live.tick(at("14:00:10"), |read| reads.push(read));
+        assert_eq!(
+            reads
+                .iter()
+                .map(|read| (read.at(), read.quote().get()))
+                .collect::<Vec<_>>(),
+            [(at("14:00:02"), 1), (at("14:00:06"), 2)]
+        );
+        assert_eq!(live.late().total(), 0);
     }
 
     /// The fold's touch is an order's quote; a watched name has one and is never read, and once the stream is lost no
@@ -885,7 +931,12 @@ mod tests {
         );
     }
 
+    /// A trade of AAA printed off exchange.
     fn trade(id: u64, stamp: &str, cents: i64) -> AlpacaTradeOutcome {
+        trade_on("D", id, stamp, cents)
+    }
+
+    fn trade_on(exchange: &str, id: u64, stamp: &str, cents: i64) -> AlpacaTradeOutcome {
         AlpacaTradeOutcome::Print {
             print: Print::new(
                 symbol("AAA"),
@@ -897,7 +948,7 @@ mod tests {
             letters: Vec::new(),
             correction: Correction::Stands,
             origin: crate::ingest::PrintOrigin {
-                exchange: None,
+                exchange: Some(exchange.to_string()),
                 tape: "C".to_string(),
                 id: Some(id.to_string()),
             },
@@ -937,6 +988,7 @@ mod tests {
         tape.cancel(&StreamedCancel {
             ticker: "AAA".to_string(),
             id: Some(1),
+            exchange: Some("D".to_string()),
             action: Some("C".to_string()),
         });
         let frame = r#"[{"T":"c","S":"AAA","x":"D","oi":2,"op":10.01,"os":1,"oc":["@"],"ci":4,"cp":10.05,"cs":1,"cc":["@"],"z":"C","t":"2026-10-07T14:00:09Z"},
@@ -974,8 +1026,31 @@ mod tests {
         tape.cancel(&StreamedCancel {
             ticker: "AAA".to_string(),
             id: Some(2),
+            exchange: Some("D".to_string()),
             action: None,
         });
         assert_eq!(tape.unmatched().total(), 2);
+    }
+
+    /// Two exchanges may give one name's trades the same id, so a cancel withdraws only the trade on its own exchange.
+    #[test]
+    fn test_a_cancel_withdraws_only_its_own_exchanges_trade() {
+        let tape = StreamedTape::new(TimeDelta::minutes(15));
+        tape.push(Some(7), trade_on("N", 7, "14:00:01", 1000));
+        tape.push(Some(7), trade_on("D", 7, "14:00:02", 1001));
+        tape.cancel(&StreamedCancel {
+            ticker: "AAA".to_string(),
+            id: Some(7),
+            exchange: Some("N".to_string()),
+            action: Some("1".to_string()),
+        });
+        assert_eq!(
+            served(&tape, "14:00:00", "14:01:00"),
+            [
+                (at("14:00:01"), 1000, Correction::Withdrawn),
+                (at("14:00:02"), 1001, Correction::Stands),
+            ]
+        );
+        assert_eq!(tape.unmatched().total(), 0);
     }
 }
