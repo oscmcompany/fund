@@ -74,6 +74,33 @@ impl ReadDelay {
     }
 }
 
+/// The read delay a point in time's models were read under, or none when nothing forecasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelReadDelay {
+    Under(ReadDelay),
+    /// Nothing decides on a read, so nothing waits for one.
+    Unforecast,
+}
+
+impl ModelReadDelay {
+    /// The time from an event to its read, none when nothing forecasts, so the fold reads and orders events on arrival.
+    pub fn duration(self) -> TimeDelta {
+        match self {
+            Self::Under(read_delay) => read_delay.duration(),
+            Self::Unforecast => TimeDelta::zero(),
+        }
+    }
+}
+
+impl Display for ModelReadDelay {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Under(read_delay) => write!(formatter, "{}", read_delay.milliseconds()),
+            Self::Unforecast => formatter.write_str("unforecast"),
+        }
+    }
+}
+
 /// The last instant a read may fall at on a session closing at `close`: a second before it.
 pub fn last_read(close: DateTime<Utc>) -> DateTime<Utc> {
     close - TimeDelta::seconds(1)
@@ -145,20 +172,23 @@ pub enum KnownAtSource {
     SipStamp,
 }
 
+/// The name a study's declaration spells the read delay under, which the trader derives from its playbook.
+pub const READ_DELAY_SETTING: &str = "read_delay_milliseconds";
+
 /// The name a study's declaration spells the longest horizon under, which the trader derives from its playbook.
 pub const LONGEST_HORIZON_SETTING: &str = "longest_horizon_seconds";
 
 /// The instants a decision may read, declared once and stated identically by a study and by the trader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointInTime {
-    read_delay: ReadDelay,
+    read_delay: ModelReadDelay,
     entry_window: EntryWindow,
     longest_horizon: LongestHorizon,
     known_at: KnownAtSource,
 }
 
 impl PointInTime {
-    /// A point in time whose reads are held for at most `longest_horizon`, as a study declares it.
+    /// A point in time read after `read_delay` and held for at most `longest_horizon`, as a study declares it.
     pub fn new(
         read_delay: ReadDelay,
         entry_window: EntryWindow,
@@ -166,16 +196,16 @@ impl PointInTime {
         known_at: KnownAtSource,
     ) -> Self {
         Self::held_for(
-            read_delay,
+            ModelReadDelay::Under(read_delay),
             entry_window,
             LongestHorizon::Within(longest_horizon),
             known_at,
         )
     }
 
-    /// A point in time whose longest horizon is derived, as the trader derives it from its playbook.
+    /// A point in time whose read delay and longest horizon are derived, as the trader derives them from its playbook.
     pub fn held_for(
-        read_delay: ReadDelay,
+        read_delay: ModelReadDelay,
         entry_window: EntryWindow,
         longest_horizon: LongestHorizon,
         known_at: KnownAtSource,
@@ -188,7 +218,7 @@ impl PointInTime {
         }
     }
 
-    pub fn read_delay(self) -> ReadDelay {
+    pub fn read_delay(self) -> ModelReadDelay {
         self.read_delay
     }
 
@@ -216,10 +246,7 @@ impl PointInTime {
     /// configuration spell them alike.
     pub fn settings(self) -> [(&'static str, String); 4] {
         [
-            (
-                Parameter::ReadDelayMilliseconds.into(),
-                self.read_delay.milliseconds().to_string(),
-            ),
+            (READ_DELAY_SETTING, self.read_delay.to_string()),
             (
                 Parameter::OpeningSettleMinutes.into(),
                 self.entry_window.after_open().to_string(),
@@ -353,15 +380,22 @@ mod tests {
             ("longest_horizon_seconds", "close".to_string())
         );
         let unforecast = PointInTime::held_for(
-            ReadDelay::from_milliseconds(1_000),
+            ModelReadDelay::Unforecast,
             EntryWindow::new(15, 0),
             LongestHorizon::Unforecast,
             KnownAtSource::SipStamp,
         );
         assert_eq!(
-            unforecast.settings()[3],
-            ("longest_horizon_seconds", "unforecast".to_string())
+            [
+                unforecast.settings()[0].clone(),
+                unforecast.settings()[3].clone()
+            ],
+            [
+                ("read_delay_milliseconds", "unforecast".to_string()),
+                ("longest_horizon_seconds", "unforecast".to_string()),
+            ]
         );
+        assert_eq!(unforecast.read_delay().duration(), TimeDelta::zero());
         assert_eq!(
             point_in_time.read_delay().duration(),
             TimeDelta::milliseconds(1_000)

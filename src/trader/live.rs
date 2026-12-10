@@ -286,7 +286,7 @@ pub enum Late {
     NotAMember,
 }
 
-/// The session's fold fed by the stream: events held for a window shorter than the read delay so a late one still
+/// The session's fold fed by the stream: events held for half the read delay so one late within it still
 /// folds in the tape's order, a clock released behind them, and the instant the stream was last lost.
 #[derive(Debug, Clone)]
 pub struct LiveFold {
@@ -299,7 +299,8 @@ pub struct LiveFold {
 }
 
 impl LiveFold {
-    /// The live interpreter of `fold`, holding each event for half the read delay.
+    /// The live interpreter of `fold`, holding each event for half the read delay; with none, as when nothing forecasts,
+    /// events fold on arrival and one arriving behind a later stamp is counted late.
     pub fn new(fold: EventFold) -> Self {
         let window = fold.point_in_time().read_delay().duration() / 2;
         Self {
@@ -853,7 +854,7 @@ mod tests {
     use crate::common::fold::halt::{HaltRule, HaltSignal};
     use crate::common::fold::market::listed;
     use crate::common::fold::timing::{
-        EntryWindow, Horizon, KnownAtSource, PointInTime, ReadDelay,
+        EntryWindow, Horizon, KnownAtSource, LongestHorizon, ModelReadDelay, PointInTime, ReadDelay,
     };
     use crate::common::market::industry::Industry;
     use crate::common::time::SessionDate;
@@ -872,6 +873,11 @@ mod tests {
 
     /// A fold of 2026-10-07 trading AAA, watching BBB, reading a second after each update, under conditions alone.
     fn fold() -> EventFold {
+        fold_under(ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000)))
+    }
+
+    /// The same fold read after `read_delay`, held a minute when it forecasts and to the flatten when it does not.
+    fn fold_under(read_delay: ModelReadDelay) -> EventFold {
         let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 7).unwrap());
         let calendar = TradingCalendar::new(
             vec![
@@ -896,10 +902,16 @@ mod tests {
         .unwrap();
         let members = Members::new([context], listed(date, &["AAA"]))
             .watching(BTreeSet::from([symbol("BBB")]));
-        let point_in_time = PointInTime::new(
-            ReadDelay::from_milliseconds(1_000),
+        let longest = match read_delay {
+            ModelReadDelay::Under(_) => {
+                LongestHorizon::Within(Horizon::After(NonZeroU32::new(60).unwrap()))
+            }
+            ModelReadDelay::Unforecast => LongestHorizon::Unforecast,
+        };
+        let point_in_time = PointInTime::held_for(
+            read_delay,
             EntryWindow::new(0, 15),
-            Horizon::After(NonZeroU32::new(60).unwrap()),
+            longest,
             KnownAtSource::SipStamp,
         );
         let halts = HaltRule::Conditions {
@@ -994,6 +1006,36 @@ mod tests {
             |read| reads.push(read),
         );
         assert_eq!(live.late().total(), 3);
+    }
+
+    /// With nothing forecast there is no read delay to hold within, so a quote folds and quotes at the tick it arrives
+    /// by, nothing released waits on a bound, and one arriving behind a later stamp is counted late.
+    #[test]
+    fn test_an_unforecast_fold_quotes_each_event_on_arrival() {
+        let mut live = LiveFold::new(fold_under(ModelReadDelay::Unforecast));
+        assert_eq!(live.stale_after(), TimeDelta::zero());
+        live.receive(
+            vec![quote("BBB", at("14:00:00.200"), 500)],
+            at("14:00:00.200"),
+            |_| {},
+        );
+        assert!(matches!(
+            live.quotes().decision_quote(&symbol("BBB")),
+            DecisionQuote::Quoted(_)
+        ));
+        live.receive(
+            vec![quote("BBB", at("14:00:00.100"), 499)],
+            at("14:00:00.300"),
+            |_| {},
+        );
+        assert_eq!(
+            live.late()
+                .counts()
+                .iter()
+                .map(|(late, count)| (*late, count.get()))
+                .collect::<Vec<_>>(),
+            [(Late::OutOfOrder, 1)]
+        );
     }
 
     /// Events held apart fold together at the next tick, in stamp order whichever was held first.

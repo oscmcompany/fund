@@ -22,7 +22,7 @@ use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext}
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
-use fund::common::fold::timing::LongestHorizon;
+use fund::common::fold::timing::{LongestHorizon, ModelReadDelay};
 use fund::common::fold::{EventFold, Members, OpenRefusal};
 use fund::common::journal::{NamesWatched, Observation, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
@@ -380,15 +380,16 @@ async fn read_models(
     Ok(opened)
 }
 
-/// The session's fold under `settings` and the playbook's `longest` horizon: its traded names those of `symbols` the
-/// archive's daily bars rank, each with its context, the market set the same ranking selects, and every other name of
-/// `symbols` watched for its quote.
+/// The session's fold under `settings`, the playbook's `read_delay` and its `longest` horizon: its traded names those
+/// of `symbols` the archive's daily bars rank, each with its context, the market set the same ranking selects, and
+/// every other name of `symbols` watched for its quote.
 async fn open_fold(
     archive: &Bucket,
     calendar: &TradingCalendar,
     today: SessionDate,
     symbols: &BTreeSet<Symbol>,
     settings: FoldSettings,
+    read_delay: ModelReadDelay,
     longest: LongestHorizon,
 ) -> Result<EventFold, StartRefusal> {
     let daily = StartRefusal::Daily;
@@ -483,7 +484,7 @@ async fn open_fold(
     let members = Members::new(contexts, market).watching(watched);
     EventFold::open(
         session,
-        settings.point_in_time(longest),
+        settings.point_in_time(read_delay, longest),
         members,
         settings.halts(),
     )
@@ -592,6 +593,7 @@ async fn trade(
         today,
         &symbols,
         parameters.fold(),
+        playbook.read_delay(),
         playbook.longest_horizon(),
     )
     .await

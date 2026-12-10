@@ -13,7 +13,7 @@ use chrono::TimeDelta;
 use crate::common::book::Cash;
 use crate::common::fold::halt::HaltRule;
 use crate::common::fold::timing::{
-    EntryWindow, KnownAtSource, LongestHorizon, PointInTime, ReadDelay,
+    EntryWindow, KnownAtSource, LongestHorizon, ModelReadDelay, PointInTime,
 };
 use crate::common::journal::ConfigurationResolved;
 use crate::common::laboratory::universe::UniverseSize;
@@ -135,18 +135,6 @@ impl From<OpeningSettleMinutes> for TimeDelta {
     }
 }
 
-/// Milliseconds after a quote update before its read is taken, at most a minute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReadDelayMilliseconds(u16);
-
-impl FromStr for ReadDelayMilliseconds {
-    type Err = CountRefusal;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        count(raw, 60_000).map(Self)
-    }
-}
-
 /// How many names, by prior-month dollar volume, market flow sums the prints of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MarketSize(NonZeroU16);
@@ -242,7 +230,6 @@ macro_rules! display_count {
 }
 
 display_count!(
-    ReadDelayMilliseconds,
     MarketSize,
     FlatBeforeClose,
     OpeningSettleMinutes,
@@ -275,20 +262,24 @@ impl From<ParameterRefusal> for ParametersRefusal {
     }
 }
 
-/// What the live fold is declared under: the read delay and entry window, the halt rule, and the market set's size.
+/// What the live fold is declared under beside its playbook: the entry window, the halt rule, and the market set's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldSettings {
-    read_delay: ReadDelay,
     entry_window: EntryWindow,
     halts: HaltRule,
     market: UniverseSize,
 }
 
 impl FoldSettings {
-    /// The instants a decision reads, under the longest horizon the playbook's forecasts hold for.
-    pub fn point_in_time(&self, longest: LongestHorizon) -> PointInTime {
+    /// The instants a decision reads, after the read delay the playbook's models were read under and within the longest
+    /// horizon its forecasts hold for.
+    pub fn point_in_time(
+        &self,
+        read_delay: ModelReadDelay,
+        longest: LongestHorizon,
+    ) -> PointInTime {
         PointInTime::held_for(
-            self.read_delay,
+            read_delay,
             self.entry_window,
             longest,
             KnownAtSource::SipStamp,
@@ -373,15 +364,12 @@ impl Parameters {
             DEFAULT_OPENING_SETTLE,
             &mut resolved,
         )?;
-        // The read delay, the halt rule and the market set are what a model is read under, so a trader states each
-        // deliberately; the longest horizon is the playbook's.
-        let read_delay: ReadDelayMilliseconds =
-            record_required(read(Parameter::ReadDelayMilliseconds)?, &mut resolved)?;
+        // The halt rule and the market set are what a model is read under, so a trader states each deliberately; the
+        // read delay and the longest horizon are the playbook's.
         let halts: HaltRule = record_required(read(Parameter::HaltRule)?, &mut resolved)?;
         let market: MarketSize =
             record_required(read(Parameter::MarketUniverseSize)?, &mut resolved)?;
         let fold = FoldSettings {
-            read_delay: ReadDelay::from_milliseconds(u32::from(read_delay.0)),
             entry_window: EntryWindow::new(opening_settle.0, flat_before_close.0),
             halts,
             market: UniverseSize::new(market.0),
@@ -439,17 +427,16 @@ mod tests {
     use super::*;
     use std::num::NonZeroU32;
 
-    use crate::common::fold::timing::Horizon;
+    use crate::common::fold::timing::{Horizon, ReadDelay};
     use crate::common::journal::ParameterSource;
 
-    const REQUIRED: [(Parameter, &str); 9] = [
+    const REQUIRED: [(Parameter, &str); 8] = [
         (Parameter::Universe, "SPY, QQQ"),
         (Parameter::GrossLimit, "1000"),
         (Parameter::PerNameLimit, "500.5"),
         (Parameter::DailyLossLimit, "50"),
         (Parameter::PerNameLossLimit, "20"),
         (Parameter::FlatBeforeCloseMinutes, "15"),
-        (Parameter::ReadDelayMilliseconds, "1000"),
         (
             Parameter::HaltRule,
             "conditions_and_quote_gap_milliseconds=30000",
@@ -511,11 +498,6 @@ mod tests {
                 ("opening_settle_minutes", "10", ParameterSource::Default),
                 ("market_universe_size", "1000", ParameterSource::Environment),
                 (
-                    "read_delay_milliseconds",
-                    "1000",
-                    ParameterSource::Environment
-                ),
-                (
                     "halt_rule",
                     "conditions_and_quote_gap_milliseconds=30000",
                     ParameterSource::Environment
@@ -525,7 +507,10 @@ mod tests {
         let fold = parameters.fold();
         let two_minutes = LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()));
         assert_eq!(
-            fold.point_in_time(two_minutes),
+            fold.point_in_time(
+                ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000)),
+                two_minutes
+            ),
             PointInTime::new(
                 ReadDelay::from_milliseconds(1_000),
                 EntryWindow::new(10, 15),
