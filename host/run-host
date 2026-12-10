@@ -61,17 +61,21 @@ trap finish EXIT
 # A run stopped by a signal fails whatever the role's own exit status.
 trap 'echo "Run stopped by a signal"; exit 143' TERM INT HUP
 
-# Upgrades run here rather than mid-run, and needrestart only lists restarts, an upgrade already under way included.
-sudo tee /etc/needrestart/conf.d/fund-host.conf <<<"\$nrconf{restart} = 'l';" >/dev/null \
-  || echo "Error: needrestart could not be set to list restarts"
-sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer || echo "Error: apt's timers could not be stopped"
-sudo timeout 900 unattended-upgrade || echo "Error: unattended-upgrade failed; running on the installed packages"
-
 role="$(metadata tags/instance/fund-role || true)"
 profile="$(metadata tags/instance/fund-profile || true)"
 AWS_REGION="$(metadata placement/region)"
 export AWS_REGION FUND_PROFILE="$profile" SECRETSPEC_PROFILE="$profile"
 echo "Running role ${role:-<none>} under profile ${profile:-<none>}"
+
+# Upgrades run here rather than mid-run, and needrestart only lists restarts, an upgrade already under way included.
+sudo tee /etc/needrestart/conf.d/fund-host.conf <<<"\$nrconf{restart} = 'l';" >/dev/null \
+  || echo "Error: needrestart could not be set to list restarts"
+sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer || echo "Error: apt's timers could not be stopped"
+# A oneshot service reads activating, never active, while it runs, so `is-active`'s exit status cannot see it.
+sudo timeout 900 bash -c 'while systemctl is-active apt-daily.service apt-daily-upgrade.service | grep -qx activating; do sleep 5; done' \
+  || echo "Error: apt's own run was still going after 900 s"
+sudo timeout 300 apt-get update -q || echo "Error: apt-get update failed; upgrading from the indices held"
+sudo timeout 900 unattended-upgrade || echo "Error: unattended-upgrade failed; running on the installed packages"
 
 # One compound command, so bash has parsed the rest before the reset rewrites this file underneath it.
 {

@@ -2117,7 +2117,8 @@ impl Booted {
             (
                 "sudo",
                 "#!/usr/bin/env bash\necho \"sudo $*\" >> \"$STUB_DIRECTORY/events\"\n\
-                 [[ \"$1\" != tee ]] || cat >> \"$STUB_DIRECTORY/events\"\n",
+                 [[ \"$1\" != tee ]] || cat >> \"$STUB_DIRECTORY/events\"\n\
+                 [[ -z \"${STUB_UPGRADE_SIGNAL+set}\" || \"$3\" != unattended-upgrade ]] || kill -TERM \"$PPID\"\n",
             ),
             (
                 "git",
@@ -2198,6 +2199,23 @@ fn publish(metric: &str) -> Vec<String> {
     .to_vec()
 }
 
+/// The boot's events: the backstop, then the upgrade steps a placed, unheld box takes before its role, then `rest`.
+fn boot_events(rest: &[&str]) -> Vec<String> {
+    [
+        "sudo shutdown -P +1560",
+        "sudo tee /etc/needrestart/conf.d/fund-host.conf",
+        "$nrconf{restart} = 'l';",
+        "sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer",
+        "sudo timeout 900 bash -c while systemctl is-active apt-daily.service apt-daily-upgrade.service | grep -qx activating; do sleep 5; done",
+        "sudo timeout 300 apt-get update -q",
+        "sudo timeout 900 unattended-upgrade",
+    ]
+    .iter()
+    .chain(rest)
+    .map(|event| event.to_string())
+    .collect()
+}
+
 #[test]
 fn test_a_run_publishes_its_outcome_before_powering_off() {
     let completed = Booted::run(&[]);
@@ -2205,16 +2223,7 @@ fn test_a_run_publishes_its_outcome_before_powering_off() {
     assert_eq!(completed.published(), publish("RunCompleted"));
     assert_eq!(
         completed.events(),
-        [
-            "sudo shutdown -P +1560",
-            "sudo tee /etc/needrestart/conf.d/fund-host.conf",
-            "$nrconf{restart} = 'l';",
-            "sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer",
-            "sudo timeout 900 unattended-upgrade",
-            "run trader",
-            "publish",
-            "sudo systemctl poweroff"
-        ]
+        boot_events(&["run trader", "publish", "sudo systemctl poweroff"])
     );
 
     let failed = Booted::run(&[("STUB_RUN_STATUS", "3")]);
@@ -2222,16 +2231,7 @@ fn test_a_run_publishes_its_outcome_before_powering_off() {
     assert_eq!(failed.published(), publish("RunFailed"));
     assert_eq!(
         failed.events(),
-        [
-            "sudo shutdown -P +1560",
-            "sudo tee /etc/needrestart/conf.d/fund-host.conf",
-            "$nrconf{restart} = 'l';",
-            "sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer",
-            "sudo timeout 900 unattended-upgrade",
-            "run trader",
-            "publish",
-            "sudo systemctl poweroff"
-        ]
+        boot_events(&["run trader", "publish", "sudo systemctl poweroff"])
     );
 
     let unpublished = Booted::run(&[("STUB_PUBLISH_STATUS", "1")]);
@@ -2257,15 +2257,14 @@ fn test_a_run_publishes_its_outcome_before_powering_off() {
         unplaced.events(),
         [
             "sudo shutdown -P +1560",
-            "sudo tee /etc/needrestart/conf.d/fund-host.conf",
-            "$nrconf{restart} = 'l';",
-            "sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer",
-            "sudo timeout 900 unattended-upgrade",
             "publish",
             "sudo systemctl poweroff"
         ]
     );
+}
 
+#[test]
+fn test_a_run_stopped_by_a_signal_publishes_its_failure_to_its_own_role() {
     let stopped = Booted::run(&[("STUB_RUN_SIGNAL", "")]);
     assert_eq!(stopped.code, 143, "{}", stopped.output);
     assert!(
@@ -2276,16 +2275,15 @@ fn test_a_run_publishes_its_outcome_before_powering_off() {
     assert_eq!(stopped.published(), publish("RunFailed"));
     assert_eq!(
         stopped.events(),
-        [
-            "sudo shutdown -P +1560",
-            "sudo tee /etc/needrestart/conf.d/fund-host.conf",
-            "$nrconf{restart} = 'l';",
-            "sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer",
-            "sudo timeout 900 unattended-upgrade",
-            "run trader",
-            "publish",
-            "sudo systemctl poweroff"
-        ]
+        boot_events(&["run trader", "publish", "sudo systemctl poweroff"])
+    );
+
+    let upgrading = Booted::run(&[("STUB_UPGRADE_SIGNAL", "")]);
+    assert_eq!(upgrading.code, 143, "{}", upgrading.output);
+    assert_eq!(upgrading.published(), publish("RunFailed"));
+    assert_eq!(
+        upgrading.events(),
+        boot_events(&["publish", "sudo systemctl poweroff"])
     );
 }
 
