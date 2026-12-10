@@ -304,8 +304,8 @@ pub struct Session<D: Decide> {
     viability: ViabilityTally,
     /// The last decision journaled, which a read's decision is journaled only when it differs from.
     last_journaled: Option<TargetDecided>,
-    /// The reads whose decision repeated the last one journaled.
-    repeated: ReadsTallied,
+    /// The reads whose decision repeated the last one journaled, and those skipped as stale.
+    tallied: ReadsTallied,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -419,7 +419,7 @@ impl<D: Decide> Session<D> {
             flattened: None,
             viability: ViabilityTally::default(),
             last_journaled: None,
-            repeated: ReadsTallied::default(),
+            tallied: ReadsTallied::default(),
         }
     }
 
@@ -457,13 +457,14 @@ impl<D: Decide> Session<D> {
         ))
     }
 
-    /// Journals the reads whose decision repeated the last one journaled, once, at the session's close or halt.
-    pub fn journal_repeated_reads(
+    /// Journals the reads whose decision repeated the last one journaled and those skipped as stale, once, at the
+    /// session's close or halt.
+    pub fn journal_reads_tallied(
         &self,
         now: DateTime<Utc>,
         journal: &mut Journal,
     ) -> std::io::Result<()> {
-        journal.append(now, Observation::ReadsTallied(self.repeated.clone()))
+        journal.append(now, Observation::ReadsTallied(self.tallied.clone()))
     }
 
     pub fn standing(&self) -> &Standing {
@@ -754,7 +755,7 @@ impl<D: Decide> Session<D> {
     }
 
     /// Decides on `read`, released by the live fold, as a bar decides, with the clock at `now`, while the session trades
-    /// and before its close.
+    /// and before its close; a read released later than the fold's `stale_after` its instant is tallied, not decided.
     pub async fn on_read(
         &mut self,
         now: DateTime<Utc>,
@@ -767,6 +768,11 @@ impl<D: Decide> Session<D> {
             (Standing::Halted(_), _, _) | (Standing::Trading, Some(_), _) | (_, _, false) => {
                 return Ok(());
             }
+        }
+        let lag = now - read.at();
+        if lag > self.live.stale_after() {
+            self.tallied.add_stale(read.symbol(), lag);
+            return Ok(());
         }
         self.fold_in(MarketEvent::Clock(now));
         self.act(now, Trigger::Read(read), broker, journal).await
@@ -846,7 +852,7 @@ impl<D: Decide> Session<D> {
         // A read repeating the last decision is only tallied, since a liquid name's every quote is a read; it still
         // trades below, as an unchanged target against a moved book may.
         match (trigger, repeated) {
-            (Trigger::Read(read), true) => self.repeated.add(read.symbol(), latency),
+            (Trigger::Read(read), true) => self.tallied.add_repeated(read.symbol(), latency),
             (Trigger::Read(_), false) | (Trigger::Bar { .. }, _) => {
                 if let Err(error) = journal.append(now, Observation::TargetDecided(decided.clone()))
                 {
@@ -1888,7 +1894,7 @@ mod tests {
             read_spy(&mut session, instant, &broker, &mut journal).await;
         }
         session
-            .journal_repeated_reads(at("16:00:00"), &mut journal)
+            .journal_reads_tallied(at("16:00:00"), &mut journal)
             .unwrap();
         let events = journaled(&directory);
         assert_eq!(
@@ -1903,12 +1909,53 @@ mod tests {
         assert_eq!(
             payloads(&directory).last().unwrap(),
             &serde_json::json!({
-                "repeated": {"SPY": {"reads": 2, "largest_step_microseconds": 0}}
+                "repeated": {"SPY": {"reads": 2, "largest_step_microseconds": 0}},
+                "stale": {}
             })
         );
         assert_eq!(
             session.book.position(&spy()),
             Position::from_units(1_000_000)
+        );
+    }
+
+    /// A read handed over 1.5 seconds after its instant, the second's read delay and half-second window, is decided;
+    /// one released after a stall past that is not decided but counted stale with its lag, and the count journals.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_read_released_past_the_stale_bound_is_counted_not_decided() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let mut session = session_reading(OneShare);
+        let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let (mut journal, directory) = journal();
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let stalled = fixtures::read_when("SPY", at("14:10:00"), 1.0, touch);
+        session
+            .on_read(at("14:10:01.501"), &stalled, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert!(journaled(&directory).is_empty());
+        assert_eq!(session.book.position(&spy()), Position::default());
+        let inside = fixtures::read_when("SPY", at("14:10:02"), 1.0, touch);
+        session
+            .on_read(at("14:10:03.500"), &inside, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.book.position(&spy()),
+            Position::from_units(1_000_000)
+        );
+        session
+            .journal_reads_tallied(at("16:00:00"), &mut journal)
+            .unwrap();
+        assert_eq!(
+            payloads(&directory).last().unwrap(),
+            &serde_json::json!({
+                "repeated": {},
+                "stale": {"SPY": {"reads": 1, "largest_lag_microseconds": 1_501_000}}
+            })
         );
     }
 
@@ -1949,7 +1996,7 @@ mod tests {
                 serde_json::json!(2_000_000)
             ]
         );
-        assert_eq!(session.repeated.repeated()[&spy()].reads(), 2);
+        assert_eq!(session.tallied.repeated()[&spy()].reads(), 2);
     }
 
     /// Prints fold into minute bars as each minute's wait passes; nothing is decided before the 14:05 bar is built, and

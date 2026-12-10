@@ -748,7 +748,7 @@ async fn trade(
     ran
 }
 
-/// Journals the session's repeated reads and its viability reading from the `opened` book and every fill since the open,
+/// Journals the session's tallied reads and its viability reading from the `opened` book and every fill since the open,
 /// at a halt or the close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
 async fn journal_viability<D: Decide>(
     session: &Session<D>,
@@ -759,8 +759,8 @@ async fn journal_viability<D: Decide>(
     coverage: CoverageRead,
     journal: &mut Journal,
 ) {
-    if let Err(error) = session.journal_repeated_reads(Utc::now(), journal) {
-        tracing::error!(%error, "Repeated reads were not journaled");
+    if let Err(error) = session.journal_reads_tallied(Utc::now(), journal) {
+        tracing::error!(%error, "Tallied reads were not journaled");
     }
     let fills = match broker.inner().fills(today.midnight()).await {
         Ok(fills) => fills,

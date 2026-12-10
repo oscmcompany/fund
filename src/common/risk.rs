@@ -434,16 +434,24 @@ pub struct RepeatedReads {
     largest_step_microseconds: u64,
 }
 
-/// Every read whose decision repeated the last one journaled, by the read's name, tallied rather than journaled and
-/// journaled once at the session's close or halt.
+/// The reads of one name skipped as stale, released later than the live fold's bound, and the largest lag among them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleReads {
+    reads: u64,
+    largest_lag_microseconds: u64,
+}
+
+/// Every read whose decision repeated the last one journaled and every read skipped as stale, by the read's name,
+/// tallied rather than journaled and journaled once at the session's close or halt.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadsTallied {
     repeated: BTreeMap<Symbol, RepeatedReads>,
+    stale: BTreeMap<Symbol, StaleReads>,
 }
 
 impl ReadsTallied {
     /// Counts one more repeated read of `symbol`, whose decide step took `latency`.
-    pub fn add(&mut self, symbol: &Symbol, latency: DecideLatency) {
+    pub fn add_repeated(&mut self, symbol: &Symbol, latency: DecideLatency) {
         let tallied = self.repeated.entry(symbol.clone()).or_default();
         tallied.reads += 1;
         tallied.largest_step_microseconds = tallied
@@ -451,8 +459,23 @@ impl ReadsTallied {
             .max(latency.step_microseconds());
     }
 
+    /// Counts one more read of `symbol` skipped as stale, released `lag` after its instant.
+    pub fn add_stale(&mut self, symbol: &Symbol, lag: TimeDelta) {
+        let microseconds = lag
+            .num_microseconds()
+            .and_then(|microseconds| u64::try_from(microseconds).ok())
+            .unwrap_or(u64::MAX);
+        let tallied = self.stale.entry(symbol.clone()).or_default();
+        tallied.reads += 1;
+        tallied.largest_lag_microseconds = tallied.largest_lag_microseconds.max(microseconds);
+    }
+
     pub fn repeated(&self) -> &BTreeMap<Symbol, RepeatedReads> {
         &self.repeated
+    }
+
+    pub fn stale(&self) -> &BTreeMap<Symbol, StaleReads> {
+        &self.stale
     }
 }
 
@@ -463,6 +486,16 @@ impl RepeatedReads {
 
     pub fn largest_step_microseconds(self) -> u64 {
         self.largest_step_microseconds
+    }
+}
+
+impl StaleReads {
+    pub fn reads(self) -> u64 {
+        self.reads
+    }
+
+    pub fn largest_lag_microseconds(self) -> u64 {
+        self.largest_lag_microseconds
     }
 }
 

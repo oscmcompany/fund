@@ -329,6 +329,11 @@ impl LiveFold {
             .map(|instant| instant + self.window)
     }
 
+    /// How long after its instant a read may be released and still be decided: the read delay plus the reorder window.
+    pub fn stale_after(&self) -> TimeDelta {
+        self.fold.point_in_time().read_delay().duration() + self.window
+    }
+
     /// Marks the stream lost at `at`: no name has a quote for its orders until one stamped after it folds.
     pub fn lost(&mut self, at: DateTime<Utc>) {
         self.lost = Some(at);

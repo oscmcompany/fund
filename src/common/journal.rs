@@ -1385,8 +1385,9 @@ mod tests {
             Observation::ReadsTallied({
                 let mut tallied = crate::common::risk::ReadsTallied::default();
                 let symbol = Symbol::new("SPY").unwrap();
-                tallied.add(&symbol, DecideLatency::new(1_200, Some(40_000)));
-                tallied.add(&symbol, DecideLatency::new(900, Some(30_000)));
+                tallied.add_repeated(&symbol, DecideLatency::new(1_200, Some(40_000)));
+                tallied.add_repeated(&symbol, DecideLatency::new(900, Some(30_000)));
+                tallied.add_stale(&symbol, chrono::TimeDelta::milliseconds(2_500));
                 tallied
             }),
             Observation::PlaybookRead(crate::common::playbook::PlaybookRead::new(
@@ -1438,7 +1439,7 @@ mod tests {
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
-                r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}}}}"#.to_string(),
+                r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":null}}"#.to_string(),
