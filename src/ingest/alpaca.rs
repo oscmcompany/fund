@@ -3,6 +3,7 @@
 
 pub mod corporate_actions;
 pub mod stream;
+pub mod ticks;
 
 use std::collections::{BTreeMap, BTreeSet};
 

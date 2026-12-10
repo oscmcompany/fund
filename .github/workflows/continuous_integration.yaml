@@ -32,6 +32,9 @@ jobs:
       # Ungated too, since the SQL it reads sits in .sql, Rust and shell files.
       - name: Check every derived date has a pinned time zone
         run: ./checks/timezones
+      # Ungated, since it reads Rust and views.sql alike; plain git and grep.
+      - name: Check only a study's tape reads the billed ticks
+        run: ./checks/metered-reads
       - name: Detect changed file types
         uses: dorny/paths-filter@v3
         id: changes

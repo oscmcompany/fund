@@ -257,7 +257,8 @@ step "Inline policy $ROLE"
 
 case "$ROLE" in
   archiver)
-    # Archive writes are granted here; a family another role writes gets its own production-only prefix grant.
+    # Archive writes are granted here; a family another role writes gets its own production-only prefix grant. The
+    # scratch ticks of its own profile bucket are read by copy_scratch_ticks, which copies them into the archive once.
     ROLE_STATEMENTS="$(cat <<JSON
     {"Sid": "ReadWriteArchiveData", "Effect": "Allow",
      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"],
@@ -272,6 +273,11 @@ case "$ROLE" in
     {"Sid": "ListRecordsForTheViewCheck", "Effect": "Allow", "Action": ["s3:ListBucket"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
      "Condition": {"StringLike": {"s3:prefix": ["records/*"]}}},
+    {"Sid": "ReadScratchTicksForTheCopy", "Effect": "Allow", "Action": ["s3:GetObject"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/scratch/ticks/*"},
+    {"Sid": "ListScratchTicksForTheCopy", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["scratch/ticks/*"]}}},
 JSON
 )"
     ;;

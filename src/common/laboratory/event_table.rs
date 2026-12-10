@@ -58,7 +58,7 @@ use crate::common::market::Symbol;
 use crate::common::market::record::BarInterval;
 use crate::common::market::trade_bars::{ConditionCode, ConditionLetter};
 use crate::common::storage::{
-    Key, Provider, ReferenceKey, ReferenceTable, TickKey, TickKind, TickProvider, TradesKey,
+    Key, Provider, ReferenceKey, ReferenceTable, ScratchTicksKey, TickKind, TickProvider, TradesKey,
 };
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
@@ -413,7 +413,7 @@ impl EventTable {
             eligible,
         } = dialect(self.provider);
         let provider = self.provider.provider();
-        let ticks = |kind| TickKey::new(kind, self.provider, session).scratch_path();
+        let ticks = |kind| ScratchTicksKey::new(kind, self.provider, session).scratch_path();
         let (quote_ticks, trade_ticks) = (ticks(TickKind::Quotes), ticks(TickKind::Trades));
         let eligibility = eligibility_macros(conditions_as_of);
         let members = members(universe, self.clock);

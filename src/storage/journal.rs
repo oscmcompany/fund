@@ -269,6 +269,7 @@ mod tests {
                 BTreeMap::from([(session().plus_calendar_days(-1), SessionOutcome::Unreached)]),
             )]),
             BTreeMap::new(),
+            BTreeMap::new(),
         );
         [
             record(

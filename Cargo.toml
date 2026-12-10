@@ -21,6 +21,8 @@ workspace = true
 [dependencies]
 arrow-array = "60.0.0"
 arrow-schema = "60.0.0"
+# Sorts and gathers the rows of a session's ticks into their minute groups.
+arrow-select = "60.0.0"
 aws-config = { version = "1.12.0", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.150.0", default-features = false, features = [
   "sigv4a",

@@ -1,5 +1,6 @@
-//! A session's tape read from scratch one row group at a time, so a session too large to hold folds as it streams:
-//! each chunk holds whole instants in `merged_tape`'s order, from files taken as sorted by their SIP stamps.
+//! A session's tape read from the archive's ticks family one row group at a time, so a session too large to hold folds
+//! as it streams: each chunk holds whole instants in `merged_tape`'s order, each group's rows sorted by their SIP
+//! stamps as they are read, since the family sorts a minute's rows by name.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -17,22 +18,22 @@ use parquet::file::statistics::Statistics;
 
 use super::{
     Hours, Noted, QuoteRow, RowRefusal, StampRepairs, TapeConditions, TapeContents, TapeRefusal,
-    holding, merged, parquet, print_columns, print_rows, quote_columns, quote_events, quote_rows,
-    spelled, stamps, tallied, typed,
+    holding, layout, merged, parquet, print_columns, print_rows, quote_columns, quote_events,
+    quote_rows, spelled, stamps, tallied, typed,
 };
 use crate::common::fold::event::PrintUpdate;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::Symbol;
-use crate::common::storage::{EntityTag, ObjectKey, TickKey, TickKind, TickProvider};
+use crate::common::storage::{EntityTag, ObjectKey, TickKind, TickProvider, TicksKey};
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::depth::Refusals;
 use crate::storage::Bucket;
 
-/// Where a cursor reads its file: the version of an object in scratch measured when found, or bytes held.
+/// Where a cursor reads its file: the version of an object in the archive measured when found, or bytes held.
 enum TickFile {
     Stored {
-        scratch: Bucket,
-        key: TickKey,
+        archive: Bucket,
+        key: TicksKey,
         tag: EntityTag,
         length: u64,
     },
@@ -52,14 +53,14 @@ fn offset(position: u64) -> usize {
 }
 
 impl TickFile {
-    /// The version under `key` in `scratch` now, which every later read is refused unless it still finds.
-    async fn stored(scratch: &Bucket, key: TickKey) -> Result<Self, TapeRefusal> {
-        let (length, tag) = scratch
+    /// The version under `key` in `archive` now, which every later read is refused unless it still finds.
+    async fn stored(archive: &Bucket, key: TicksKey) -> Result<Self, TapeRefusal> {
+        let (length, tag) = archive
             .extent(&key)
             .await?
             .ok_or_else(|| TapeRefusal::Absent { path: key.path() })?;
         Ok(Self::Stored {
-            scratch: scratch.clone(),
+            archive: archive.clone(),
             key,
             tag,
             length,
@@ -80,8 +81,8 @@ impl TickFile {
         let end = ranges.iter().map(|range| range.end).max().unwrap_or(start);
         let span = match self {
             Self::Stored {
-                scratch, key, tag, ..
-            } => scratch.get_range(key, tag, start..end).await?,
+                archive, key, tag, ..
+            } => archive.get_range_billed(key, tag, start..end).await?,
             #[cfg(test)]
             Self::Held(file) => file.slice(offset(start)..offset(end)),
             #[cfg(test)]
@@ -326,6 +327,7 @@ impl<R: TickRow> TickCursor<R> {
                 }
             }
         };
+        layout(&metadata)?;
         let (groups, bounds) = session_groups(&metadata, provider, hours, names);
         ordered(&bounds, R::KIND)?;
         Ok(Self {
@@ -380,8 +382,8 @@ impl<R: TickRow> TickCursor<R> {
         }
     }
 
-    /// Takes a fetched group's rows, refusing a stamp before one already read; a refusal leaves the cursor part-way
-    /// through the group.
+    /// Takes a fetched group's rows sorted by stamp, refusing a stamp before one already read; a refusal leaves the
+    /// cursor part-way through the group.
     fn take(
         &mut self,
         fetched: FetchedGroup,
@@ -391,11 +393,24 @@ impl<R: TickRow> TickCursor<R> {
         conditions: &TapeConditions,
     ) -> Result<(), TapeRefusal> {
         self.next_group = fetched.place + 1;
-        for batch in fetched.batches {
-            self.check_sorted(&batch, provider)?;
-            let rows = R::read(&batch, provider, hours, names, conditions, &mut self.noted)?;
-            self.pending.extend(rows);
+        let mut rows = Vec::new();
+        let mut greatest = None;
+        for batch in &fetched.batches {
+            let known =
+                typed::<TimestampNanosecondArray>(batch, stamps(provider).0, "a timestamp")?;
+            greatest = known.iter().flatten().chain(greatest).max();
+            rows.extend(R::read(
+                batch,
+                provider,
+                hours,
+                names,
+                conditions,
+                &mut self.noted,
+            )?);
         }
+        rows.sort_by_key(R::known_at);
+        self.check_sorted(&rows, greatest.map(DateTime::from_timestamp_nanos))?;
+        self.pending.extend(rows);
         Ok(())
     }
 
@@ -420,26 +435,25 @@ impl<R: TickRow> TickCursor<R> {
         }
     }
 
-    /// Advances `through` over the batch's stamps, refusing one before a stamp already read or a next bounded group
-    /// whose least lies before `through`, which a group without bounds can carry past; `ordered` orders the rest.
+    /// Refuses a group's sorted rows when the first lies before a stamp already read, then advances `through` to the
+    /// group's greatest stamp, refusing a next bounded group whose least lies before it, which a group without bounds
+    /// can carry past; `ordered` orders the rest.
     fn check_sorted(
         &mut self,
-        batch: &RecordBatch,
-        provider: TickProvider,
+        rows: &[R],
+        greatest: Option<DateTime<Utc>>,
     ) -> Result<(), TapeRefusal> {
-        let known = typed::<TimestampNanosecondArray>(batch, stamps(provider).0, "a timestamp")?;
-        for at in known.iter().flatten().map(DateTime::from_timestamp_nanos) {
-            match self.through {
-                Some(after) if at < after => {
-                    return Err(TapeRefusal::Unsorted {
-                        kind: R::KIND,
-                        after,
-                        at,
-                    });
-                }
-                Some(_) | None => self.through = Some(at),
+        if let (Some(after), Some(first)) = (self.through, rows.first()) {
+            let at = first.known_at();
+            if at < after {
+                return Err(TapeRefusal::Unsorted {
+                    kind: R::KIND,
+                    after,
+                    at,
+                });
             }
         }
+        self.through = self.through.max(greatest);
         let next = self.groups[self.next_group..]
             .iter()
             .find_map(|group| self.bounds[*group])
@@ -492,16 +506,16 @@ pub struct TapeStream {
 }
 
 impl TapeStream {
-    /// `provider`'s cleaned ticks of `members` over `session` in scratch, the trades read only for a `Complete` tape.
+    /// `provider`'s ticks of `members` over `session` in the archive, the trades read only for a `Complete` tape.
     pub async fn open(
-        scratch: &Bucket,
+        archive: &Bucket,
         provider: TickProvider,
         session: &TradingSession,
         members: &Members,
         conditions: &TapeConditions,
         contents: TapeContents,
     ) -> Result<Self, TapeRefusal> {
-        let file = |kind| TickFile::stored(scratch, TickKey::new(kind, provider, session.date()));
+        let file = |kind| TickFile::stored(archive, TicksKey::new(kind, provider, session.date()));
         let quotes = file(TickKind::Quotes).await?;
         let trades = match contents {
             TapeContents::Complete => Some(file(TickKind::Trades).await?),
@@ -879,7 +893,7 @@ mod tests {
             print_groups in 1..6usize,
         ) {
             let whole = merged_tape(
-                grouped_file(provider, &quotes, 6, 2),
+                grouped_file(provider, &quotes, 2),
                 grouped_trades_file(provider, &prints, 2),
                 provider,
                 &session(),
@@ -889,14 +903,14 @@ mod tests {
             .unwrap();
             let read = streamed(
                 provider,
-                grouped_file(provider, &quotes, 6, quote_groups),
+                grouped_file(provider, &quotes, quote_groups),
                 Some(grouped_trades_file(provider, &prints, print_groups)),
             )
             .unwrap();
             assert_same(read, &whole)?;
-            let quoted = quote_tape(grouped_file(provider, &quotes, 6, 2), provider, &session(), &members(), &crate::laboratory::tape::tests::quote_letters())
+            let quoted = quote_tape(grouped_file(provider, &quotes, 2), provider, &session(), &members(), &crate::laboratory::tape::tests::quote_letters())
                 .unwrap();
-            let read = streamed(provider, grouped_file(provider, &quotes, 6, quote_groups), None).unwrap();
+            let read = streamed(provider, grouped_file(provider, &quotes, quote_groups), None).unwrap();
             assert_same(read, &quoted)?;
         }
     }
@@ -910,45 +924,78 @@ mod tests {
         )
     }
 
-    /// A stamp before one already read is refused with both, whether the row in a group read is a member's or not,
-    /// quote or print.
+    /// A group's rows are taken in stamp order whatever order the group holds them in, as the family sorts a minute's
+    /// rows by name.
+    #[test]
+    fn test_a_groups_rows_are_taken_in_stamp_order() {
+        let provider = TickProvider::Alpaca;
+        // The first group's greatest stamp is AAA's 950, so taken unsorted it would release AAA's 100 before BBB's 50.
+        let by_name = [
+            quote("AAA", Some(100)),
+            quote("AAA", Some(950)),
+            quote("BBB", Some(50)),
+            quote("AAA", Some(1_000)),
+        ];
+        let whole = quote_tape(
+            grouped_file(provider, &by_name, 3),
+            provider,
+            &session(),
+            &members(),
+            &crate::laboratory::tape::tests::quote_letters(),
+        )
+        .unwrap();
+        let (chunks, ..) = streamed(provider, grouped_file(provider, &by_name, 3), None).unwrap();
+        let read: Vec<FoldEvent> = chunks
+            .into_iter()
+            .flat_map(TapeChunk::into_events)
+            .collect();
+        assert_eq!(read.as_slice(), whole.events());
+        assert_eq!(
+            read.iter().map(super::super::instant).collect::<Vec<_>>(),
+            [50, 100, 950, 1_000, 23_400_000].map(instant)
+        );
+    }
+
+    /// A stamp before one already read in an earlier group is refused with both, whether the row that set the earlier
+    /// stamp is a member's or not, quote or print; the later group holds an unstamped row, so no bound refuses it at
+    /// open.
     #[test]
     fn test_a_backwards_stamp_is_refused_with_the_stamp_it_follows() {
         let provider = TickProvider::Alpaca;
-        let backwards = [quote("AAA", Some(1_000)), quote("ZZZ", Some(500))];
+        let backwards = [
+            quote("AAA", Some(1_000)),
+            quote("ZZZ", Some(1_500)),
+            quote("AAA", Some(500)),
+            quote("AAA", None),
+        ];
         assert_eq!(
-            streamed(provider, grouped_file(provider, &backwards, 6, 2), None).map(|_| ()),
+            streamed(provider, grouped_file(provider, &backwards, 2), None).map(|_| ()),
             Err(TapeRefusal::Unsorted {
                 kind: TickKind::Quotes,
-                after: instant(1_000),
+                after: instant(1_500),
                 at: instant(500),
             })
         );
         let print = |known_at| {
-            let row: PrintRow = (
-                "AAA",
-                Some(known_at),
-                None,
-                Some(1000),
-                Some(100),
-                None,
-                "1",
-                "A",
-            );
+            let row: PrintRow = ("AAA", known_at, None, Some(1000), Some(100), None, "1", "A");
             row
         };
         let sorted = [quote("AAA", Some(0))];
-        let trades = grouped_trades_file(provider, &[print(2_000), print(1_999)], 2);
+        let trades = grouped_trades_file(
+            provider,
+            &[
+                print(Some(2_000)),
+                print(Some(2_001)),
+                print(Some(1_999)),
+                print(None),
+            ],
+            2,
+        );
         assert_eq!(
-            streamed(
-                provider,
-                grouped_file(provider, &sorted, 6, 1),
-                Some(trades)
-            )
-            .map(|_| ()),
+            streamed(provider, grouped_file(provider, &sorted, 1), Some(trades)).map(|_| ()),
             Err(TapeRefusal::Unsorted {
                 kind: TickKind::Trades,
-                after: instant(2_000),
+                after: instant(2_001),
                 at: instant(1_999),
             })
         );
@@ -969,7 +1016,7 @@ mod tests {
         ];
         let groups = run(async {
             let names = names();
-            let file = TickFile::Held(grouped_file(provider, &rows, 6, 1));
+            let file = TickFile::Held(grouped_file(provider, &rows, 1));
             let cursor =
                 TickCursor::<QuoteRow>::open(file, provider, session().hours(), &names).await;
             cursor.map(|cursor| cursor.groups)
@@ -983,7 +1030,6 @@ mod tests {
     fn test_stamps_not_in_nanoseconds_are_refused() {
         use arrow_array::{StringArray, TimestampMicrosecondArray};
         use arrow_schema::{DataType, Field, Schema, TimeUnit};
-        use parquet::arrow::ArrowWriter;
 
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         let schema = Schema::new(vec![
@@ -999,9 +1045,11 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
-        let file = Bytes::from(writer.into_inner().unwrap());
+        let file = crate::laboratory::tape::tests::written(
+            &batch,
+            1,
+            crate::laboratory::tape::tests::Spelling::Family,
+        );
         assert_eq!(
             streamed(TickProvider::Alpaca, file, None).map(|_| ()),
             Err(TapeRefusal::Column {
@@ -1024,7 +1072,7 @@ mod tests {
             quote("AAA", Some(20)),
         ];
         let opened = run(async {
-            let file = TickFile::Held(grouped_file(provider, &rows, 6, 2));
+            let file = TickFile::Held(grouped_file(provider, &rows, 2));
             TapeStream::of(file, None, provider, &session(), names(), &conditions())
                 .await
                 .map(|_| ())
@@ -1053,7 +1101,7 @@ mod tests {
             quote("AAA", Some(20)),
         ];
         assert_eq!(
-            streamed(provider, grouped_file(provider, &rows, 6, 2), None).map(|_| ()),
+            streamed(provider, grouped_file(provider, &rows, 2), None).map(|_| ()),
             Err(TapeRefusal::Unsorted {
                 kind: TickKind::Quotes,
                 after: instant(23_400_000),
@@ -1075,7 +1123,7 @@ mod tests {
             quote("AAA", Some(20)),
         ];
         let (chunks, refused, _, _) =
-            streamed(provider, grouped_file(provider, &rows, 6, 2), None).unwrap();
+            streamed(provider, grouped_file(provider, &rows, 2), None).unwrap();
         let events: Vec<FoldEvent> = chunks
             .into_iter()
             .flat_map(TapeChunk::into_events)
@@ -1098,7 +1146,7 @@ mod tests {
             quote("AAA", None),
         ];
         let (chunks, refused, _, _) =
-            streamed(provider, grouped_file(provider, &rows, 6, 2), None).unwrap();
+            streamed(provider, grouped_file(provider, &rows, 2), None).unwrap();
         let events: Vec<FoldEvent> = chunks
             .into_iter()
             .flat_map(TapeChunk::into_events)
@@ -1121,7 +1169,7 @@ mod tests {
         ];
         for group_rows in [1, 4] {
             let whole = quote_tape(
-                grouped_file(provider, &rows, 6, group_rows),
+                grouped_file(provider, &rows, group_rows),
                 provider,
                 &session(),
                 &members(),
@@ -1131,7 +1179,7 @@ mod tests {
             let events = run(async {
                 let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let file = TickFile::Failing {
-                    file: grouped_file(provider, &rows, 6, group_rows),
+                    file: grouped_file(provider, &rows, group_rows),
                     armed: Arc::clone(&armed),
                 };
                 let mut stream =
@@ -1161,18 +1209,26 @@ mod tests {
     #[test]
     fn test_a_refusal_inside_a_group_refuses_every_later_chunk() {
         let provider = TickProvider::Alpaca;
-        let backwards = [quote("AAA", Some(1_000)), quote("ZZZ", Some(500))];
+        let backwards = [
+            quote("AAA", Some(1_000)),
+            quote("ZZZ", Some(1_500)),
+            quote("AAA", Some(500)),
+            quote("AAA", None),
+        ];
         let unsorted = TapeRefusal::Unsorted {
             kind: TickKind::Quotes,
-            after: instant(1_000),
+            after: instant(1_500),
             at: instant(500),
         };
         let (first, second) = run(async {
-            let file = TickFile::Held(grouped_file(provider, &backwards, 6, 2));
+            let file = TickFile::Held(grouped_file(provider, &backwards, 2));
             let mut stream =
                 TapeStream::of(file, None, provider, &session(), names(), &conditions())
                     .await
                     .unwrap();
+            // The first group reads whole; the refusal is met taking the second.
+            let read = stream.next_chunk().await;
+            assert!(matches!(read, Ok(Some(_))), "{read:?}");
             (stream.next_chunk().await, stream.next_chunk().await)
         });
         assert_eq!(first, Err(ChunkRefusal::Ended(unsorted.clone())));

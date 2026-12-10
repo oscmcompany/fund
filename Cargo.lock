@@ -1266,6 +1266,7 @@ version = "0.0.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "arrow-select",
  "aws-config",
  "aws-sdk-s3",
  "bytes",

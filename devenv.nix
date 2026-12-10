@@ -28,6 +28,8 @@ in {
       // {always_run = true;};
     check-timezones =
       hook "Check every derived date has a pinned time zone" "timezones" "(\\.(sql|rs|sh)$|(^|/)[^./]+$)";
+    check-metered-reads =
+      hook "Check only a study's tape reads the billed ticks" "metered-reads" "(\\.rs|views\\.sql|^checks/metered-reads)$";
     check-rust =
       hook "Check all Rust code" "rust"
       "(\\.rs|Cargo\\.(toml|lock)|(clippy|secretspec|rust-toolchain)\\.toml|views\\.sql|^checks/.+|^host/.+|^tools/.+|devenv\\.(nix|lock|yaml))$";
@@ -200,6 +202,9 @@ in {
     "checks:timezones".exec = ''
       "$DEVENV_ROOT/checks/timezones"
     '';
+    "checks:metered-reads".exec = ''
+      "$DEVENV_ROOT/checks/metered-reads"
+    '';
 
     "checks:base" = {
       exec = ''
@@ -221,6 +226,7 @@ in {
         "checks:base"
         "checks:private-files"
         "checks:timezones"
+        "checks:metered-reads"
         "checks:rust:format"
         "checks:rust:lint"
         "checks:rust:test"
@@ -249,6 +255,8 @@ in {
       echo "    checks:private-files        Fail on any tracked private file"
       echo "    checks:timezones            Fail on a date derived in the machine's"
       echo "                                time zone"
+      echo "    checks:metered-reads        Fail on a read of the billed ticks"
+      echo "                                outside a study's tape"
       echo "    checks:all                  All checks combined"
       echo ""
       echo "  Scripts:"

@@ -1,6 +1,7 @@
 //! The fund's S3 buckets: the shared market-data archive and each profile's own bucket. A Standard-class object is
 //! written under its `Key`, checked by S3 against a SHA-256 on upload and read back byte for byte before the write
 //! counts as done; an object in a class billed or delayed on read is refused here, and Deep Archive goes through `raw`.
+//! Rows billed per gigabyte read are read only through `ticks`, which `checks/metered-reads` holds to its readers.
 
 pub mod journal;
 pub mod logs;
@@ -10,16 +11,19 @@ pub mod quote_bars;
 pub mod raw;
 pub mod reference;
 pub mod scratch;
+pub mod ticks;
 pub mod trade_bars;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
 use bytes::Bytes;
 
-use crate::common::storage::{EntityTag, ObjectKey, SeriesPrefix, StorageClass};
+use crate::common::storage::{EntityTag, ObjectKey, SeriesPrefix, StorageClass, TicksKey};
 use crate::ingest::VariableRefusal;
+use provenance::Provenance;
 
 /// One S3 bucket the fund writes: the shared market data or a profile's own.
 #[derive(Clone)]
@@ -56,6 +60,9 @@ pub enum BucketError {
     },
     #[error("{path} was absent when read back after {written} bytes were written")]
     VanishedAfterWrite { path: String, written: usize },
+    /// The key's class bills every byte read, so only the reader that class allows may read it.
+    #[error("{path} is billed per byte read and is read only through its own reader")]
+    BilledOnRead { path: String },
 }
 
 /// Why a file of any layout was not encoded, kept as the layout's own refusal.
@@ -116,6 +123,14 @@ impl Bucket {
         Self::named(configuration, "AWS_S3_PROFILE_BUCKET_NAME")
     }
 
+    /// A bucket an operator names outright, such as the source of a one-time copy.
+    pub fn named_by(configuration: &aws_config::SdkConfig, bucket_name: String) -> Self {
+        Self {
+            s3_client: aws_sdk_s3::Client::new(configuration),
+            bucket_name,
+        }
+    }
+
     fn named(
         configuration: &aws_config::SdkConfig,
         variable: &'static str,
@@ -128,12 +143,28 @@ impl Bucket {
 
     /// Writes `body` under `key` and returns once the same bytes have been read back.
     pub async fn put(&self, key: &impl ObjectKey, body: Vec<u8>) -> Result<(), BucketError> {
-        self.write(key, body, Condition::Any).await
+        self.write(key, body, Condition::Any, None).await
+    }
+
+    /// Writes `body` under `key` as `put` does, with `provenance` in the object's metadata, which a HEAD reads back.
+    pub async fn publish(
+        &self,
+        key: &impl ObjectKey,
+        body: Vec<u8>,
+        provenance: &Provenance,
+    ) -> Result<(), BucketError> {
+        self.write(
+            key,
+            body,
+            Condition::Any,
+            Some(provenance.object_metadata()),
+        )
+        .await
     }
 
     /// Writes `body` only if nothing is under `key` yet, so two writers can never both take it.
     pub async fn create(&self, key: &impl ObjectKey, body: Vec<u8>) -> Result<(), BucketError> {
-        self.write(key, body, Condition::Absent).await
+        self.write(key, body, Condition::Absent, None).await
     }
 
     /// Writes `body` only if `key` still holds the version `tag` names.
@@ -143,7 +174,7 @@ impl Bucket {
         body: Vec<u8>,
         tag: &EntityTag,
     ) -> Result<(), BucketError> {
-        self.write(key, body, Condition::Unchanged(tag)).await
+        self.write(key, body, Condition::Unchanged(tag), None).await
     }
 
     /// Writes and verifies `body`, logging the outcome here so no caller has to.
@@ -152,10 +183,11 @@ impl Bucket {
         key: &impl ObjectKey,
         body: Vec<u8>,
         condition: Condition<'_>,
+        metadata: Option<HashMap<String, String>>,
     ) -> Result<(), BucketError> {
         let bytes = body.len();
         let condition_name: &'static str = condition.into();
-        let written = self.write_verified(key, body, condition).await;
+        let written = self.write_verified(key, body, condition, metadata).await;
         match &written {
             Ok(()) => {
                 tracing::debug!(
@@ -177,6 +209,7 @@ impl Bucket {
         key: &impl ObjectKey,
         body: Vec<u8>,
         condition: Condition<'_>,
+        metadata: Option<HashMap<String, String>>,
     ) -> Result<(), BucketError> {
         let path = key.path();
         match key.storage_class() {
@@ -191,6 +224,7 @@ impl Bucket {
             .bucket(&self.bucket_name)
             .key(&path)
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
+            .set_metadata(metadata)
             .body(ByteStream::from(body.clone()));
         let request = match condition {
             Condition::Any => request,
@@ -306,7 +340,26 @@ impl Bucket {
         tag: &EntityTag,
         range: Range<u64>,
     ) -> Result<Bytes, BucketError> {
-        let path = key.path();
+        unbilled(key)?;
+        self.range(key.path(), tag, range).await
+    }
+
+    /// The bytes in `range` of the ticks under `key` tagged `tag`, as `get_range` reads them, each byte billed.
+    pub(crate) async fn get_range_billed(
+        &self,
+        key: &TicksKey,
+        tag: &EntityTag,
+        range: Range<u64>,
+    ) -> Result<Bytes, BucketError> {
+        self.range(key.path(), tag, range).await
+    }
+
+    async fn range(
+        &self,
+        path: String,
+        tag: &EntityTag,
+        range: Range<u64>,
+    ) -> Result<Bytes, BucketError> {
         let failed = |reason: String| BucketError::Get {
             path: path.clone(),
             reason,
@@ -365,6 +418,7 @@ impl Bucket {
         &self,
         key: &impl ObjectKey,
     ) -> Result<Option<(Vec<u8>, EntityTag)>, BucketError> {
+        unbilled(key)?;
         let path = key.path();
         let failed = |reason: String| BucketError::Get {
             path: path.clone(),
@@ -391,6 +445,7 @@ impl Bucket {
         &self,
         key: &impl ObjectKey,
     ) -> Result<Option<impl tokio::io::AsyncBufRead + Unpin>, BucketError> {
+        unbilled(key)?;
         Ok(self
             .object(&key.path())
             .await?
@@ -437,6 +492,16 @@ pub fn interrupted(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
+/// Refuses `key` when its class bills every byte read, so no general read can reach it by mistake.
+fn unbilled(key: &impl ObjectKey) -> Result<(), BucketError> {
+    match key.storage_class() {
+        StorageClass::Standard | StorageClass::DeepArchive => Ok(()),
+        StorageClass::GlacierInstantRetrieval => {
+            Err(BucketError::BilledOnRead { path: key.path() })
+        }
+    }
+}
+
 /// Whether `read` is the `written` body, with an absent object told apart from a short one.
 fn read_back(path: String, written: &[u8], read: Option<Vec<u8>>) -> Result<(), BucketError> {
     match read {
@@ -477,7 +542,7 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::*;
-    use crate::common::storage::{Key, Provider, TickKind, TickProvider};
+    use crate::common::storage::{Key, Provider, TickKind, TickProvider, TicksKey};
     use crate::common::time::SessionDate;
 
     #[tokio::test]
@@ -513,11 +578,11 @@ mod tests {
             s3_client: aws_sdk_s3::Client::from_conf(configuration),
             bucket_name: "unused".to_string(),
         };
-        let key = Key::Ticks {
-            kind: TickKind::Quotes,
-            provider: TickProvider::Alpaca,
-            session: SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 16).unwrap()),
-        };
+        let key = Key::Ticks(TicksKey::new(
+            TickKind::Quotes,
+            TickProvider::Alpaca,
+            SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 16).unwrap()),
+        ));
         assert_eq!(
             archive.put(&key, vec![1]).await,
             Err(BucketError::Unverifiable {
@@ -525,6 +590,41 @@ mod tests {
                     .to_string()
             })
         );
+    }
+
+    /// A key billed per byte read is refused by every general read before any request, so only `ticks` reads it.
+    #[tokio::test]
+    async fn test_a_key_billed_on_read_is_refused_by_every_general_read() {
+        let configuration = aws_sdk_s3::Config::builder()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .build();
+        let archive = Bucket {
+            s3_client: aws_sdk_s3::Client::from_conf(configuration),
+            bucket_name: "unused".to_string(),
+        };
+        let key = TicksKey::new(
+            TickKind::Trades,
+            TickProvider::Alpaca,
+            SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()),
+        );
+        let refused = Err(BucketError::BilledOnRead {
+            path: "data/equity/stage=parsed/ticks/kind=trades/provider=alpaca/year=2026/month=12/day=04/data.parquet"
+                .to_string(),
+        });
+        assert_eq!(archive.get(&key).await, refused);
+        assert_eq!(archive.get(&Key::from(key)).await, refused);
+        assert_eq!(
+            archive
+                .get_range(&key, &EntityTag::new("\"tag\""), 0..8)
+                .await
+                .map(|bytes| bytes.to_vec()),
+            refused.clone().map(|_: Option<Vec<u8>>| Vec::new())
+        );
+        assert!(matches!(
+            archive.stream(&key).await,
+            Err(BucketError::BilledOnRead { .. })
+        ));
     }
 
     struct LiveKey(String);

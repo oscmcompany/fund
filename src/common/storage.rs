@@ -53,11 +53,14 @@ pub enum Provider {
     Eq,
     PartialOrd,
     Ord,
+    Serialize,
+    Deserialize,
     strum::Display,
     strum::EnumString,
     strum::IntoStaticStr,
     strum::EnumIter,
 )]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum TickProvider {
     Massive,
@@ -235,11 +238,14 @@ impl ObjectKey for DepthKey {
     Copy,
     PartialEq,
     Eq,
+    Serialize,
+    Deserialize,
     strum::Display,
     strum::EnumString,
     strum::IntoStaticStr,
     strum::EnumIter,
 )]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum TickKind {
     Quotes,
@@ -248,13 +254,13 @@ pub enum TickKind {
 
 /// One kind of a provider's cleaned ticks over one session, in the profile bucket's scratch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TickKey {
+pub struct ScratchTicksKey {
     kind: TickKind,
     provider: TickProvider,
     session: SessionDate,
 }
 
-impl TickKey {
+impl ScratchTicksKey {
     pub fn new(kind: TickKind, provider: TickProvider, session: SessionDate) -> Self {
         Self {
             kind,
@@ -270,15 +276,80 @@ impl TickKey {
             self.kind, self.provider, self.session
         )
     }
+
+    /// The key whose `path()` is `path`, or `None` for any other path.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let parts: Vec<&str> = path.split('/').collect();
+        let key = match parts.as_slice() {
+            ["scratch", "ticks", kind, provider, session, "data.parquet"] => Self::new(
+                hive(kind, "kind")?,
+                hive(provider, "provider")?,
+                hive::<NaiveDate>(session, "session").map(SessionDate::from_date)?,
+            ),
+            _ => return None,
+        };
+        (key.path() == path).then_some(key)
+    }
+
+    /// The archive key the same ticks are kept under.
+    pub fn archived(&self) -> TicksKey {
+        TicksKey::new(self.kind, self.provider, self.session)
+    }
 }
 
-impl ObjectKey for TickKey {
+impl ObjectKey for ScratchTicksKey {
     fn path(&self) -> String {
         format!("scratch/ticks/{}", self.scratch_path())
     }
 
     fn storage_class(&self) -> StorageClass {
         StorageClass::Standard
+    }
+}
+
+/// One kind of a provider's ticks over one session in the archive, every row and column kept, cast to our types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TicksKey {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+}
+
+impl TicksKey {
+    pub fn new(kind: TickKind, provider: TickProvider, session: SessionDate) -> Self {
+        Self {
+            kind,
+            provider,
+            session,
+        }
+    }
+
+    pub fn kind(&self) -> TickKind {
+        self.kind
+    }
+
+    pub fn provider(&self) -> TickProvider {
+        self.provider
+    }
+
+    pub fn session(&self) -> SessionDate {
+        self.session
+    }
+}
+
+impl From<TicksKey> for Key {
+    fn from(key: TicksKey) -> Self {
+        Self::Ticks(key)
+    }
+}
+
+impl ObjectKey for TicksKey {
+    fn path(&self) -> String {
+        Key::from(*self).path()
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        Key::from(*self).storage_class()
     }
 }
 
@@ -622,7 +693,7 @@ impl TryFrom<Key> for ReferenceKey {
             | Key::RawQuotes { .. }
             | Key::RawTrades { .. }
             | Key::RawReference(..)
-            | Key::Ticks { .. }
+            | Key::Ticks(..)
             | Key::Journal(..)
             | Key::Logs(..) => Err(key),
         }
@@ -734,11 +805,7 @@ pub enum Key {
     /// The vendor's responses fetched for a reference snapshot, one per line.
     RawReference(ReferenceKey),
     /// A vendor's tick session with every row and column kept, cast to our types.
-    Ticks {
-        kind: TickKind,
-        provider: TickProvider,
-        session: SessionDate,
-    },
+    Ticks(TicksKey),
     Journal(JournalKey),
     Logs(LogsKey),
 }
@@ -770,6 +837,11 @@ impl SeriesPrefix {
     /// Every series of market data, raw and parsed.
     pub fn market_data() -> Self {
         Self(format!("{DATA_ROOT}/"))
+    }
+
+    /// Every kind and session of cleaned ticks a study left in a profile bucket's scratch.
+    pub fn scratch_ticks() -> Self {
+        Self("scratch/ticks/".to_string())
     }
 
     /// Every snapshot of `provider`'s `table`, whatever its date.
@@ -841,7 +913,7 @@ impl Key {
             Self::RawReference(key) => format!("{series}as_of={}/data.jsonl.gz", key.as_of),
             Self::Quotes(..)
             | Self::Trades(..)
-            | Self::Ticks { .. }
+            | Self::Ticks(..)
             | Self::Journal(..)
             | Self::Logs(..) => {
                 format!("{series}{}/data.parquet", date_partition(self.session()))
@@ -866,9 +938,10 @@ impl Key {
             Self::RawTrades { provider, .. } => {
                 format!("{DATA_ROOT}/stage=raw/trades/provider={provider}/")
             }
-            Self::Ticks { kind, provider, .. } => {
-                format!("{DATA_ROOT}/stage=parsed/ticks/kind={kind}/provider={provider}/")
-            }
+            Self::Ticks(key) => format!(
+                "{DATA_ROOT}/stage=parsed/ticks/kind={}/provider={}/",
+                key.kind, key.provider
+            ),
             Self::Journal(key) => format!("{RECORDS_ROOT}/journal/producer={}/", key.producer),
             Self::Logs(key) => format!(
                 "{RECORDS_ROOT}/logs/producer={}/service={}/",
@@ -886,9 +959,8 @@ impl Key {
             Self::Reference(key) | Self::RawReference(key) => key.as_of,
             Self::Journal(key) => key.session,
             Self::Logs(key) => key.session,
-            Self::RawQuotes { session, .. }
-            | Self::RawTrades { session, .. }
-            | Self::Ticks { session, .. } => *session,
+            Self::RawQuotes { session, .. } | Self::RawTrades { session, .. } => *session,
+            Self::Ticks(key) => key.session,
         }
     }
 
@@ -899,7 +971,7 @@ impl Key {
             Self::RawQuotes { .. } | Self::RawTrades { .. } | Self::RawReference(..) => {
                 StorageClass::DeepArchive
             }
-            Self::Ticks { .. } => StorageClass::GlacierInstantRetrieval,
+            Self::Ticks(..) => StorageClass::GlacierInstantRetrieval,
             Self::Quotes(..)
             | Self::Trades(..)
             | Self::Reference(..)
@@ -960,11 +1032,11 @@ fn parse_segments(segments: &[&str]) -> Option<Key> {
             month,
             day,
             "data.parquet",
-        ] => Some(Key::Ticks {
-            kind: hive(kind, "kind")?,
-            provider: hive(provider, "provider")?,
-            session: session(year, month, day)?,
-        }),
+        ] => Some(Key::Ticks(TicksKey::new(
+            hive(kind, "kind")?,
+            hive(provider, "provider")?,
+            session(year, month, day)?,
+        ))),
         [
             "data",
             "equity",
@@ -1150,11 +1222,11 @@ pub(crate) mod tests {
     fn test_a_tick_key_spells_the_cleaning_jobs_scratch_path() {
         let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
         assert_eq!(
-            TickKey::new(TickKind::Quotes, TickProvider::Alpaca, session).path(),
+            ScratchTicksKey::new(TickKind::Quotes, TickProvider::Alpaca, session).path(),
             "scratch/ticks/kind=quotes/provider=alpaca/session=2026-03-02/data.parquet"
         );
         assert_eq!(
-            TickKey::new(TickKind::Trades, TickProvider::Massive, session).scratch_path(),
+            ScratchTicksKey::new(TickKind::Trades, TickProvider::Massive, session).scratch_path(),
             "kind=trades/provider=massive/session=2026-03-02/data.parquet"
         );
     }
@@ -1168,7 +1240,7 @@ pub(crate) mod tests {
             | Key::RawQuotes { .. }
             | Key::RawTrades { .. }
             | Key::RawReference(..)
-            | Key::Ticks { .. } => Producer::Host(Host::Archiver),
+            | Key::Ticks(..) => Producer::Host(Host::Archiver),
             Key::Journal(key) => key.producer,
             Key::Logs(key) => Producer::Host(key.host),
         }
@@ -1337,19 +1409,19 @@ pub(crate) mod tests {
                 "data/equity/stage=raw/reference/provider=massive/table=splits/as_of=2026-08-03/data.jsonl.gz",
             ),
             (
-                Key::Ticks {
-                    kind: TickKind::Quotes,
-                    provider: TickProvider::Massive,
-                    session: session(),
-                },
+                Key::Ticks(TicksKey::new(
+                    TickKind::Quotes,
+                    TickProvider::Massive,
+                    session(),
+                )),
                 "data/equity/stage=parsed/ticks/kind=quotes/provider=massive/year=2026/month=08/day=03/data.parquet",
             ),
             (
-                Key::Ticks {
-                    kind: TickKind::Trades,
-                    provider: TickProvider::Alpaca,
-                    session: session(),
-                },
+                Key::Ticks(TicksKey::new(
+                    TickKind::Trades,
+                    TickProvider::Alpaca,
+                    session(),
+                )),
                 "data/equity/stage=parsed/ticks/kind=trades/provider=alpaca/year=2026/month=08/day=03/data.parquet",
             ),
             (
@@ -1534,11 +1606,7 @@ pub(crate) mod tests {
             }),
             Key::RawQuotes { provider, .. } => Key::RawQuotes { provider, session },
             Key::RawTrades { provider, .. } => Key::RawTrades { provider, session },
-            Key::Ticks { kind, provider, .. } => Key::Ticks {
-                kind,
-                provider,
-                session,
-            },
+            Key::Ticks(key) => Key::Ticks(TicksKey { session, ..key }),
             Key::Journal(key) => Key::Journal(JournalKey { session, ..key }),
             Key::Logs(key) => Key::Logs(LogsKey { session, ..key }),
         }
@@ -1580,11 +1648,7 @@ pub(crate) mod tests {
             (provider, session.clone())
                 .prop_map(|(provider, session)| Key::RawTrades { provider, session }),
             (tick_kind, tick_provider, session.clone()).prop_map(|(kind, provider, session)| {
-                Key::Ticks {
-                    kind,
-                    provider,
-                    session,
-                }
+                Key::Ticks(TicksKey::new(kind, provider, session))
             }),
             (host.clone(), session.clone())
                 .prop_map(|(host, session)| JournalKey::new(host, session).into()),

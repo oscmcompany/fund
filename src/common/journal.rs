@@ -11,13 +11,14 @@ use uuid::Uuid;
 use crate::common::book::{Book, Cash, Position};
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
-    Coverage, Leg, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
+    Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
 };
 use crate::common::laboratory::experiment::{DatasetRead, ExperimentRan};
 use crate::common::laboratory::verdict::{QuestionDeclared, VerdictReached};
 use crate::common::market::Symbol;
 use crate::common::market::quote_bars::QuoteFoldCounts;
 use crate::common::market::refusal::RowRefusalKind;
+use crate::common::market::ticks::RefusedCasts;
 use crate::common::market::trade_bars::{BarBuilt, TradeFoldCounts};
 use crate::common::monoid::Tally;
 use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnresolved};
@@ -26,7 +27,7 @@ use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::TargetDecided;
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
-use crate::common::storage::Key;
+use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
 use crate::common::viability::ViabilityRead;
 
@@ -214,6 +215,9 @@ pub enum Observation {
     PartitionWritten(PartitionWritten),
     PartitionFailed(PartitionFailed),
     ConditionsWritten(ConditionsWritten),
+    TicksCopied(TicksCopied),
+    TicksFound(TicksFound),
+    TicksDeleted(TicksDeleted),
     HealFinished(HealFinished),
     ArchiveSurveyed(ArchiveSurveyed),
     ViewsChecked(ViewsChecked),
@@ -296,6 +300,9 @@ pub struct PartitionWritten {
     unanswered: BTreeMap<Symbol, Unanswered>,
     /// What a tick leg's fold did with each row it was offered; empty for a leg that folds nothing.
     folded: BTreeMap<FoldCount, u64>,
+    /// Values a tick leg's clean stored absent because they did not cast, by column; left out when none were.
+    #[serde(default, skip_serializing_if = "RefusedCasts::is_empty")]
+    refused_casts: RefusedCasts,
     /// Every archive object the write deleted before rewriting it, in order; a key may have held nothing, since S3
     /// answers a delete of an absent object as done. Empty on a line journaled before deletes were recorded, which
     /// leaves the key out rather than writing an empty list.
@@ -320,7 +327,16 @@ impl PartitionWritten {
             refused,
             unanswered,
             folded,
+            refused_casts: RefusedCasts::default(),
             deleted,
+        }
+    }
+
+    /// The same write with the values its clean stored absent, by column.
+    pub fn with_refused_casts(self, refused_casts: RefusedCasts) -> Self {
+        Self {
+            refused_casts,
+            ..self
         }
     }
 
@@ -367,6 +383,8 @@ pub enum FoldCount {
     UnsizedPrints,
     Unresolved,
     Late,
+    /// Rows cast into the session's ticks file, every row the vendor served.
+    Cleaned,
 }
 
 /// Every count of a quote fold, with the one-sided quotes and the restatements left out before it.
@@ -440,6 +458,94 @@ impl ConditionsWritten {
     }
 }
 
+/// One session of a study's cleaned ticks copied from scratch into the archive's ticks family, with the rows written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicksCopied {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+    rows: u64,
+}
+
+impl TicksCopied {
+    pub fn new(key: TicksKey, rows: u64) -> Self {
+        Self {
+            kind: key.kind(),
+            provider: key.provider(),
+            session: key.session(),
+            rows,
+        }
+    }
+}
+
+/// One session of the ticks family already present when a copy ran, its footer's row count verified against the
+/// scratch file's, so the journal records every session the family holds even when the copy that wrote it went
+/// unrecorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicksFound {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+    length: u64,
+    rows: u64,
+    /// The run that wrote it, absent when its metadata records none.
+    run_id: Option<RunId>,
+    /// When the bytes it was cleaned from were fetched, absent when its metadata records none.
+    fetched_at: Option<DateTime<Utc>>,
+}
+
+impl TicksFound {
+    pub fn new(
+        key: TicksKey,
+        length: u64,
+        rows: u64,
+        run_id: Option<RunId>,
+        fetched_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            kind: key.kind(),
+            provider: key.provider(),
+            session: key.session(),
+            length,
+            rows,
+            run_id,
+            fetched_at,
+        }
+    }
+}
+
+/// Why a session of the ticks family failed its check against the scratch file it was copied from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum Unverified {
+    /// The family's footer counts other rows than the scratch file's.
+    FooterMismatch { archived: i64, scratch: u64 },
+    /// The family's footer could not be read as Parquet.
+    UnreadableFooter { reason: String },
+}
+
+/// A session of the ticks family the copy is about to delete and copy again, journaled before the delete is sent so
+/// the record stands even when the delete fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicksDeleted {
+    kind: TickKind,
+    provider: TickProvider,
+    session: SessionDate,
+    #[serde(flatten)]
+    cause: Unverified,
+}
+
+impl TicksDeleted {
+    pub fn new(key: TicksKey, cause: Unverified) -> Self {
+        Self {
+            kind: key.kind(),
+            provider: key.provider(),
+            session: key.session(),
+            cause,
+        }
+    }
+}
+
 /// Why a symbol asked for returned no rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -457,6 +563,9 @@ pub struct HealFinished {
     window: Window,
     outcomes: BTreeMap<Leg, BTreeMap<SessionDate, SessionOutcome>>,
     unrecognized: BTreeMap<Leg, BTreeMap<String, Unrecognized>>,
+    /// Why each owed session was owed; empty on a line journaled before causes were recorded.
+    #[serde(default)]
+    owed: BTreeMap<Leg, BTreeMap<SessionDate, Owed>>,
 }
 
 impl HealFinished {
@@ -464,12 +573,18 @@ impl HealFinished {
         window: Window,
         outcomes: BTreeMap<Leg, BTreeMap<SessionDate, SessionOutcome>>,
         unrecognized: BTreeMap<Leg, BTreeMap<String, Unrecognized>>,
+        owed: BTreeMap<Leg, BTreeMap<SessionDate, Owed>>,
     ) -> Self {
         Self {
             window,
             outcomes,
             unrecognized,
+            owed,
         }
+    }
+
+    pub fn owed(&self) -> &BTreeMap<Leg, BTreeMap<SessionDate, Owed>> {
+        &self.owed
     }
 
     pub fn window(&self) -> &Window {
@@ -488,6 +603,10 @@ pub struct ArchiveSurveyed {
     series: BTreeMap<String, Coverage>,
     raw_uncovered: BTreeMap<String, Vec<SessionDate>>,
     unrecognized: u64,
+    /// How many sessions each series sparse by design holds, never measured against the calendar; empty on a line
+    /// journaled before such series were set apart.
+    #[serde(default)]
+    sparse: BTreeMap<String, u64>,
 }
 
 impl ArchiveSurveyed {
@@ -495,12 +614,18 @@ impl ArchiveSurveyed {
         series: BTreeMap<String, Coverage>,
         raw_uncovered: BTreeMap<String, Vec<SessionDate>>,
         unrecognized: u64,
+        sparse: BTreeMap<String, u64>,
     ) -> Self {
         Self {
             series,
             raw_uncovered,
             unrecognized,
+            sparse,
         }
+    }
+
+    pub fn sparse(&self) -> &BTreeMap<String, u64> {
+        &self.sparse
     }
 
     pub fn series(&self) -> &BTreeMap<String, Coverage> {
@@ -859,7 +984,12 @@ mod tests {
             ]),
             quotes_folded(QuoteFoldCounts::default(), 3, 2),
             vec![raw_trades.clone()],
-        );
+        )
+        .with_refused_casts({
+            let mut refused = RefusedCasts::default();
+            refused.note("bid_price");
+            refused
+        });
         let failed = PartitionFailed::new(
             Leg::AlpacaTrades,
             session,
@@ -887,6 +1017,18 @@ mod tests {
                 Leg::AlpacaQuotes,
                 BTreeMap::from([("data/stray.parquet".to_string(), Unrecognized::NotAKey)]),
             )]),
+            BTreeMap::from([(
+                Leg::MassiveSplits,
+                BTreeMap::from([
+                    (session.plus_calendar_days(-1), Owed::Absent),
+                    (
+                        session,
+                        Owed::Older {
+                            stamped: crate::common::heal::FoldVersion::FIRST,
+                        },
+                    ),
+                ]),
+            )]),
         );
         let raw_path =
             "data/equity/stage=raw/trades/provider=massive/year=2026/month=09/day=29/data.csv.gz";
@@ -904,6 +1046,7 @@ mod tests {
                     r#""refused":{"dollar_volume":1,"duplicate":2},"#,
                     r#""unanswered":{"ABC":"missing","BC.PRC":"invalid"},"#,
                     r#""folded":{"accepted":0,"out_of_order":0,"one_sided":3,"restated":2},"#,
+                    r#""refused_casts":{"bid_price":1},"#,
                     r#""deleted":[""#,
                 ),
                 r#""]}}"#,
@@ -940,7 +1083,9 @@ mod tests {
                     r#""outcomes":{"massive_splits":{"2026-09-28":{"outcome":"unreached"},"#,
                     r#""2026-09-29":{"outcome":"failed","failure":"fetch","#,
                     r#""cause":"refused with 403"}}},"#,
-                    r#""unrecognized":{"alpaca_quotes":{"data/stray.parquet":"not_a_key"}}}}"#,
+                    r#""unrecognized":{"alpaca_quotes":{"data/stray.parquet":"not_a_key"}},"#,
+                    r#""owed":{"massive_splits":{"2026-09-28":{"cause":"absent"},"#,
+                    r#""2026-09-29":{"cause":"older","stamped":1}}}}}"#,
                 )
             )
         );
@@ -973,7 +1118,8 @@ mod tests {
                 json
             })
             .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
+        assert_eq!(names[11], r#""cleaned""#);
         assert_eq!(
             names[..4],
             [
@@ -1541,14 +1687,95 @@ mod tests {
         }
     }
 
-    /// The survey's wire format reads back to itself: one series with one gap and nothing off the calendar, and one
-    /// raw series missing a session its parsed counterpart holds.
+    /// A copied session is journaled by its key's parts in the casing its path spells them, with the rows written.
+    #[test]
+    fn test_a_copied_session_encodes_to_its_wire_format() {
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        let copied = Observation::TicksCopied(TicksCopied::new(
+            TicksKey::new(TickKind::Quotes, TickProvider::Massive, session),
+            42,
+        ));
+        let line = r#"{"event_type":"ticks_copied","payload":{"kind":"quotes","provider":"massive","session":"2026-01-05","rows":42}}"#;
+        assert_eq!(serde_json::to_string(&copied).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), copied);
+    }
+
+    /// A session found present is journaled from its metadata, an absent run or fetch time kept absent.
+    #[test]
+    fn test_a_found_session_encodes_to_its_wire_format() {
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        let found = Observation::TicksFound(TicksFound::new(
+            TicksKey::new(TickKind::Trades, TickProvider::Alpaca, session),
+            4_096,
+            12,
+            Some(RunId::new(uuid::Uuid::from_u128(7))),
+            None,
+        ));
+        let line = r#"{"event_type":"ticks_found","payload":{"kind":"trades","provider":"alpaca","session":"2026-01-05","length":4096,"rows":12,"run_id":"00000000-0000-0000-0000-000000000007","fetched_at":null}}"#;
+        assert_eq!(serde_json::to_string(&found).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Observation>(line).unwrap(), found);
+    }
+
+    /// A deletion is journaled with its key and its typed cause, both counts or the footer's reason.
+    #[test]
+    fn test_a_deletion_encodes_to_its_wire_format() {
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        let key = TicksKey::new(TickKind::Quotes, TickProvider::Massive, session);
+        for (cause, payload) in [
+            (
+                Unverified::FooterMismatch {
+                    archived: 11,
+                    scratch: 12,
+                },
+                r#""cause":"footer_mismatch","archived":11,"scratch":12"#,
+            ),
+            (
+                Unverified::UnreadableFooter {
+                    reason: "does not end as Parquet".to_string(),
+                },
+                r#""cause":"unreadable_footer","reason":"does not end as Parquet""#,
+            ),
+        ] {
+            let deleted = Observation::TicksDeleted(TicksDeleted::new(key, cause));
+            let line = format!(
+                r#"{{"event_type":"ticks_deleted","payload":{{"kind":"quotes","provider":"massive","session":"2026-01-05",{payload}}}}}"#
+            );
+            assert_eq!(serde_json::to_string(&deleted).unwrap(), line);
+            assert_eq!(serde_json::from_str::<Observation>(&line).unwrap(), deleted);
+        }
+    }
+
+    /// The tick enums' serde names are the strum names their paths spell.
+    #[test]
+    fn test_serde_and_strum_agree_on_every_tick_kind_and_provider() {
+        for kind in TickKind::iter() {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{kind}\""));
+        }
+        for provider in TickProvider::iter() {
+            assert_eq!(
+                serde_json::to_string(&provider).unwrap(),
+                format!("\"{provider}\"")
+            );
+        }
+    }
+
+    /// The survey's wire format reads back to itself: one series with one gap and nothing off the calendar, one raw
+    /// series missing a session its parsed counterpart holds, and one sparse series; a line journaled before sparse
+    /// series were set apart still reads, with none.
     #[test]
     fn test_an_archive_survey_encodes_to_its_wire_format() {
-        let line = r#"{"event_type":"archive_surveyed","payload":{"series":{"data/equity/stage=parsed/bars/provider=alpaca/origin=vendor/interval=one_minute/":{"first":"2026-09-28","last":"2026-10-09","held":9,"gaps":["2026-10-01"],"off_calendar":[]}},"raw_uncovered":{"data/equity/stage=raw/trades/provider=alpaca/":["2026-09-24"]},"unrecognized":2}}"#;
-        let observation: Observation = serde_json::from_str(line).unwrap();
+        let before = r#"{"event_type":"archive_surveyed","payload":{"series":{"data/equity/stage=parsed/bars/provider=alpaca/origin=vendor/interval=one_minute/":{"first":"2026-09-28","last":"2026-10-09","held":9,"gaps":["2026-10-01"],"off_calendar":[]}},"raw_uncovered":{"data/equity/stage=raw/trades/provider=alpaca/":["2026-09-24"]},"unrecognized":2"#;
+        let line = format!(
+            r#"{before},"sparse":{{"data/equity/stage=parsed/ticks/kind=quotes/provider=massive/":3}}}}}}"#
+        );
+        let observation: Observation = serde_json::from_str(&line).unwrap();
         assert_eq!(observation.event_type(), "archive_surveyed");
         assert_eq!(serde_json::to_string(&observation).unwrap(), line);
+        let earlier: Observation = serde_json::from_str(&format!("{before}}}}}")).unwrap();
+        assert_eq!(
+            serde_json::to_string(&earlier).unwrap(),
+            format!(r#"{before},"sparse":{{}}}}}}"#)
+        );
     }
 
     #[test]
@@ -1884,19 +2111,30 @@ mod tests {
                 prop::collection::vec(refusal, 0..6),
                 prop::collection::btree_map(symbol, unanswered, 0..6),
                 prop::collection::btree_map(fold_count, any::<u64>(), 0..4),
+                prop::collection::vec(
+                    prop::sample::select(vec!["price", "size", "timestamp"]),
+                    0..4
+                ),
                 prop::collection::vec(crate::common::storage::tests::any_key(), 0..3),
             )
                 .prop_map(
-                    |(leg, session, rows, refused, unanswered, folded, deleted)| {
-                        Observation::PartitionWritten(PartitionWritten::new(
-                            leg,
-                            session,
-                            rows,
-                            concatenate(refused.into_iter().map(Tally::of)),
-                            unanswered,
-                            folded,
-                            deleted,
-                        ))
+                    |(leg, session, rows, refused, unanswered, folded, uncast, deleted)| {
+                        let mut refused_casts = RefusedCasts::default();
+                        uncast
+                            .into_iter()
+                            .for_each(|column| refused_casts.note(column));
+                        Observation::PartitionWritten(
+                            PartitionWritten::new(
+                                leg,
+                                session,
+                                rows,
+                                concatenate(refused.into_iter().map(Tally::of)),
+                                unanswered,
+                                folded,
+                                deleted,
+                            )
+                            .with_refused_casts(refused_casts),
+                        )
                     },
                 ),
             (
@@ -1915,6 +2153,56 @@ mod tests {
                 Observation::ConditionsWritten(ConditionsWritten::new(as_of, conditions))
             }),
             (
+                prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                prop::sample::select(TickProvider::iter().collect::<Vec<_>>()),
+                any_session(),
+                any::<u64>()
+            )
+                .prop_map(|(kind, provider, session, rows)| {
+                    Observation::TicksCopied(TicksCopied::new(
+                        TicksKey::new(kind, provider, session),
+                        rows,
+                    ))
+                }),
+            (
+                prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                any_session(),
+                any::<u64>(),
+                any::<u64>(),
+                prop::option::of(any::<u128>()),
+                prop::option::of(0_i64..4_000_000_000),
+            )
+                .prop_map(|(kind, session, length, rows, run, seconds)| {
+                    Observation::TicksFound(TicksFound::new(
+                        TicksKey::new(kind, TickProvider::Massive, session),
+                        length,
+                        rows,
+                        run.map(|run| RunId::new(uuid::Uuid::from_u128(run))),
+                        seconds.map(|seconds| DateTime::from_timestamp(seconds, 0).unwrap()),
+                    ))
+                }),
+            (
+                prop::sample::select(TickKind::iter().collect::<Vec<_>>()),
+                prop::sample::select(TickProvider::iter().collect::<Vec<_>>()),
+                any_session(),
+                any::<i64>(),
+                any::<u64>(),
+                ".{0,12}",
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(kind, provider, session, archived, scratch, reason, mismatched)| {
+                        let cause = match mismatched {
+                            true => Unverified::FooterMismatch { archived, scratch },
+                            false => Unverified::UnreadableFooter { reason },
+                        };
+                        Observation::TicksDeleted(TicksDeleted::new(
+                            TicksKey::new(kind, provider, session),
+                            cause,
+                        ))
+                    }
+                ),
+            (
                 prop::collection::btree_set(any_session(), 1..6),
                 prop::collection::btree_map(
                     leg.clone(),
@@ -1922,14 +2210,36 @@ mod tests {
                     0..3
                 ),
                 prop::collection::btree_map(
-                    leg,
+                    leg.clone(),
                     prop::collection::btree_map(".{0,20}", stray, 0..3),
                     0..3
                 ),
+                prop::collection::btree_map(
+                    leg,
+                    prop::collection::btree_map(
+                        any_session(),
+                        prop_oneof![
+                            Just(Owed::Absent),
+                            Just(Owed::Unstamped),
+                            (1_u16..).prop_map(|stamped| Owed::Older {
+                                stamped: crate::common::heal::FoldVersion::new(
+                                    std::num::NonZeroU16::new(stamped).unwrap()
+                                )
+                            }),
+                        ],
+                        0..3
+                    ),
+                    0..3
+                ),
             )
-                .prop_map(|(window, outcomes, unrecognized)| {
+                .prop_map(|(window, outcomes, unrecognized, owed)| {
                     let window = Window::new(window.into_iter().collect::<Vec<_>>()).unwrap();
-                    Observation::HealFinished(HealFinished::new(window, outcomes, unrecognized))
+                    Observation::HealFinished(HealFinished::new(
+                        window,
+                        outcomes,
+                        unrecognized,
+                        owed,
+                    ))
                 }),
             any_bar_built().prop_map(Observation::BarBuilt),
         ]

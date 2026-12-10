@@ -11,8 +11,10 @@ use aws_sdk_s3::types::{
 };
 use chrono::{DateTime, Utc};
 
-use super::provenance::{MetadataEntry, Provenance};
+use super::provenance::{MetadataEntry, Provenance, Subscription};
 use super::{Bucket, BucketError};
+use crate::common::heal::FoldVersion;
+use crate::common::journal::RunId;
 use crate::common::storage::{Key, ReferenceKey, StorageClass};
 
 /// The length a gzip part reaches before it is uploaded.
@@ -28,6 +30,12 @@ pub struct Stored {
     checksum: Checksum,
     /// `None` on a copy that never recorded it.
     fetched_at: Option<DateTime<Utc>>,
+    /// `None` on an object no fold stamped.
+    fold_version: Option<FoldVersion>,
+    /// `None` on a copy that never recorded it.
+    subscription: Option<Subscription>,
+    /// `None` on a copy that never recorded it.
+    run_id: Option<RunId>,
 }
 
 impl Stored {
@@ -41,6 +49,18 @@ impl Stored {
 
     pub fn checksum(&self) -> &Checksum {
         &self.checksum
+    }
+
+    pub fn fold_version(&self) -> Option<FoldVersion> {
+        self.fold_version
+    }
+
+    pub fn subscription(&self) -> Option<Subscription> {
+        self.subscription
+    }
+
+    pub fn run_id(&self) -> Option<RunId> {
+        self.run_id
     }
 }
 
@@ -90,7 +110,7 @@ impl Bucket {
             .storage_class(storage_class(key))
             .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme)
             .checksum_type(ChecksumType::FullObject)
-            .set_metadata(Some(metadata(provenance)))
+            .set_metadata(Some(provenance.object_metadata()))
             .send()
             .await
             .map_err(|error| failed(aws_sdk_s3::error::DisplayErrorContext(error).to_string()))?;
@@ -142,6 +162,9 @@ impl Bucket {
                     .and_then(|length| u64::try_from(length).ok())
                     .ok_or_else(|| failed("no length".to_string()))?;
                 let fetched_at = fetched_at(response.metadata()).map_err(failed)?;
+                let fold_version = fold_version(response.metadata()).map_err(failed)?;
+                let subscription = subscription(response.metadata()).map_err(failed)?;
+                let run_id = run_id(response.metadata()).map_err(failed)?;
                 Ok(Some(Stored {
                     length,
                     checksum: Checksum::of(
@@ -149,6 +172,9 @@ impl Bucket {
                         response.checksum_crc64_nvme(),
                     ),
                     fetched_at,
+                    fold_version,
+                    subscription,
+                    run_id,
                 }))
             }
             Err(error)
@@ -230,107 +256,41 @@ impl GzipLines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LineBreak;
 
-/// A session's fetched pages being stored under one raw key, a line each, replacing whatever the key held.
-pub struct RawWriter {
+/// One multipart upload under a key, its parts uploaded as they come; finish or abort it, or its parts keep billing.
+pub(crate) struct Upload {
     archive: Bucket,
     key: Key,
     upload_id: String,
-    lines: GzipLines,
     parts: Vec<CompletedPart>,
     written: u64,
 }
 
-impl Bucket {
-    /// Opens an upload under `key` stamped with `provenance`; finish or abort it, or its parts keep billing.
-    pub async fn begin_raw(
-        &self,
+impl Upload {
+    /// Opens an upload under `key` stamped with `provenance`.
+    pub(crate) async fn open(
+        archive: &Bucket,
         key: Key,
         provenance: &Provenance,
-    ) -> Result<RawWriter, TeeError> {
-        let upload_id = self
+    ) -> Result<Self, TeeError> {
+        let upload_id = archive
             .create_upload(&key, provenance)
             .await
             .map_err(TeeError::Bucket)?;
-        Ok(RawWriter {
-            archive: self.clone(),
+        Ok(Self {
+            archive: archive.clone(),
             key,
             upload_id,
-            lines: GzipLines::new(PART_LENGTH),
             parts: Vec::new(),
             written: 0,
         })
     }
-}
 
-impl Bucket {
-    /// Stores a reference snapshot's response bodies as served, one per line, under its raw key.
-    pub async fn store_responses(
-        &self,
-        key: ReferenceKey,
-        provenance: &Provenance,
-        bodies: &[Vec<u8>],
-    ) -> Result<Stored, TeeError> {
-        let mut writer = self.begin_raw(Key::RawReference(key), provenance).await?;
-        for body in bodies {
-            if let Err(error) = writer.push_line(body).await {
-                writer.abort().await;
-                return Err(error);
-            }
-        }
-        writer.finish().await
-    }
-}
-
-impl RawWriter {
-    /// Appends one page as a line, uploading a part whenever enough has accumulated.
-    pub async fn push_line(&mut self, page: &[u8]) -> Result<(), TeeError> {
-        match self.lines.push(page) {
-            Ok(Some(part)) => self.upload(part).await,
-            Ok(None) => Ok(()),
-            Err(LineBreak) => Err(TeeError::LineBreak {
-                path: self.key.path(),
-            }),
-        }
+    pub(crate) fn path(&self) -> String {
+        self.key.path()
     }
 
-    /// Uploads the last part and completes the object, aborting the upload on any failure.
-    pub async fn finish(mut self) -> Result<Stored, TeeError> {
-        let path = self.key.path();
-        let last = std::mem::replace(&mut self.lines, GzipLines::new(0)).finish();
-        let completed = match last {
-            Some(part) => match self.upload(part).await {
-                Ok(()) => self.complete().await,
-                Err(error) => Err(error),
-            },
-            None => Err(TeeError::Empty { path: path.clone() }),
-        };
-        if let Err(error) = completed {
-            self.abort().await;
-            return Err(error);
-        }
-        match self
-            .archive
-            .stored(&self.key)
-            .await
-            .map_err(TeeError::Bucket)?
-        {
-            Some(stored) if stored.length == self.written => Ok(stored),
-            stored => Err(TeeError::Length {
-                path,
-                written: self.written,
-                stored: stored.map(|stored| stored.length),
-            }),
-        }
-    }
-
-    /// Discards the upload and its parts; a failed abort is logged with the id to abort by hand.
-    pub async fn abort(self) {
-        self.archive
-            .abort_upload(&self.key.path(), &self.upload_id)
-            .await;
-    }
-
-    async fn upload(&mut self, part: Vec<u8>) -> Result<(), TeeError> {
+    /// Uploads `part` as the next part, retrying a failed attempt with backoff.
+    pub(crate) async fn part(&mut self, part: Vec<u8>) -> Result<(), TeeError> {
         let path = self.key.path();
         let number =
             i32::try_from(self.parts.len() + 1).expect("an upload holds at most 10,000 parts");
@@ -371,6 +331,40 @@ impl RawWriter {
         Ok(())
     }
 
+    /// Uploads `last` and completes the object, aborting the upload on any failure, then refuses it unless it is
+    /// stored at the length written.
+    pub(crate) async fn finish(mut self, last: Vec<u8>) -> Result<Stored, TeeError> {
+        let path = self.key.path();
+        let completed = match self.part(last).await {
+            Ok(()) => self.complete().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = completed {
+            self.abort().await;
+            return Err(error);
+        }
+        match self
+            .archive
+            .stored(&self.key)
+            .await
+            .map_err(TeeError::Bucket)?
+        {
+            Some(stored) if stored.length == self.written => Ok(stored),
+            stored => Err(TeeError::Length {
+                path,
+                written: self.written,
+                stored: stored.map(|stored| stored.length),
+            }),
+        }
+    }
+
+    /// Discards the upload and its parts; a failed abort is logged with the id to abort by hand.
+    pub(crate) async fn abort(self) {
+        self.archive
+            .abort_upload(&self.key.path(), &self.upload_id)
+            .await;
+    }
+
     async fn complete(&mut self) -> Result<(), TeeError> {
         let path = self.key.path();
         self.archive
@@ -392,20 +386,80 @@ impl RawWriter {
     }
 }
 
+/// A session's fetched pages being stored under one raw key, a line each, replacing whatever the key held.
+pub struct RawWriter {
+    upload: Upload,
+    lines: GzipLines,
+}
+
+impl Bucket {
+    /// Opens an upload under `key` stamped with `provenance`; finish or abort it, or its parts keep billing.
+    pub async fn begin_raw(
+        &self,
+        key: Key,
+        provenance: &Provenance,
+    ) -> Result<RawWriter, TeeError> {
+        Ok(RawWriter {
+            upload: Upload::open(self, key, provenance).await?,
+            lines: GzipLines::new(PART_LENGTH),
+        })
+    }
+}
+
+impl Bucket {
+    /// Stores a reference snapshot's response bodies as served, one per line, under its raw key.
+    pub async fn store_responses(
+        &self,
+        key: ReferenceKey,
+        provenance: &Provenance,
+        bodies: &[Vec<u8>],
+    ) -> Result<Stored, TeeError> {
+        let mut writer = self.begin_raw(Key::RawReference(key), provenance).await?;
+        for body in bodies {
+            if let Err(error) = writer.push_line(body).await {
+                writer.abort().await;
+                return Err(error);
+            }
+        }
+        writer.finish().await
+    }
+}
+
+impl RawWriter {
+    /// Appends one page as a line, uploading a part whenever enough has accumulated.
+    pub async fn push_line(&mut self, page: &[u8]) -> Result<(), TeeError> {
+        match self.lines.push(page) {
+            Ok(Some(part)) => self.upload.part(part).await,
+            Ok(None) => Ok(()),
+            Err(LineBreak) => Err(TeeError::LineBreak {
+                path: self.upload.path(),
+            }),
+        }
+    }
+
+    /// Uploads the last part and completes the object, aborting the upload on any failure.
+    pub async fn finish(self) -> Result<Stored, TeeError> {
+        match self.lines.finish() {
+            Some(last) => self.upload.finish(last).await,
+            None => {
+                let path = self.upload.path();
+                self.upload.abort().await;
+                Err(TeeError::Empty { path })
+            }
+        }
+    }
+
+    /// Discards the upload and its parts; a failed abort is logged with the id to abort by hand.
+    pub async fn abort(self) {
+        self.upload.abort().await;
+    }
+}
+
 fn put_failed<E: std::error::Error + 'static>(path: &str, error: E) -> TeeError {
     TeeError::Bucket(BucketError::Put {
         path: path.to_string(),
         reason: aws_sdk_s3::error::DisplayErrorContext(error).to_string(),
     })
-}
-
-/// The provenance entries an object's metadata carries.
-fn metadata(provenance: &Provenance) -> HashMap<String, String> {
-    provenance
-        .entries()
-        .into_iter()
-        .filter_map(|(name, value)| value.map(|value| (<&str>::from(name).to_string(), value)))
-        .collect()
 }
 
 /// The fetch time an object's metadata records, refusing a stamp that is present but unreadable.
@@ -420,7 +474,43 @@ fn fetched_at(metadata: Option<&HashMap<String, String>>) -> Result<Option<DateT
         .transpose()
 }
 
-fn storage_class(key: &Key) -> aws_sdk_s3::types::StorageClass {
+/// The fold an object's metadata records, refusing a stamp that is present but unreadable.
+fn fold_version(metadata: Option<&HashMap<String, String>>) -> Result<Option<FoldVersion>, String> {
+    metadata
+        .and_then(|metadata| metadata.get(<&str>::from(MetadataEntry::FoldVersion)))
+        .map(|raw| {
+            raw.parse()
+                .map_err(|error| format!("fold version {raw:?} unreadable: {error}"))
+        })
+        .transpose()
+}
+
+/// The run an object's metadata records as its writer, refusing one that is present but no run id.
+fn run_id(metadata: Option<&HashMap<String, String>>) -> Result<Option<RunId>, String> {
+    metadata
+        .and_then(|metadata| metadata.get(<&str>::from(MetadataEntry::RunId)))
+        .map(|raw| {
+            raw.parse()
+                .map(RunId::new)
+                .map_err(|_| format!("run id {raw:?} is no run id"))
+        })
+        .transpose()
+}
+
+/// The subscription an object's metadata records, refusing one that is present but names none.
+fn subscription(
+    metadata: Option<&HashMap<String, String>>,
+) -> Result<Option<Subscription>, String> {
+    metadata
+        .and_then(|metadata| metadata.get(<&str>::from(MetadataEntry::Subscription)))
+        .map(|raw| {
+            raw.parse()
+                .map_err(|_| format!("subscription {raw:?} names none"))
+        })
+        .transpose()
+}
+
+pub(crate) fn storage_class(key: &Key) -> aws_sdk_s3::types::StorageClass {
     match key.storage_class() {
         StorageClass::Standard => aws_sdk_s3::types::StorageClass::Standard,
         StorageClass::GlacierInstantRetrieval => aws_sdk_s3::types::StorageClass::GlacierIr,
@@ -445,6 +535,43 @@ mod tests {
         assert_eq!(fetched_at(None), Ok(None));
         assert_eq!(fetched_at(Some(&HashMap::new())), Ok(None));
         assert!(fetched_at(Some(&stamped("yesterday"))).is_err());
+    }
+
+    #[test]
+    fn test_a_fold_stamp_is_read_absent_or_refused_never_dropped() {
+        let stamped =
+            |raw: &str| HashMap::from([("fund.fold_version".to_string(), raw.to_string())]);
+        assert_eq!(
+            fold_version(Some(&stamped("3"))).map(|fold| fold.map(|fold| fold.to_string())),
+            Ok(Some("3".to_string()))
+        );
+        assert_eq!(fold_version(None), Ok(None));
+        assert_eq!(fold_version(Some(&HashMap::new())), Ok(None));
+        assert!(fold_version(Some(&stamped("0"))).is_err());
+        assert!(fold_version(Some(&stamped("latest"))).is_err());
+    }
+
+    #[test]
+    fn test_a_run_id_is_read_absent_or_refused_never_dropped() {
+        let stamped = |raw: &str| HashMap::from([("fund.run_id".to_string(), raw.to_string())]);
+        assert_eq!(
+            run_id(Some(&stamped("00000000-0000-0000-0000-000000000007"))),
+            Ok(Some(RunId::new(uuid::Uuid::from_u128(7))))
+        );
+        assert_eq!(run_id(Some(&HashMap::new())), Ok(None));
+        assert!(run_id(Some(&stamped("seven"))).is_err());
+    }
+
+    #[test]
+    fn test_a_subscription_is_read_absent_or_refused_never_dropped() {
+        let stamped =
+            |raw: &str| HashMap::from([("fund.subscription".to_string(), raw.to_string())]);
+        assert_eq!(
+            subscription(Some(&stamped("stocks_advanced"))),
+            Ok(Some(Subscription::StocksAdvanced))
+        );
+        assert_eq!(subscription(Some(&HashMap::new())), Ok(None));
+        assert!(subscription(Some(&stamped("free"))).is_err());
     }
 
     #[test]
