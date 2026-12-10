@@ -470,12 +470,13 @@ impl StreamedTape {
     }
 
     /// Withdraws the trade `symbol`'s `id` names, returning where it stood.
-    fn withdraw(prints: &mut Prints, symbol: Symbol, id: u64) -> Option<(DateTime<Utc>, u64)> {
+    fn withdraw(prints: &mut Prints, symbol: Symbol, id: u64) -> Option<Place> {
         let place = prints.by_id.get(&(symbol, id)).copied()?;
-        if let Some((_, AlpacaTradeOutcome::Print { correction, .. })) =
-            prints.by_stamp.get_mut(&place)
-        {
-            *correction = Correction::Withdrawn;
+        match prints.by_stamp.get_mut(&place) {
+            Some((_, AlpacaTradeOutcome::Print { correction, .. })) => {
+                *correction = Correction::Withdrawn;
+            }
+            Some((_, AlpacaTradeOutcome::Refused(_))) | None => {}
         }
         Some(place)
     }

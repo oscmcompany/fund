@@ -195,8 +195,9 @@ impl NameHalt {
 
     /// A print at `known_at`, which marks a pause as printed through and ends the silence before it.
     pub fn printed(&mut self, known_at: DateTime<Utc>, rule: HaltRule) -> Option<Span> {
-        if let Some(CodeHalt::Paused { printed, .. }) = &mut self.code {
-            *printed = true;
+        match &mut self.code {
+            Some(CodeHalt::Paused { printed, .. }) => *printed = true,
+            Some(CodeHalt::Resumed { .. }) | None => {}
         }
         self.seen(known_at, rule)
     }
