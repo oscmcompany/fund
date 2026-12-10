@@ -248,6 +248,19 @@ mod tests {
         TradingSession::new(date, at(9, 30), at(close_hour, 0)).unwrap()
     }
 
+    /// A longest horizon holds every horizon up to itself, `Close` holds all, and nothing forecast holds none.
+    #[test]
+    fn test_the_longest_horizon_holds_only_horizons_within_it() {
+        let after = |seconds| Horizon::After(NonZeroU32::new(seconds).unwrap());
+        let two_minutes = LongestHorizon::Within(after(120));
+        assert!(two_minutes.holds(after(120)));
+        assert!(!two_minutes.holds(after(121)));
+        assert!(!two_minutes.holds(Horizon::Close));
+        assert!(LongestHorizon::Within(Horizon::Close).holds(after(23_400)));
+        assert!(!LongestHorizon::Unforecast.holds(after(1)));
+        assert!(!LongestHorizon::Unforecast.holds(Horizon::Close));
+    }
+
     #[test]
     fn test_entry_window_derives_end_from_flatten_and_longest_horizon() {
         let full = session(16);
