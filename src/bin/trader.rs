@@ -22,6 +22,7 @@ use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext}
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
+use fund::common::fold::timing::LongestHorizon;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
 use fund::common::journal::{NamesWatched, Observation, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
@@ -377,14 +378,16 @@ async fn read_models(
     Ok(opened)
 }
 
-/// The session's fold under `settings`: its traded names those of `symbols` the archive's daily bars rank, each with
-/// its context, the market set the same ranking selects, and every other name of `symbols` watched for its quote.
+/// The session's fold under `settings` and the playbook's `longest` horizon: its traded names those of `symbols` the
+/// archive's daily bars rank, each with its context, the market set the same ranking selects, and every other name of
+/// `symbols` watched for its quote.
 async fn open_fold(
     archive: &Bucket,
     calendar: &TradingCalendar,
     today: SessionDate,
     symbols: &BTreeSet<Symbol>,
     settings: FoldSettings,
+    longest: LongestHorizon,
 ) -> Result<EventFold, StartRefusal> {
     let daily = StartRefusal::Daily;
     let lookback = DailyLookback::before(calendar, today);
@@ -478,8 +481,13 @@ async fn open_fold(
         .session(today)
         .expect("the fold opens only on a published session");
     let members = Members::new(contexts, market).watching(watched);
-    EventFold::open(session, settings.point_in_time(), members, settings.halts())
-        .map_err(StartRefusal::Fold)
+    EventFold::open(
+        session,
+        settings.point_in_time(longest),
+        members,
+        settings.halts(),
+    )
+    .map_err(StartRefusal::Fold)
 }
 
 async fn trade(
@@ -569,9 +577,16 @@ async fn trade(
         .map_err(|refusal| refused(StartRefusal::PreviousSession(refusal)))?;
     let (opened, opening, losses) = resumed(&book, &fills, |symbol| closes.get(symbol).copied())
         .map_err(|refusal| refused(StartRefusal::Opening(refusal)))?;
-    let fold = open_fold(archive, &calendar, today, &symbols, parameters.fold())
-        .await
-        .map_err(refused)?;
+    let fold = open_fold(
+        archive,
+        &calendar,
+        today,
+        &symbols,
+        parameters.fold(),
+        playbook.longest_horizon(),
+    )
+    .await
+    .map_err(refused)?;
     let decoder = Decoder::new(
         fold.names().cloned().collect(),
         symbols.clone(),

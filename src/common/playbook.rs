@@ -11,7 +11,7 @@ use crate::common::cost::model::{CostModel, CostPin};
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
-use crate::common::fold::timing::Horizon;
+use crate::common::fold::timing::{Horizon, LongestHorizon};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::registry::{Digest, Model, ModelName, ModelPin};
@@ -354,6 +354,19 @@ impl Playbook {
             Choice::Forecast(forecast) => Some(forecast.sizing.notional()),
             Choice::Flat | Choice::Noise { .. } => None,
         })
+    }
+
+    /// The longest horizon any forecast entry holds for, from which the entry window's end is derived; `Unforecast`
+    /// when no entry forecasts.
+    pub fn longest_horizon(&self) -> LongestHorizon {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.choice {
+                Choice::Forecast(forecast) => Some(forecast.horizon),
+                Choice::Flat | Choice::Noise { .. } => None,
+            })
+            .max()
+            .map_or(LongestHorizon::Unforecast, LongestHorizon::Within)
     }
 
     /// Whether an entry trades a forecast, which reads the live fold.
@@ -1114,6 +1127,32 @@ note = "Exercise the afternoon on paper"
         assert_eq!(
             playbook.play(&universe(), &BTreeMap::new(), Some(Paper::attested())),
             Err(PlayRefusal::Unopened { name })
+        );
+    }
+
+    /// Models read at two horizons hold for the longer, in whichever stretch it falls; a playbook with no forecast
+    /// holds for none.
+    #[test]
+    fn test_the_longest_horizon_is_the_longest_any_forecast_holds_for() {
+        let short = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let text = format!(
+            "{}{}{}",
+            written(&[
+                ("09:30", "11:00", short),
+                ("11:00", "14:00", long),
+                ("14:00", "16:00", short),
+            ]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        assert_eq!(
+            Playbook::parse(&text).unwrap().longest_horizon(),
+            LongestHorizon::Within(Horizon::After(NonZeroU32::new(900).unwrap()))
+        );
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().longest_horizon(),
+            LongestHorizon::Unforecast
         );
     }
 

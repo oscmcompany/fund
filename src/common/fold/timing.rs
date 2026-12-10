@@ -1,5 +1,6 @@
 //! The instants a decision may read: how long after an event its read is taken, and which events open one.
 
+use std::fmt::Display;
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -23,6 +24,34 @@ impl Horizon {
                 false => format!("seconds_{seconds}"),
             },
             Self::Close => "close".to_string(),
+        }
+    }
+}
+
+/// The longest horizon anything read under a point in time is held for, or none when nothing forecasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LongestHorizon {
+    Within(Horizon),
+    /// Nothing is held to a horizon, so entries run to the flatten.
+    Unforecast,
+}
+
+impl LongestHorizon {
+    /// Whether a read held for `horizon` ends within it; nothing does when nothing forecasts.
+    pub fn holds(self, horizon: Horizon) -> bool {
+        match self {
+            Self::Within(longest) => horizon <= longest,
+            Self::Unforecast => false,
+        }
+    }
+}
+
+impl Display for LongestHorizon {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Within(Horizon::After(seconds)) => write!(formatter, "{seconds}"),
+            Self::Within(Horizon::Close) => formatter.write_str("close"),
+            Self::Unforecast => formatter.write_str("unforecast"),
         }
     }
 }
@@ -51,7 +80,7 @@ pub fn last_read(close: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// The session's entry window: open from `after_open` minutes after the open until the earlier of
-/// `flatten_before_close` minutes before close and `last_read`, less the arm's longest finite horizon.
+/// `flatten_before_close` minutes before close and `last_read`, less the longest finite horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryWindow {
     after_open: u16,
@@ -82,23 +111,23 @@ impl EntryWindow {
     }
 
     /// The last instant an entry may be made on `session`: the earlier of the flatten and `last_read` less a finite
-    /// horizon, or the flatten itself for `Close`.
-    pub fn entry_end(self, session: &TradingSession, longest: Horizon) -> DateTime<Utc> {
+    /// horizon, or the flatten itself for `Close` or when nothing forecasts.
+    pub fn entry_end(self, session: &TradingSession, longest: LongestHorizon) -> DateTime<Utc> {
         let (_, close) = session.hours();
         let flatten = close - TimeDelta::minutes(i64::from(self.flatten_before_close));
         match longest {
-            Horizon::After(seconds) => {
+            LongestHorizon::Within(Horizon::After(seconds)) => {
                 flatten.min(last_read(close)) - TimeDelta::seconds(i64::from(seconds.get()))
             }
-            Horizon::Close => flatten,
+            LongestHorizon::Within(Horizon::Close) | LongestHorizon::Unforecast => flatten,
         }
     }
 
-    /// The window on `session` for an arm whose longest horizon is `longest`, as `[start, end)`, refused when empty.
+    /// The window on `session` under the longest horizon `longest`, as `[start, end)`, refused when empty.
     pub fn instants(
         self,
         session: &TradingSession,
-        longest: Horizon,
+        longest: LongestHorizon,
     ) -> Result<(DateTime<Utc>, DateTime<Utc>), EmptyWindow> {
         let (open, _) = session.hours();
         let start = open + TimeDelta::minutes(i64::from(self.after_open));
@@ -116,20 +145,39 @@ pub enum KnownAtSource {
     SipStamp,
 }
 
+/// The name a study's declaration spells the longest horizon under, which the trader derives from its playbook.
+pub const LONGEST_HORIZON_SETTING: &str = "longest_horizon_seconds";
+
 /// The instants a decision may read, declared once and stated identically by a study and by the trader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointInTime {
     read_delay: ReadDelay,
     entry_window: EntryWindow,
-    longest_horizon: Horizon,
+    longest_horizon: LongestHorizon,
     known_at: KnownAtSource,
 }
 
 impl PointInTime {
+    /// A point in time whose reads are held for at most `longest_horizon`, as a study declares it.
     pub fn new(
         read_delay: ReadDelay,
         entry_window: EntryWindow,
         longest_horizon: Horizon,
+        known_at: KnownAtSource,
+    ) -> Self {
+        Self::held_for(
+            read_delay,
+            entry_window,
+            LongestHorizon::Within(longest_horizon),
+            known_at,
+        )
+    }
+
+    /// A point in time whose longest horizon is derived, as the trader derives it from its playbook.
+    pub fn held_for(
+        read_delay: ReadDelay,
+        entry_window: EntryWindow,
+        longest_horizon: LongestHorizon,
         known_at: KnownAtSource,
     ) -> Self {
         Self {
@@ -148,7 +196,7 @@ impl PointInTime {
         self.entry_window
     }
 
-    pub fn longest_horizon(self) -> Horizon {
+    pub fn longest_horizon(self) -> LongestHorizon {
         self.longest_horizon
     }
 
@@ -164,29 +212,23 @@ impl PointInTime {
         self.entry_window.instants(session, self.longest_horizon)
     }
 
-    /// Each value under its `Parameter` variant's name, so the study's declaration and the trader's journal spell
-    /// them alike.
-    pub fn settings(self) -> [(Parameter, String); 4] {
+    /// Each value under its name, a trader parameter's where one sets it, so a study's declaration and the trader's
+    /// configuration spell them alike.
+    pub fn settings(self) -> [(&'static str, String); 4] {
         [
             (
-                Parameter::ReadDelayMilliseconds,
+                Parameter::ReadDelayMilliseconds.into(),
                 self.read_delay.milliseconds().to_string(),
             ),
             (
-                Parameter::OpeningSettleMinutes,
+                Parameter::OpeningSettleMinutes.into(),
                 self.entry_window.after_open().to_string(),
             ),
             (
-                Parameter::FlatBeforeCloseMinutes,
+                Parameter::FlatBeforeCloseMinutes.into(),
                 self.entry_window.flatten_before_close().to_string(),
             ),
-            (
-                Parameter::LongestHorizonSeconds,
-                match self.longest_horizon {
-                    Horizon::After(seconds) => seconds.get().to_string(),
-                    Horizon::Close => "close".to_string(),
-                },
-            ),
+            (LONGEST_HORIZON_SETTING, self.longest_horizon.to_string()),
         ]
     }
 }
@@ -211,7 +253,7 @@ mod tests {
         let full = session(16);
         let half = session(13);
         let window = EntryWindow::new(15, 10);
-        let two_minutes = Horizon::After(NonZeroU32::new(120).unwrap());
+        let two_minutes = LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()));
         assert_eq!(
             window.instants(&full, two_minutes),
             Ok((
@@ -227,14 +269,22 @@ mod tests {
             ))
         );
         assert_eq!(
-            window.instants(&full, Horizon::Close),
+            window.instants(&full, LongestHorizon::Within(Horizon::Close)),
+            Ok((
+                Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 3, 2, 20, 50, 0).unwrap(),
+            ))
+        );
+        // With nothing forecast, entries run to the flatten.
+        assert_eq!(
+            window.instants(&full, LongestHorizon::Unforecast),
             Ok((
                 Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
                 Utc.with_ymd_and_hms(2026, 3, 2, 20, 50, 0).unwrap(),
             ))
         );
         // With zero flatten minutes, a finite horizon is still bounded by last_read (20:59:59) less the horizon.
-        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let thirty = LongestHorizon::Within(Horizon::After(NonZeroU32::new(30).unwrap()));
         assert_eq!(
             EntryWindow::new(15, 0).instants(&full, thirty),
             Ok((
@@ -245,7 +295,7 @@ mod tests {
         // On a 210-minute half day, 15 after open and 195 before close leave nothing even at Close.
         let squeezed = EntryWindow::new(15, 195);
         assert_eq!(
-            squeezed.instants(&half, Horizon::Close),
+            squeezed.instants(&half, LongestHorizon::Within(Horizon::Close)),
             Err(EmptyWindow {
                 start: Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
                 end: Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
@@ -273,10 +323,10 @@ mod tests {
         assert_eq!(
             point_in_time.settings(),
             [
-                (Parameter::ReadDelayMilliseconds, "1000".to_string()),
-                (Parameter::OpeningSettleMinutes, "15".to_string()),
-                (Parameter::FlatBeforeCloseMinutes, "10".to_string()),
-                (Parameter::LongestHorizonSeconds, "120".to_string()),
+                ("read_delay_milliseconds", "1000".to_string()),
+                ("opening_settle_minutes", "15".to_string()),
+                ("flat_before_close_minutes", "10".to_string()),
+                ("longest_horizon_seconds", "120".to_string()),
             ]
         );
         let to_close = PointInTime::new(
@@ -287,7 +337,17 @@ mod tests {
         );
         assert_eq!(
             to_close.settings()[3],
-            (Parameter::LongestHorizonSeconds, "close".to_string())
+            ("longest_horizon_seconds", "close".to_string())
+        );
+        let unforecast = PointInTime::held_for(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(15, 0),
+            LongestHorizon::Unforecast,
+            KnownAtSource::SipStamp,
+        );
+        assert_eq!(
+            unforecast.settings()[3],
+            ("longest_horizon_seconds", "unforecast".to_string())
         );
         assert_eq!(
             point_in_time.read_delay().duration(),
@@ -295,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             point_in_time.longest_horizon(),
-            Horizon::After(NonZeroU32::new(120).unwrap())
+            LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()))
         );
         assert_eq!(point_in_time.known_at(), KnownAtSource::SipStamp);
     }

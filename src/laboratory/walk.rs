@@ -20,7 +20,7 @@ pub use crate::common::decision::{
 use crate::common::decision::{Declined, assess, read_trailing_spread};
 use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
-use crate::common::fold::timing::{Horizon, PointInTime};
+use crate::common::fold::timing::{Horizon, LongestHorizon, PointInTime};
 use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, Members, OpenRefusal};
 use crate::common::laboratory::admission::{ExpectRefusal, Threshold, Thresholds};
 use crate::common::laboratory::entry::{
@@ -395,7 +395,7 @@ pub enum WalkRefusal {
     HorizonPastDeclared {
         arm: Name,
         horizon: Horizon,
-        longest: Horizon,
+        longest: LongestHorizon,
     },
     #[error(
         "horizon Close cannot run with arms while flattening {flatten_before_close} minutes before close"
@@ -1079,7 +1079,10 @@ impl<'a> Walk<'a> {
         let point_in_time = fold.point_in_time();
         let longest = point_in_time.longest_horizon();
         let flatten_before_close = point_in_time.entry_window().flatten_before_close();
-        if longest == Horizon::Close && flatten_before_close > 0 && !arms.is_empty() {
+        if longest == LongestHorizon::Within(Horizon::Close)
+            && flatten_before_close > 0
+            && !arms.is_empty()
+        {
             return Err(WalkRefusal::CloseHorizonUnderFlatten {
                 flatten_before_close,
             });
@@ -1092,7 +1095,7 @@ impl<'a> Walk<'a> {
                     name: arm.name.clone(),
                 });
             }
-            if arm.horizon > longest {
+            if !longest.holds(arm.horizon) {
                 return Err(WalkRefusal::HorizonPastDeclared {
                     arm: arm.name.clone(),
                     horizon: arm.horizon,
@@ -2815,7 +2818,7 @@ mod tests {
             Err(WalkRefusal::HorizonPastDeclared {
                 arm: Name::new("too_long").unwrap(),
                 horizon: sixty,
-                longest: thirty,
+                longest: LongestHorizon::Within(thirty),
             })
         );
 

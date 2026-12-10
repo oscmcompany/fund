@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::num::{NonZeroU16, NonZeroU32, ParseIntError};
+use std::num::{NonZeroU16, ParseIntError};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -12,7 +12,9 @@ use chrono::TimeDelta;
 
 use crate::common::book::Cash;
 use crate::common::fold::halt::HaltRule;
-use crate::common::fold::timing::{EntryWindow, Horizon, KnownAtSource, PointInTime, ReadDelay};
+use crate::common::fold::timing::{
+    EntryWindow, KnownAtSource, LongestHorizon, PointInTime, ReadDelay,
+};
 use crate::common::journal::ConfigurationResolved;
 use crate::common::laboratory::universe::UniverseSize;
 use crate::common::market::state::{Staleness, StalenessRefusal};
@@ -145,34 +147,6 @@ impl FromStr for ReadDelayMilliseconds {
     }
 }
 
-/// The longest a position is held, in whole seconds up to a regular session, or `close`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LongestHorizon(Horizon);
-
-/// The spelling of a horizon held to the session's end.
-const CLOSE: &str = "close";
-
-impl FromStr for LongestHorizon {
-    type Err = CountRefusal;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            CLOSE => Ok(Self(Horizon::Close)),
-            _ => positive_count(raw, 23_400)
-                .map(|seconds| Self(Horizon::After(NonZeroU32::from(seconds)))),
-        }
-    }
-}
-
-impl Display for LongestHorizon {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Horizon::After(seconds) => write!(formatter, "{seconds}"),
-            Horizon::Close => formatter.write_str(CLOSE),
-        }
-    }
-}
-
 /// How many names, by prior-month dollar volume, market flow sums the prints of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MarketSize(NonZeroU16);
@@ -301,17 +275,24 @@ impl From<ParameterRefusal> for ParametersRefusal {
     }
 }
 
-/// What the live fold is declared under: the instants a decision reads, the halt rule, and the market set's size.
+/// What the live fold is declared under: the read delay and entry window, the halt rule, and the market set's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldSettings {
-    point_in_time: PointInTime,
+    read_delay: ReadDelay,
+    entry_window: EntryWindow,
     halts: HaltRule,
     market: UniverseSize,
 }
 
 impl FoldSettings {
-    pub fn point_in_time(&self) -> PointInTime {
-        self.point_in_time
+    /// The instants a decision reads, under the longest horizon the playbook's forecasts hold for.
+    pub fn point_in_time(&self, longest: LongestHorizon) -> PointInTime {
+        PointInTime::held_for(
+            self.read_delay,
+            self.entry_window,
+            longest,
+            KnownAtSource::SipStamp,
+        )
     }
 
     pub fn halts(&self) -> HaltRule {
@@ -392,22 +373,16 @@ impl Parameters {
             DEFAULT_OPENING_SETTLE,
             &mut resolved,
         )?;
-        // The read delay, the longest horizon, the halt rule and the market set are what a model is read under, so a
-        // trader states each deliberately.
+        // The read delay, the halt rule and the market set are what a model is read under, so a trader states each
+        // deliberately; the longest horizon is the playbook's.
         let read_delay: ReadDelayMilliseconds =
             record_required(read(Parameter::ReadDelayMilliseconds)?, &mut resolved)?;
-        let longest: LongestHorizon =
-            record_required(read(Parameter::LongestHorizonSeconds)?, &mut resolved)?;
         let halts: HaltRule = record_required(read(Parameter::HaltRule)?, &mut resolved)?;
         let market: MarketSize =
             record_required(read(Parameter::MarketUniverseSize)?, &mut resolved)?;
         let fold = FoldSettings {
-            point_in_time: PointInTime::new(
-                ReadDelay::from_milliseconds(u32::from(read_delay.0)),
-                EntryWindow::new(opening_settle.0, flat_before_close.0),
-                longest.0,
-                KnownAtSource::SipStamp,
-            ),
+            read_delay: ReadDelay::from_milliseconds(u32::from(read_delay.0)),
+            entry_window: EntryWindow::new(opening_settle.0, flat_before_close.0),
             halts,
             market: UniverseSize::new(market.0),
         };
@@ -462,9 +437,12 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use std::num::NonZeroU32;
+
+    use crate::common::fold::timing::Horizon;
     use crate::common::journal::ParameterSource;
 
-    const REQUIRED: [(Parameter, &str); 10] = [
+    const REQUIRED: [(Parameter, &str); 9] = [
         (Parameter::Universe, "SPY, QQQ"),
         (Parameter::GrossLimit, "1000"),
         (Parameter::PerNameLimit, "500.5"),
@@ -472,7 +450,6 @@ mod tests {
         (Parameter::PerNameLossLimit, "20"),
         (Parameter::FlatBeforeCloseMinutes, "15"),
         (Parameter::ReadDelayMilliseconds, "1000"),
-        (Parameter::LongestHorizonSeconds, "120"),
         (
             Parameter::HaltRule,
             "conditions_and_quote_gap_milliseconds=30000",
@@ -539,11 +516,6 @@ mod tests {
                     ParameterSource::Environment
                 ),
                 (
-                    "longest_horizon_seconds",
-                    "120",
-                    ParameterSource::Environment
-                ),
-                (
                     "halt_rule",
                     "conditions_and_quote_gap_milliseconds=30000",
                     ParameterSource::Environment
@@ -551,8 +523,9 @@ mod tests {
             ]
         );
         let fold = parameters.fold();
+        let two_minutes = LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()));
         assert_eq!(
-            fold.point_in_time(),
+            fold.point_in_time(two_minutes),
             PointInTime::new(
                 ReadDelay::from_milliseconds(1_000),
                 EntryWindow::new(10, 15),
@@ -567,21 +540,6 @@ mod tests {
         assert_eq!(
             fold.halts().to_string(),
             "conditions_and_quote_gap_milliseconds=30000"
-        );
-    }
-
-    /// The longest horizon reads whole seconds or `close` and writes them back as read.
-    #[test]
-    fn test_the_longest_horizon_reads_seconds_or_the_close() {
-        assert_eq!(
-            "close".parse::<LongestHorizon>(),
-            Ok(LongestHorizon(Horizon::Close))
-        );
-        assert_eq!("90".parse::<LongestHorizon>().unwrap().to_string(), "90");
-        assert_eq!("0".parse::<LongestHorizon>(), Err(CountRefusal::Zero));
-        assert_eq!(
-            "23401".parse::<LongestHorizon>(),
-            Err(CountRefusal::PastMost { most: 23_400 })
         );
     }
 
