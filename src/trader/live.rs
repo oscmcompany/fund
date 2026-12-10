@@ -1,6 +1,7 @@
 //! The live interpreter: the SIP stream's messages read into the fold's events through the decoding the laboratory's
 //! tape uses, held a reorder window in the tape's order and folded as they leave it, a clock releasing each read due;
-//! and the stream's trades kept for the minute bars, cancels and corrections applied as REST's labels apply them.
+//! and the stream's trades kept for the minute bars, cancels and corrections applied as REST's labels apply them, the
+//! minutes the stream was down across read back from REST.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -18,11 +19,10 @@ use crate::common::market::trade_bars::{Correction, Print, TradeConditions};
 use crate::common::market::{Price, Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::order::{DecisionQuote, DecisionQuotes, QuoteAbsence};
-use crate::ingest::FetchError;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
-use super::MinuteTape;
+use super::{DecisionInterval, MINUTE, MinuteTape, MinuteUnread, decision_before, first_print};
 
 /// Where an event sits among one instant's events of one name, as the tape orders them: quotes by their sides in
 /// millionths and class, then prints by price, shares, sweep, venue and whether they set the high and low.
@@ -120,7 +120,7 @@ impl Decoder {
     }
 
     /// A frame's events for the fold, in the order sent, with each message that became none tallied; trades,
-    /// cancels and corrections of the bars' names go to `tape`.
+    /// cancels and corrections of the bars' names go to `tape`, and the latest stamp among its quotes and trades.
     pub fn frame(
         &self,
         messages: Vec<StreamMessage>,
@@ -128,9 +128,11 @@ impl Decoder {
         undecoded: &mut Tally<Undecoded>,
     ) -> Vec<Keyed> {
         let mut events = Vec::new();
+        let mut delivered: Option<DateTime<Utc>> = None;
         for message in messages {
             match message {
                 StreamMessage::Quote(tick) => {
+                    delivered = delivered.max(tick.timestamp);
                     let Ok(symbol) = Symbol::new(&tick.ticker) else {
                         undecoded.add(Undecoded::Ticker);
                         continue;
@@ -169,6 +171,7 @@ impl Decoder {
                     }
                 }
                 StreamMessage::Trade(trade) => {
+                    delivered = delivered.max(trade.tick.timestamp);
                     let Ok(symbol) = Symbol::new(&trade.tick.ticker) else {
                         undecoded.add(Undecoded::Ticker);
                         continue;
@@ -208,6 +211,9 @@ impl Decoder {
                 | StreamMessage::Subscription
                 | StreamMessage::Unread => {}
             }
+        }
+        if let Some(delivered) = delivered {
+            tape.delivered(delivered);
         }
         events
     }
@@ -405,19 +411,41 @@ type Place = (DateTime<Utc>, u64);
 /// it; an id is unique only within one name's prints on one exchange.
 type Named = (Symbol, Option<String>, u64);
 
-/// The stream's trades of the bars' names by stamp and arrival, with each trade's place by its id.
-#[derive(Debug, Default)]
+/// A span the stream was down: from the latest stamp it had delivered until it subscribed again, open while down.
+#[derive(Debug, Clone, Copy)]
+struct Down {
+    since: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
+}
+
+/// The stream's trades of the bars' names by stamp and arrival, with each trade's place by its id, the spans the
+/// stream was down and the latest stamp it has delivered.
+#[derive(Debug)]
 struct Prints {
     by_stamp: BTreeMap<Place, (Option<Named>, AlpacaTradeOutcome)>,
     by_id: BTreeMap<Named, Place>,
     arrivals: u64,
     unmatched: Tally<Unmatched>,
     refused: u64,
+    down: Vec<Down>,
+    delivered: Option<DateTime<Utc>>,
+}
+
+/// How much of a range the stream holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// Delivered past the range's end with no down span touching any of its minutes.
+    Streamed,
+    /// Not yet delivered past the range's end.
+    Undelivered { delivered: Option<DateTime<Utc>> },
+    /// A down span from `since` touches one of its minutes.
+    Down { since: DateTime<Utc> },
 }
 
 /// The stream's trades of the bars' names served as REST serves a minute's trades, a cancel withdrawing its trade
 /// and a correction withdrawing the original and standing its corrected record at the original's stamp, as REST's
-/// update labels do. Trades stamped more than `retain` before the latest are let go.
+/// update labels do, beside the spans the stream was down. Trades stamped more than `retain` before the latest are let
+/// go.
 #[derive(Debug)]
 pub struct StreamedTape {
     prints: Mutex<Prints>,
@@ -425,11 +453,82 @@ pub struct StreamedTape {
 }
 
 impl StreamedTape {
-    pub fn new(retain: TimeDelta) -> Self {
+    /// A tape keeping `retain` of trades, down from `since` until the stream first subscribes.
+    pub fn new(retain: TimeDelta, since: DateTime<Utc>) -> Self {
         Self {
-            prints: Mutex::new(Prints::default()),
+            prints: Mutex::new(Prints {
+                by_stamp: BTreeMap::new(),
+                by_id: BTreeMap::new(),
+                arrivals: 0,
+                unmatched: Tally::default(),
+                refused: 0,
+                down: vec![Down { since, until: None }],
+                delivered: None,
+            }),
             retain,
         }
+    }
+
+    /// Records that the stream has delivered a message stamped `at`.
+    pub fn delivered(&self, at: DateTime<Utc>) {
+        let mut prints = self.lock();
+        prints.delivered = prints.delivered.max(Some(at));
+    }
+
+    /// Opens a down span from the latest stamp delivered, or from `now` before any, unless one is open.
+    pub fn lost(&self, now: DateTime<Utc>) {
+        let mut prints = self.lock();
+        let open = prints.down.last().is_some_and(|down| down.until.is_none());
+        if !open {
+            let since = prints.delivered.unwrap_or(now);
+            prints.down.push(Down { since, until: None });
+        }
+    }
+
+    /// Closes the open down span, if any, at `at`, when the stream subscribed again.
+    pub fn subscribed(&self, at: DateTime<Utc>) {
+        if let Some(down) = self.lock().down.last_mut()
+            && down.until.is_none()
+        {
+            down.until = Some(at);
+        }
+    }
+
+    /// How much of `[start, end)` the stream holds; a down span touches every minute it overlaps in any part.
+    fn coverage(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Coverage {
+        let prints = self.lock();
+        let minute_of = |instant| decision_before(instant, DecisionInterval::OneMinute);
+        let touched = prints.down.iter().find(|down| {
+            minute_of(down.since) < end
+                && down
+                    .until
+                    .is_none_or(|until| start < minute_of(until) + MINUTE)
+        });
+        match (touched, prints.delivered) {
+            (Some(down), _) => Coverage::Down { since: down.since },
+            (None, Some(delivered)) if delivered >= end => Coverage::Streamed,
+            (None, delivered) => Coverage::Undelivered { delivered },
+        }
+    }
+
+    /// Every kept trade of `symbols` stamped in `[start, end)`, whatever the stream has delivered of it.
+    pub(crate) fn kept(
+        &self,
+        symbols: &[Symbol],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Vec<AlpacaTradeOutcome> {
+        let prints = self.lock();
+        prints
+            .by_stamp
+            .range((start, 0)..(end, 0))
+            .map(|(_, (_, outcome))| outcome)
+            .filter(|outcome| match outcome {
+                AlpacaTradeOutcome::Print { print, .. } => symbols.contains(print.symbol()),
+                AlpacaTradeOutcome::Refused(_) => false,
+            })
+            .cloned()
+            .collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, Prints> {
@@ -572,24 +671,70 @@ impl StreamedTape {
     }
 }
 
-impl MinuteTape for StreamedTape {
+/// The streamed tape with the minutes the stream was down across read back from `rest`, so no minute missing the
+/// trades of a stream gap is served as whole.
+#[derive(Debug)]
+pub struct GapFilled<'a, R> {
+    streamed: &'a StreamedTape,
+    rest: &'a R,
+}
+
+impl<'a, R: MinuteTape> GapFilled<'a, R> {
+    pub fn new(streamed: &'a StreamedTape, rest: &'a R) -> Self {
+        Self { streamed, rest }
+    }
+
+    /// `rest`'s trades for a range a down span from `since` touches, its failure kept as the range unfilled.
+    async fn read_back(
+        &self,
+        symbols: &[Symbol],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
+        self.rest
+            .trades_between(symbols, start, end)
+            .await
+            .map_err(|unread| match unread {
+                MinuteUnread::Fetch(error) | MinuteUnread::Unfilled { error, .. } => {
+                    MinuteUnread::Unfilled { since, error }
+                }
+                MinuteUnread::Undelivered { .. } => unread,
+            })
+    }
+}
+
+impl<R: MinuteTape> MinuteTape for GapFilled<'_, R> {
     async fn trades_between(
         &self,
         symbols: &[Symbol],
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<Vec<AlpacaTradeOutcome>, FetchError> {
-        let prints = self.lock();
-        Ok(prints
-            .by_stamp
-            .range((start, 0)..(end, 0))
-            .map(|(_, (_, outcome))| outcome)
-            .filter(|outcome| match outcome {
-                AlpacaTradeOutcome::Print { print, .. } => symbols.contains(print.symbol()),
-                AlpacaTradeOutcome::Refused(_) => false,
-            })
-            .cloned()
-            .collect())
+    ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
+        match self.streamed.coverage(start, end) {
+            Coverage::Streamed => Ok(self.streamed.kept(symbols, start, end)),
+            Coverage::Undelivered { delivered } => {
+                Err(MinuteUnread::Undelivered { delivered, end })
+            }
+            Coverage::Down { since } => self.read_back(symbols, start, end, since).await,
+        }
+    }
+
+    async fn first_print_between(
+        &self,
+        symbols: &[Symbol],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, MinuteUnread> {
+        match self.streamed.coverage(start, end) {
+            Coverage::Streamed | Coverage::Undelivered { .. } => {
+                Ok(first_print(&self.streamed.kept(symbols, start, end)))
+            }
+            Coverage::Down { since } => self
+                .read_back(symbols, start, end, since)
+                .await
+                .map(|trades| first_print(&trades)),
+        }
     }
 }
 
@@ -888,7 +1033,7 @@ mod tests {
             quote_letters(),
             TradeConditions::new(BTreeMap::new()),
         );
-        let tape = StreamedTape::new(TimeDelta::minutes(15));
+        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
         let mut undecoded = Tally::default();
         let frame = r#"[
             {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T14:00:00Z"},
@@ -961,12 +1106,7 @@ mod tests {
     }
 
     fn served(tape: &StreamedTape, from: &str, to: &str) -> Vec<(DateTime<Utc>, i64, Correction)> {
-        let outcomes = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(tape.trades_between(&[symbol("AAA")], at(from), at(to)))
-            .unwrap();
-        outcomes
+        tape.kept(&[symbol("AAA")], at(from), at(to))
             .into_iter()
             .map(|outcome| match outcome {
                 AlpacaTradeOutcome::Print {
@@ -986,7 +1126,7 @@ mod tests {
     /// keeps is let go.
     #[test]
     fn test_cancels_and_corrections_withdraw_as_rest_labels_do() {
-        let tape = StreamedTape::new(TimeDelta::minutes(15));
+        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
         tape.push(Some(1), trade(1, "14:00:01", 1000));
         tape.push(Some(2), trade(2, "14:00:02", 1001));
         tape.push(Some(3), trade(3, "14:00:03", 1002));
@@ -1040,7 +1180,7 @@ mod tests {
     /// Two exchanges may give one name's trades the same id, so a cancel withdraws only the trade on its own exchange.
     #[test]
     fn test_a_cancel_withdraws_only_its_own_exchanges_trade() {
-        let tape = StreamedTape::new(TimeDelta::minutes(15));
+        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
         tape.push(Some(7), trade_on("N", 7, "14:00:01", 1000));
         tape.push(Some(7), trade_on("D", 7, "14:00:02", 1001));
         tape.cancel(&StreamedCancel {

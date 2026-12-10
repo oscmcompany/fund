@@ -55,7 +55,7 @@ use fund::storage::reference::{
     latest_quote_conditions, latest_snapshot,
 };
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
-use fund::trader::live::{Decoder, LiveFold, Streamed, StreamedTape, Undecoded};
+use fund::trader::live::{Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded};
 use fund::trader::parameters::{FoldSettings, Parameters};
 use fund::trader::{
     DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
@@ -491,12 +491,12 @@ async fn trade(
     let refused = Stopped::BeforeTheOpen;
     let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
-    let (tape, account, streaming) = match (
+    let (rest, account, streaming) = match (
         Alpaca::from_environment(http_client.clone()),
         Alpaca::from_environment(http_client.clone()),
         Alpaca::from_environment(http_client),
     ) {
-        (Ok(tape), Ok(account), Ok(streaming)) => (tape, account, streaming),
+        (Ok(rest), Ok(account), Ok(streaming)) => (rest, account, streaming),
         (Err(refusal), _, _) | (_, Err(refusal), _) | (_, _, Err(refusal)) => {
             return Err(refused(StartRefusal::Alpaca(refusal)));
         }
@@ -511,7 +511,7 @@ async fn trade(
             Some(broker.paper()),
         )
         .map_err(|refusal| refused(StartRefusal::Play(refusal)))?;
-    let calendar = tape
+    let calendar = rest
         .calendar(
             SessionRange::single(today)
                 .reaching_back_to(today.plus_calendar_days(-CALENDAR_DAYS_BACK)),
@@ -624,7 +624,8 @@ async fn trade(
     if let Err(error) = fund::broker::Broker::tradability(&broker, &traded).await {
         tracing::warn!(%error, "Tradability not read ahead, read at the first decision");
     }
-    let tape = Arc::new(StreamedTape::new(TRADES_KEPT));
+    // The stream counts as down from the open until it first subscribes, so a run started late reads back what it missed.
+    let tape = Arc::new(StreamedTape::new(TRADES_KEPT, open));
     let (sender, mut receiver) = unbounded_channel();
     let streaming = tokio::spawn(stream_ticks(streaming, decoder, Arc::clone(&tape), sender));
     let forecasts = playbook.forecasts();
@@ -643,6 +644,7 @@ async fn trade(
         losses,
         open,
     );
+    let minutes = GapFilled::new(tape.as_ref(), &rest);
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let deadline = close + CLOSE_GRACE;
@@ -664,11 +666,11 @@ async fn trade(
                     let advanced = match (remaining, now >= close) {
                         (None, _) => None,
                         (Some(_), false) => {
-                            Some(session.advance(&Utc::now, tape.as_ref(), &broker, journal).await)
+                            Some(session.advance(&Utc::now, &minutes, &broker, journal).await)
                         }
                         (Some(remaining), true) => tokio::time::timeout(
                             remaining,
-                            session.advance(&Utc::now, tape.as_ref(), &broker, journal),
+                            session.advance(&Utc::now, &minutes, &broker, journal),
                         )
                         .await
                         .ok(),
@@ -817,7 +819,8 @@ async fn previous_bars(
 
 /// Streams the quotes and trades of the decoder's names, sending each frame's events to the session and keeping its
 /// trades in `tape`, connecting again `RECONNECT_WAIT` after the stream stops or refuses, for as long as the run lasts.
-/// A stop sends the stream's loss, stamped with the latest event sent so far, or the host's clock before any.
+/// A stop sends the stream's loss, stamped with the latest event sent so far, or the host's clock before any, and opens
+/// the tape's down span, which the next subscription closes.
 async fn stream_ticks(
     alpaca: Alpaca,
     decoder: Decoder,
@@ -830,6 +833,7 @@ async fn stream_ticks(
     loop {
         match alpaca.stream(&symbols, &symbols).await {
             Ok(mut stream) => {
+                tape.subscribed(Utc::now());
                 tracing::info!(symbols = symbols.len(), "Stream subscribed");
                 loop {
                     match stream.next().await {
@@ -843,6 +847,7 @@ async fn stream_ticks(
                         }
                         Err(error) => {
                             tracing::warn!(%error, ?undecoded, "Stream stopped");
+                            tape.lost(Utc::now());
                             let at = latest.unwrap_or_else(Utc::now);
                             if sender.send(Streamed::Lost { at }).is_err() {
                                 return;

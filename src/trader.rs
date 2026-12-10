@@ -17,7 +17,9 @@ use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
-use crate::common::market::trade_bars::{BarBuilt, TradeBar, TradeConditions, TradeFold};
+use crate::common::market::trade_bars::{
+    BarBuilt, Incomplete, MinuteIncomplete, TradeBar, TradeConditions, TradeFold,
+};
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::order::{
@@ -56,6 +58,10 @@ const RECHECK_AFTER: TimeDelta = TimeDelta::minutes(2);
 const OPENING_WAIT: TimeDelta = RECHECK_AFTER;
 
 const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+/// How long past its first read a minute the stream was down across is read back from REST before it is journaled
+/// incomplete and built no bars.
+const READ_BACK_PATIENCE: TimeDelta = TimeDelta::minutes(2);
 
 /// Quote arrival to order acknowledgement as measured on 2026-11-18.
 pub const DECISION_LATENCY_BUDGET: LatencyBudget = LatencyBudget {
@@ -199,15 +205,49 @@ impl SessionSettings {
     }
 }
 
+/// Why a range of minutes was not read whole.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MinuteUnread {
+    /// The tape refused the read; the minute is read again at the next step.
+    #[error("the tape refused: {0}")]
+    Fetch(FetchError),
+    /// The stream has delivered nothing stamped at or past `end`, so the range's trades may still arrive.
+    #[error("the stream has delivered through {delivered:?}, short of {end}")]
+    Undelivered {
+        delivered: Option<DateTime<Utc>>,
+        end: DateTime<Utc>,
+    },
+    /// The stream was down across the range from `since`, and reading it back from REST failed.
+    #[error("the stream was down from {since} and the read back failed: {error}")]
+    Unfilled {
+        since: DateTime<Utc>,
+        error: FetchError,
+    },
+}
+
 /// Where a session reads each ended minute's trades.
-pub trait MinuteTape {
-    /// Every trade of `symbols` stamped in `[start, end)`.
+pub trait MinuteTape: Sync {
+    /// Every trade of `symbols` stamped in `[start, end)`, or why the range cannot be served whole.
     fn trades_between(
         &self,
         symbols: &[Symbol],
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> impl Future<Output = Result<Vec<AlpacaTradeOutcome>, FetchError>> + Send;
+    ) -> impl Future<Output = Result<Vec<AlpacaTradeOutcome>, MinuteUnread>> + Send;
+
+    /// The earliest print of `symbols` stamped in `[start, end)` among what the tape serves of it so far.
+    fn first_print_between(
+        &self,
+        symbols: &[Symbol],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Option<DateTime<Utc>>, MinuteUnread>> + Send {
+        async move {
+            self.trades_between(symbols, start, end)
+                .await
+                .map(|trades| first_print(&trades))
+        }
+    }
 }
 
 impl MinuteTape for Alpaca {
@@ -216,8 +256,27 @@ impl MinuteTape for Alpaca {
         symbols: &[Symbol],
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<Vec<AlpacaTradeOutcome>, FetchError> {
-        Alpaca::trades_between(self, symbols, start, end).await
+    ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
+        Alpaca::trades_between(self, symbols, start, end)
+            .await
+            .map_err(MinuteUnread::Fetch)
+    }
+}
+
+/// A minute stream-down since `since` whose read back failed with `error`, as journaled.
+fn incomplete(since: DateTime<Utc>, error: FetchError) -> Incomplete {
+    match error {
+        FetchError::Refused { status, body } => Incomplete::ReadBackRefused {
+            since,
+            status,
+            body,
+        },
+        FetchError::Exhausted { attempts, last } => Incomplete::ReadBackExhausted {
+            since,
+            attempts,
+            last,
+        },
+        FetchError::Malformed { reason } => Incomplete::ReadBackMalformed { since, reason },
     }
 }
 
@@ -287,6 +346,8 @@ pub struct Session<D: Decide> {
     rechecks: VecDeque<Recheck>,
     /// On five-minute decisions, the built minute bars of the decision bar not yet ended, rolled up into it once it ends.
     unrolled: Vec<TradeBar>,
+    /// The first minute of the decision bar not yet ended journaled incomplete, which keeps that bar from being rolled up.
+    unrolled_incomplete: Option<DateTime<Utc>>,
     state: MarketState,
     book: Book,
     /// The book's worth when the session opened, from which the daily loss is measured.
@@ -409,6 +470,7 @@ impl<D: Decide> Session<D> {
             close,
             rechecks: VecDeque::new(),
             unrolled: Vec::new(),
+            unrolled_incomplete: None,
             state: warm,
             book,
             opening,
@@ -608,7 +670,8 @@ impl<D: Decide> Session<D> {
 
     /// Reads and folds in each minute in turn whose wait has passed by `now`, journaling its bars as built; a minute
     /// that cannot be read, or that no name printed in with no print served after it, stops the building until the next
-    /// call retries it.
+    /// call retries it, save a minute the stream was down across whose read back still fails `READ_BACK_PATIENCE` past
+    /// its first read, which is journaled incomplete and builds no bars.
     async fn build(
         &mut self,
         now: DateTime<Utc>,
@@ -622,22 +685,42 @@ impl<D: Decide> Session<D> {
         {
             let (start, end) = (self.built_through, self.built_through + MINUTE);
             let trades = match tape.trades_between(&self.symbols, start, end).await {
-                Ok(trades) => trades,
-                Err(cause) => {
+                Ok(trades) => Some(trades),
+                Err(MinuteUnread::Unfilled { since, error })
+                    if end + self.wait(start) + READ_BACK_PATIENCE <= now =>
+                {
+                    tracing::warn!(minute = %start, %since, %error, "Minute incomplete");
+                    let incomplete = MinuteIncomplete::new(start, incomplete(since, error));
+                    if let Err(error) =
+                        journal.append(now, Observation::MinuteIncomplete(incomplete))
+                    {
+                        self.halt(journal, journal_refused(&error));
+                        return Err(SessionError::Journal(JournalFailure::before_any_order(
+                            error,
+                        )));
+                    }
+                    None
+                }
+                Err(
+                    cause @ (MinuteUnread::Fetch(_)
+                    | MinuteUnread::Undelivered { .. }
+                    | MinuteUnread::Unfilled { .. }),
+                ) => {
                     tracing::warn!(minute = %start, %cause, "Minute not read");
                     return Ok(());
                 }
             };
             // A minute no name printed in is held unless the tape serves a print after it, as a halt would leave it.
-            if first_print(&trades).is_none() && served_from.is_none_or(|first| first < end) {
-                match tape.trades_between(&self.symbols, end, now).await {
-                    Ok(after) => match first_print(&after) {
-                        Some(first) => served_from = Some(first),
-                        None => {
-                            tracing::warn!(minute = %start, "Minute read empty");
-                            return Ok(());
-                        }
-                    },
+            let silent = trades
+                .as_deref()
+                .is_some_and(|trades| first_print(trades).is_none());
+            if silent && served_from.is_none_or(|first| first < end) {
+                match tape.first_print_between(&self.symbols, end, now).await {
+                    Ok(Some(first)) => served_from = Some(first),
+                    Ok(None) => {
+                        tracing::warn!(minute = %start, "Minute read empty");
+                        return Ok(());
+                    }
                     Err(cause) => {
                         tracing::warn!(minute = %start, %cause, "Minute read empty, nothing after it read");
                         return Ok(());
@@ -645,7 +728,7 @@ impl<D: Decide> Session<D> {
                 }
             }
             let mut refused = Tally::default();
-            for outcome in &trades {
+            for outcome in trades.iter().flatten() {
                 match outcome {
                     AlpacaTradeOutcome::Print {
                         print,
@@ -666,8 +749,20 @@ impl<D: Decide> Session<D> {
                 DecisionInterval::OneMinute => Vec::new(),
                 DecisionInterval::FiveMinute => {
                     self.unrolled.extend(minutes.iter().cloned());
+                    if trades.is_none() {
+                        self.unrolled_incomplete.get_or_insert(start);
+                    }
                     match decision_before(end, decision) == end {
-                        true => rolled_up(&std::mem::take(&mut self.unrolled), decision),
+                        true => {
+                            let unrolled = std::mem::take(&mut self.unrolled);
+                            match self.unrolled_incomplete.take() {
+                                None => rolled_up(&unrolled, decision),
+                                Some(minute) => {
+                                    tracing::warn!(%minute, "Decision bar not rolled up, a minute in it incomplete");
+                                    Vec::new()
+                                }
+                            }
+                        }
                         false => Vec::new(),
                     }
                 }
@@ -676,10 +771,12 @@ impl<D: Decide> Session<D> {
                 self.record(now, bar, journal)?;
             }
             self.built_through = end;
-            self.rechecks.push_back(Recheck {
-                start,
-                rows: trades.len(),
-            });
+            if let Some(trades) = trades {
+                self.rechecks.push_back(Recheck {
+                    start,
+                    rows: trades.len(),
+                });
+            }
         }
         Ok(())
     }
@@ -1633,13 +1730,13 @@ mod tests {
             _: &[Symbol],
             start: DateTime<Utc>,
             end: DateTime<Utc>,
-        ) -> Result<Vec<AlpacaTradeOutcome>, FetchError> {
+        ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
             self.asked.lock().unwrap().push((start, end));
             if self.failing.lock().unwrap().contains(&start) {
-                return Err(FetchError::Exhausted {
+                return Err(MinuteUnread::Fetch(FetchError::Exhausted {
                     attempts: 3,
                     last: "timed out".to_string(),
-                });
+                }));
             }
             Ok(self
                 .prints
@@ -2489,7 +2586,7 @@ mod tests {
             _: &[Symbol],
             _: DateTime<Utc>,
             _: DateTime<Utc>,
-        ) -> Result<Vec<AlpacaTradeOutcome>, FetchError> {
+        ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
             tokio::time::sleep(Duration::from_secs(3_600)).await;
             Ok(Vec::new())
         }
@@ -3099,6 +3196,169 @@ mod tests {
                 "high": 702_000_000,
                 "low": 700_000_000,
             })]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A streamed tape up since before the session, holding the SPY prints stamped at each of `stamps`.
+    fn streamed_spy(stamps: &[&str]) -> live::StreamedTape {
+        let streamed = live::StreamedTape::new(TimeDelta::minutes(15), at("13:58:00"));
+        streamed.subscribed(at("13:58:00"));
+        for stamp in stamps {
+            streamed.push(
+                None,
+                print(stamp, 700_000_000 + 1_000 * i64::from(at(stamp).minute())),
+            );
+            streamed.delivered(at(stamp));
+        }
+        streamed
+    }
+
+    /// Every bar the journal holds as built, in the order journaled.
+    fn bars_built(directory: &std::path::Path) -> Vec<serde_json::Value> {
+        records(directory)
+            .iter()
+            .filter(|record| record.observation().event_type() == "bar_built")
+            .map(|record| serde_json::to_value(record.observation()).unwrap()["payload"].clone())
+            .collect()
+    }
+
+    /// The SPY prints of a fixture minute by minute, from the 14:00 minute through the 14:04 one.
+    const GAP_FIXTURE: [&str; 7] = [
+        "14:00:30", "14:01:10", "14:01:40", "14:02:20", "14:02:50", "14:03:30", "14:04:30",
+    ];
+
+    /// A stream down from its 14:01:10 print until it subscribes again at 14:02:30 reads the 14:01 and 14:02 minutes
+    /// back from REST whole, and builds every bar an uninterrupted stream of the same prints builds.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_stream_gaps_minutes_rebuild_as_an_uninterrupted_stream_builds_them() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let rest = Scripted::default();
+        for stamp in GAP_FIXTURE {
+            rest.file(print(
+                stamp,
+                700_000_000 + 1_000 * i64::from(at(stamp).minute()),
+            ));
+        }
+        let uninterrupted = streamed_spy(&GAP_FIXTURE);
+        uninterrupted.delivered(at("14:05:30"));
+        let interrupted = streamed_spy(&GAP_FIXTURE[..2]);
+        interrupted.lost(at("14:01:20"));
+        interrupted.subscribed(at("14:02:30"));
+        for stamp in &GAP_FIXTURE[4..] {
+            interrupted.push(
+                None,
+                print(stamp, 700_000_000 + 1_000 * i64::from(at(stamp).minute())),
+            );
+        }
+        interrupted.delivered(at("14:05:30"));
+        let mut built = Vec::new();
+        for streamed in [&uninterrupted, &interrupted] {
+            let broker = Filling::new(701_000_000, funded.clone());
+            let mut session = session(TimeDelta::minutes(5), funded.clone());
+            let (mut journal, directory) = journal();
+            session
+                .advance_unstreamed(
+                    &|| at("14:05:30"),
+                    &live::GapFilled::new(streamed, &rest),
+                    &broker,
+                    &mut journal,
+                )
+                .await
+                .unwrap();
+            built.push(bars_built(&directory));
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+        assert_eq!(
+            built[0]
+                .iter()
+                .map(|bar| (bar["interval"].clone(), bar["trade_count"].clone()))
+                .collect::<Vec<_>>(),
+            [
+                (serde_json::json!("one_minute"), serde_json::json!(1)),
+                (serde_json::json!("one_minute"), serde_json::json!(2)),
+                (serde_json::json!("one_minute"), serde_json::json!(2)),
+                (serde_json::json!("one_minute"), serde_json::json!(1)),
+                (serde_json::json!("one_minute"), serde_json::json!(1)),
+                (serde_json::json!("five_minute"), serde_json::json!(7)),
+            ]
+        );
+        assert_eq!(built[0], built[1]);
+        assert_eq!(
+            [
+                ("14:00:00", "14:01:00"),
+                ("14:01:00", "14:02:00"),
+                ("14:02:00", "14:03:00"),
+                ("14:03:00", "14:04:00"),
+            ]
+            .map(|(start, end)| rest.times_asked(start, end)),
+            [0, 1, 1, 0]
+        );
+    }
+
+    /// A minute the stream was down across whose read back keeps failing is held until two minutes past its first
+    /// read, then journaled incomplete and built no bar, nor the decision bar spanning it, though the stream kept one of
+    /// its prints; the minutes after it build.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_unreadable_gap_minute_is_journaled_incomplete_and_never_built() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let mut session = session(TimeDelta::minutes(5), funded);
+        let (mut journal, directory) = journal();
+        let rest = Scripted::default();
+        rest.failing.lock().unwrap().insert(at("14:01:00"));
+        let streamed = streamed_spy(&["14:00:30", "14:01:05"]);
+        streamed.lost(at("14:01:20"));
+        streamed.subscribed(at("14:01:30"));
+        for stamp in ["14:02:10", "14:03:10", "14:04:10"] {
+            streamed.push(None, print(stamp, 700_000_000));
+        }
+        streamed.delivered(at("14:06:00"));
+        let minutes = live::GapFilled::new(&streamed, &rest);
+        session
+            .advance_unstreamed(&|| at("14:04:01"), &minutes, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(
+            journaled(&directory),
+            ["bar_built"],
+            "the 14:01 minute is held until 14:04:02"
+        );
+        session
+            .advance_unstreamed(&|| at("14:06:00"), &minutes, &broker, &mut journal)
+            .await
+            .unwrap();
+        let incomplete: Vec<serde_json::Value> = records(&directory)
+            .iter()
+            .filter(|record| record.observation().event_type() == "minute_incomplete")
+            .map(|record| serde_json::to_value(record.observation()).unwrap()["payload"].clone())
+            .collect();
+        assert_eq!(
+            incomplete,
+            [serde_json::json!({
+                "start": "2026-10-07T14:01:00Z",
+                "cause": {"read_back_exhausted": {
+                    "since": "2026-10-07T14:01:05Z",
+                    "attempts": 3,
+                    "last": "timed out"
+                }}
+            })]
+        );
+        assert_eq!(
+            bars_built(&directory)
+                .iter()
+                .map(|bar| (bar["interval"].clone(), bar["timestamp"].clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("2026-10-07T14:00:00Z", "one_minute"),
+                ("2026-10-07T14:02:00Z", "one_minute"),
+                ("2026-10-07T14:03:00Z", "one_minute"),
+                ("2026-10-07T14:04:00Z", "one_minute"),
+            ]
+            .map(|(timestamp, interval)| (
+                serde_json::json!(interval),
+                serde_json::json!(timestamp)
+            ))
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -4319,7 +4579,7 @@ mod tests {
             quote_letters(),
             conditions.clone(),
         );
-        let streamed_tape = StreamedTape::new(TimeDelta::minutes(15));
+        let streamed_tape = StreamedTape::new(TimeDelta::minutes(15), at("14:00:00"));
         let mut undecoded: Tally<Undecoded> = Tally::default();
         let stamp =
             |tick: &Tick| at("14:00:00") + TimeDelta::nanoseconds(tick.nanoseconds_after_14);
@@ -4420,10 +4680,7 @@ mod tests {
         })
         .unwrap();
         let (open, _) = trading.hours();
-        let streamed = streamed_tape
-            .trades_between(&symbols, open, close)
-            .await
-            .unwrap();
+        let streamed = streamed_tape.kept(&symbols, open, close);
         proptest::prop_assert_eq!(by_print(streamed), by_print(replayed_trades));
         Ok(())
     }

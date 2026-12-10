@@ -676,6 +676,43 @@ impl BarBuilt {
     }
 }
 
+/// A minute whose trades the trader could not hold whole, journaled as `minute_incomplete` in place of its bars, which
+/// are never built, nor any decision bar spanning it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MinuteIncomplete {
+    start: DateTime<Utc>,
+    cause: Incomplete,
+}
+
+impl MinuteIncomplete {
+    pub fn new(start: DateTime<Utc>, cause: Incomplete) -> Self {
+        Self { start, cause }
+    }
+}
+
+/// Why a minute's trades could not be held whole: the stream was down from `since` and reading the minute back failed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Incomplete {
+    /// The read back was refused with `status`.
+    ReadBackRefused {
+        since: DateTime<Utc>,
+        status: u16,
+        body: String,
+    },
+    /// The read back still failed after `attempts`.
+    ReadBackExhausted {
+        since: DateTime<Utc>,
+        attempts: u32,
+        last: String,
+    },
+    /// The read back answered a body that did not parse.
+    ReadBackMalformed {
+        since: DateTime<Utc>,
+        reason: String,
+    },
+}
+
 impl RollsUp for TradeBar {
     type Sums = TradeSums;
 

@@ -530,6 +530,7 @@ pub(crate) mod tests {
                     | Observation::TargetDecided(_)
                     | Observation::SessionOpened(_)
                     | Observation::BarBuilt(_)
+                    | Observation::MinuteIncomplete(_)
                     | Observation::TradabilityRead(_)
                     | Observation::SessionHalted(_)
                     | Observation::BookFlattened(_)
