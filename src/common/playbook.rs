@@ -71,6 +71,9 @@ pub struct ForecastChoice {
     sizing: Sizing,
 }
 
+/// The longest read delay a forecast entry may declare, a minute.
+const MOST_READ_DELAY_MILLISECONDS: u32 = 60_000;
+
 /// A `Choice` as written, before its shares are proven to fit a `Shares`.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -159,6 +162,9 @@ pub enum PlaybookRefusal {
         first: ScorerKind,
         second: ScorerKind,
     },
+    /// A forecast entry read more than a minute after an event, past any delay a model is read under.
+    #[error("the entry from {from} reads {milliseconds} ms after an event, more than a minute")]
+    ReadDelayOverAMinute { from: NaiveTime, milliseconds: u32 },
     /// Two forecast entries read at different delays, which the one fold the trader runs cannot both honor.
     #[error(
         "the entry from {from} reads {} ms after an event, another {} ms",
@@ -499,6 +505,12 @@ impl TryFrom<EntryFields> for Entry {
                 notional_dollars,
                 depth_cap,
             } => {
+                if read_delay_milliseconds > MOST_READ_DELAY_MILLISECONDS {
+                    return Err(PlaybookRefusal::ReadDelayOverAMinute {
+                        from,
+                        milliseconds: read_delay_milliseconds,
+                    });
+                }
                 // A dollar is `PRICE_SCALE` ticks over `SHARE_SCALE` share units.
                 let units = u128::from(notional_dollars.get())
                     * u128::from(PRICE_SCALE.unsigned_abs())
@@ -1232,6 +1244,39 @@ note = "Exercise the afternoon on paper"
         assert_eq!(
             Playbook::parse(TWO_ENTRIES).unwrap().read_delay(),
             ModelReadDelay::Unforecast
+        );
+    }
+
+    /// A forecast entry may be read a minute after an event and not a millisecond later.
+    #[test]
+    fn test_a_read_delay_over_a_minute_is_refused() {
+        let read_after = |milliseconds: &str| {
+            Playbook::parse(&format!(
+                "{}{}",
+                written(&[(
+                    "09:30",
+                    "16:00",
+                    &FORECAST.replace("= 1000", &format!("= {milliseconds}"))
+                )]),
+                pin("short_ridge"),
+            ))
+            .map(|playbook| playbook.read_delay())
+        };
+        assert_eq!(
+            read_after("60000"),
+            Ok(ModelReadDelay::Under(ReadDelay::from_milliseconds(60_000)))
+        );
+        let refusal = read_after("60001").unwrap_err();
+        assert_eq!(
+            refusal,
+            PlaybookRefusal::ReadDelayOverAMinute {
+                from: time(9, 30),
+                milliseconds: 60_001,
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "the entry from 09:30:00 reads 60001 ms after an event, more than a minute"
         );
     }
 
