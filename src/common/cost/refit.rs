@@ -1,11 +1,11 @@
-//! The cost model refit from journaled fills: each fill of a run no refit has folded costed against its order's
-//! decision quote, folded by `CostModel::refit` into the prior's sums, and journaled with the runs it folded.
+//! The cost model refit from journaled fills: each fill of a run no stored version names costed against its order's
+//! decision quote, folded by `CostModel::refit` into the prior's sums, and stored naming the runs it folded.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{CostKey, CostModel, CostPin, KeyedEstimate};
+use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, KeyedEstimate};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
 use crate::common::journal::{ReadLine, RunId};
@@ -98,31 +98,30 @@ pub struct Costed {
     pub uncosted: Tally<Uncosted>,
 }
 
-/// A `cost_model_refitted` record whose payload did not read, so which runs it folded is unknown and no refit is exact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the refit journaled by run {run_id} at sequence {sequence} did not read")]
-pub struct UnreadableRefit {
-    pub run_id: RunId,
-    pub sequence: u64,
+/// A stored version under the pinned name that did not read, so which runs it folded is unknown and no refit is exact.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cost model version {} did not read: {refusal}", .key.version())]
+pub struct UnreadableVersion {
+    pub key: CostKey,
+    pub refusal: CostOpenRefusal,
 }
 
-/// Costs every fill in `lines` of a run that no `cost_model_refitted` record names against its order's decision
-/// quote, in the order the fills were journaled, naming each run that journaled a fill so the next refit skips it.
-pub fn costed(lines: &[ReadLine]) -> Result<Costed, UnreadableRefit> {
-    let mut folded = BTreeSet::new();
-    for line in lines {
-        match line {
-            ReadLine::Read(line) if line.event_type() == "cost_model_refitted" => {
-                let refitted = serde_json::from_value::<CostModelRefitted>(line.payload().clone())
-                    .map_err(|_| UnreadableRefit {
-                        run_id: line.run_id(),
-                        sequence: line.sequence(),
-                    })?;
-                folded.extend(refitted.runs);
-            }
-            ReadLine::Read(_) | ReadLine::Unreadable { .. } => {}
-        }
+/// Every run that a stored version of `versions` names as folded, refused at the first version that does not read.
+pub fn folded(versions: &[(CostKey, Vec<u8>)]) -> Result<BTreeSet<RunId>, UnreadableVersion> {
+    let mut runs = BTreeSet::new();
+    for (key, bytes) in versions {
+        let named = CostModel::folded(bytes).map_err(|refusal| UnreadableVersion {
+            key: key.clone(),
+            refusal,
+        })?;
+        runs.extend(named);
     }
+    Ok(runs)
+}
+
+/// Costs every fill in `lines` of a run not in `folded` against its order's decision quote, in the order the fills
+/// were journaled, naming each run that journaled a fill so the version the refit writes names it.
+pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
     let mut orders: BTreeMap<ClientOrderId, OrderSubmitted> = BTreeMap::new();
     let mut runs = BTreeSet::new();
     let mut fills = Vec::new();
@@ -158,11 +157,11 @@ pub fn costed(lines: &[ReadLine]) -> Result<Costed, UnreadableRefit> {
             _ => {}
         }
     }
-    Ok(Costed {
+    Costed {
         runs,
         fills,
         uncosted,
-    })
+    }
 }
 
 fn cost(
@@ -199,15 +198,15 @@ pub struct CostModelRefitted {
 }
 
 impl CostModelRefitted {
-    /// The record of `refit` stored under `key`, its pin taken from its own bytes, folded from `prior` with `costed`.
-    pub fn new(prior: CostPin, refit: &CostModel, key: CostKey, costed: &Costed) -> Self {
+    /// The record of `model` stored as `refit`, folded from `prior` with `costed`.
+    pub fn new(prior: CostPin, refit: CostPin, model: &CostModel, costed: &Costed) -> Self {
         Self {
             prior,
-            refit: refit.pin(key),
+            refit,
             runs: costed.runs.clone(),
             costed: costed.fills.len() as u64,
             uncosted: costed.uncosted.clone(),
-            estimates: refit.estimates(),
+            estimates: model.estimates(),
         }
     }
 
@@ -359,7 +358,7 @@ mod tests {
             line(run, 6, filled(run, 9, "orphan", 50_000_000)),
         ]
         .join("\n");
-        let costed = costed(&read(&lines)).unwrap();
+        let costed = costed(&read(&lines), &BTreeSet::new());
         assert_eq!(costed.runs, BTreeSet::from([run]));
         let spread = Spread::from_ticks(20_000);
         assert_eq!(
@@ -396,35 +395,28 @@ mod tests {
         )
     }
 
-    /// A refit of `by_name` into its second version that names `runs` as folded.
-    fn refitted(runs: &[RunId]) -> Observation {
-        let name = ModelName::new("by_name").unwrap();
-        let model = by_name();
-        let costed = Costed {
-            runs: runs.iter().copied().collect(),
-            fills: Vec::new(),
-            uncosted: Tally::empty(),
-        };
-        Observation::CostModelRefitted(Box::new(CostModelRefitted::new(
-            model.pin(CostKey::new(name.clone(), NonZeroU32::MIN)),
-            &model,
-            CostKey::new(name, NonZeroU32::new(2).unwrap()),
-            &costed,
-        )))
+    /// Version `number` of `by_name` as stored by a refit that folded `runs`.
+    fn version(number: u32, runs: &[RunId]) -> (CostKey, Vec<u8>) {
+        let key = CostKey::new(
+            ModelName::new("by_name").unwrap(),
+            NonZeroU32::new(number).unwrap(),
+        );
+        (key, by_name().encode_folding(&runs.iter().copied().collect()))
     }
 
     /// A run that crashed before its close journaled fills and no refit, so the closing run's refit folds both runs'
-    /// fills and names both, and a refit after it folds neither again.
+    /// fills and its stored version names both, and a refit after it folds neither again.
     #[test]
     fn test_a_crashed_run_is_refit_with_the_closing_run_once() {
         let (crashed, closing) = (run(1), run(2));
-        let mut lines = vec![
+        let lines = [
             line(crashed, 1, submitted(crashed, 0, "AAA", touch())),
             line(crashed, 2, filled(crashed, 0, "crashed", 50_020_000)),
             line(closing, 1, submitted(closing, 0, "AAA", touch())),
             line(closing, 2, filled(closing, 0, "closing", 50_016_000)),
-        ];
-        let first = costed(&read(&lines.join("\n"))).unwrap();
+        ]
+        .join("\n");
+        let first = costed(&read(&lines), &folded(&[version(1, &[])]).unwrap());
         assert_eq!(first.runs, BTreeSet::from([crashed, closing]));
         let spread = Spread::from_ticks(20_000);
         assert_eq!(
@@ -434,27 +426,28 @@ mod tests {
                 CostedFill::new(symbol("AAA"), spread, per_share(6_000)),
             ]
         );
-        lines.push(line(closing, 3, refitted(&[crashed, closing])));
-        let again = costed(&read(&lines.join("\n"))).unwrap();
+        let stored = [version(1, &[]), version(2, &[crashed, closing])];
+        let again = costed(&read(&lines), &folded(&stored).unwrap());
         assert_eq!(
             (again.runs, again.fills, again.uncosted),
             (BTreeSet::new(), Vec::new(), Tally::empty())
         );
     }
 
-    /// A run a refit already named is not folded again, even when a later run's refit reads its fills, and a refit
-    /// record that does not read refuses every refit, since the runs it folded are unknown.
+    /// A run whose version was written but whose `cost_model_refitted` append failed is named by the version alone,
+    /// and is not folded again; a version that does not read refuses every refit, since the runs it folded are unknown.
     #[test]
-    fn test_a_run_named_by_a_refit_is_not_folded_again() {
+    fn test_a_run_named_by_a_stored_version_is_not_folded_again_without_its_record() {
         let (halted, later) = (run(1), run(2));
-        let mut lines = [
+        let lines = [
             line(halted, 1, submitted(halted, 0, "AAA", touch())),
             line(halted, 2, filled(halted, 0, "halted", 50_020_000)),
-            line(halted, 3, refitted(&[halted])),
             line(later, 1, submitted(later, 0, "AAA", touch())),
             line(later, 2, filled(later, 0, "later", 50_016_000)),
-        ];
-        let later_only = costed(&read(&lines.join("\n"))).unwrap();
+        ]
+        .join("\n");
+        let mut stored = vec![version(1, &[]), version(2, &[halted])];
+        let later_only = costed(&read(&lines), &folded(&stored).unwrap());
         assert_eq!(later_only.runs, BTreeSet::from([later]));
         assert_eq!(
             later_only.fills,
@@ -464,13 +457,27 @@ mod tests {
                 per_share(6_000)
             )]
         );
-        lines[2] = lines[2].replace("\"runs\"", "\"folded\"");
+        let renamed = String::from_utf8(stored[1].1.clone())
+            .unwrap()
+            .replace("\"runs\"", "\"folded\"");
+        stored[1].1 = renamed.into_bytes();
+        let refused = folded(&stored).unwrap_err();
+        assert_eq!(refused.key.version().get(), 2);
+    }
+
+    /// A version stored before versions named their runs reads as naming none, and a version no refit wrote is
+    /// stored without the field, so its bytes, and its pin, are as they were.
+    #[test]
+    fn test_a_version_without_runs_names_none() {
+        let fees = serde_json::to_string(&free()).unwrap();
+        let older = format!(r#"{{"basis": {{"by_name": {{}}}}, "fees": {fees}}}"#);
+        assert_eq!(CostModel::folded(older.as_bytes()), Ok(BTreeSet::new()));
+        let unfolded = String::from_utf8(by_name().encode()).unwrap();
+        assert!(!unfolded.contains("runs"));
+        assert_eq!(folded(&[version(1, &[])]), Ok(BTreeSet::new()));
         assert_eq!(
-            costed(&read(&lines.join("\n"))),
-            Err(UnreadableRefit {
-                run_id: halted,
-                sequence: 3
-            })
+            folded(&[version(1, &[run(1)]), version(2, &[run(2)])]),
+            Ok(BTreeSet::from([run(1), run(2)]))
         );
     }
 
@@ -548,20 +555,21 @@ mod tests {
             let model = by_name();
             let mut lines = Vec::new();
             let mut stepped = model.clone();
+            let mut stored = vec![version(1, &[])];
             for (index, prices) in runs.iter().enumerate() {
                 let id = run(index as u128 + 1);
                 lines.extend(run_lines(id, prices));
-                let costed = costed(&read(&lines.join("\n"))).unwrap();
+                let costed = costed(&read(&lines.join("\n")), &folded(&stored).unwrap());
                 stepped = stepped.refit(&costed.fills);
                 let named: Vec<RunId> = costed.runs.into_iter().collect();
-                lines.push(line(id, prices.len() as u64 + 2, refitted(&named)));
+                stored.push(version(index as u32 + 2, &named));
             }
             let whole: Vec<String> = runs
                 .iter()
                 .enumerate()
                 .flat_map(|(index, prices)| run_lines(run(index as u128 + 1), prices))
                 .collect();
-            let at_once = costed(&read(&whole.join("\n"))).unwrap();
+            let at_once = costed(&read(&whole.join("\n")), &BTreeSet::new());
             prop_assert_eq!(at_once.fills.len(), runs.iter().map(Vec::len).sum::<usize>());
             prop_assert_eq!(stepped, model.refit(&at_once.fills));
         }
@@ -591,7 +599,7 @@ mod tests {
             .collect();
         let refit = prior.refit(&session);
         let name = ModelName::new("by_name").unwrap();
-        let bytes = refit.encode();
+        let bytes = refit.encode_folding(&BTreeSet::from([run(1)]));
         let pin = CostPin::of(
             CostKey::new(name.clone(), NonZeroU32::new(2).unwrap()),
             &bytes,
@@ -609,7 +617,7 @@ mod tests {
             uncosted: Tally::of(Uncosted::NoOrder),
         };
         let prior_pin = prior.pin(CostKey::new(name, NonZeroU32::MIN));
-        let refitted = CostModelRefitted::new(prior_pin, &opened, pin.key().clone(), &costed);
+        let refitted = CostModelRefitted::new(prior_pin, pin.clone(), &opened, &costed);
         assert_eq!(refitted.refit(), &pin);
         let journaled = serde_json::to_value(&refitted).unwrap();
         assert_eq!(journaled["costed"], 40);

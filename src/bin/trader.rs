@@ -16,7 +16,7 @@ use tracing::Instrument;
 use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
-use fund::common::cost::refit::{CostModelRefitted, costed};
+use fund::common::cost::refit::{CostModelRefitted, costed, folded};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
@@ -829,10 +829,10 @@ fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
     }
 }
 
-/// Refits the cost model from the fills of every session run no refit has named, this one included, into the version
-/// after the newest stored under `pin`'s name, written once and journaled with the runs it folded and each estimate's
-/// error. The playbook keeps `pin` until an operator repins it; a run whose refit failed or lost the write is folded by
-/// the next refit, and the failure is logged, which the alarms read, and the run's ending stands.
+/// Refits the cost model from the fills of every session run no stored version under `pin`'s name names, this one
+/// included, into the version after the newest, written once naming the runs it folded and journaled with each
+/// estimate's error. The playbook keeps `pin` until an operator repins it; a run whose refit failed or lost the write
+/// is folded by the next refit, and the failure is logged, which the alarms read, and the run's ending stands.
 async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal: &mut Journal) {
     let lines = match journal.session_lines(today) {
         Ok(lines) => lines,
@@ -841,18 +841,26 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
             return;
         }
     };
-    let costed = match costed(&lines) {
-        Ok(costed) => costed,
-        Err(unreadable) => {
-            tracing::error!(%unreadable, "Cost model not refit: a journaled refit did not read");
+    let versions = match stored_costs(profile, pin).await {
+        Ok(versions) => versions,
+        Err(error) => {
+            tracing::error!(%error, "Cost model not refit: its versions were not read");
             return;
         }
     };
+    let folded = match folded(&versions) {
+        Ok(folded) => folded,
+        Err(unreadable) => {
+            tracing::error!(%unreadable, "Cost model not refit: a stored version did not read");
+            return;
+        }
+    };
+    let costed = costed(&lines, &folded);
     if costed.fills.is_empty() {
         tracing::info!(uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
         return;
     }
-    let (prior, model) = match newest_cost(profile, pin).await {
+    let (prior, model) = match newest_cost(&versions, pin) {
         Ok(newest) => newest,
         Err(cause) => {
             tracing::error!(%cause, "Cost model not refit: the newest version did not open");
@@ -864,15 +872,16 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
         return;
     };
     let refit = model.refit(&costed.fills);
-    let bytes = refit.encode();
+    let bytes = refit.encode_folding(&costed.runs);
+    let refit_pin = CostPin::of(key.clone(), &bytes);
     if let Err(error) = profile
-        .create(&ConfigurationKey::CostModel(key.clone()), bytes)
+        .create(&ConfigurationKey::CostModel(key), bytes)
         .await
     {
         tracing::error!(%error, "Cost model not refit: the new version was not written");
         return;
     }
-    let refitted = CostModelRefitted::new(prior, &refit, key, &costed);
+    let refitted = CostModelRefitted::new(prior, refit_pin, &refit, &costed);
     tracing::info!(
         fills = costed.fills.len(),
         runs = costed.runs.len(),
@@ -886,30 +895,44 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
     }
 }
 
-/// The newest stored version under `pin`'s name from the pinned one on, found by listing the name's versions so the
-/// read does not grow with the sessions since the pin, with the pin of the bytes read.
-async fn newest_cost(profile: &Bucket, pin: &CostPin) -> Result<(CostPin, CostModel), String> {
+/// Every stored version under `pin`'s name with its bytes, listed so the read does not probe version by version.
+async fn stored_costs(
+    profile: &Bucket,
+    pin: &CostPin,
+) -> Result<Vec<(CostKey, Vec<u8>)>, String> {
     let listed = profile
         .list(&SeriesPrefix::cost_versions(pin.key().name()))
         .await
         .map_err(|error| error.to_string())?;
-    let newest = listed
+    let mut versions = Vec::new();
+    for key in listed.iter().filter_map(|path| ConfigurationKey::cost_model(path)) {
+        let bytes = profile
+            .get(&ConfigurationKey::CostModel(key.clone()))
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("version {} is absent", key.version()))?;
+        versions.push((key, bytes));
+    }
+    Ok(versions)
+}
+
+/// The newest of `versions` from the pinned one on, with the pin of its bytes; the pinned version opens only as the
+/// bytes its pin names.
+fn newest_cost(
+    versions: &[(CostKey, Vec<u8>)],
+    pin: &CostPin,
+) -> Result<(CostPin, CostModel), String> {
+    let newest = versions
         .iter()
-        .filter_map(|path| ConfigurationKey::cost_model(path))
-        .filter(|key| key.version() > pin.key().version())
-        .max_by_key(CostKey::version);
-    let key = newest.as_ref().unwrap_or(pin.key());
-    let bytes = profile
-        .get(&ConfigurationKey::CostModel(key.clone()))
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("version {} is absent", key.version()))?;
-    let read_pin = match newest {
+        .filter(|(key, _)| key.version() >= pin.key().version())
+        .max_by_key(|(key, _)| key.version())
+        .ok_or_else(|| format!("version {} is absent", pin.key().version()))?;
+    let read_pin = match newest.0.version() > pin.key().version() {
         // A later version is the refit's own, so its pin is of the bytes read.
-        Some(key) => CostPin::of(key, &bytes),
-        None => pin.clone(),
+        true => CostPin::of(newest.0.clone(), &newest.1),
+        false => pin.clone(),
     };
-    let model = CostModel::open(&read_pin, &bytes).map_err(|refusal| refusal.to_string())?;
+    let model = CostModel::open(&read_pin, &newest.1).map_err(|refusal| refusal.to_string())?;
     Ok((read_pin, model))
 }
 
