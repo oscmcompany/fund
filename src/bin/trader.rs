@@ -829,9 +829,10 @@ fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
     }
 }
 
-/// Refits the cost model from this run's journaled fills into the version after the newest stored under `pin`'s name,
-/// written once and journaled with each estimate's error; the playbook keeps `pin` until an operator repins it, and a
-/// failure is logged, which the alarms read, and the run's ending stands.
+/// Refits the cost model from the fills of every session run no refit has named, this one included, into the version
+/// after the newest stored under `pin`'s name, written once and journaled with the runs it folded and each estimate's
+/// error. The playbook keeps `pin` until an operator repins it; a run whose refit failed or lost the write is folded by
+/// the next refit, and the failure is logged, which the alarms read, and the run's ending stands.
 async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal: &mut Journal) {
     let lines = match journal.session_lines(today) {
         Ok(lines) => lines,
@@ -840,7 +841,13 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
             return;
         }
     };
-    let costed = costed(&lines, journal.run_id());
+    let costed = match costed(&lines) {
+        Ok(costed) => costed,
+        Err(unreadable) => {
+            tracing::error!(%unreadable, "Cost model not refit: a journaled refit did not read");
+            return;
+        }
+    };
     if costed.fills.is_empty() {
         tracing::info!(uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
         return;
@@ -866,7 +873,11 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
         return;
     }
     let refitted = CostModelRefitted::new(prior, &refit, key, &costed);
-    tracing::info!(fills = costed.fills.len(), "Cost model refit");
+    tracing::info!(
+        fills = costed.fills.len(),
+        runs = costed.runs.len(),
+        "Cost model refit"
+    );
     if let Err(error) = journal.append(
         Utc::now(),
         Observation::CostModelRefitted(Box::new(refitted)),
