@@ -29,7 +29,8 @@ use crate::common::playbook::Played;
 use crate::common::problem::formulate;
 use crate::common::reconcile::rounding_allowance;
 use crate::common::risk::{
-    DecideLatency, DecisionTrigger, Limits, NameLosses, ReadsTallied, TargetDecided,
+    DecideLatency, DecisionSkip, DecisionSkipped, DecisionTrigger, Limits, NameLosses,
+    ReadsTallied, TargetDecided,
 };
 use crate::common::solver::Solver;
 pub use crate::common::standing::Standing;
@@ -340,8 +341,9 @@ pub struct Session<D: Decide> {
     rechecks: VecDeque<Recheck>,
     /// On five-minute decisions, the built minute bars of the decision bar not yet ended, rolled up into it once it ends.
     unrolled: Vec<TradeBar>,
-    /// The first minute of the decision bar not yet ended journaled abandoned, which keeps that bar from being rolled up.
-    unrolled_incomplete: Option<DateTime<Utc>>,
+    /// The starts of the minutes journaled abandoned, which keep a decision bar holding one from being rolled up or
+    /// decided on.
+    abandoned: BTreeSet<DateTime<Utc>>,
     state: MarketState,
     book: Book,
     /// The book's worth when the session opened, from which the daily loss is measured.
@@ -464,7 +466,7 @@ impl<D: Decide> Session<D> {
             close,
             rechecks: VecDeque::new(),
             unrolled: Vec::new(),
-            unrolled_incomplete: None,
+            abandoned: BTreeSet::new(),
             state: warm,
             book,
             opening,
@@ -692,6 +694,7 @@ impl<D: Decide> Session<D> {
                             error,
                         )));
                     }
+                    self.abandoned.insert(start);
                     None
                 }
                 Err(
@@ -742,13 +745,10 @@ impl<D: Decide> Session<D> {
                 DecisionInterval::OneMinute => Vec::new(),
                 DecisionInterval::FiveMinute => {
                     self.unrolled.extend(minutes.iter().cloned());
-                    if trades.is_none() {
-                        self.unrolled_incomplete.get_or_insert(start);
-                    }
                     match decision_before(end, decision) == end {
                         true => {
                             let unrolled = std::mem::take(&mut self.unrolled);
-                            match self.unrolled_incomplete.take() {
+                            match self.abandoned_in(end) {
                                 None => rolled_up(&unrolled, decision),
                                 Some(minute) => {
                                     tracing::warn!(%minute, "Decision bar not rolled up, a minute in it incomplete");
@@ -772,6 +772,12 @@ impl<D: Decide> Session<D> {
             }
         }
         Ok(())
+    }
+
+    /// The first minute journaled abandoned in the decision bar ending at `end`, which leaves that bar unmeasured.
+    fn abandoned_in(&self, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let start = end - self.settings.decision.length();
+        self.abandoned.range(start..end).next().copied()
     }
 
     /// Journals `bar` as built and folds it in, halting when the journal refuses it.
@@ -839,6 +845,17 @@ impl<D: Decide> Session<D> {
                 return Ok(());
             }
             (false, false) => {}
+        }
+        if let Some(minute) = self.abandoned_in(bar) {
+            tracing::warn!(%bar, %minute, "Decision skipped, a minute in its bar abandoned");
+            let skipped = DecisionSkipped::new(bar, DecisionSkip::MinuteAbandoned { minute });
+            if let Err(error) = journal.append(now, Observation::DecisionSkipped(skipped)) {
+                self.halt(journal, journal_refused(&error));
+                return Err(SessionError::Journal(JournalFailure::before_any_order(
+                    error,
+                )));
+            }
+            return Ok(());
         }
         self.act(now, Trigger::Bar { end: bar }, broker, journal)
             .await
@@ -3291,7 +3308,7 @@ mod tests {
 
     /// A minute the stream was down across whose read back keeps failing is held until two minutes past its first
     /// read, then journaled abandoned and built no bar, nor the decision bar spanning it, though the stream kept one of
-    /// its prints; the minutes after it build.
+    /// its prints; the minutes after it build, and the decision bar holding it decides nothing and journals why.
     #[tokio::test(start_paused = true)]
     async fn test_an_unreadable_gap_minute_is_journaled_incomplete_and_never_built() {
         let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
@@ -3352,6 +3369,25 @@ mod tests {
                 serde_json::json!(interval),
                 serde_json::json!(timestamp)
             ))
+        );
+        let events = journaled(&directory);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(*event, "target_decided" | "order_submitted")),
+            "{events:?}"
+        );
+        let skipped: Vec<serde_json::Value> = records(&directory)
+            .iter()
+            .filter(|record| record.observation().event_type() == "decision_skipped")
+            .map(|record| serde_json::to_value(record.observation()).unwrap()["payload"].clone())
+            .collect();
+        assert_eq!(
+            skipped,
+            [serde_json::json!({
+                "bar_end": "2026-10-07T14:05:00Z",
+                "cause": {"minute_abandoned": {"minute": "2026-10-07T14:01:00Z"}}
+            })]
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }

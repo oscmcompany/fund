@@ -25,7 +25,7 @@ use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnres
 use crate::common::parameter::Parameter;
 use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
-use crate::common::risk::{ReadsTallied, TargetDecided};
+use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
@@ -234,6 +234,7 @@ pub enum Observation {
     TradabilityUnread(TradabilityUnread),
     BookReconciled(BookReconciled),
     TargetDecided(TargetDecided),
+    DecisionSkipped(DecisionSkipped),
     SessionOpened(SessionOpened),
     NamesWatched(NamesWatched),
     BarBuilt(BarBuilt),
@@ -1391,6 +1392,12 @@ mod tests {
                 tallied.add_stale(&symbol, chrono::TimeDelta::milliseconds(2_500));
                 tallied
             }),
+            Observation::DecisionSkipped(DecisionSkipped::new(
+                "2026-10-07T14:05:00Z".parse().unwrap(),
+                crate::common::risk::DecisionSkip::MinuteAbandoned {
+                    minute: "2026-10-07T14:03:00Z".parse().unwrap(),
+                },
+            )),
             Observation::MinuteAbandoned(MinuteAbandoned::new(
                 "2026-10-07T14:03:00Z".parse().unwrap(),
                 "2026-10-07T14:02:31Z".parse().unwrap(),
@@ -1449,6 +1456,7 @@ mod tests {
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
                 r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}}}}"#.to_string(),
+                r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
                 r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","since":"2026-10-07T14:02:31Z","cause":{"read_back_exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),

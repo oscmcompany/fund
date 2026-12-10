@@ -427,6 +427,36 @@ impl TargetDecided {
     }
 }
 
+/// A decision bar the trader did not decide on, journaled as `decision_skipped` with why, so no target is journaled and
+/// no order placed for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionSkipped {
+    bar_end: DateTime<Utc>,
+    cause: DecisionSkip,
+}
+
+impl DecisionSkipped {
+    pub fn new(bar_end: DateTime<Utc>, cause: DecisionSkip) -> Self {
+        Self { bar_end, cause }
+    }
+
+    pub fn bar_end(&self) -> DateTime<Utc> {
+        self.bar_end
+    }
+
+    pub fn cause(&self) -> &DecisionSkip {
+        &self.cause
+    }
+}
+
+/// Why a decision bar was not decided on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionSkip {
+    /// The bar holds the minute starting at `minute`, journaled abandoned, so the bar is unmeasured.
+    MinuteAbandoned { minute: DateTime<Utc> },
+}
+
 /// The reads of one name whose decision repeated the last one journaled, and the slowest decide step among them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepeatedReads {

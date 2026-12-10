@@ -1951,6 +1951,7 @@ mod tests {
                 | Observation::SessionOpened(_)
                 | Observation::BarBuilt(_)
                 | Observation::MinuteAbandoned(_)
+                | Observation::DecisionSkipped(_)
                 | Observation::TradabilityRead(_)
                 | Observation::SessionHalted(_)
                 | Observation::BookFlattened(_)
