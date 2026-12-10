@@ -215,7 +215,10 @@ mod tests {
             (per_share(36_400), per_share(36_400))
         );
         assert_eq!(
-            (long.clone().admit().map(|admitted| admitted.net()), long.priced().floor()),
+            (
+                long.clone().admit().map(|admitted| admitted.net()),
+                long.priced().floor()
+            ),
             (Ok(per_share(36_400)), per_share(300))
         );
         // An odd spread's half rounds up.

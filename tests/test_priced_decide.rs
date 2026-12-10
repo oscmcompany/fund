@@ -211,7 +211,11 @@ fn test_an_admission_is_bound_to_the_name_it_priced() {
         .iter()
         .map(|field| {
             (
-                field.ident.as_ref().map(ToString::to_string).unwrap_or_default(),
+                field
+                    .ident
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
                 type_names(&field.ty),
                 matches!(field.vis, syn::Visibility::Inherited),
             )
@@ -373,7 +377,10 @@ fn test_the_checks_see_a_builder() {
     let outside = builders(
         "fn f() { let a = Admitted { expected, net }; let e = Expected { symbol }; let p = Paper::attested(); }",
     );
-    assert_eq!((outside.admitted, outside.expected, outside.attested), (1, 1, 1));
+    assert_eq!(
+        (outside.admitted, outside.expected, outside.attested),
+        (1, 1, 1)
+    );
     assert_eq!(
         builders("fn f() { strategy::Paper(()); Paper(()); Licence::Paper(paper); }").attested,
         2

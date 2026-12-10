@@ -965,8 +965,7 @@ impl Labeler {
                         cause: ExitCause::Horizon,
                     })),
                     (Probe::After(seconds), false)
-                        if halt.code().is_none()
-                            && matches!(rule, HaltRule::Conditions { .. }) =>
+                        if halt.code().is_none() && matches!(rule, HaltRule::Conditions { .. }) =>
                     {
                         Labeled::Horizon(read.forward(AtHorizon {
                             horizon: Horizon::After(seconds),
@@ -1205,12 +1204,12 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::common::market::quote_conditions::Halt;
     use crate::common::fold::event::{PrintUpdate, PrintVenue, QuoteUpdate};
     use crate::common::fold::read::Features;
     use crate::common::laboratory::entry::Resting;
     use crate::common::market::Shares;
     use crate::common::market::quote_bars::Spread;
+    use crate::common::market::quote_conditions::Halt;
     use crate::common::market::state::LastQuote;
     use crate::common::market::trade_bars::{Eligibility, UpdateRules};
     use crate::common::time::SessionDate;

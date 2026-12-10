@@ -192,9 +192,9 @@ fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|row| row.quote_number),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds)),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(|row| row.at_nanoseconds),
+        )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|row| row.stratum),
         )),
@@ -209,9 +209,9 @@ fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter(
             rows.iter().map(|row| row.ask_share_units),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter(rows.iter().map(|row| row.quoted_at_nanoseconds)),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter(
+            rows.iter().map(|row| row.quoted_at_nanoseconds),
+        )),
     ];
     columns.extend((0..feature_count).map(|index| {
         Arc::new(Float64Array::from_iter(
@@ -342,9 +342,9 @@ fn horizon_columns(rows: &[HorizonRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|row| row.quote_number),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds)),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(|row| row.at_nanoseconds),
+        )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|row| row.horizon.as_str()),
         )),
@@ -388,9 +388,9 @@ fn resting_columns(rows: &[RestingRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|row| row.quote_number),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds)),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(|row| row.at_nanoseconds),
+        )),
         Arc::new(Int64Array::from_iter(
             rows.iter().map(|row| row.window_bid_ticks),
         )),
@@ -477,9 +477,9 @@ fn awaiting_schema() -> Arc<Schema> {
 
 fn awaiting_columns(rows: &[AwaitingRow]) -> Vec<ArrayRef> {
     let instants = |instant: fn(&AwaitingRow) -> i64| {
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(instant)),
-        ) as ArrayRef
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(instant),
+        )) as ArrayRef
     };
     vec![
         Arc::new(StringArray::from_iter_values(
@@ -1060,10 +1060,8 @@ pub(crate) mod tests {
             .push(date, &read, included(&design, date, &read).unwrap())
             .unwrap();
         let (bytes, _) = writer.finish().unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "sample-nanoseconds-{}.parquet",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("sample-nanoseconds-{}.parquet", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let output = std::process::Command::new("duckdb")
             .arg("-noheader")
