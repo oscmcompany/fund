@@ -15,7 +15,8 @@ use tracing::Instrument;
 
 use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
-use fund::common::cost::model::{CostModel, CostOpenRefusal};
+use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
+use fund::common::cost::refit::{CostModelRefitted, costed};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
@@ -34,6 +35,7 @@ use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
+use fund::common::order::MarkoutRead;
 use fund::common::playbook::{
     OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played, ScorerKind,
 };
@@ -713,6 +715,8 @@ async fn trade(
                                 &mut session, &broker, &opened, today, trade_size, coverage, journal,
                             )
                             .await;
+                            journal_markouts(session.end_markouts(), journal);
+                            refit_cost(profile, playbook.cost(), today, journal).await;
                             return Ok(Ran::Halted(cause));
                         }
                     }
@@ -742,7 +746,10 @@ async fn trade(
                     }
                 }
             }
+            journal_markouts(session.markouts(), journal);
         }
+        journal_markouts(session.end_markouts(), journal);
+        refit_cost(profile, playbook.cost(), today, journal).await;
         journal_viability(
             &mut session,
             &broker,
@@ -811,6 +818,89 @@ async fn journal_viability<D: Decide>(
         }
         Err(cause) => tracing::warn!(%cause, "Viability not read"),
     }
+}
+
+/// Journals each fill's markout; a refused write is logged, which the alarms read, and the session goes on.
+fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
+    for markout in markouts {
+        if let Err(error) = journal.append(Utc::now(), Observation::MarkoutRead(markout)) {
+            tracing::error!(%error, "Markout was not journaled");
+        }
+    }
+}
+
+/// Refits the cost model from this run's journaled fills into the version after the newest stored under `pin`'s name,
+/// written once and journaled with each estimate's error; the playbook keeps `pin` until an operator repins it, and a
+/// failure is logged, which the alarms read, and the run's ending stands.
+async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal: &mut Journal) {
+    let lines = match journal.session_lines(today) {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::error!(%error, "Cost model not refit: the journal did not read");
+            return;
+        }
+    };
+    let costed = costed(&lines, journal.run_id());
+    if costed.fills.is_empty() {
+        tracing::info!(uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
+        return;
+    }
+    let (prior, model) = match newest_cost(profile, pin).await {
+        Ok(newest) => newest,
+        Err(cause) => {
+            tracing::error!(%cause, "Cost model not refit: the newest version did not open");
+            return;
+        }
+    };
+    let Some(key) = prior.key().next() else {
+        tracing::error!("Cost model not refit: its versions are spent");
+        return;
+    };
+    let refit = model.refit(&costed.fills);
+    let bytes = refit.encode();
+    let refit_pin = CostPin::of(key.clone(), &bytes);
+    if let Err(error) = profile
+        .create(&ConfigurationKey::CostModel(key), bytes)
+        .await
+    {
+        tracing::error!(%error, "Cost model not refit: the new version was not written");
+        return;
+    }
+    let refitted = CostModelRefitted::new(prior, &refit, refit_pin, &costed);
+    tracing::info!(fills = costed.fills.len(), "Cost model refit");
+    if let Err(error) = journal.append(
+        Utc::now(),
+        Observation::CostModelRefitted(Box::new(refitted)),
+    ) {
+        tracing::error!(%error, "Cost model refit was not journaled");
+    }
+}
+
+/// The newest stored version under `pin`'s name from the pinned one on, each later version the refit's own, with the
+/// pin of the bytes read.
+async fn newest_cost(profile: &Bucket, pin: &CostPin) -> Result<(CostPin, CostModel), String> {
+    let read = async |key: &CostKey| {
+        profile
+            .get(&ConfigurationKey::CostModel(key.clone()))
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let bytes = read(pin.key())
+        .await?
+        .ok_or_else(|| "the pinned version is absent".to_string())?;
+    let mut newest = (
+        pin.clone(),
+        CostModel::open(pin, &bytes).map_err(|refusal| refusal.to_string())?,
+    );
+    while let Some(next) = newest.0.key().next() {
+        let Some(bytes) = read(&next).await? else {
+            break;
+        };
+        let read_pin = CostPin::of(next, &bytes);
+        let model = CostModel::open(&read_pin, &bytes).map_err(|refusal| refusal.to_string())?;
+        newest = (read_pin, model);
+    }
+    Ok(newest)
 }
 
 /// The previous session's one-minute trade bars of `symbols` as the archive derived them, folded into a state beside

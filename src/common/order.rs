@@ -394,6 +394,23 @@ impl OrderSubmitted {
             pricing: Some(request.pricing),
         }
     }
+
+    pub fn client_order_id(&self) -> ClientOrderId {
+        self.client_order_id
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
+    /// The decision's quote, `None` on a record journaled before it was.
+    pub fn quote(&self) -> Option<DecisionQuote> {
+        self.quote
+    }
 }
 
 /// The quote the decision behind an order held for its symbol, or why it held none.
@@ -473,6 +490,221 @@ pub enum QuoteAbsence {
     NoneFolded,
     /// The quote stream was lost at `since`, and no quote for the symbol stamped after it had been folded.
     StreamLost { since: DateTime<Utc> },
+}
+
+/// The broker's own id for an order, which a cancel names and each of its fills carries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BrokerOrderId(String);
+
+impl BrokerOrderId {
+    pub fn new(raw: String) -> Self {
+        Self(raw)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The broker's id for one fill, unique across the account's fills.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FillId(String);
+
+impl FillId {
+    pub fn new(raw: String) -> Self {
+        Self(raw)
+    }
+}
+
+/// How the broker's answer to a submission was had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Acknowledgement {
+    /// The submission was answered.
+    Answered,
+    /// The submission's answer was lost, and the order was read back by its client id.
+    ReadBack,
+}
+
+/// An order the broker took under `broker_order_id`: sent at `sent_at` and acknowledged at `answered_at`, both on this
+/// host's clock, so the pair is the order's round trip to the broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAcknowledged {
+    client_order_id: ClientOrderId,
+    broker_order_id: BrokerOrderId,
+    sent_at: DateTime<Utc>,
+    answered_at: DateTime<Utc>,
+    acknowledgement: Acknowledgement,
+}
+
+impl OrderAcknowledged {
+    pub fn new(
+        client_order_id: ClientOrderId,
+        broker_order_id: BrokerOrderId,
+        sent_at: DateTime<Utc>,
+        answered_at: DateTime<Utc>,
+        acknowledgement: Acknowledgement,
+    ) -> Self {
+        Self {
+            client_order_id,
+            broker_order_id,
+            sent_at,
+            answered_at,
+            acknowledgement,
+        }
+    }
+}
+
+/// One fill of an order as the broker stamped it; the order's `order_submitted` record holds its symbol, side and
+/// decision quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderFilled {
+    client_order_id: ClientOrderId,
+    fill_id: FillId,
+    filled_at: DateTime<Utc>,
+    shares: Shares,
+    price: Price,
+}
+
+impl OrderFilled {
+    pub fn new(
+        client_order_id: ClientOrderId,
+        fill_id: FillId,
+        filled_at: DateTime<Utc>,
+        shares: Shares,
+        price: Price,
+    ) -> Self {
+        Self {
+            client_order_id,
+            fill_id,
+            filled_at,
+            shares,
+            price,
+        }
+    }
+
+    pub fn client_order_id(&self) -> ClientOrderId {
+        self.client_order_id
+    }
+
+    pub fn fill_id(&self) -> &FillId {
+        &self.fill_id
+    }
+
+    pub fn filled_at(&self) -> DateTime<Utc> {
+        self.filled_at
+    }
+
+    pub fn shares(&self) -> Shares {
+        self.shares
+    }
+
+    pub fn price(&self) -> Price {
+        self.price
+    }
+}
+
+/// How long after a fill its markout reads the touch, in whole seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MarkoutHorizon(u32);
+
+/// The horizon every live fill is marked out at, declared here and journaled on each markout so no reader infers it.
+pub const MARKOUT_HORIZON: MarkoutHorizon = MarkoutHorizon::from_seconds(60);
+
+impl MarkoutHorizon {
+    pub const fn from_seconds(seconds: u32) -> Self {
+        Self(seconds)
+    }
+
+    pub fn seconds(self) -> u32 {
+        self.0
+    }
+
+    /// The instant this horizon after `filled_at`.
+    pub fn after(self, filled_at: DateTime<Utc>) -> DateTime<Utc> {
+        filled_at + chrono::TimeDelta::seconds(i64::from(self.0))
+    }
+}
+
+/// The touch a horizon after a fill, or why it was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "marked", rename_all = "snake_case")]
+pub enum Marked {
+    /// The quote in force at the instant, as a decision would have held it, so a markout's mid is the decision's mid.
+    Read { quote: DecisionQuote },
+    /// The fill was learned after the session's fold had passed the instant, at `folded_through`.
+    Missed { folded_through: DateTime<Utc> },
+    /// The session stopped folding before the instant.
+    Ended,
+}
+
+/// One fill's markout: the touch `horizon` after it was filled, keyed to its order and fill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkoutRead {
+    client_order_id: ClientOrderId,
+    fill_id: FillId,
+    filled_at: DateTime<Utc>,
+    horizon: MarkoutHorizon,
+    #[serde(flatten)]
+    marked: Marked,
+}
+
+impl MarkoutRead {
+    pub fn new(filled: &OrderFilled, horizon: MarkoutHorizon, marked: Marked) -> Self {
+        Self {
+            client_order_id: filled.client_order_id,
+            fill_id: filled.fill_id.clone(),
+            filled_at: filled.filled_at,
+            horizon,
+            marked,
+        }
+    }
+
+    pub fn marked(&self) -> Marked {
+        self.marked
+    }
+
+    pub fn fill_id(&self) -> &FillId {
+        &self.fill_id
+    }
+}
+
+/// An order that executed `executed` whose fills could not all be read, with why; the fills that were read are
+/// journaled beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderFillsUnmatched {
+    client_order_id: ClientOrderId,
+    executed: Shares,
+    cause: FillsUnmatchedCause,
+}
+
+impl OrderFillsUnmatched {
+    pub fn new(
+        client_order_id: ClientOrderId,
+        executed: Shares,
+        cause: FillsUnmatchedCause,
+    ) -> Self {
+        Self {
+            client_order_id,
+            executed,
+            cause,
+        }
+    }
+}
+
+/// Why an order's fills did not account for its execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillsUnmatchedCause {
+    /// The fills read sum to `read` shares, other than those executed, after every read allowed.
+    Short {
+        read: Shares,
+        reads: u32,
+    },
+    Unread(BrokerFailure),
 }
 
 /// An order closed at the broker at `closed_at`, having executed `executed`.
@@ -745,6 +977,79 @@ mod tests {
     use crate::common::market::Symbol;
     use crate::common::monoid::Monoid;
     use crate::common::strategy::{Target, orders};
+
+    /// An order's life after its submission is written in these shapes, each keyed to the order, and reads back whole.
+    #[test]
+    fn test_an_orders_life_records_keep_their_wire_shape() {
+        use crate::common::journal::{Observation, RunId};
+        let id = ClientOrderId::new(RunId::new(uuid::Uuid::from_u128(2)), 7);
+        let at = |text: &str| -> DateTime<Utc> { format!("2026-10-06T{text}Z").parse().unwrap() };
+        let filled = OrderFilled::new(
+            id,
+            FillId::new("fill-1".to_string()),
+            at("14:00:01"),
+            Shares::whole(2).unwrap(),
+            Price::from_ticks(10_000_000).unwrap(),
+        );
+        let observations = [
+            Observation::OrderAcknowledged(OrderAcknowledged::new(
+                id,
+                BrokerOrderId::new("broker-1".to_string()),
+                at("14:00:00"),
+                at("14:00:00.250"),
+                Acknowledgement::ReadBack,
+            )),
+            Observation::OrderFilled(filled.clone()),
+            Observation::OrderFillsUnmatched(OrderFillsUnmatched::new(
+                id,
+                Shares::whole(3).unwrap(),
+                FillsUnmatchedCause::Short {
+                    read: Shares::whole(2).unwrap(),
+                    reads: 3,
+                },
+            )),
+            Observation::MarkoutRead(MarkoutRead::new(
+                &filled,
+                MARKOUT_HORIZON,
+                Marked::Missed {
+                    folded_through: at("14:02:00"),
+                },
+            )),
+            Observation::MarkoutRead(MarkoutRead::new(&filled, MARKOUT_HORIZON, Marked::Ended)),
+        ];
+        let id = r#""client_order_id":"fund:00000000-0000-0000-0000-000000000002:7""#;
+        let fill = r#""fill_id":"fill-1","filled_at":"2026-10-06T14:00:01Z""#;
+        let payloads: Vec<String> = observations
+            .iter()
+            .map(|observation| serde_json::to_string(observation).unwrap())
+            .collect();
+        assert_eq!(
+            payloads,
+            [
+                format!(
+                    r#"{{"event_type":"order_acknowledged","payload":{{{id},"broker_order_id":"broker-1","sent_at":"2026-10-06T14:00:00Z","answered_at":"2026-10-06T14:00:00.250Z","acknowledgement":"read_back"}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"order_filled","payload":{{{id},{fill},"shares":2000000,"price":10000000}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"order_fills_unmatched","payload":{{{id},"executed":3000000,"cause":{{"short":{{"read":2000000,"reads":3}}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"missed","folded_through":"2026-10-06T14:02:00Z"}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"ended"}}}}"#
+                ),
+            ]
+        );
+        for (observation, payload) in observations.iter().zip(&payloads) {
+            assert_eq!(
+                &serde_json::from_str::<Observation>(payload).unwrap(),
+                observation
+            );
+        }
+    }
 
     fn symbol(raw: &str) -> Symbol {
         Symbol::new(raw).unwrap()

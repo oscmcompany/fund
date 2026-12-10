@@ -282,7 +282,8 @@ JSON
 )"
     ;;
   trader)
-    # No ListBucket on the profile bucket, so on a host S3 answers a missing playbook 403 and the trader reports it unread.
+    # ListBucket on the profile bucket covers only the cost models, so a missing playbook still answers 403 and the trader
+    # reports it unread, while a cost model version not yet written answers 404, which ends the refit's walk to the newest.
     ROLE_STATEMENTS="$(cat <<JSON
     {"Sid": "ReadArchiveData", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${ARCHIVE_BUCKET}/data/equity/*"},
@@ -291,8 +292,11 @@ JSON
      "Condition": {"StringLike": {"s3:prefix": ["data/equity/*"]}}},
     {"Sid": "ReadPlaybook", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/playbook.toml"},
-    {"Sid": "ReadPinnedCostModels", "Effect": "Allow", "Action": ["s3:GetObject"],
+    {"Sid": "ReadAndRefitCostModels", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/costs/*"},
+    {"Sid": "ListCostModels", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["configuration/costs/*"]}}},
     {"Sid": "ReadPinnedModels", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/models/*"},
     {"Sid": "ReadBackOwnRecords", "Effect": "Allow", "Action": ["s3:GetObject"],
@@ -323,7 +327,8 @@ JSON
     ;;
 esac
 
-# Writes are scoped to this host's producer prefixes, since the profile bucket is shared by every host of the profile.
+# Writes are scoped to this host's producer prefixes, and the trader's to the cost models it refits, since the profile
+# bucket is shared by every host of the profile.
 # AmazonSSMManagedInstanceCore allows parameter reads on `*`, so only the deny keeps a host out of another profile's keys.
 ROLE_POLICY="$(cat <<JSON
 {"Version": "2012-10-17", "Statement": [

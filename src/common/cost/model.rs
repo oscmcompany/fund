@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
 use super::fees::{ChargeRefusal, FeeRegime, Liquidity};
+use super::refit::CostedFill;
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
 use crate::common::learning::registry::{Digest, ModelName};
@@ -34,7 +35,8 @@ enum Sums {
 }
 
 /// Why an estimate has no point or error yet, with the fills it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "refusal", rename_all = "snake_case")]
 pub enum EstimateRefusal {
     #[error(
         "{fills} fill(s) cannot measure a cost: a point takes one and an error {MINIMUM_FILLS}"
@@ -417,6 +419,49 @@ impl CostModel {
         self.fees
     }
 
+    /// This model with each of `fills` folded into the estimate its name or spread bin keys, the bins' bounds kept,
+    /// so a refit is the prior's sums plus the fills' and refitting in batches equals refitting at once.
+    pub fn refit(&self, fills: &[CostedFill]) -> Self {
+        let mut basis = self.basis.clone();
+        for fill in fills {
+            let cost = CostEstimate::of(fill.cost());
+            match &mut basis {
+                CostBasis::ByName(estimates) => {
+                    let estimate = estimates
+                        .entry(fill.symbol().clone())
+                        .or_insert_with(CostEstimate::empty);
+                    *estimate = estimate.combine(cost);
+                }
+                CostBasis::BySpreadBin(bins) => bins.absorb(fill.spread(), cost),
+            }
+        }
+        Self::new(basis, self.fees)
+    }
+
+    /// Each estimate the model holds, keyed as it is priced, with its fills and its point and error or why it has none.
+    pub fn estimates(&self) -> Vec<KeyedEstimate> {
+        match &self.basis {
+            CostBasis::ByName(estimates) => estimates
+                .iter()
+                .map(|(symbol, estimate)| {
+                    KeyedEstimate::read(
+                        EstimateKey::Name {
+                            symbol: symbol.clone(),
+                        },
+                        *estimate,
+                    )
+                })
+                .collect(),
+            CostBasis::BySpreadBin(bins) => bins
+                .estimates()
+                .map(|(bin, lower, estimate)| {
+                    let lower_ticks = lower.map(Spread::ticks);
+                    KeyedEstimate::read(EstimateKey::Bin { bin, lower_ticks }, estimate)
+                })
+                .collect(),
+        }
+    }
+
     /// A share of `symbol` filled on `side` at `price`, taking or resting per `liquidity`, while the book quotes
     /// `spread`.
     pub fn price(
@@ -447,6 +492,73 @@ impl CostModel {
     }
 }
 
+/// What an estimate is keyed by in its model: a name, or a spread bin and the spread in ticks that opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "key", rename_all = "snake_case")]
+pub enum EstimateKey {
+    Name {
+        symbol: Symbol,
+    },
+    Bin {
+        bin: SpreadBin,
+        /// `None` for the narrowest bin, which no spread opens.
+        lower_ticks: Option<u64>,
+    },
+}
+
+/// What an estimate measures: its point and the error that is its floor, or why it measures none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "read", rename_all = "snake_case")]
+pub enum EstimateRead {
+    Measured {
+        point: PerShare,
+        error: PerShare,
+    },
+    /// No error, which a point without one cannot be read against.
+    Unmeasured {
+        refusal: EstimateRefusal,
+    },
+}
+
+/// One estimate of a model as journaled: its key, its fills and what it measures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyedEstimate {
+    #[serde(flatten)]
+    key: EstimateKey,
+    fills: u64,
+    #[serde(flatten)]
+    read: EstimateRead,
+}
+
+impl KeyedEstimate {
+    fn read(key: EstimateKey, estimate: CostEstimate) -> Self {
+        let read = match estimate
+            .point()
+            .and_then(|point| Ok((point, estimate.error()?)))
+        {
+            Ok((point, error)) => EstimateRead::Measured { point, error },
+            Err(refusal) => EstimateRead::Unmeasured { refusal },
+        };
+        Self {
+            key,
+            fills: estimate.fills(),
+            read,
+        }
+    }
+
+    pub fn key(&self) -> &EstimateKey {
+        &self.key
+    }
+
+    pub fn fills(&self) -> u64 {
+        self.fills
+    }
+
+    pub fn measured(&self) -> EstimateRead {
+        self.read
+    }
+}
+
 /// Where stored cost models sit, one directory per name and version, as models do.
 pub const COSTS_ROOT: &str = "costs";
 pub const COST_FILE: &str = "cost.json";
@@ -466,17 +578,29 @@ impl CostKey {
     pub fn directory(&self) -> String {
         format!("{COSTS_ROOT}/{}/{}", self.name, self.version)
     }
+
+    pub fn version(&self) -> NonZeroU32 {
+        self.version
+    }
+
+    /// The same model's next version, `None` past the last.
+    pub fn next(&self) -> Option<Self> {
+        Some(Self {
+            name: self.name.clone(),
+            version: self.version.checked_add(1)?,
+        })
+    }
 }
 
 /// A cost model version and the digest of its stored bytes, as a playbook holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "CostPinFields")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CostPinFields", into = "CostPinFields")]
 pub struct CostPin {
     key: CostKey,
     digest: Digest,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CostPinFields {
     name: ModelName,
@@ -489,6 +613,16 @@ impl From<CostPinFields> for CostPin {
         Self {
             key: CostKey::new(fields.name, fields.version),
             digest: fields.sha256,
+        }
+    }
+}
+
+impl From<CostPin> for CostPinFields {
+    fn from(pin: CostPin) -> Self {
+        Self {
+            name: pin.key.name,
+            version: pin.key.version,
+            sha256: pin.digest,
         }
     }
 }
@@ -583,6 +717,10 @@ impl TryFrom<EstimateFields> for CostEstimate {
 /// A cost model's basis as stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the variants are the stored tags, one of them shipped"
+)]
 enum BasisFields {
     ByName(BTreeMap<Symbol, EstimateFields>),
     BySpreadBin {

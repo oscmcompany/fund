@@ -14,7 +14,7 @@ use crate::common::market::DollarVolume;
 use crate::common::market::{PRICE_SCALE, Price, SHARE_SCALE, Shares, Symbol, SymbolRefusal};
 use crate::common::monoid::Monoid;
 use crate::common::order::{
-    BrokerFailure, ClientOrderId, OrderEnding, OrderExecution, OrderReport, OrderRequest,
+    BrokerFailure, ClientOrderId, FillId, OrderEnding, OrderExecution, OrderReport, OrderRequest,
     OrderStatus, Pricing,
 };
 use crate::ingest::FetchError;
@@ -55,6 +55,12 @@ pub trait Broker {
 
     /// Whether the account has any order open, which a further close request would cancel and could close against.
     fn any_order_open(&self) -> impl Future<Output = Result<bool, BrokerError>> + Send;
+
+    /// Every fill the account reports after `after`, oldest first, each with the order it filled.
+    fn fills_after(
+        &self,
+        after: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Vec<BrokerFill>, BrokerError>> + Send;
 }
 
 /// Digits after the point in a `Cash` unit: ticks times millionths of a share.
@@ -70,15 +76,31 @@ pub struct PaperAccount {
     alpaca: Alpaca,
 }
 
-/// Alpaca's own id for an order, which a cancel names.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
-pub struct BrokerOrderId(String);
+pub use crate::common::order::BrokerOrderId;
 
-#[cfg(test)]
-impl BrokerOrderId {
-    pub fn new(raw: String) -> Self {
-        Self(raw)
+/// One fill as the broker reports it: its id, the order it filled, and the fill the book takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerFill {
+    id: FillId,
+    order: BrokerOrderId,
+    fill: Fill,
+}
+
+impl BrokerFill {
+    pub fn new(id: FillId, order: BrokerOrderId, fill: Fill) -> Self {
+        Self { id, order, fill }
+    }
+
+    pub fn id(&self) -> &FillId {
+        &self.id
+    }
+
+    pub fn order(&self) -> &BrokerOrderId {
+        &self.order
+    }
+
+    pub fn fill(&self) -> &Fill {
+        &self.fill
     }
 }
 
@@ -256,6 +278,7 @@ pub enum AlpacaOrderStatus {
 #[derive(Deserialize)]
 struct FillActivityPayload {
     id: String,
+    order_id: BrokerOrderId,
     transaction_time: DateTime<Utc>,
     price: String,
     qty: String,
@@ -376,8 +399,14 @@ impl PaperAccount {
         Ok(with_retries(|| send(self.alpaca.trading(Method::GET, path))).await?)
     }
 
-    /// Every fill the account reports after `after`, oldest first, read a page at a time.
+    /// Every fill the account reports after `after`, oldest first, as the book takes them.
     pub async fn fills(&self, after: DateTime<Utc>) -> Result<Vec<Fill>, BrokerError> {
+        let fills = self.fills_after(after).await?;
+        Ok(fills.into_iter().map(|fill| fill.fill).collect())
+    }
+
+    /// Every fill the account reports after `after`, oldest first, read a page at a time.
+    async fn activities(&self, after: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
         let after = after.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let size = ACTIVITY_PAGE.to_string();
         let (mut fills, mut token) = (Vec::new(), None::<String>);
@@ -410,7 +439,7 @@ impl PaperAccount {
 }
 
 /// One page of fill activities with the id of its last, from which the next page is asked.
-fn fill_activities(body: &[u8]) -> Result<(Vec<Fill>, Option<String>), BrokerError> {
+fn fill_activities(body: &[u8]) -> Result<(Vec<BrokerFill>, Option<String>), BrokerError> {
     let payloads: Vec<FillActivityPayload> = parse(body)?;
     let last = payloads.last().map(|payload| payload.id.clone());
     let fills = payloads
@@ -438,7 +467,7 @@ fn fill_activities(body: &[u8]) -> Result<(Vec<Fill>, Option<String>), BrokerErr
                 AlpacaFillSide::Sell | AlpacaFillSide::SellShort => Side::Sell,
             };
             let symbol = Symbol::new(&payload.symbol).map_err(BrokerError::Symbol)?;
-            Fill::new(
+            let fill = Fill::new(
                 payload.transaction_time,
                 symbol,
                 side,
@@ -449,7 +478,12 @@ fn fill_activities(body: &[u8]) -> Result<(Vec<Fill>, Option<String>), BrokerErr
             .map_err(|_| BrokerError::Malformed {
                 field: "price",
                 raw: payload.price,
-            })
+            })?;
+            Ok(BrokerFill::new(
+                FillId::new(payload.id),
+                payload.order_id,
+                fill,
+            ))
         })
         .collect::<Result<_, BrokerError>>()?;
     Ok((fills, last))
@@ -487,7 +521,7 @@ impl Broker for PaperAccount {
 
     /// Asks Alpaca to cancel `id`; a 422 means the order is past canceling, which is not proof it has closed.
     async fn cancel(&self, id: &BrokerOrderId) -> Result<(), BrokerError> {
-        let path = format!("/v2/orders/{}", id.0);
+        let path = format!("/v2/orders/{}", id.as_str());
         canceled(with_retries(|| send(self.alpaca.trading(Method::DELETE, &path))).await)
     }
 
@@ -503,6 +537,10 @@ impl Broker for PaperAccount {
             Outcome::Transient(cause) => Err(BrokerError::Unanswered { cause }),
             Outcome::Refused { status, body } => Err(FetchError::Refused { status, body }.into()),
         }
+    }
+
+    async fn fills_after(&self, after: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
+        self.activities(after).await
     }
 
     /// Whether Alpaca lists any open order, read through transient failures.
@@ -783,26 +821,33 @@ mod tests {
 
     /// Two fills as the paper account's activities returned them on 2026-11-06, trimmed to the fields read and one
     /// beside, the second relabeled a short sale.
-    const ACTIVITIES: &str = r#"[{"id":"20261106154532057::06947db3-04d5-4ba3-b04a-25d223116a13","activity_type":"FILL","transaction_time":"2026-11-06T20:45:32.057791Z","type":"fill","price":"657.95","qty":"1","side":"buy","symbol":"QQQ"},{"id":"20261106154538959::aa313a4e-df4f-4b6a-96c4-c9d69d7c5135","activity_type":"FILL","transaction_time":"2026-11-06T20:45:38.959531Z","type":"partial_fill","price":"737.29","qty":"0.5","side":"sell_short","symbol":"SPY"}]"#;
+    const ACTIVITIES: &str = r#"[{"id":"20261106154532057::06947db3-04d5-4ba3-b04a-25d223116a13","activity_type":"FILL","transaction_time":"2026-11-06T20:45:32.057791Z","type":"fill","price":"657.95","qty":"1","side":"buy","symbol":"QQQ","leaves_qty":"0","order_id":"0e5c8a8e-1111-4c1e-9a55-000000000001","cum_qty":"1","order_status":"filled"},{"id":"20261106154538959::aa313a4e-df4f-4b6a-96c4-c9d69d7c5135","activity_type":"FILL","transaction_time":"2026-11-06T20:45:38.959531Z","type":"partial_fill","price":"737.29","qty":"0.5","side":"sell_short","symbol":"SPY","leaves_qty":"0.5","order_id":"0e5c8a8e-1111-4c1e-9a55-000000000002","cum_qty":"0.5","order_status":"partially_filled"}]"#;
 
+    /// The activities keep the shape the paper account sent on 2026-12-10, `order_id` and the cumulative fields included.
     #[test]
     fn test_fill_activities_read_as_the_paper_account_sends_them() {
-        let fill = |time: &str, raw: &str, side, units, ticks| {
-            Fill::new(
-                time.parse().unwrap(),
-                Symbol::new(raw).unwrap(),
-                side,
-                Shares::from_units(units),
-                Price::from_ticks(ticks).unwrap(),
-                DollarVolume::default(),
+        let fill = |id: &str, order: &str, time: &str, raw: &str, side, units, ticks| {
+            BrokerFill::new(
+                FillId::new(id.to_string()),
+                BrokerOrderId::new(order.to_string()),
+                Fill::new(
+                    time.parse().unwrap(),
+                    Symbol::new(raw).unwrap(),
+                    side,
+                    Shares::from_units(units),
+                    Price::from_ticks(ticks).unwrap(),
+                    DollarVolume::default(),
+                )
+                .unwrap(),
             )
-            .unwrap()
         };
         assert_eq!(
             fill_activities(ACTIVITIES.as_bytes()).unwrap(),
             (
                 vec![
                     fill(
+                        "20261106154532057::06947db3-04d5-4ba3-b04a-25d223116a13",
+                        "0e5c8a8e-1111-4c1e-9a55-000000000001",
                         "2026-11-06T20:45:32.057791Z",
                         "QQQ",
                         Side::Buy,
@@ -810,6 +855,8 @@ mod tests {
                         657_950_000
                     ),
                     fill(
+                        "20261106154538959::aa313a4e-df4f-4b6a-96c4-c9d69d7c5135",
+                        "0e5c8a8e-1111-4c1e-9a55-000000000002",
                         "2026-11-06T20:45:38.959531Z",
                         "SPY",
                         Side::Sell,
@@ -830,6 +877,8 @@ mod tests {
             Err(BrokerError::Malformed { field: "qty", .. })
         ));
         assert!(fill_activities(ACTIVITIES.replace("sell_short", "short").as_bytes()).is_err());
+        // A fill that names no order cannot be keyed to one, so it does not read.
+        assert!(fill_activities(ACTIVITIES.replace("order_id", "order").as_bytes()).is_err());
         use strum::IntoEnumIterator;
         let sides: Vec<&str> = AlpacaFillSide::iter().map(Into::into).collect();
         assert_eq!(sides, ["buy", "sell", "sell_short"]);
@@ -897,7 +946,7 @@ mod tests {
         let canceled = broker_order(CANCELED.as_bytes()).unwrap();
         assert_eq!(
             canceled.id(),
-            &BrokerOrderId("cfdd3ad8-5f57-44fe-9066-4adbf6bcd221".to_string())
+            &BrokerOrderId::new("cfdd3ad8-5f57-44fe-9066-4adbf6bcd221".to_string())
         );
         assert_eq!(
             canceled.report(),
@@ -1172,7 +1221,7 @@ mod tests {
             submitted(Outcome::Body(CANCELED.as_bytes().to_vec()))
                 .unwrap()
                 .id(),
-            &BrokerOrderId("cfdd3ad8-5f57-44fe-9066-4adbf6bcd221".to_string())
+            &BrokerOrderId::new("cfdd3ad8-5f57-44fe-9066-4adbf6bcd221".to_string())
         );
         for unreadable in [
             &b""[..],

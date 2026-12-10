@@ -7,20 +7,22 @@ use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::Instant;
 
-use crate::broker::{Broker, BrokerError, BrokerOrder, BrokerOrderId};
+use crate::broker::{Broker, BrokerError, BrokerFill, BrokerOrder, BrokerOrderId};
 use crate::common::book::Side;
 use crate::common::book::{Book, Fill};
 use crate::common::guard::{
     GuardCause, OrderGuarded, TradabilityRead, TradabilityUnread, Unclosed, guard,
 };
 use crate::common::journal::Observation;
+use crate::common::market::Shares;
 use crate::common::market::{Price, Symbol};
-use crate::common::monoid::Monoid;
+use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::{
-    BrokerFailure, ClientOrderId, DecisionQuotes, OrderClosed, OrderExecution, OrderRefused,
+    Acknowledgement, BrokerFailure, ClientOrderId, DecisionQuotes, FillsUnmatchedCause,
+    OrderAcknowledged, OrderClosed, OrderExecution, OrderFilled, OrderFillsUnmatched, OrderRefused,
     OrderRequest, OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved,
     Pricing, RoundsToNothing, UnresolvedCause,
 };
@@ -111,12 +113,16 @@ impl Waiting {
     }
 }
 
-/// What became of each order: held back by the guard, closed (its fill, if it executed), refused by the broker, or
-/// unresolved with the last execution read before its end was lost.
+/// What became of each order: held back by the guard, closed (its fill the book takes, if it executed, and each of its
+/// fills as the broker reported them), refused by the broker, or unresolved with the last execution read before its
+/// end was lost.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderOutcome {
     Guarded(GuardCause),
-    Closed(Option<Fill>),
+    Closed {
+        fill: Option<Fill>,
+        executions: Vec<OrderFilled>,
+    },
     Refused,
     Unresolved {
         client_order_id: ClientOrderId,
@@ -256,20 +262,22 @@ pub async fn execute(
             return Err(JournalFailure::new(outcomes, error));
         }
         let mut stop = false;
-        let mut observations = Vec::new();
+        let mut journaled = Vec::new();
         // Every order of the wave was followed, so each outcome is kept before any is journaled.
-        for (request, (observation, outcome)) in requests.iter().zip(followed) {
+        for (request, (observations, outcome)) in requests.iter().zip(followed) {
             let order = request.order();
-            let whole = matches!(&outcome, OrderOutcome::Closed(Some(fill)) if fill.shares() == order.shares());
+            let whole = matches!(&outcome, OrderOutcome::Closed { fill: Some(fill), .. } if fill.shares() == order.shares());
             unclosed.record(order, whole);
             stop |= match outcome {
-                OrderOutcome::Guarded(_) | OrderOutcome::Closed(_) | OrderOutcome::Refused => false,
+                OrderOutcome::Guarded(_) | OrderOutcome::Closed { .. } | OrderOutcome::Refused => {
+                    false
+                }
                 OrderOutcome::Unresolved { .. } => true,
             };
             outcomes.push(outcome);
-            observations.push(observation);
+            journaled.extend(observations);
         }
-        for observation in observations {
+        for observation in journaled {
             if let Err(error) = journal.append(Utc::now(), observation) {
                 return Err(JournalFailure::new(outcomes, error));
             }
@@ -440,6 +448,10 @@ impl<B: Broker + Sync> Broker for CachedTradability<B> {
     async fn any_order_open(&self) -> Result<bool, BrokerError> {
         self.broker.any_order_open().await
     }
+
+    async fn fills_after(&self, after: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
+        self.broker.fills_after(after).await
+    }
 }
 
 /// The longest a reading waits for the close requests to resolve, in `Patience` open windows; each waits twice the last.
@@ -538,13 +550,17 @@ async fn read_until_flat(
     }
 }
 
-/// Submits one order and follows it to its close, returning what to journal and its outcome. Once the order is found,
-/// a failed read, failed cancel or refused report spends its patience, so it is canceled and read back.
+/// Reads of the account's fills an executed order is given for its fills to account for its execution, a poll apart.
+const FILL_READS: u32 = 3;
+
+/// Submits one order and follows it to its close, returning what to journal, in order, and its outcome: the
+/// acknowledgement once the broker holds the order, its close or why it is unresolved, then each of its fills. Once the
+/// order is found, a failed read, failed cancel or refused report spends its patience, so it is canceled and read back.
 async fn follow(
     broker: &impl Broker,
     request: &OrderRequest,
     patience: Patience,
-) -> (Observation, OrderOutcome) {
+) -> (Vec<Observation>, OrderOutcome) {
     let id = request.client_order_id();
     let unresolved = |cause: UnresolvedCause, executed: Option<OrderExecution>| {
         (
@@ -557,11 +573,14 @@ async fn follow(
     };
     // The order may be working from the moment it is sent, so its patience runs from then.
     let started = Instant::now();
-    let submitted = match broker.submit(request).await {
-        Ok(order) => order,
+    let sent_at = Utc::now();
+    let (submitted, acknowledgement) = match broker.submit(request).await {
+        Ok(order) => (order, Acknowledgement::Answered),
         Err(BrokerError::Fetch(FetchError::Refused { status, body })) => {
             return (
-                Observation::OrderRefused(OrderRefused::new(id, status, body)),
+                vec![Observation::OrderRefused(OrderRefused::new(
+                    id, status, body,
+                ))],
                 OrderOutcome::Refused,
             );
         }
@@ -574,13 +593,22 @@ async fn follow(
             | BrokerError::Symbol(_)
             | BrokerError::UnmappedStatus { .. },
         ) => match broker.order(id).await {
-            Ok(order) => order,
+            Ok(order) => (order, Acknowledgement::ReadBack),
             Err(error) => {
                 let failure = BrokerFailure::from(&error);
-                return unresolved(UnresolvedCause::SubmittedThenUnreadable { failure }, None);
+                let (observation, outcome) =
+                    unresolved(UnresolvedCause::SubmittedThenUnreadable { failure }, None);
+                return (vec![observation], outcome);
             }
         },
     };
+    let mut observations = vec![Observation::OrderAcknowledged(OrderAcknowledged::new(
+        id,
+        submitted.id().clone(),
+        sent_at,
+        Utc::now(),
+        acknowledgement,
+    ))];
     let order = request.order();
     let mut state = OrderState::submitted();
     let mut trouble = None;
@@ -608,7 +636,9 @@ async fn follow(
                     reads: READS_AFTER_CANCEL,
                     last: trouble,
                 };
-                return unresolved(cause, state.executed());
+                let (observation, outcome) = unresolved(cause, state.executed());
+                observations.push(observation);
+                return (observations, outcome);
             }
         };
         match action {
@@ -634,10 +664,78 @@ async fn follow(
         }
     }
     let closed = OrderClosed::of(id, state).expect("the loop leaves only a closed order");
-    (
-        Observation::OrderClosed(closed),
-        OrderOutcome::Closed(state.fill(order)),
-    )
+    observations.push(Observation::OrderClosed(closed));
+    let executions = match state.executed() {
+        None => Vec::new(),
+        Some(execution) => {
+            let (executions, unmatched) = read_fills(
+                broker,
+                id,
+                submitted.id(),
+                sent_at,
+                execution.shares(),
+                patience,
+            )
+            .await;
+            observations.extend(executions.iter().cloned().map(Observation::OrderFilled));
+            observations.extend(unmatched.map(Observation::OrderFillsUnmatched));
+            executions
+        }
+    };
+    let outcome = OrderOutcome::Closed {
+        fill: state.fill(order),
+        executions,
+    };
+    (observations, outcome)
+}
+
+/// The fills the broker reports for `order`, sent at `sent_at` as `id`, read until they sum to `executed` or
+/// `FILL_READS` reads have passed, with why they do not when they never do.
+async fn read_fills(
+    broker: &impl Broker,
+    id: ClientOrderId,
+    order: &BrokerOrderId,
+    sent_at: DateTime<Utc>,
+    executed: Shares,
+    patience: Patience,
+) -> (Vec<OrderFilled>, Option<OrderFillsUnmatched>) {
+    // The broker reads `after` to the whole second, so the read starts a second early and keeps this order's fills.
+    let after = sent_at - TimeDelta::seconds(1);
+    let mut reads = 0;
+    loop {
+        reads += 1;
+        let (filled, cause) = match broker.fills_after(after).await {
+            Ok(fills) => {
+                let filled: Vec<OrderFilled> = fills
+                    .into_iter()
+                    .filter(|fill| fill.order() == order)
+                    .map(|fill| {
+                        OrderFilled::new(
+                            id,
+                            fill.id().clone(),
+                            fill.fill().filled_against(),
+                            fill.fill().shares(),
+                            fill.fill().price(),
+                        )
+                    })
+                    .collect();
+                // One order's fills sum to at most its shares, so the sum cannot overflow.
+                let read = concatenate(filled.iter().map(OrderFilled::shares));
+                match read == executed {
+                    true => return (filled, None),
+                    false => (filled, FillsUnmatchedCause::Short { read, reads }),
+                }
+            }
+            Err(error) => (
+                Vec::new(),
+                FillsUnmatchedCause::Unread(BrokerFailure::from(&error)),
+            ),
+        };
+        if reads >= FILL_READS {
+            return (filled, Some(OrderFillsUnmatched::new(id, executed, cause)));
+        }
+        tokio::time::sleep(patience.poll()).await;
+    }
 }
 
 #[cfg(test)]
@@ -690,6 +788,12 @@ mod tests {
         calls: Mutex<Vec<&'static str>>,
         /// When each cancel was asked for.
         cancels: Mutex<Vec<Instant>>,
+        /// The whole shares the last answer reported executed, which the account's fills report as one fill.
+        executed: Mutex<u64>,
+        /// Whole shares the account's fills report short of the execution.
+        fills_short: u64,
+        /// Whether reading the account's fills fails.
+        fills_fail: bool,
     }
 
     impl Scripted {
@@ -708,20 +812,26 @@ mod tests {
                 books: Mutex::new(VecDeque::new()),
                 calls: Mutex::new(Vec::new()),
                 cancels: Mutex::new(Vec::new()),
+                executed: Mutex::new(0),
+                fills_short: 0,
+                fills_fail: false,
             }
         }
 
-        /// The order calls made, leaving out the tradability read that precedes them.
+        /// The order calls made, leaving out the tradability read that precedes them and the fill reads after them.
         fn calls(&self) -> Vec<&'static str> {
             let calls = self.calls.lock().unwrap();
             calls
                 .iter()
                 .copied()
-                .filter(|call| *call != "tradability")
+                .filter(|call| !matches!(*call, "tradability" | "fills"))
                 .collect()
         }
 
-        fn answer(answer: Answer) -> Result<BrokerOrder, BrokerError> {
+        fn answer(&self, answer: Answer) -> Result<BrokerOrder, BrokerError> {
+            if let Answer::Stands(_, whole) = answer {
+                *self.executed.lock().unwrap() = whole;
+            }
             match answer {
                 Answer::Stands(status, whole) => Ok(BrokerOrder::new(
                     BrokerOrderId::new("broker-1".to_string()),
@@ -750,10 +860,39 @@ mod tests {
     }
 
     impl Broker for Scripted {
+        async fn fills_after(&self, _: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
+            self.calls.lock().unwrap().push("fills");
+            if self.fills_fail {
+                return Err(BrokerError::Unanswered {
+                    cause: "timed out".to_string(),
+                });
+            }
+            let whole = *self.executed.lock().unwrap() - self.fills_short;
+            let fill = Fill::new(
+                "2026-10-06T14:00:00Z".parse().unwrap(),
+                Symbol::new("AAPL").unwrap(),
+                Side::Buy,
+                Shares::whole(whole).unwrap(),
+                Price::from_ticks(100_000_000).unwrap(),
+                DollarVolume::default(),
+            )
+            .unwrap();
+            Ok((whole > 0)
+                .then(|| {
+                    BrokerFill::new(
+                        crate::common::order::FillId::new("fill-1".to_string()),
+                        BrokerOrderId::new("broker-1".to_string()),
+                        fill,
+                    )
+                })
+                .into_iter()
+                .collect())
+        }
+
         async fn submit(&self, _: &OrderRequest) -> Result<BrokerOrder, BrokerError> {
             self.calls.lock().unwrap().push("submit");
             tokio::time::sleep(self.submit_takes).await;
-            Self::answer(self.submits.lock().unwrap().pop_front().unwrap())
+            self.answer(self.submits.lock().unwrap().pop_front().unwrap())
         }
 
         async fn order(&self, _: ClientOrderId) -> Result<BrokerOrder, BrokerError> {
@@ -764,7 +903,7 @@ mod tests {
                 1 => reads[0],
                 2.. => reads.pop_front().unwrap(),
             };
-            Self::answer(answer)
+            self.answer(answer)
         }
 
         async fn cancel(&self, _: &BrokerOrderId) -> Result<(), BrokerError> {
@@ -968,7 +1107,7 @@ mod tests {
 
     fn shares_filled(outcome: &OrderOutcome) -> Option<u64> {
         match outcome {
-            OrderOutcome::Closed(fill) => {
+            OrderOutcome::Closed { fill, .. } => {
                 fill.as_ref().map(|fill| fill.shares().units() / 1_000_000)
             }
             OrderOutcome::Guarded(_) | OrderOutcome::Refused | OrderOutcome::Unresolved { .. } => {
@@ -1012,8 +1151,99 @@ mod tests {
         assert_eq!(broker.calls(), ["submit", "order"]);
         assert_eq!(
             events,
-            ["tradability_read", "order_submitted", "order_closed"]
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed",
+                "order_filled"
+            ]
         );
+    }
+
+    /// The acknowledgement names the broker's id and brackets the send, and each fill is journaled keyed to its order
+    /// and handed back for its markout.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_executed_order_journals_its_acknowledgement_and_each_fill() {
+        let broker = Scripted::new(&[Answer::Stands(OPEN, 0)], &[Answer::Stands(FILLED, 2)]);
+        let (outcomes, records) = run_journaled(&broker, &buying(&["SPY"], 2), patient()).await;
+        let payload = |event: &str| {
+            let record = records
+                .iter()
+                .find(|record| record.observation().event_type() == event)
+                .unwrap();
+            serde_json::to_value(record.observation()).unwrap()["payload"].clone()
+        };
+        let submitted = payload("order_submitted");
+        let acknowledged = payload("order_acknowledged");
+        assert_eq!(
+            acknowledged["client_order_id"],
+            submitted["client_order_id"]
+        );
+        assert_eq!(acknowledged["broker_order_id"], "broker-1");
+        assert_eq!(acknowledged["acknowledgement"], "answered");
+        let instant = |field: &str| {
+            acknowledged[field]
+                .as_str()
+                .unwrap()
+                .parse::<DateTime<Utc>>()
+                .unwrap()
+        };
+        assert!(instant("sent_at") <= instant("answered_at"));
+        let filled = payload("order_filled");
+        assert_eq!(filled["client_order_id"], submitted["client_order_id"]);
+        assert_eq!(
+            (filled["fill_id"].as_str(), filled["shares"].as_u64()),
+            (Some("fill-1"), Some(2_000_000))
+        );
+        let OrderOutcome::Closed { executions, .. } = &outcomes[0] else {
+            panic!("the order closed");
+        };
+        assert_eq!(executions.len(), 1);
+        assert_eq!(executions[0].shares(), Shares::whole(2).unwrap());
+    }
+
+    /// Fills that never account for the execution, or never read, are journaled as unmatched after every read allowed.
+    #[tokio::test(start_paused = true)]
+    async fn test_fills_short_of_the_execution_are_journaled_unmatched() {
+        let mut broker = Scripted::new(&[Answer::Stands(FILLED, 3)], &[]);
+        broker.fills_short = 1;
+        let (_, records) = run_journaled(&broker, &buying(&["SPY"], 3), patient()).await;
+        let events: Vec<&str> = records
+            .iter()
+            .map(|record| record.observation().event_type())
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed",
+                "order_filled",
+                "order_fills_unmatched"
+            ]
+        );
+        let unmatched = last_payload(&records);
+        assert_eq!(unmatched["executed"], 3_000_000);
+        assert_eq!(
+            unmatched["cause"],
+            serde_json::json!({"short": {"read": 2_000_000, "reads": 3}})
+        );
+        assert_eq!(
+            broker
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| **call == "fills")
+                .count(),
+            3
+        );
+        let mut failing = Scripted::new(&[Answer::Stands(FILLED, 3)], &[]);
+        failing.fills_fail = true;
+        let (_, records) = run_journaled(&failing, &buying(&["SPY"], 3), patient()).await;
+        assert!(last_payload(&records)["cause"]["unread"].is_object());
     }
 
     /// A target the book already holds reads no tradability, so nothing is journaled.
@@ -1184,8 +1414,23 @@ mod tests {
         assert_eq!(broker.calls(), ["submit", "order"]);
         assert_eq!(
             events,
-            ["tradability_read", "order_submitted", "order_closed"]
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed",
+                "order_filled"
+            ]
         );
+        let (_, records) = run_journaled(
+            &Scripted::new(&[Answer::Unanswered], &[Answer::Stands(FILLED, 1)]),
+            &buying(&["SPY"], 1),
+            patient(),
+        )
+        .await;
+        let acknowledged =
+            serde_json::to_value(records[2].observation()).unwrap()["payload"].clone();
+        assert_eq!(acknowledged["acknowledgement"], "read_back");
     }
 
     /// An order that may be working and cannot be found stops the run, so no order of a later wave overlaps it.
@@ -1248,7 +1493,13 @@ mod tests {
         );
         assert_eq!(
             events,
-            ["tradability_read", "order_submitted", "order_closed"]
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed",
+                "order_filled"
+            ]
         );
     }
 
@@ -1262,7 +1513,10 @@ mod tests {
         broker.submit_takes = Duration::from_secs(2);
         let patience = patience((1_000, 3_000));
         let (outcomes, _) = run(&broker, &buying(&["SPY"], 1), patience).await;
-        assert_eq!(outcomes, [OrderOutcome::Closed(None)]);
+        assert!(matches!(
+            outcomes[..],
+            [OrderOutcome::Closed { fill: None, .. }]
+        ));
         assert_eq!(broker.calls(), ["submit", "order", "cancel", "order"]);
     }
 
@@ -1281,7 +1535,10 @@ mod tests {
         let started = Instant::now();
         let patience = patience((20_000, 30_000));
         let (outcomes, _) = run(&broker, &buying(&["SPY"], 1), patience).await;
-        assert_eq!(outcomes, [OrderOutcome::Closed(None)]);
+        assert!(matches!(
+            outcomes[..],
+            [OrderOutcome::Closed { fill: None, .. }]
+        ));
         assert_eq!(
             broker.calls(),
             ["submit", "order", "order", "cancel", "order"]
@@ -1335,11 +1592,19 @@ mod tests {
             &[Answer::Unreadable, Answer::Stands(CANCELED, 0)],
         );
         let (outcomes, events) = run(&broker, &buying(&["SPY"], 1), patient()).await;
-        assert_eq!(outcomes, [OrderOutcome::Closed(None)]);
+        assert!(matches!(
+            outcomes[..],
+            [OrderOutcome::Closed { fill: None, .. }]
+        ));
         assert_eq!(broker.calls(), ["submit", "order", "cancel", "order"]);
         assert_eq!(
             events,
-            ["tradability_read", "order_submitted", "order_closed"]
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed"
+            ]
         );
     }
 
@@ -1367,7 +1632,12 @@ mod tests {
                 .iter()
                 .map(|record| record.observation().event_type())
                 .collect::<Vec<_>>(),
-            ["tradability_read", "order_submitted", "order_unresolved"]
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_acknowledged",
+                "order_unresolved"
+            ]
         );
         assert_eq!(
             last_payload(&records)["cause"],
@@ -1432,7 +1702,9 @@ mod tests {
                 "tradability_read",
                 "order_guarded",
                 "order_submitted",
-                "order_closed"
+                "order_acknowledged",
+                "order_closed",
+                "order_filled"
             ]
         );
         let read = serde_json::to_value(journal_records(&directory)[0].observation()).unwrap();
@@ -1551,10 +1823,10 @@ mod tests {
         let closed: Vec<(&str, Side, u64)> = closing
             .iter()
             .filter_map(|outcome| match outcome {
-                OrderOutcome::Closed(Some(fill)) => {
-                    Some((fill.symbol().as_str(), fill.side(), fill.shares().units()))
-                }
-                OrderOutcome::Closed(None)
+                OrderOutcome::Closed {
+                    fill: Some(fill), ..
+                } => Some((fill.symbol().as_str(), fill.side(), fill.shares().units())),
+                OrderOutcome::Closed { fill: None, .. }
                 | OrderOutcome::Guarded(_)
                 | OrderOutcome::Refused
                 | OrderOutcome::Unresolved { .. } => None,
@@ -1575,9 +1847,13 @@ mod tests {
                 "book_reconciled",
                 "tradability_read",
                 "order_submitted",
+                "order_acknowledged",
                 "order_closed",
+                "order_filled",
                 "order_submitted",
-                "order_closed"
+                "order_acknowledged",
+                "order_closed",
+                "order_filled"
             ]
         );
     }
@@ -1627,9 +1903,13 @@ mod tests {
             [
                 "tradability_read",
                 "order_submitted",
+                "order_acknowledged",
                 "order_closed",
+                "order_filled",
                 "order_submitted",
-                "order_closed"
+                "order_acknowledged",
+                "order_closed",
+                "order_filled"
             ]
         );
     }
@@ -1648,7 +1928,9 @@ mod tests {
             [
                 "tradability_read",
                 "order_submitted",
+                "order_acknowledged",
                 "order_closed",
+                "order_filled",
                 "order_guarded"
             ]
         );
@@ -2079,9 +2361,8 @@ mod tests {
             sequence.draw(journal.run_id()),
             ClientOrderId::new(journal.run_id(), 1)
         );
-        assert_eq!(
-            outcomes,
-            [OrderOutcome::Closed(None)],
+        assert!(
+            matches!(outcomes[..], [OrderOutcome::Closed { fill: None, .. }]),
             "run while the market is closed"
         );
         assert_eq!(
@@ -2127,7 +2408,12 @@ mod tests {
                 | Observation::PlaybookRead(_)
                 | Observation::PlaybookUploaded(_)
                 | Observation::ModelUploaded(_)
-                | Observation::CostModelUploaded(_) => None,
+                | Observation::CostModelUploaded(_)
+                | Observation::CostModelRefitted(_)
+                | Observation::OrderAcknowledged(_)
+                | Observation::OrderFilled(_)
+                | Observation::OrderFillsUnmatched(_)
+                | Observation::MarkoutRead(_) => None,
             })
             .unwrap();
         assert_eq!(
@@ -2204,7 +2490,9 @@ mod tests {
                         "{stage} left {outcome:?}; resolve SPY on the paper account by hand, journal at {}",
                         directory.display()
                     ),
-                    OrderOutcome::Guarded(_) | OrderOutcome::Closed(_) | OrderOutcome::Refused => {}
+                    OrderOutcome::Guarded(_)
+                    | OrderOutcome::Closed { .. }
+                    | OrderOutcome::Refused => {}
                 }
             }
         };
@@ -2255,13 +2543,33 @@ mod tests {
     struct Exact {
         prices: BTreeMap<Symbol, Price>,
         readings: BTreeMap<Symbol, Tradability>,
+        filled: Mutex<Vec<BrokerFill>>,
     }
 
     impl Broker for Exact {
+        async fn fills_after(&self, _: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
+            Ok(self.filled.lock().unwrap().clone())
+        }
+
         async fn submit(&self, request: &OrderRequest) -> Result<BrokerOrder, BrokerError> {
             let order = request.order();
+            let broker_id = BrokerOrderId::new(request.client_order_id().to_string());
+            let fill = Fill::new(
+                "2026-10-08T15:00:00Z".parse().unwrap(),
+                order.symbol().clone(),
+                order.side(),
+                order.shares(),
+                self.prices[order.symbol()],
+                DollarVolume::default(),
+            )
+            .unwrap();
+            self.filled.lock().unwrap().push(BrokerFill::new(
+                crate::common::order::FillId::new(request.client_order_id().to_string()),
+                broker_id.clone(),
+                fill,
+            ));
             Ok(BrokerOrder::new(
-                BrokerOrderId::new(request.client_order_id().to_string()),
+                broker_id,
                 OrderReport::new(
                     FILLED,
                     OrderExecution::new(order.shares(), self.prices[order.symbol()]),
@@ -2353,7 +2661,7 @@ mod tests {
                 .zip(readings)
                 .filter_map(|(raw, reading)| Some((symbol(raw), reading?)))
                 .collect();
-            let broker = Exact { prices: prices.clone(), readings: readings.clone() };
+            let broker = Exact { prices: prices.clone(), readings: readings.clone(), filled: Mutex::new(Vec::new()) };
             let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
             let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
             let outcomes = tokio::runtime::Builder::new_current_thread()
@@ -2377,9 +2685,9 @@ mod tests {
             let mut causes = Vec::new();
             for outcome in outcomes {
                 match outcome {
-                    OrderOutcome::Closed(Some(fill)) => reached = reached.combine(Book::of(&fill)),
+                    OrderOutcome::Closed { fill: Some(fill), .. } => reached = reached.combine(Book::of(&fill)),
                     OrderOutcome::Guarded(cause) => causes.push(cause),
-                    OrderOutcome::Closed(None) | OrderOutcome::Refused | OrderOutcome::Unresolved { .. } => {
+                    OrderOutcome::Closed { fill: None, .. } | OrderOutcome::Refused | OrderOutcome::Unresolved { .. } => {
                         proptest::prop_assert!(false, "an exact broker fills every order it is sent");
                     }
                 }

@@ -23,7 +23,8 @@ use crate::common::market::trade_bars::{
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::order::{
-    BrokerFailure, DecisionQuote, DecisionQuotes, OrderSequence, ReadQuotes,
+    BrokerFailure, DecisionQuote, DecisionQuotes, MARKOUT_HORIZON, MarkoutRead, OrderSequence,
+    ReadQuotes,
 };
 use crate::common::playbook::Played;
 use crate::common::problem::formulate;
@@ -1097,11 +1098,13 @@ impl<D: Decide> Session<D> {
             Err(failed) => {
                 // The orders already followed are real, so their fills reach the book before the session halts.
                 self.take(failed.outcomes(), journal);
+                self.mark(failed.outcomes());
                 self.halt(journal, journal_refused(failed.error()));
                 return Err(SessionError::Journal(failed));
             }
         };
         self.take(&outcomes, journal);
+        self.mark(&outcomes);
         let reconciliation = match reconcile_and_close(
             broker,
             journal,
@@ -1130,7 +1133,8 @@ impl<D: Decide> Session<D> {
         self.fills.clear();
         match reconciliation {
             Reconciliation::Agreed { book } => self.book = book,
-            Reconciliation::Diverged { book, .. } => {
+            Reconciliation::Diverged { book, closing, .. } => {
+                self.mark(&closing);
                 self.book = book;
                 self.halt(journal, HaltCause::Diverged);
             }
@@ -1143,7 +1147,9 @@ impl<D: Decide> Session<D> {
     fn take(&mut self, outcomes: &[OrderOutcome], journal: &mut Journal) {
         for outcome in outcomes {
             match outcome {
-                OrderOutcome::Closed(Some(fill)) => {
+                OrderOutcome::Closed {
+                    fill: Some(fill), ..
+                } => {
                     self.book = std::mem::take(&mut self.book).combine(Book::of(fill));
                     self.losses.take(fill);
                     self.fills.push(fill.clone());
@@ -1156,9 +1162,42 @@ impl<D: Decide> Session<D> {
                         client_order_id: *client_order_id,
                     },
                 ),
-                OrderOutcome::Closed(None) | OrderOutcome::Guarded(_) | OrderOutcome::Refused => {}
+                OrderOutcome::Closed { fill: None, .. }
+                | OrderOutcome::Guarded(_)
+                | OrderOutcome::Refused => {}
             }
         }
+    }
+
+    /// Waits for each fill of the closed orders to be marked out `MARKOUT_HORIZON` after it.
+    fn mark(&mut self, outcomes: &[OrderOutcome]) {
+        for outcome in outcomes {
+            match outcome {
+                OrderOutcome::Closed {
+                    fill: Some(fill),
+                    executions,
+                } => {
+                    for filled in executions {
+                        self.live
+                            .mark(fill.symbol().clone(), filled.clone(), MARKOUT_HORIZON);
+                    }
+                }
+                OrderOutcome::Closed { fill: None, .. }
+                | OrderOutcome::Guarded(_)
+                | OrderOutcome::Refused
+                | OrderOutcome::Unresolved { .. } => {}
+            }
+        }
+    }
+
+    /// The fills' markouts read since the last call.
+    pub fn markouts(&mut self) -> Vec<MarkoutRead> {
+        self.live.markouts()
+    }
+
+    /// Every markout not yet taken, those still waiting read as ended, for when the session stops folding.
+    pub fn end_markouts(&mut self) -> Vec<MarkoutRead> {
+        self.live.end_markouts()
     }
 
     /// Halts the session for `cause` unless it has halted already, journaling the halt best effort at the wall clock,
@@ -1445,6 +1484,8 @@ mod tests {
     struct Filling {
         ticks: Mutex<i64>,
         filled: Mutex<Vec<Fill>>,
+        /// Each fill as the account reports it, keyed to the order it filled.
+        reported: Mutex<Vec<crate::broker::BrokerFill>>,
         /// Whether orders fill; when they do not, each stays open and its cancel never takes.
         fills: bool,
         /// Whether reading the book fails, as when the broker answers with a malformed cash field.
@@ -1462,6 +1503,7 @@ mod tests {
             Self {
                 ticks: Mutex::new(ticks),
                 filled: Mutex::new(Vec::new()),
+                reported: Mutex::new(Vec::new()),
                 fills: true,
                 book_unreadable: false,
                 book: Mutex::new(book),
@@ -1496,9 +1538,18 @@ mod tests {
             .unwrap();
             let mut book = self.book.lock().unwrap();
             *book = std::mem::take(&mut *book).combine(Book::of(&fill));
+            let broker_id = BrokerOrderId::new(request.client_order_id().to_string());
+            self.reported
+                .lock()
+                .unwrap()
+                .push(crate::broker::BrokerFill::new(
+                    crate::common::order::FillId::new(request.client_order_id().to_string()),
+                    broker_id.clone(),
+                    fill.clone(),
+                ));
             self.filled.lock().unwrap().push(fill);
             let filled = BrokerOrder::new(
-                BrokerOrderId::new("broker-1".to_string()),
+                broker_id,
                 OrderReport::new(
                     OrderStatus::Closed(OrderEnding::Filled),
                     OrderExecution::new(order.shares(), price),
@@ -1557,6 +1608,13 @@ mod tests {
         /// Every order fills on submit, so none is ever open.
         async fn any_order_open(&self) -> Result<bool, BrokerError> {
             Ok(false)
+        }
+
+        async fn fills_after(
+            &self,
+            _: DateTime<Utc>,
+        ) -> Result<Vec<crate::broker::BrokerFill>, BrokerError> {
+            Ok(self.reported.lock().unwrap().clone())
         }
     }
 
@@ -2451,7 +2509,9 @@ mod tests {
                 "target_decided",
                 "tradability_read",
                 "order_submitted",
+                "order_acknowledged",
                 "order_closed",
+                "order_filled",
                 "book_reconciled"
             ]
         );
@@ -2465,7 +2525,7 @@ mod tests {
             .advance_unstreamed(&|| at("14:09:00"), &tape, &broker, &mut journal)
             .await
             .unwrap();
-        assert_eq!(journaled(&directory).len(), 8);
+        assert_eq!(journaled(&directory).len(), 10);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

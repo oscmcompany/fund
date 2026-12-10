@@ -111,6 +111,10 @@ impl StandingQuote {
     pub fn ask_size(&self) -> Shares {
         self.ask_size
     }
+
+    pub fn spread(&self) -> Spread {
+        Spread::of(self.bid, self.ask)
+    }
 }
 
 /// A bar's quantities, each multiplied by the nanoseconds it stood; over the covered time, each is its mean.
