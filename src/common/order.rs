@@ -519,8 +519,21 @@ impl FillId {
 }
 
 /// How the broker's answer to a submission was had.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Acknowledgement {
     /// The submission was answered.
     Answered,
@@ -1049,6 +1062,29 @@ mod tests {
                 observation
             );
         }
+    }
+
+    /// Each acknowledgement's name is the one serde journals.
+    #[test]
+    fn test_acknowledgement_names_agree_with_their_journaled_form() {
+        use strum::IntoEnumIterator;
+        let names: Vec<(String, String)> = Acknowledgement::iter()
+            .map(|acknowledgement| {
+                let journaled = serde_json::to_value(acknowledgement).unwrap();
+                (
+                    acknowledgement.to_string(),
+                    journaled.as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("answered".to_string(), "answered".to_string()),
+                ("read_back".to_string(), "read_back".to_string())
+            ]
+        );
+        assert_eq!("read_back".parse(), Ok(Acknowledgement::ReadBack));
     }
 
     fn symbol(raw: &str) -> Symbol {
