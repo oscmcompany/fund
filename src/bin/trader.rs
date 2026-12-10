@@ -57,7 +57,9 @@ use fund::storage::reference::{
     latest_quote_conditions, latest_snapshot,
 };
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
-use fund::trader::live::{Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded};
+use fund::trader::live::{
+    Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, send_events,
+};
 use fund::trader::parameters::{FoldSettings, Parameters};
 use fund::trader::{
     DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
@@ -465,12 +467,10 @@ async fn open_fold(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|refusal| daily(DailyRefusal::Context(refusal)))?;
-    let traded: BTreeSet<&Symbol> = contexts.iter().map(SessionContext::symbol).collect();
-    let watched: BTreeSet<Symbol> = symbols
-        .iter()
-        .filter(|symbol| !traded.contains(symbol))
-        .cloned()
-        .collect();
+    let watched = unranked(
+        symbols,
+        contexts.iter().map(SessionContext::symbol).collect(),
+    );
     if !watched.is_empty() {
         tracing::warn!(
             ?watched,
@@ -488,6 +488,15 @@ async fn open_fold(
         settings.halts(),
     )
     .map_err(StartRefusal::Fold)
+}
+
+/// Those of `symbols` the ranking gave no context, which the fold watches for their quotes alone.
+fn unranked(symbols: &BTreeSet<Symbol>, traded: BTreeSet<&Symbol>) -> BTreeSet<Symbol> {
+    symbols
+        .iter()
+        .filter(|symbol| !traded.contains(symbol))
+        .cloned()
+        .collect()
 }
 
 async fn trade(
@@ -665,7 +674,6 @@ async fn trade(
     let minutes = GapFilled::new(tape.as_ref(), &rest);
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let deadline = close + CLOSE_GRACE;
     // The stream is stopped on every way out of the session, so it never outlives the trading it feeds.
     let ran = async {
         let mut streaming_ended = false;
@@ -675,10 +683,7 @@ async fn trade(
                 biased;
                 _ = ticks.tick() => {
                     let now = Utc::now();
-                    let remaining = (deadline - now)
-                        .to_std()
-                        .ok()
-                        .filter(|remaining| !remaining.is_zero());
+                    let remaining = grace_remaining(now, close);
                     // Nothing is decided once the clock is past the close, so bounding a later advance cuts off only
                     // its reads.
                     let advanced = match (remaining, now >= close) {
@@ -766,6 +771,14 @@ async fn trade(
     );
     streaming.abort();
     ran
+}
+
+/// How long `now` leaves of the `CLOSE_GRACE` after `close`, and none once it has run out.
+fn grace_remaining(now: DateTime<Utc>, close: DateTime<Utc>) -> Option<Duration> {
+    (close + CLOSE_GRACE - now)
+        .to_std()
+        .ok()
+        .filter(|remaining| !remaining.is_zero())
 }
 
 /// Journals the session's tallied reads and its viability reading from the `opened` book and every fill since the open,
@@ -866,8 +879,7 @@ async fn stream_ticks(
                         Ok(messages) => {
                             let events = decoder.frame(messages, &tape, &mut undecoded);
                             latest = latest.max(events.iter().map(|keyed| keyed.known_at()).max());
-                            if !events.is_empty() && sender.send(Streamed::Events(events)).is_err()
-                            {
+                            if send_events(&sender, events).is_err() {
                                 return;
                             }
                         }
@@ -928,6 +940,58 @@ mod tests {
     }
 
     const PREVIOUS_PATH: &str = "data/equity/stage=parsed/trades/provider=alpaca/interval=one_minute/year=2026/month=10/day=07/data.parquet";
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    #[test]
+    fn test_unranked_names_are_those_without_a_context() {
+        let symbols = BTreeSet::from([symbol("AAPL"), symbol("MSFT"), symbol("SPY")]);
+        let aapl = symbol("AAPL");
+        let spy = symbol("SPY");
+        assert_eq!(
+            unranked(&symbols, BTreeSet::from([&aapl, &spy])),
+            BTreeSet::from([symbol("MSFT")])
+        );
+    }
+
+    #[test]
+    fn test_the_grace_runs_five_minutes_past_the_close() {
+        let close: DateTime<Utc> = "2026-10-08T20:00:00Z".parse().unwrap();
+        let remaining = ["19:59:00", "20:00:00", "20:04:59", "20:05:00", "20:06:00"]
+            .map(|time| grace_remaining(format!("2026-10-08T{time}Z").parse().unwrap(), close));
+        assert_eq!(
+            remaining,
+            [
+                Some(Duration::from_secs(360)),
+                Some(Duration::from_secs(300)),
+                Some(Duration::from_secs(1)),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_queued_takes_everything_sent_in_order() {
+        let (sender, mut receiver) = unbounded_channel();
+        let first: DateTime<Utc> = "2026-10-08T14:00:00Z".parse().unwrap();
+        let second: DateTime<Utc> = "2026-10-08T14:00:01Z".parse().unwrap();
+        sender.send(Streamed::Lost { at: first }).unwrap();
+        sender.send(Streamed::Lost { at: second }).unwrap();
+        assert_eq!(
+            queued(&mut receiver),
+            vec![Streamed::Lost { at: first }, Streamed::Lost { at: second }]
+        );
+        assert_eq!(queued(&mut receiver), Vec::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_no_wake_waits_forever() {
+        let waited = tokio::time::timeout(Duration::from_secs(3_600), sleep_until_wake(None)).await;
+        assert!(waited.is_err());
+    }
 
     #[test]
     fn test_each_start_refusal_displays_its_cause() {

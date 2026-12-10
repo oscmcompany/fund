@@ -2002,6 +2002,23 @@ mod tests {
             .unwrap();
     }
 
+    /// An event the stream hands the session inside its window is held, and the session wakes as the window passes.
+    #[test]
+    fn test_a_held_event_wakes_the_session_as_its_window_passes() {
+        use crate::common::fold::event::{QuoteSides, QuoteUpdate};
+        let mut session = session_reading(OneShare);
+        let sides = QuoteSides::of(
+            Some(Price::from_ticks(700_000_000).unwrap()),
+            Some(Price::from_ticks(700_010_000).unwrap()),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        );
+        let update = QuoteUpdate::new(spy(), at("14:10:00"), at("14:10:00"), sides).unwrap();
+        let event = live::keyed(crate::common::fold::FoldEvent::Quote(update));
+        session.receive(at("14:10:00.100"), [Streamed::Events(vec![event])]);
+        assert_eq!(session.next_wake(), Some(at("14:10:00.500")));
+    }
+
     /// Three reads deciding the same target journal the first decision alone, the other two only tallied, and the
     /// tally journals with both reads and the slowest step among them, which a paused clock holds at zero.
     #[tokio::test(start_paused = true)]

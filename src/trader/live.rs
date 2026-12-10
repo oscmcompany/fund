@@ -87,6 +87,18 @@ pub enum Streamed {
     Lost { at: DateTime<Utc> },
 }
 
+/// Sends a frame's `events` to the session, sending nothing for a frame that decoded none; an error means the session
+/// has stopped listening.
+pub fn send_events(
+    sender: &tokio::sync::mpsc::UnboundedSender<Streamed>,
+    events: Vec<Keyed>,
+) -> Result<(), tokio::sync::mpsc::error::SendError<Streamed>> {
+    match events.is_empty() {
+        true => Ok(()),
+        false => sender.send(Streamed::Events(events)),
+    }
+}
+
 fn millionths(value: Option<Millionths>) -> Option<i128> {
     value.map(|value| i128::from(value.value()))
 }
@@ -1331,5 +1343,22 @@ mod tests {
             ]
         );
         assert_eq!(tape.unmatched().total(), 0);
+    }
+
+    /// A frame that decoded events reaches the session, one that decoded none sends nothing, and a session that has
+    /// stopped listening refuses the send.
+    #[test]
+    fn test_only_a_frame_with_events_is_sent() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        send_events(&sender, Vec::new()).unwrap();
+        assert!(receiver.try_recv().is_err());
+        let event = quote("AAA", at("14:00:00"), 1000);
+        send_events(&sender, vec![event.clone()]).unwrap();
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            Streamed::Events(vec![event.clone()])
+        );
+        drop(receiver);
+        assert!(send_events(&sender, vec![event]).is_err());
     }
 }
