@@ -1252,6 +1252,56 @@ mod tests {
         );
     }
 
+    /// A decision repeats another that wanted, barred and refused alike whenever and however slowly it was taken, and
+    /// not one that differs in any of the three.
+    #[test]
+    fn test_a_decision_repeats_only_what_it_wants_bars_and_refuses_alike() {
+        let decided = |seconds: i64, step: u64, wanted: &[(&str, u64)], barred, refused: &str| {
+            TargetDecided::new(
+                DateTime::from_timestamp(seconds, 0).unwrap(),
+                DecisionTrigger::Bar,
+                DecideLatency::new(step, None),
+                None,
+                target(wanted),
+                barred,
+                Solver::Clip,
+                Err(ValuationRefusal::Unpriced {
+                    symbol: symbol(refused),
+                }),
+            )
+        };
+        let earlier = decided(0, 1_200, &[("AAPL", 1_000_000)], Vec::new(), "SPY");
+        let repeats = |later: TargetDecided| later.repeats(&earlier);
+        assert!(repeats(decided(
+            60,
+            9_000,
+            &[("AAPL", 1_000_000)],
+            Vec::new(),
+            "SPY"
+        )));
+        assert!(!repeats(decided(
+            60,
+            1_200,
+            &[("AAPL", 2_000_000)],
+            Vec::new(),
+            "SPY"
+        )));
+        assert!(!repeats(decided(
+            60,
+            1_200,
+            &[("AAPL", 1_000_000)],
+            barred(dollars(50)),
+            "SPY"
+        )));
+        assert!(!repeats(decided(
+            60,
+            1_200,
+            &[("AAPL", 1_000_000)],
+            Vec::new(),
+            "QQQ"
+        )));
+    }
+
     const SYMBOLS: [&str; 4] = ["AAPL", "MSFT", "SPY", "QQQ"];
 
     fn arbitrary_long_target() -> impl Strategy<Value = Target> {
