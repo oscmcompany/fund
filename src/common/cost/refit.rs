@@ -85,7 +85,7 @@ pub fn realized(
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum Uncosted {
-    /// No `order_submitted` of the runs folded names the fill's order.
+    /// No `order_submitted` in the sessions read names the fill's order.
     NoOrder,
     /// The order's decision held no two-sided quote, so it has no mid to be costed against.
     NoDecisionQuote,
@@ -191,30 +191,34 @@ impl Walk {
 
 /// Costs every fill in `sessions`, each session's journal lines, of a run not in `folded` against its order's decision
 /// quote, in the order the fills were journaled, naming each run that journaled a fill under its session so the
-/// version the refit writes names it.
+/// version the refit writes names it. An order is read from any run's lines, since a later run journals a late fill of
+/// an order a folded run sent.
 pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId>) -> Costed {
     let mut orders: BTreeMap<ClientOrderId, OrderSubmitted> = BTreeMap::new();
     let mut runs: BTreeMap<SessionDate, BTreeSet<RunId>> = BTreeMap::new();
     let mut fills = Vec::new();
     let mut uncosted = Tally::empty();
-    let unfolded = sessions.iter().flat_map(|(session, lines)| {
+    let read = sessions.iter().flat_map(|(session, lines)| {
         lines.iter().filter_map(move |line| match line {
-            ReadLine::Read(line) if !folded.contains(&line.run_id()) => Some((*session, line)),
-            ReadLine::Read(_) | ReadLine::Unreadable { .. } => None,
+            ReadLine::Read(line) => Some((*session, line)),
+            ReadLine::Unreadable { .. } => None,
         })
     });
-    for (session, line) in unfolded {
-        let observation = match line.typed() {
-            Ok(observation) => observation,
-            Err(_) => {
+    for (session, line) in read {
+        let unfolded = !folded.contains(&line.run_id());
+        let observation = match (line.typed(), unfolded) {
+            (Ok(observation), _) => observation,
+            (Err(_), true) => {
                 uncosted.add(Uncosted::Unreadable);
                 continue;
             }
+            (Err(_), false) => continue,
         };
         match observation {
             Observation::OrderSubmitted(submitted) => {
                 orders.insert(submitted.client_order_id(), submitted);
             }
+            Observation::OrderFilled(_) | Observation::FillUncosted(_) if !unfolded => {}
             Observation::OrderFilled(filled) => {
                 runs.entry(session).or_default().insert(line.run_id());
                 match cost(&orders, &filled) {
@@ -703,6 +707,32 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CostModelRefitRefused>(payload.clone()).unwrap(),
             record
+        );
+    }
+
+    /// A late fill a later run journals under an order a folded run sent is costed against that order's decision and
+    /// named under the later run, while the folded run's own fill is not folded again.
+    #[test]
+    fn test_a_late_fill_of_a_folded_runs_order_is_costed() {
+        let (sent, later) = (run(1), run(2));
+        let lines = [
+            line(sent, 1, submitted(sent, 0, "AAA", touch())),
+            line(sent, 2, filled(sent, 0, "followed", 50_020_000)),
+            line(later, 1, filled(sent, 0, "late", 50_016_000)),
+        ]
+        .join("\n");
+        let costed = costed(&today(&lines), &BTreeSet::from([sent]));
+        assert_eq!(
+            (costed.runs, costed.fills, costed.uncosted),
+            (
+                BTreeMap::from([(day(6), BTreeSet::from([later]))]),
+                vec![CostedFill::new(
+                    symbol("AAA"),
+                    Spread::from_ticks(20_000),
+                    per_share(6_000)
+                )],
+                Tally::empty()
+            )
         );
     }
 
