@@ -162,6 +162,9 @@ pub enum PlaybookRefusal {
         first: ScorerKind,
         second: ScorerKind,
     },
+    /// A forecast entry read at no delay, which would leave the live fold no window and every read stale on arrival.
+    #[error("the entry from {from} reads at no delay after an event")]
+    ZeroReadDelay { from: NaiveTime },
     /// A forecast entry read more than a minute after an event, past any delay a model is read under.
     #[error("the entry from {from} reads {milliseconds} ms after an event, more than a minute")]
     ReadDelayOverAMinute { from: NaiveTime, milliseconds: u32 },
@@ -505,6 +508,9 @@ impl TryFrom<EntryFields> for Entry {
                 notional_dollars,
                 depth_cap,
             } => {
+                if read_delay_milliseconds == 0 {
+                    return Err(PlaybookRefusal::ZeroReadDelay { from });
+                }
                 if read_delay_milliseconds > MOST_READ_DELAY_MILLISECONDS {
                     return Err(PlaybookRefusal::ReadDelayOverAMinute {
                         from,
@@ -1277,6 +1283,39 @@ note = "Exercise the afternoon on paper"
         assert_eq!(
             refusal.to_string(),
             "the entry from 09:30:00 reads 60001 ms after an event, more than a minute"
+        );
+    }
+
+    /// A forecast entry read at no delay is refused naming the entry, and one read a millisecond after an event is not.
+    #[test]
+    fn test_a_zero_read_delay_is_refused() {
+        let read_after = |milliseconds: &str| {
+            Playbook::parse(&format!(
+                "{}{}",
+                written(&[
+                    ("09:30", "12:00", r#"{ kind = "flat" }"#),
+                    (
+                        "12:00",
+                        "16:00",
+                        &FORECAST.replace("= 1000", &format!("= {milliseconds}"))
+                    )
+                ]),
+                pin("short_ridge"),
+            ))
+            .map(|playbook| playbook.read_delay())
+        };
+        assert_eq!(
+            read_after("1"),
+            Ok(ModelReadDelay::Under(ReadDelay::from_milliseconds(1)))
+        );
+        let refusal = read_after("0").unwrap_err();
+        assert_eq!(
+            refusal,
+            PlaybookRefusal::ZeroReadDelay { from: time(12, 0) }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "the entry from 12:00:00 reads at no delay after an event"
         );
     }
 
