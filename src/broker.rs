@@ -347,12 +347,21 @@ fn order_body(request: &OrderRequest, pricing: Pricing) -> Vec<u8> {
 impl AlpacaAccount {
     /// The account `alpaca`'s keys trade, refused unless it is the `stated` one, so live keys never trade unstated.
     pub fn new(alpaca: Alpaca, stated: Account) -> Result<Self, BrokerError> {
-        todo!()
+        match (alpaca.account(), stated) {
+            (Account::Paper, Account::Paper) | (Account::Live, Account::Live) => {
+                Ok(Self { alpaca })
+            }
+            (Account::Live, Account::Paper) => Err(BrokerError::NotPaper),
+            (Account::Paper, Account::Live) => Err(BrokerError::NotLive),
+        }
     }
 
     /// The attestation that orders go to the paper account, which alone licenses holdings no cost priced; none live.
     pub fn paper(&self) -> Option<Paper> {
-        todo!()
+        match self.alpaca.account() {
+            Account::Paper => Some(Paper::attested()),
+            Account::Live => None,
+        }
     }
 
     async fn send_order(

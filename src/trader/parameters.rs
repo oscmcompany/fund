@@ -360,7 +360,11 @@ impl Parameters {
             halts,
             market: UniverseSize::new(market.0),
         };
-        let account = todo!();
+        let account = record(
+            read(Parameter::TradingAccount)?,
+            DEFAULT_TRADING_ACCOUNT,
+            &mut resolved,
+        )?;
         let patience =
             Patience::new(poll.into(), open_for.into()).map_err(ParametersRefusal::Patience)?;
         let stale_after =
