@@ -1960,7 +1960,22 @@ mod tests {
         )
     }
 
-    /// `session_deciding` exercising `strategy` on the paper account's licence.
+    /// `symbol` quoted a cent wide around $700 at the 2026-10-07 calendar's 09:30 Eastern open, before any event a
+    /// test streams.
+    fn opening_quote(symbol: &Symbol) -> Quote {
+        Quote::new(
+            symbol.clone(),
+            at("13:30:00"),
+            Price::from_ticks(699_995_000).unwrap(),
+            Price::from_ticks(700_005_000).unwrap(),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// `session_deciding` exercising `strategy` on the paper account's licence, each of `symbols` quoted a cent wide
+    /// around $700 at the open, so a leg adding exposure is priced under a limit.
     fn session_of<S: Strategy>(
         strategy: S,
         settings: SessionSettings,
@@ -1970,7 +1985,8 @@ mod tests {
         losses: NameLosses,
         hours: (DateTime<Utc>, NaiveTime),
     ) -> Session<Exercised<S>> {
-        session_deciding(
+        let quotes: Vec<Quote> = symbols.iter().map(opening_quote).collect();
+        let mut session = session_deciding(
             Exercised::new(strategy, Paper::attested()),
             settings,
             symbols,
@@ -1978,7 +1994,11 @@ mod tests {
             opening,
             losses,
             hours,
-        )
+        );
+        for quote in &quotes {
+            session.stream_quote(quote);
+        }
+        session
     }
 
     /// A session of the 2026-10-07 calendar closing at `close` Eastern, deciding with `decider` over `symbols` from an
@@ -2245,10 +2265,11 @@ mod tests {
         );
     }
 
-    /// A read released in the receive that also took the stream's loss orders as unquoted since the loss, not at the
-    /// touch it carried from before it, as every other name's order does.
+    /// A read released in the receive that also took the stream's loss reads its name as unquoted since the loss, not
+    /// at the touch it carried from before it, so the buy it decides is held with that cause rather than sent at the
+    /// market.
     #[tokio::test(start_paused = true)]
-    async fn test_a_read_taken_with_a_loss_orders_without_its_touch() {
+    async fn test_a_read_taken_with_a_loss_holds_its_increase() {
         use crate::common::decision::fixtures;
         use crate::common::market::state::LastQuote;
         use crate::common::order::DecisionQuote;
@@ -2270,13 +2291,14 @@ mod tests {
             .await
             .unwrap();
         let events = journaled(&directory);
-        let submitted = &payloads(&directory)[events
+        assert!(!events.contains(&"order_submitted"), "{events:?}");
+        let guarded = &payloads(&directory)[events
             .iter()
-            .position(|event| *event == "order_submitted")
+            .position(|event| *event == "order_guarded")
             .unwrap_or_else(|| panic!("{events:?}"))];
         assert_eq!(
-            submitted["quote"],
-            serde_json::json!({"unquoted": {"cause": {"stream_lost": {"since": "2026-10-07T14:10:00.200Z"}}}})
+            guarded["cause"],
+            serde_json::json!({"unquoted": {"quote": {"unquoted": {"cause": {"stream_lost": {"since": "2026-10-07T14:10:00.200Z"}}}}}})
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -2811,6 +2833,7 @@ mod tests {
             losses,
             (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
         );
+        session.stream_quote(&opening_quote(&spy()));
         let (mut journal, directory) = journal();
         let tape = Scripted::default();
         tape.file(print("14:01:10", 700_000_000));
@@ -2877,6 +2900,7 @@ mod tests {
             losses,
             (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
         );
+        session.stream_quote(&opening_quote(&spy()));
         let (mut journal, directory) = journal();
         let tape = Scripted::default();
         tape.file(print("14:04:30", 701_000_000));
@@ -3099,7 +3123,8 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// A fill still waiting when the run stops folding is marked out as ended at the stop, naming how the run ended.
+    /// A fill still waiting when the run stops folding is marked out as ended where the fold stopped, here at the quote
+    /// it was warmed with, naming how the run ended.
     #[tokio::test(start_paused = true)]
     async fn test_a_fill_still_waiting_at_the_end_is_marked_out_ended() {
         let (mut session, directory) = filled_session().await;
@@ -3107,7 +3132,7 @@ mod tests {
         assert_eq!(
             ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
             [Marked::Ended {
-                ended_at: at("14:05:10"),
+                ended_at: at("13:30:00"),
                 ending: SessionEnding::StoppedTrading
             }]
         );
@@ -3118,8 +3143,7 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// An order's submission carries the quote the session's state held for its symbol when it decided, or that it
-    /// held none.
+    /// An order's submission carries the latest quote the session's state held for its symbol when it decided.
     #[tokio::test(start_paused = true)]
     async fn test_a_submission_journals_the_quote_the_decision_held() {
         let quoted = Quote::new(
@@ -3144,7 +3168,13 @@ mod tests {
             ),
             (
                 None,
-                serde_json::json!({"unquoted": {"cause": "none_folded"}}),
+                serde_json::json!({"quoted": {
+                    "quoted_at": "2026-10-07T13:30:00Z",
+                    "bid": 699_995_000,
+                    "ask": 700_005_000,
+                    "bid_size": 100_000_000,
+                    "ask_size": 100_000_000
+                }}),
             ),
         ] {
             let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
@@ -3170,8 +3200,8 @@ mod tests {
         }
     }
 
-    /// What the stream queued while minutes were built is taken before the bar decides, so a loss among it leaves the
-    /// order unquoted rather than at the quote the loss replaced.
+    /// What the stream queued while minutes were built is taken before the bar decides, so a loss among it holds the
+    /// buy as unquoted rather than sending it at the quote the loss replaced.
     #[tokio::test(start_paused = true)]
     async fn test_a_bar_decision_takes_what_the_stream_queued_while_building() {
         let quoted = Quote::new(
@@ -3197,13 +3227,14 @@ mod tests {
             .await
             .unwrap();
         let kinds = journaled(&directory);
-        let submitted = &payloads(&directory)[kinds
+        assert!(!kinds.contains(&"order_submitted"), "{kinds:?}");
+        let guarded = &payloads(&directory)[kinds
             .iter()
-            .position(|kind| *kind == "order_submitted")
+            .position(|kind| *kind == "order_guarded")
             .unwrap()];
         assert_eq!(
-            submitted["quote"],
-            serde_json::json!({"unquoted": {"cause": {"stream_lost": {"since": "2026-10-07T14:05:00Z"}}}})
+            guarded["cause"],
+            serde_json::json!({"unquoted": {"quote": {"unquoted": {"cause": {"stream_lost": {"since": "2026-10-07T14:05:00Z"}}}}}})
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -3276,7 +3307,13 @@ mod tests {
             [
                 (
                     serde_json::json!("SPY"),
-                    serde_json::json!({"unquoted": {"cause": "none_folded"}})
+                    serde_json::json!({"quoted": {
+                        "quoted_at": "2026-10-07T13:30:00Z",
+                        "bid": 699_995_000,
+                        "ask": 700_005_000,
+                        "bid_size": 100_000_000,
+                        "ask_size": 100_000_000
+                    }})
                 ),
                 (
                     serde_json::json!("AAPL"),
@@ -3746,9 +3783,10 @@ mod tests {
             .unwrap();
         let tallied = payloads(&directory).last().unwrap().clone();
         std::fs::remove_dir_all(&directory).unwrap();
+        // The opening quote that prices the buy is drained with it, and its lag is the larger.
         assert_eq!(
             tallied["stale"],
-            serde_json::json!({"SPY": {"reads": 1, "largest_lag_microseconds": 22_679_000_000_i64}})
+            serde_json::json!({"SPY": {"reads": 2, "largest_lag_microseconds": 23_279_000_000_i64}})
         );
     }
 

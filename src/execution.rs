@@ -24,7 +24,7 @@ use crate::common::order::{
     Acknowledgement, BrokerFailure, ClientOrderId, DecisionQuotes, FillsUnmatchedCause,
     OrderAcknowledged, OrderClosed, OrderExecution, OrderFilled, OrderFillsUnmatched, OrderRefused,
     OrderRequest, OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved,
-    Pricing, RoundsToNothing, UnresolvedCause,
+    Pricing, UnresolvedCause,
 };
 use crate::common::reconcile::{Allowance, BookReconciled, reconcile};
 use crate::common::risk::DollarLimit;
@@ -163,7 +163,7 @@ impl JournalFailure {
 /// journal refuses still follows those of its wave already journaled, ids come from `sequence`, and an open beyond zero
 /// is held unless the close before it filled whole. A failed tradability read holds every order as unread; each
 /// submission carries its top of book from `quotes`, or why it had none, and its entry spread, priced by `Pricing::of`,
-/// which holds an increasing leg whose touch rounds to no limit.
+/// which holds an increasing leg that no standing quote prices or whose touch rounds to no limit.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -227,8 +227,8 @@ pub async fn execute(
             let quote = quotes.decision_quote(order.symbol());
             let pricing = match Pricing::of(order, quote) {
                 Ok(pricing) => pricing,
-                Err(RoundsToNothing { touch }) => {
-                    let held = OrderGuarded::new(order, GuardCause::RoundsToNothing { touch });
+                Err(unpriced) => {
+                    let held = OrderGuarded::new(order, GuardCause::from(unpriced));
                     outcomes.push(OrderOutcome::Guarded(held.cause()));
                     if let Err(error) = journal.append(Utc::now(), Observation::OrderGuarded(held))
                     {
@@ -825,7 +825,9 @@ mod tests {
     use crate::common::market::state::{MarketEvent, MarketState};
     use crate::common::market::{DollarVolume, Price, Shares, Symbol};
     use crate::common::monoid::{Monoid, concatenate};
-    use crate::common::order::{OrderEnding, OrderReport, OrderStatus};
+    use crate::common::order::{
+        DecisionQuote, EntrySpread, OrderEnding, OrderReport, OrderStatus, QuoteAbsence,
+    };
     use crate::ingest::alpaca::{Account, Alpaca};
 
     /// One scripted answer from the broker: where the order stands with the whole shares executed, or a failure.
@@ -1127,6 +1129,29 @@ mod tests {
         }
     }
 
+    /// A two-sided quote for every symbol, so a leg adding exposure is priced under a limit.
+    struct Quoted;
+
+    impl DecisionQuotes for Quoted {
+        fn decision_quote(&self, _: &Symbol) -> DecisionQuote {
+            let standing = crate::common::market::quote_bars::StandingQuote::new(
+                "2026-10-06T14:00:00Z".parse().unwrap(),
+                Price::from_ticks(99_990_000).unwrap(),
+                Price::from_ticks(100_000_000).unwrap(),
+                Shares::whole(1).unwrap(),
+                Shares::whole(1).unwrap(),
+            )
+            .unwrap();
+            DecisionQuote::Quoted(crate::common::market::state::LastQuote::of_standing(
+                &standing,
+            ))
+        }
+
+        fn entry_spread(&self, _: &Symbol) -> EntrySpread {
+            EntrySpread::Unpriced
+        }
+    }
+
     const OPEN: OrderStatus = OrderStatus::Open;
     const FILLED: OrderStatus = OrderStatus::Closed(OrderEnding::Filled);
     const CANCELED: OrderStatus = OrderStatus::Closed(OrderEnding::Canceled);
@@ -1215,7 +1240,7 @@ mod tests {
             book,
             target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patience,
         )
@@ -1623,9 +1648,10 @@ mod tests {
         );
     }
 
-    /// Each submission carries its own symbol's quote, and a symbol with none carries why.
+    /// Each submission carries its own symbol's quote, and a leg adding exposure in a symbol with none is held with
+    /// why and never sent, while a reducing leg with none still goes at the market.
     #[tokio::test(start_paused = true)]
-    async fn test_each_submission_carries_its_own_symbols_quote() {
+    async fn test_each_submission_carries_its_own_symbols_quote_and_an_unquoted_increase_is_held() {
         let broker = Scripted::new(&[Answer::Refused, Answer::Refused], &[]);
         let quote = crate::common::market::record::Quote::new(
             Symbol::new("SPY").unwrap(),
@@ -1636,40 +1662,77 @@ mod tests {
             Shares::whole(1).unwrap(),
         )
         .unwrap();
+        let lost = "2026-10-05T14:01:00Z".parse().unwrap();
+        let quotes = |symbol: &Symbol| match symbol.as_str() {
+            "SPY" => MarketState::of(MarketEvent::Quote(quote.clone())).decision_quote(symbol),
+            _ => DecisionQuote::Unquoted {
+                cause: QuoteAbsence::StreamLost { since: lost },
+            },
+        };
         let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
         let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
-        execute(
+        let outcomes = execute(
             &broker,
             &mut journal,
             &mut OrderSequence::default(),
-            &Book::default(),
+            &holding(0, &[("QQQ", 1_000_000)]),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::of(MarketEvent::Quote(quote)),
+            &Each(quotes),
             wide(),
             patient(),
         )
         .await
         .unwrap();
-        let submitted: Vec<_> = journal_records(&directory)
+        let unquoted = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::StreamLost { since: lost },
+        };
+        assert_eq!(
+            outcomes,
+            [
+                OrderOutcome::Refused,
+                OrderOutcome::Guarded(GuardCause::Unquoted { quote: unquoted }),
+                OrderOutcome::Refused
+            ]
+        );
+        assert_eq!(broker.calls(), ["submit", "submit"]);
+        let journaled: Vec<_> = journal_records(&directory)
             .iter()
             .map(|record| serde_json::to_value(record.observation()).unwrap())
-            .filter(|read| read["event_type"] == "order_submitted")
+            .filter(|read| {
+                ["order_submitted", "order_guarded"].contains(&read["event_type"].as_str().unwrap())
+            })
             .map(|read| {
                 (
+                    read["event_type"].clone(),
                     read["payload"]["symbol"].clone(),
                     read["payload"]["quote"].clone(),
+                    read["payload"]["pricing"].clone(),
+                    read["payload"]["cause"].clone(),
                 )
             })
             .collect();
+        let null = serde_json::Value::Null;
+        let lost_quote = serde_json::json!({"unquoted": {"cause": {"stream_lost": {"since": "2026-10-05T14:01:00Z"}}}});
         assert_eq!(
-            submitted,
+            journaled,
             [
                 (
-                    serde_json::json!("AAPL"),
-                    serde_json::json!({"unquoted": {"cause": "none_folded"}})
+                    serde_json::json!("order_submitted"),
+                    serde_json::json!("QQQ"),
+                    lost_quote.clone(),
+                    serde_json::json!({"market": "reducing"}),
+                    null.clone()
                 ),
                 (
+                    serde_json::json!("order_guarded"),
+                    serde_json::json!("AAPL"),
+                    null.clone(),
+                    null.clone(),
+                    serde_json::json!({"unquoted": {"quote": lost_quote}})
+                ),
+                (
+                    serde_json::json!("order_submitted"),
                     serde_json::json!("SPY"),
                     serde_json::json!({"quoted": {
                         "quoted_at": "2026-10-05T14:00:00Z",
@@ -1677,11 +1740,26 @@ mod tests {
                         "ask": 670_010_000,
                         "bid_size": 1_000_000,
                         "ask_size": 1_000_000
-                    }})
+                    }}),
+                    serde_json::json!({"limit": 670_010_000}),
+                    null
                 ),
             ]
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Each symbol's quote as `quote` gives it.
+    struct Each<F>(F);
+
+    impl<F: Fn(&Symbol) -> DecisionQuote> DecisionQuotes for Each<F> {
+        fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
+            (self.0)(symbol)
+        }
+
+        fn entry_spread(&self, _: &Symbol) -> EntrySpread {
+            EntrySpread::Unpriced
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1963,7 +2041,7 @@ mod tests {
             &Book::default(),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2014,7 +2092,7 @@ mod tests {
             &Book::default(),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2159,7 +2237,7 @@ mod tests {
             book,
             &target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2231,7 +2309,7 @@ mod tests {
             expected,
             Allowance::NONE,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2520,7 +2598,7 @@ mod tests {
             &Book::default(),
             &target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2609,7 +2687,7 @@ mod tests {
             &Book::default(),
             &buying(&["SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2654,7 +2732,7 @@ mod tests {
             &before,
             &target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patience,
         )
@@ -2778,7 +2856,7 @@ mod tests {
                 from,
                 &Target::new(to),
                 &BTreeMap::new(),
-                &MarketState::empty(),
+                &Quoted,
                 wide(),
                 patience((500, 30_000)),
             )
@@ -2978,7 +3056,7 @@ mod tests {
                     &book,
                     &target,
                     &prices,
-                    &MarketState::empty(),
+                    &Quoted,
                     wide(),
                     patient(),
                 ))

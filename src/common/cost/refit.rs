@@ -791,7 +791,9 @@ mod tests {
     ) -> Observation {
         let target = Target::new(BTreeMap::from([(symbol(raw), Shares::whole(1).unwrap())]));
         let order = orders(&Book::default(), &target).remove(0);
-        let pricing = Pricing::of(&order, decision).unwrap();
+        // An unquoted increase is held now, so its submission is one journaled before it was.
+        let pricing = Pricing::of(&order, decision)
+            .unwrap_or(Pricing::Market(crate::common::order::MarketCause::Unquoted));
         let request = OrderRequest::priced(order, ClientOrderId::new(run, sequence), pricing);
         Observation::OrderSubmitted(OrderSubmitted::of(&request, decision, spread))
     }
