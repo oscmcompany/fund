@@ -2922,7 +2922,11 @@ mod tests {
                 | Observation::OrderFilled(_)
                 | Observation::OrderFillsUnmatched(_)
                 | Observation::MarkoutRead(_)
-                | Observation::DriftRead(_) => None,
+                | Observation::DriftRead(_)
+                | Observation::EquityObserved(_)
+                | Observation::CapitalFlowsRead(_)
+                | Observation::LedgerFolded(_)
+                | Observation::LedgerRefused(_) => None,
             })
             .unwrap();
         assert_eq!(

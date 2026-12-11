@@ -1,6 +1,7 @@
 //! Pure domain code shared by every host.
 
 pub mod book;
+pub mod capital;
 pub mod constraint;
 pub mod cost;
 pub mod decision;

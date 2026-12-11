@@ -375,6 +375,10 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
             | Observation::BookFlattened(_)
             | Observation::ReadsTallied(_)
             | Observation::DriftRead(_)
+            | Observation::EquityObserved(_)
+            | Observation::CapitalFlowsRead(_)
+            | Observation::LedgerFolded(_)
+            | Observation::LedgerRefused(_)
             | Observation::SessionClosed(_) => {}
         }
     }

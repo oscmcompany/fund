@@ -362,6 +362,8 @@ pub enum ConfigurationKey {
     Model { key: ModelKey, file: ModelFile },
     /// A cost model version the playbook pins.
     CostModel(CostKey),
+    /// The founders' attribution of each capital flow, as TOML: private state, kept out of git.
+    CapitalFlows,
 }
 
 /// The two files a stored model version holds.
@@ -388,12 +390,15 @@ impl ObjectKey for ConfigurationKey {
                 format!("{CONFIGURATION_ROOT}/{}/{}", key.directory(), file.name())
             }
             Self::CostModel(key) => format!("{CONFIGURATION_ROOT}/{}/{COST_FILE}", key.directory()),
+            Self::CapitalFlows => format!("{CONFIGURATION_ROOT}/capital_flows.toml"),
         }
     }
 
     fn storage_class(&self) -> StorageClass {
         match self {
-            Self::Playbook | Self::Model { .. } | Self::CostModel(_) => StorageClass::Standard,
+            Self::Playbook | Self::Model { .. } | Self::CostModel(_) | Self::CapitalFlows => {
+                StorageClass::Standard
+            }
         }
     }
 }
@@ -1324,6 +1329,10 @@ pub(crate) mod tests {
         assert_eq!(
             ObjectKey::path(&ConfigurationKey::Playbook),
             "configuration/playbook.toml"
+        );
+        assert_eq!(
+            ObjectKey::path(&ConfigurationKey::CapitalFlows),
+            "configuration/capital_flows.toml"
         );
     }
 

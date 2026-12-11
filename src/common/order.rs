@@ -854,6 +854,10 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
             | Ok(Observation::ReadsTallied(_))
             | Ok(Observation::MarkoutRead(_))
             | Ok(Observation::DriftRead(_))
+            | Ok(Observation::EquityObserved(_))
+            | Ok(Observation::CapitalFlowsRead(_))
+            | Ok(Observation::LedgerFolded(_))
+            | Ok(Observation::LedgerRefused(_))
             | Ok(Observation::SessionClosed(_)) => {}
             Err(event_type) => *unread.entry(event_type).or_default() += 1,
         }
