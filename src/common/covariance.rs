@@ -760,7 +760,11 @@ mod tests {
         ]);
         let model = CovarianceModel::fit(&periods, &industries, at(1_000)).unwrap();
         let loading = model.loading(&symbol("AAA")).unwrap();
-        assert!((1.8..2.2).contains(&loading.market()), "{}", loading.market());
+        assert!(
+            (1.8..2.2).contains(&loading.market()),
+            "{}",
+            loading.market()
+        );
         assert!(
             (1e-7..1e-3).contains(&loading.residual()),
             "{}",
