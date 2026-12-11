@@ -9,7 +9,7 @@ use strum::IntoEnumIterator;
 use super::decay::HalfLife;
 use super::depth::DepthFeature;
 use super::event::EventNumber;
-use super::halt::HaltSignal;
+use super::halt::HaltState;
 use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
 pub use crate::common::market::IndexName;
 use crate::common::market::Symbol;
@@ -344,7 +344,7 @@ pub struct Read {
     at: DateTime<Utc>,
     touch: DecisionQuote,
     features: Features,
-    halted: Option<HaltSignal>,
+    halted: HaltState,
 }
 
 impl Read {
@@ -354,7 +354,7 @@ impl Read {
         at: DateTime<Utc>,
         touch: DecisionQuote,
         features: Features,
-        halted: Option<HaltSignal>,
+        halted: HaltState,
     ) -> Self {
         Self {
             symbol,
@@ -366,8 +366,8 @@ impl Read {
         }
     }
 
-    /// What held the name halted at the read, if anything did; no entry is made on a halted read.
-    pub fn halted(&self) -> Option<HaltSignal> {
+    /// Whether the name traded at the read or what held it halted; no entry is made on a halted read.
+    pub fn halted(&self) -> HaltState {
         self.halted
     }
 

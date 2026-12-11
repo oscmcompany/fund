@@ -17,13 +17,14 @@ use parquet::file::statistics::Statistics;
 use super::depth::Refusals;
 use crate::common::fold::event::{EventRefusal, HaltUpdate, PrintUpdate, PrintVenue, QuoteUpdate};
 use crate::common::fold::halt::halt_window_opens;
-use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal, Unlettered};
+use crate::common::fold::lettered::{self, LetteredQuote, SizeColumn, TickRefusal, Unlettered};
+use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
+use crate::common::market::Symbol;
 use crate::common::market::order_book::DepthStateRefusal;
 use crate::common::market::quote_conditions::{QuoteClass, QuoteCondition, QuoteLetters, classify};
 use crate::common::market::trade_bars::{ConditionCode, Eligibility, TradeConditions};
-use crate::common::market::{Price, Shares, Symbol};
 use crate::common::storage::{ObjectKey, TickKind, TickProvider, TicksKey};
 use crate::common::time::calendar::TradingSession;
 use crate::storage::parquet::LAYOUT_VERSION_KEY;
@@ -98,7 +99,7 @@ pub enum RowRefusal {
     NoSize {
         symbol: Symbol,
         known_at: DateTime<Utc>,
-        column: &'static str,
+        column: SizeColumn,
     },
     #[error("a print of {symbol} known at {known_at} has no positive price")]
     NoPrice {
@@ -668,7 +669,7 @@ fn stamped_rows<'a>(
 }
 
 /// A member's quote as read, each side's raw millionths kept to order an instant's updates.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct QuoteRow {
     known_at: DateTime<Utc>,
     symbol: Symbol,
@@ -679,6 +680,11 @@ struct QuoteRow {
 }
 
 impl QuoteRow {
+    /// The row's place in the tape's order, as the live stream places the same quote.
+    fn key(&self) -> TapeKey {
+        TapeKey::quote(self.known_at, self.symbol.clone(), self.sides, self.class)
+    }
+
     /// The row as the fold takes it, its sides classified as live classifies them, with any repair of its venue stamp.
     fn event(self) -> Result<(LetteredQuote, Option<StampRepaired>), RowRefusal> {
         let (venue_time, repaired) = venue_time(&self.symbol, self.known_at, self.participant);
@@ -815,14 +821,14 @@ fn quote_rows(
                 lettered_class(letters, tapes, row, listing)
             }
         };
-        // Before the open only a pause or resumption is kept, the halt state a name opens in, as the fold keeps it.
+        // Before the open only a pause or resumption is kept, the halt state a name opens in, as the fold keeps it; an
+        // unread condition, which may have been one, is refused there as in session.
         let class = match (class, stamped.known_at < open) {
             (Ok(class @ QuoteClass::Halt(_)), true) | (Ok(class), false) => class,
-            (
-                Ok(QuoteClass::Touch | QuoteClass::NotFirm(_) | QuoteClass::Unqualified) | Err(_),
-                true,
-            ) => continue,
-            (Err(unread), false) => {
+            (Ok(QuoteClass::Touch | QuoteClass::NotFirm(_) | QuoteClass::Unqualified), true) => {
+                continue;
+            }
+            (Err(unread), true | false) => {
                 let (symbol, known_at) = (stamped.symbol.clone(), stamped.known_at);
                 noted.refuse(match unread {
                     UnreadQuote::Absent => RowRefusal::NoQuoteCondition { symbol, known_at },
@@ -888,7 +894,8 @@ impl QuoteEvent {
 /// `rows` as events in the tape's order (bid, ask, bid size, ask size at an instant): a touch as an update,
 /// the unreadable refused, a pause or resumption as a halt, and a withdrawn quote counted against its name.
 fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteEvent> {
-    rows.sort_unstable();
+    // Stable, so rows of one place keep the file's order as the stream's keep their arrival's.
+    rows.sort_by_cached_key(QuoteRow::key);
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         let symbol = row.symbol.clone();
@@ -1044,7 +1051,7 @@ fn print_rows(
             (Some(_), None) => Err(RowRefusal::NoSize {
                 symbol: symbol.clone(),
                 known_at,
-                column: "size",
+                column: SizeColumn::Size,
             }),
             (Some(price), Some(shares)) => Ok((price, shares)),
         };
@@ -1101,29 +1108,15 @@ fn print_rows(
     Ok(prints)
 }
 
-/// The tape's order of prints: by instant and name, then price, shares, sweep, off-exchange and whether it may
-/// set the high and low.
-fn print_order(print: &PrintUpdate) -> (DateTime<Utc>, &Symbol, Price, Shares, bool, bool, bool) {
-    (
-        print.known_at(),
-        print.symbol(),
-        print.price(),
-        print.shares(),
-        print.sweep(),
-        print.venue() == PrintVenue::OffExchange,
-        print.sets_high_low(),
-    )
-}
-
 /// The members' names, looked up by a file's spelling.
 fn spelled(members: &Members) -> BTreeSet<Symbol> {
     members.names().cloned().collect()
 }
 
-/// `updates` in the tape's order with `prints` merged in by `print_order`: at one instant names in symbol order,
+/// `updates` in the tape's order with `prints` merged in by their `TapeKey`: at one instant names in symbol order,
 /// and a name's quotes before its prints, which the fold signs alike in either order.
 fn merged(updates: Vec<QuoteEvent>, mut prints: Vec<PrintUpdate>) -> Vec<FoldEvent> {
-    prints.sort_by(|left, right| print_order(left).cmp(&print_order(right)));
+    prints.sort_by_cached_key(TapeKey::print);
     let mut events = Vec::with_capacity(updates.len() + prints.len() + 1);
     let mut prints = prints.into_iter().peekable();
     for update in updates {
@@ -1264,12 +1257,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::common::fold::event::QuoteSides;
     use crate::common::market::trade_bars::{ConditionLetter, Tape};
+    use crate::common::market::{Price, Shares};
 
-    /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
-    const HALTS: crate::common::fold::halt::HaltRule =
-        crate::common::fold::halt::HaltRule::Conditions {
-            unresumed_pause: TimeDelta::seconds(60),
-        };
     use parquet::data_type::ByteArray;
     use parquet::file::statistics::ValueStatistics;
 
@@ -1283,6 +1272,14 @@ pub(crate) mod tests {
     use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
     use arrow_array::builder::{ListBuilder, StringBuilder};
+
+    /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
+    fn halts() -> crate::common::fold::halt::HaltRule {
+        crate::common::fold::halt::HaltRule::Conditions {
+            unresumed_pause: crate::common::fold::halt::HaltSpan::new(TimeDelta::seconds(60))
+                .unwrap(),
+        }
+    }
 
     /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
     pub(super) fn session() -> TradingSession {
@@ -1606,7 +1603,8 @@ pub(crate) mod tests {
     }
 
     /// Before the open only a pause or resumption within the pre-open halt window is read, the halt state a name opens
-    /// in: one before the window and a firm quote then are left out, and an unreadable one is neither read nor refused.
+    /// in: one before the window and a firm quote then are left out, and an unreadable one, which may have been a
+    /// pause, is refused and counted as it is in session.
     #[test]
     fn test_only_halts_are_read_before_the_open() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
@@ -1671,7 +1669,51 @@ pub(crate) mod tests {
                 ("clock", "", 0),
             ]
         );
-        assert_eq!(tape.refused().count(), 0);
+        assert_eq!(
+            tape.refused().first(),
+            Some(&RowRefusal::QuoteCondition {
+                symbol: symbol("BBB"),
+                known_at: instant(-20_000),
+                spelled: "999".to_string(),
+            })
+        );
+        assert_eq!(tape.refused().count(), 1);
+    }
+
+    /// Rows of one instant and name with equal sides order by class, as the stream's events do, never by the
+    /// participant's stamp, which the stream does not key on: a touch before a pause whatever their venue stamps.
+    #[test]
+    fn test_an_instants_quotes_order_by_class_not_participant() {
+        let row = |participant: i64, class: QuoteClass| QuoteRow {
+            known_at: instant(0),
+            symbol: symbol("AAA"),
+            sides: [
+                Some(10_000_000),
+                Some(10_010_000),
+                Some(100_000_000),
+                Some(100_000_000),
+            ],
+            participant: ParticipantStamp::Read(Some(instant(participant))),
+            class,
+        };
+        let events = quote_events(
+            vec![
+                row(-1, QuoteClass::Touch),
+                row(
+                    -2,
+                    QuoteClass::Halt(crate::common::market::quote_conditions::Halt::Paused),
+                ),
+            ],
+            &mut Noted::default(),
+        );
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| match event {
+                QuoteEvent::Touch(_) => "touch",
+                QuoteEvent::Halt(_) => "halt",
+            })
+            .collect();
+        assert_eq!(kinds, ["touch", "halt"]);
     }
 
     /// A Massive quote is a touch only when firm: a withdrawn or unqualified one updates nothing and is counted
@@ -2080,7 +2122,7 @@ pub(crate) mod tests {
             Some(&RowRefusal::NoSize {
                 symbol: symbol("AAA"),
                 known_at: instant(2_000),
-                column: "ask_size"
+                column: SizeColumn::AskSize
             })
         );
     }
@@ -2202,7 +2244,7 @@ pub(crate) mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let mut fold = EventFold::open(&session(), point_in_time, members(), HALTS).unwrap();
+        let mut fold = EventFold::open(&session(), point_in_time, members(), halts()).unwrap();
         let mut reads = Vec::new();
         for event in tape.events() {
             fold.apply(event, |read| reads.push(read)).unwrap();
@@ -2678,7 +2720,7 @@ pub(crate) mod tests {
             Some(&RowRefusal::NoSize {
                 symbol: symbol("AAA"),
                 known_at: instant(5_000),
-                column: "bid_size",
+                column: SizeColumn::BidSize,
             })
         );
     }
@@ -2747,7 +2789,7 @@ pub(crate) mod tests {
                 Some(RowRefusal::NoSize {
                     symbol: aaa.clone(),
                     known_at,
-                    column: "size"
+                    column: SizeColumn::Size
                 })
             )
         );

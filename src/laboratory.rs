@@ -38,16 +38,6 @@ use crate::laboratory::source::{Source, digest_of};
 use crate::records::{RESHIPPED_DAYS, ShipFailure, contents, merge_into};
 use crate::storage::{Bucket, BucketError};
 
-/// Binds a study's DuckDB to the scratch ticks and the archive, as the variables `scratch` and `archive`, in the
-/// buckets named by `AWS_S3_PROFILE_BUCKET_NAME` and `AWS_S3_ARCHIVE_BUCKET_NAME`.
-pub const BUCKET_PREAMBLE: &str = "
-SET TimeZone='UTC';
-INSTALL httpfs; LOAD httpfs; INSTALL aws; LOAD aws;
-CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'us-east-1');
-SET VARIABLE scratch = 's3://' || getenv('AWS_S3_PROFILE_BUCKET_NAME') || '/scratch/ticks';
-SET VARIABLE archive = 's3://' || getenv('AWS_S3_ARCHIVE_BUCKET_NAME');
-";
-
 /// One run of study code: its journal, what it is about, the code it runs, the machine it runs on, and when it opened.
 pub struct Study {
     journal: Journal,

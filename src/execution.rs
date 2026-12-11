@@ -152,11 +152,13 @@ impl JournalFailure {
 }
 
 /// Sends the orders that take `book` to `target` that the guard passes at `prices`, journaling the held-back ones
-/// first. Orders go in waves, sells then buys and each side's reducing legs before its increasing ones, every order of
-/// a wave followed at once so no name waits on another's fill or cancel; execution stops after a wave with an
-/// unresolved order so none overlaps it. Ids are drawn from `sequence`, and an open beyond zero is held unless the close
-/// before it filled whole. A failed tradability read is journaled and holds every order as unread; each submission
-/// carries its symbol's top of book from `quotes`, or why it had none, and is priced from it by `Pricing::of`.
+/// first. Orders go in waves, every reducing leg before any increasing one and sells before buys within each, every
+/// order of a wave followed at once so no name waits on another's fill or cancel; execution stops after a wave with an
+/// unresolved order so none overlaps it, and a submission the journal refuses still follows those of its wave already
+/// journaled, so no write-ahead record is left without its order. Ids are drawn from `sequence`, and an open beyond
+/// zero is held unless the close before it filled whole. A failed tradability read is journaled and holds every order
+/// as unread; each submission carries its symbol's top of book from `quotes`, or why it had none, and is priced from
+/// it by `Pricing::of`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -206,12 +208,14 @@ pub async fn execute(
     }
     for wave in waves(guarded.passed()) {
         let mut requests = Vec::new();
+        let mut refused = None;
         for order in wave {
             if unclosed.holds(order) {
                 let held = OrderGuarded::new(order, GuardCause::Unclosed);
                 outcomes.push(OrderOutcome::Guarded(held.cause()));
                 if let Err(error) = journal.append(Utc::now(), Observation::OrderGuarded(held)) {
-                    return Err(JournalFailure::new(outcomes, error));
+                    refused = Some(error);
+                    break;
                 }
                 continue;
             }
@@ -225,7 +229,8 @@ pub async fn execute(
                 Utc::now(),
                 Observation::OrderSubmitted(OrderSubmitted::of(&request, quote)),
             ) {
-                return Err(JournalFailure::new(outcomes, error));
+                refused = Some(error);
+                break;
             }
             requests.push(request);
         }
@@ -235,6 +240,11 @@ pub async fn execute(
                 .map(|request| follow(broker, request, patience)),
         )
         .await;
+        // Submissions already journaled are still sent, so no write-ahead record is left without its order.
+        if let Some(error) = refused {
+            outcomes.extend(followed.into_iter().map(|(_, outcome)| outcome));
+            return Err(JournalFailure::new(outcomes, error));
+        }
         let mut stop = false;
         let mut observations = Vec::new();
         // Every order of the wave was followed, so each outcome is kept before any is journaled.
@@ -261,9 +271,9 @@ pub async fn execute(
     Ok(outcomes)
 }
 
-/// `orders` in the waves they go out in: sells then buys, and on each side the reducing legs before the increasing
-/// ones, so a sale frees cash before a buy spends it and a name's open beyond zero follows its close; each wave keeps
-/// the orders' own order.
+/// `orders` in the waves they go out in: every reducing leg before any increasing one, and sells before buys within
+/// each, so a cover never waits on a new short and a name's open beyond zero follows its close; each wave keeps the
+/// orders' own order.
 fn waves(orders: &[Order]) -> Vec<Vec<&Order>> {
     let wave = |side: Side, leg: Leg| -> Vec<&Order> {
         orders
@@ -273,8 +283,8 @@ fn waves(orders: &[Order]) -> Vec<Vec<&Order>> {
     };
     [
         wave(Side::Sell, Leg::Reducing),
-        wave(Side::Sell, Leg::Increasing),
         wave(Side::Buy, Leg::Reducing),
+        wave(Side::Sell, Leg::Increasing),
         wave(Side::Buy, Leg::Increasing),
     ]
     .into_iter()
@@ -1887,6 +1897,64 @@ mod tests {
                 .outcomes
                 .iter()
                 .all(|outcome| matches!(outcome, OrderOutcome::Closed(Some(_))))
+        );
+    }
+
+    /// A journal refusing the second submission of a wave still follows the first, already journaled, so no
+    /// write-ahead record is left without its order, and hands its outcome back.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_journal_refusing_a_submission_follows_the_waves_journaled_ones() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1); 2], &[]);
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        // The tradability read is the first record and the first submission the second.
+        journal.refuse_from(3);
+        let halted = execute(
+            &broker,
+            &mut journal,
+            &mut OrderSequence::default(),
+            &Book::default(),
+            &buying(&["AAPL", "SPY"], 1),
+            &BTreeMap::new(),
+            &MarketState::empty(),
+            wide(),
+            patient(),
+        )
+        .await
+        .unwrap_err();
+        let events = journaled(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(events, ["tradability_read", "order_submitted"]);
+        assert_eq!(broker.calls(), ["submit"]);
+        let fills: Vec<Option<u64>> = halted.outcomes.iter().map(shares_filled).collect();
+        assert_eq!(fills, [Some(1)]);
+    }
+
+    /// Every reducing leg goes before any increasing one: from 2 QQQ short and 1 AAPL long to 2 SPY short, the AAPL
+    /// sale and the QQQ cover go out before the SPY short.
+    #[test]
+    fn test_reducing_legs_go_before_increasing_ones() {
+        let book = holding(0, &[("QQQ", -2_000_000), ("AAPL", 1_000_000)]);
+        let target = Target::new(BTreeMap::from([(
+            Symbol::new("SPY").unwrap(),
+            Holding::short(Shares::whole(2).unwrap()).unwrap(),
+        )]));
+        let orders = orders(&book, &target);
+        let waves: Vec<Vec<(String, Side, Leg)>> = waves(&orders)
+            .iter()
+            .map(|wave| {
+                wave.iter()
+                    .map(|order| (order.symbol().to_string(), order.side(), order.leg()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            waves,
+            [
+                vec![("AAPL".to_string(), Side::Sell, Leg::Reducing)],
+                vec![("QQQ".to_string(), Side::Buy, Leg::Reducing)],
+                vec![("SPY".to_string(), Side::Sell, Leg::Increasing)],
+            ]
         );
     }
 

@@ -11,7 +11,7 @@ use strum::IntoEnumIterator;
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
 use crate::common::fold::event::{EventNumber, QuoteSides};
-pub use crate::common::fold::halt::{HaltRule, HaltSignal, QuoteGap, QuoteGapRefusal};
+pub use crate::common::fold::halt::{HaltRule, HaltSignal, HaltSpan, HaltSpanRefusal, HaltState};
 use crate::common::fold::halt::{NameHalt, Span};
 use crate::common::fold::read::{Feature, FeatureValue, IndexName, Read};
 pub use crate::common::fold::timing::Horizon;
@@ -799,7 +799,7 @@ impl Labeler {
             self.undecided
                 .entry(symbol.clone())
                 .or_default()
-                .push((from, to));
+                .push(Span::new(from, to));
         }
     }
 
@@ -823,7 +823,7 @@ impl Labeler {
     }
 
     /// Whether `symbol` is halted at `at` under the labeler's rule, and what says so.
-    pub fn halted(&self, symbol: &Symbol, at: DateTime<Utc>) -> Option<HaltSignal> {
+    pub fn halted(&self, symbol: &Symbol, at: DateTime<Utc>) -> HaltState {
         self.halt(symbol).at(at, self.rule)
     }
 
@@ -851,7 +851,7 @@ impl Labeler {
             || self
                 .spans
                 .get(symbol)
-                .is_some_and(|spans| spans.iter().any(|(start, end)| *start < to && *end > from))
+                .is_some_and(|spans| spans.iter().any(|span| span.overlaps(from, to)))
     }
 
     /// Settles the probes of `symbol` waiting on an event at `known_at`: one not halted whose silence ran short of the
@@ -1293,7 +1293,7 @@ mod tests {
             instant(milliseconds),
             DecisionQuote::Quoted(LastQuote::of_standing(&standing(quoted_at, bid, ask))),
             Features::measure(|_| Ok(20.0)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 
@@ -1309,7 +1309,7 @@ mod tests {
             RestingWindow::from_seconds(seconds(resting)),
             &session(),
             HaltRule::Conditions {
-                unresumed_pause: TimeDelta::seconds(60),
+                unresumed_pause: HaltSpan::new(TimeDelta::seconds(60)).unwrap(),
             },
         )
     }
@@ -1530,14 +1530,20 @@ mod tests {
             RestingWindow::from_seconds(seconds(60)),
             &session(),
             HaltRule::Conditions {
-                unresumed_pause: TimeDelta::seconds(120),
+                unresumed_pause: HaltSpan::new(TimeDelta::seconds(120)).unwrap(),
             },
         );
         labeler.observe(&halt("AAA", 1_000, Halt::Paused), |_| {});
         labeler.observe(&quote("AAA", 62_000, two_sided(990, 992)), |_| {});
-        assert!(labeler.halted(&symbol("AAA"), instant(0)).is_some());
+        assert_eq!(
+            labeler.halted(&symbol("AAA"), instant(0)),
+            HaltState::Halted(HaltSignal::Condition)
+        );
         labeler.observe(&quote("AAA", 121_500, two_sided(990, 992)), |_| {});
-        assert!(!labeler.halted(&symbol("AAA"), instant(0)).is_some());
+        assert_eq!(
+            labeler.halted(&symbol("AAA"), instant(0)),
+            HaltState::Trading
+        );
     }
 
     /// A pause no resumption code closes ends at the first firm quote after a print of the name, or after
@@ -1558,11 +1564,14 @@ mod tests {
             labeler.observe(&halt("AAA", 1_000, Halt::Paused), |labeled| {
                 labels.push(labeled)
             });
-            assert!(labeler.halted(&symbol("AAA"), instant(0)).is_some());
+            assert_eq!(
+                labeler.halted(&symbol("AAA"), instant(0)),
+                HaltState::Halted(HaltSignal::Condition)
+            );
             for event in events {
                 labeler.observe(&event, |labeled| labels.push(labeled));
             }
-            let still = labeler.halted(&symbol("AAA"), instant(0)).is_some();
+            let still = labeler.halted(&symbol("AAA"), instant(0)) != HaltState::Trading;
             labeler.close(|labeled| labels.push(labeled));
             let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
             (five.exit_at(), still)
@@ -1591,23 +1600,23 @@ mod tests {
         );
     }
 
-    /// A quote gap is positive: zero and a negative span are refused with the gap they named, a second is taken.
+    /// A halt span is positive: zero and a negative span are refused with the span they named, a second is taken.
     #[test]
-    fn test_a_quote_gap_refuses_a_non_positive_span() {
+    fn test_a_halt_span_refuses_a_non_positive_span() {
         assert_eq!(
-            QuoteGap::new(TimeDelta::zero()),
-            Err(QuoteGapRefusal::NotPositive {
-                gap: TimeDelta::zero()
+            HaltSpan::new(TimeDelta::zero()),
+            Err(HaltSpanRefusal::NotPositive {
+                span: TimeDelta::zero()
             })
         );
         assert_eq!(
-            QuoteGap::new(TimeDelta::seconds(-1)),
-            Err(QuoteGapRefusal::NotPositive {
-                gap: TimeDelta::seconds(-1)
+            HaltSpan::new(TimeDelta::seconds(-1)),
+            Err(HaltSpanRefusal::NotPositive {
+                span: TimeDelta::seconds(-1)
             })
         );
         assert_eq!(
-            QuoteGap::new(TimeDelta::seconds(1)).map(QuoteGap::span),
+            HaltSpan::new(TimeDelta::seconds(1)).map(HaltSpan::span),
             Ok(TimeDelta::seconds(1))
         );
     }
@@ -1617,7 +1626,7 @@ mod tests {
             &ForwardHorizons::from_seconds([seconds(5)].into()),
             RestingWindow::from_seconds(seconds(resting)),
             &session(),
-            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()),
+            HaltRule::QuoteGap(HaltSpan::new(TimeDelta::seconds(60)).unwrap()),
         )
     }
 
@@ -1662,9 +1671,18 @@ mod tests {
     fn test_a_silence_already_long_enough_at_a_read_halts_the_name() {
         let mut labeler = gapped(60);
         labeler.observe(&quote("AAA", 0, two_sided(1000, 1002)), |_| {});
-        assert!(!labeler.halted(&symbol("AAA"), instant(30_000)).is_some());
-        assert!(labeler.halted(&symbol("AAA"), instant(61_000)).is_some());
-        assert!(!labeler.halted(&symbol("BBB"), instant(61_000)).is_some());
+        assert_eq!(
+            labeler.halted(&symbol("AAA"), instant(30_000)),
+            HaltState::Trading
+        );
+        assert_eq!(
+            labeler.halted(&symbol("AAA"), instant(61_000)),
+            HaltState::Halted(HaltSignal::QuoteGap)
+        );
+        assert_eq!(
+            labeler.halted(&symbol("BBB"), instant(61_000)),
+            HaltState::Trading
+        );
     }
 
     /// A label emitted inside a stretch later found to be a silence is counted once the silence ends, not missed for
@@ -1709,7 +1727,7 @@ mod tests {
             &ForwardHorizons::from_seconds([seconds(5)].into()),
             RestingWindow::from_seconds(seconds(60)),
             &session(),
-            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()),
+            HaltRule::QuoteGap(HaltSpan::new(TimeDelta::seconds(60)).unwrap()),
         );
         let mut labels = Vec::new();
         for event in [
@@ -1788,9 +1806,9 @@ mod tests {
     fn test_the_conditions_rule_journals_its_pause_in_milliseconds() {
         assert_eq!(
             HaltRule::Conditions {
-                unresumed_pause: TimeDelta::milliseconds(1_500)
+                unresumed_pause: HaltSpan::new(TimeDelta::milliseconds(1_500)).unwrap(),
             }
-            .setting(),
+            .to_string(),
             "conditions_unresumed_pause_milliseconds=1500"
         );
     }
@@ -1799,11 +1817,11 @@ mod tests {
     #[test]
     fn test_the_quote_gap_rule_journals_its_gap_in_milliseconds() {
         assert_eq!(
-            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::milliseconds(1_500)).unwrap()).setting(),
+            HaltRule::QuoteGap(HaltSpan::new(TimeDelta::milliseconds(1_500)).unwrap()).to_string(),
             "conditions_and_quote_gap_milliseconds=1500"
         );
         assert_eq!(
-            HaltRule::QuoteGap(QuoteGap::new(TimeDelta::seconds(60)).unwrap()).setting(),
+            HaltRule::QuoteGap(HaltSpan::new(TimeDelta::seconds(60)).unwrap()).to_string(),
             "conditions_and_quote_gap_milliseconds=60000"
         );
     }
@@ -2529,7 +2547,7 @@ mod tests {
             instant(500),
             crossed,
             Features::measure(|_| Ok(1.0)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         );
         assert_eq!(
             event_row(&untouched, &exit, &resting),
@@ -2543,7 +2561,7 @@ mod tests {
                 instant(500),
                 first.touch(),
                 Features::measure(|_| Ok(basis_points)),
-                None,
+                crate::common::fold::halt::HaltState::Trading,
             );
             assert_eq!(
                 event_row(&negative, &exit, &resting),

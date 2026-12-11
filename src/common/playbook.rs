@@ -11,7 +11,7 @@ use crate::common::cost::model::{CostModel, CostPin};
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
-use crate::common::fold::timing::{Horizon, LongestHorizon, ModelReadDelay, ReadDelay};
+use crate::common::fold::timing::{ForecastTiming, Horizon, ReadDelay};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::registry::{Digest, Model, ModelName, ModelPin};
@@ -389,29 +389,23 @@ impl Playbook {
         })
     }
 
-    /// The longest horizon any forecast entry holds for, from which the entry window's end is derived; `Unforecast`
-    /// when no entry forecasts.
-    pub fn longest_horizon(&self) -> LongestHorizon {
+    /// What every forecast entry was read under and held for: the one read delay parsing holds them to and the
+    /// longest horizon any holds for, from which the entry window's end is derived; `Unforecast` when none forecasts.
+    pub fn forecast_timing(&self) -> ForecastTiming {
         self.entries
             .iter()
             .filter_map(|entry| match &entry.choice {
-                Choice::Forecast(forecast) => Some(forecast.horizon),
+                Choice::Forecast(forecast) => Some((forecast.read_delay, forecast.horizon)),
                 Choice::Flat | Choice::Noise { .. } => None,
             })
-            .max()
-            .map_or(LongestHorizon::Unforecast, LongestHorizon::Within)
-    }
-
-    /// The read delay every forecast entry's model was read under, which parsing holds to one; `Unforecast` when no
-    /// entry forecasts.
-    pub fn read_delay(&self) -> ModelReadDelay {
-        self.entries
-            .iter()
-            .find_map(|entry| match &entry.choice {
-                Choice::Forecast(forecast) => Some(forecast.read_delay),
-                Choice::Flat | Choice::Noise { .. } => None,
-            })
-            .map_or(ModelReadDelay::Unforecast, ModelReadDelay::Under)
+            .reduce(|(read_delay, longest), (_, horizon)| (read_delay, longest.max(horizon)))
+            .map_or(
+                ForecastTiming::Unforecast,
+                |(read_delay, longest_horizon)| ForecastTiming::Under {
+                    read_delay,
+                    longest_horizon,
+                },
+            )
     }
 
     /// Whether an entry trades a forecast, which reads the live fold.
@@ -686,6 +680,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::decision::fixtures::cost;
+    use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
     use crate::common::strategy::{Strategy, Target, Trigger};
 
@@ -1203,12 +1198,15 @@ note = "Exercise the afternoon on paper"
             pin("long_ridge"),
         );
         assert_eq!(
-            Playbook::parse(&text).unwrap().longest_horizon(),
+            Playbook::parse(&text)
+                .unwrap()
+                .forecast_timing()
+                .longest_horizon(),
             LongestHorizon::Within(Horizon::After(NonZeroU32::new(900).unwrap()))
         );
         assert_eq!(
-            Playbook::parse(TWO_ENTRIES).unwrap().longest_horizon(),
-            LongestHorizon::Unforecast
+            Playbook::parse(TWO_ENTRIES).unwrap().forecast_timing(),
+            ForecastTiming::Unforecast
         );
     }
 
@@ -1224,8 +1222,11 @@ note = "Exercise the afternoon on paper"
             pin("long_ridge"),
         );
         assert_eq!(
-            Playbook::parse(&agreeing).unwrap().read_delay(),
-            ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000))
+            Playbook::parse(&agreeing).unwrap().forecast_timing(),
+            ForecastTiming::Under {
+                read_delay: ReadDelay::from_milliseconds(1_000),
+                longest_horizon: Horizon::After(NonZeroU32::new(900).unwrap()),
+            }
         );
         let slower = long.replace("= 1000", "= 2500");
         let disagreeing = format!(
@@ -1248,8 +1249,8 @@ note = "Exercise the afternoon on paper"
             "the entry from 12:00:00 reads 2500 ms after an event, another 1000 ms"
         );
         assert_eq!(
-            Playbook::parse(TWO_ENTRIES).unwrap().read_delay(),
-            ModelReadDelay::Unforecast
+            Playbook::parse(TWO_ENTRIES).unwrap().forecast_timing(),
+            ForecastTiming::Unforecast
         );
     }
 
@@ -1266,7 +1267,7 @@ note = "Exercise the afternoon on paper"
                 )]),
                 pin("short_ridge"),
             ))
-            .map(|playbook| playbook.read_delay())
+            .map(|playbook| playbook.forecast_timing().read_delay())
         };
         assert_eq!(
             read_after("60000"),
@@ -1302,7 +1303,7 @@ note = "Exercise the afternoon on paper"
                 ]),
                 pin("short_ridge"),
             ))
-            .map(|playbook| playbook.read_delay())
+            .map(|playbook| playbook.forecast_timing().read_delay())
         };
         assert_eq!(
             read_after("1"),

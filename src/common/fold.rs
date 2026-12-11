@@ -10,6 +10,7 @@ pub mod lettered;
 pub mod lookback;
 pub mod market;
 pub mod name;
+pub mod order;
 pub mod print;
 pub mod read;
 pub mod timing;
@@ -112,15 +113,23 @@ impl Opening {
         }
     }
 
-    /// Whether an event of this kind known at `known_at` is refused as before a session opening at `open`.
-    fn refuses(self, known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
-        let kept = match self {
-            Self::Kept => true,
-            Self::HaltWindow => within_halt_window(known_at, open),
-            Self::Refused => false,
-        };
-        known_at < open && !kept
+    /// Why an event of this kind known at `known_at` is refused as before a session opening at `open`, if it is.
+    fn refuses(self, known_at: DateTime<Utc>, open: DateTime<Utc>) -> Option<BeforeOpen> {
+        match (self, known_at < open) {
+            (Self::Kept | Self::HaltWindow | Self::Refused, false) | (Self::Kept, true) => None,
+            (Self::HaltWindow, true) => {
+                (!within_halt_window(known_at, open)).then_some(BeforeOpen::BeforeHaltWindow)
+            }
+            (Self::Refused, true) => Some(BeforeOpen::OutsideSession),
+        }
     }
+}
+
+/// Why an event before the open is refused: a pause or resumption before the halt window, or a quote or print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeforeOpen {
+    BeforeHaltWindow,
+    OutsideSession,
 }
 
 /// Whether the fold refuses `event`, known at `known_at`, as before a session opening at `open`.
@@ -129,7 +138,7 @@ pub fn refused_before_open(
     known_at: DateTime<Utc>,
     open: DateTime<Utc>,
 ) -> bool {
-    Opening::of(event).refuses(known_at, open)
+    Opening::of(event).refuses(known_at, open).is_some()
 }
 
 /// A read waiting for its instant.
@@ -407,18 +416,21 @@ impl EventFold {
                 symbol: symbol.clone(),
             });
         }
-        if opening.refuses(known_at, open) {
-            return Err(match opening {
-                Opening::HaltWindow => FoldRefusal::BeforeHaltWindow {
+        match opening.refuses(known_at, open) {
+            Some(BeforeOpen::BeforeHaltWindow) => {
+                return Err(FoldRefusal::BeforeHaltWindow {
                     known_at,
                     opens: halt_window_opens(open),
-                },
-                Opening::Refused | Opening::Kept => FoldRefusal::OutsideSession {
+                });
+            }
+            Some(BeforeOpen::OutsideSession) => {
+                return Err(FoldRefusal::OutsideSession {
                     known_at,
                     open,
                     close,
-                },
-            });
+                });
+            }
+            None => {}
         }
         if known_at >= close {
             return Err(FoldRefusal::OutsideSession {
@@ -602,9 +614,11 @@ mod tests {
     use proptest::prelude::*;
 
     /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
-    const HALTS: HaltRule = HaltRule::Conditions {
-        unresumed_pause: TimeDelta::seconds(60),
-    };
+    fn halts() -> HaltRule {
+        HaltRule::Conditions {
+            unresumed_pause: halt::HaltSpan::new(TimeDelta::seconds(60)).unwrap(),
+        }
+    }
 
     use super::context::{SessionContext, weekdays_before};
     use super::decay::HalfLife;
@@ -670,7 +684,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
-        EventFold::open(&session(), point_in_time, members, HALTS).unwrap()
+        EventFold::open(&session(), point_in_time, members, halts()).unwrap()
     }
 
     /// A fold like `fold` drawing from the first ten minutes, which every generated tape lies inside.
@@ -682,7 +696,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA", "BBB"], &["AAA", "BBB"]);
-        EventFold::open(&session(), point_in_time, members, HALTS).unwrap()
+        EventFold::open(&session(), point_in_time, members, halts()).unwrap()
     }
 
     fn two_sided(bid_cents: i64, ask_cents: i64, bid_shares: u64, ask_shares: u64) -> QuoteSides {
@@ -1068,7 +1082,7 @@ mod tests {
             &session(),
             point_in_time,
             members(&["AAA"], &["AAA"]),
-            HALTS,
+            halts(),
         )
         .unwrap();
         let reads = closed(
@@ -1127,7 +1141,7 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let fold = EventFold::open(&session(), point_in_time, members, HALTS).unwrap();
+        let fold = EventFold::open(&session(), point_in_time, members, halts()).unwrap();
         let reads = closed(
             fold,
             &[
@@ -1226,7 +1240,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let members = members(&["AAA"], &["ZZZ"]);
-        let fold = EventFold::open(&session(), point_in_time, members, HALTS).unwrap();
+        let fold = EventFold::open(&session(), point_in_time, members, halts()).unwrap();
         let reads = closed(
             fold,
             &[
@@ -1294,7 +1308,7 @@ mod tests {
             &session(),
             point_in_time,
             members(&["AAA"], &["AAA"]),
-            HALTS,
+            halts(),
         )
         .unwrap();
         assert_eq!(
@@ -1503,7 +1517,7 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         assert_eq!(
-            EventFold::open(&session(), squeezed, members(&[], &["ZZZ"]), HALTS),
+            EventFold::open(&session(), squeezed, members(&[], &["ZZZ"]), halts()),
             Err(OpenRefusal::EmptyEntryWindow(EmptyWindow {
                 start: instant(23_340_000),
                 end: instant(23_340_000),
@@ -1531,7 +1545,7 @@ mod tests {
                         KnownAtSource::SipStamp,
                     ),
                     Members::new([context], market_set(&["ZZZ"])),
-                    HALTS,
+                    halts(),
                 ),
                 Err(OpenRefusal::ContextOfAnotherSession {
                     symbol: symbol("AAA"),
@@ -1552,7 +1566,7 @@ mod tests {
                     KnownAtSource::SipStamp,
                 ),
                 Members::new([], market_set_for(tomorrow, &["ZZZ"])),
-                HALTS,
+                halts(),
             ),
             Err(OpenRefusal::MarketOfAnotherSession {
                 selected_for: tomorrow,
@@ -1885,22 +1899,22 @@ mod tests {
             quote("AAA", 4_000, two_sided(1000, 1001, 100, 100)),
             quote("AAA", 50_000, two_sided(1000, 1001, 100, 100)),
         ];
-        let halted = |reads: Vec<Read>| -> Vec<(i64, Option<HaltSignal>)> {
+        let halted = |reads: Vec<Read>| -> Vec<(i64, halt::HaltState)> {
             reads
                 .iter()
                 .map(|read| ((read.at() - instant(0)).num_milliseconds(), read.halted()))
                 .collect()
         };
         assert_eq!(
-            halted(closed(fold_under(HALTS), &tape)),
+            halted(closed(fold_under(halts()), &tape)),
             [
-                (500, None),
-                (2_500, Some(HaltSignal::Condition)),
-                (4_500, None),
-                (50_500, None),
+                (500, halt::HaltState::Trading),
+                (2_500, halt::HaltState::Halted(HaltSignal::Condition)),
+                (4_500, halt::HaltState::Trading),
+                (50_500, halt::HaltState::Trading),
             ]
         );
-        let gap = HaltRule::QuoteGap(halt::QuoteGap::new(TimeDelta::seconds(30)).unwrap());
+        let gap = HaltRule::QuoteGap(halt::HaltSpan::new(TimeDelta::seconds(30)).unwrap());
         let silent = [
             quote("AAA", 0, two_sided(1000, 1001, 100, 100)),
             quote("AAA", 29_000, two_sided(1000, 1001, 100, 100)),
@@ -1921,8 +1935,15 @@ mod tests {
         // A read taken off the schedule 30 s after the last quote is inside the gap's silence.
         let off = fold.read(&symbol("AAA"), instant(88_000)).unwrap();
         fold.close(|read| reads.push(read));
-        assert_eq!(halted(reads), [(500, None), (29_500, None), (58_500, None)]);
-        assert_eq!(off.halted(), Some(HaltSignal::QuoteGap));
+        assert_eq!(
+            halted(reads),
+            [
+                (500, halt::HaltState::Trading),
+                (29_500, halt::HaltState::Trading),
+                (58_500, halt::HaltState::Trading)
+            ]
+        );
+        assert_eq!(off.halted(), halt::HaltState::Halted(HaltSignal::QuoteGap));
     }
 
     /// A pause known before the open with no resumption refuses the name's first read, its unresumed pause counted
@@ -1941,11 +1962,11 @@ mod tests {
                 &session(),
                 point_in_time,
                 members(&["AAA"], &["AAA"]),
-                HALTS,
+                halts(),
             )
             .unwrap()
         };
-        let halted = |tape: &[FoldEvent]| -> Vec<(i64, Option<HaltSignal>)> {
+        let halted = |tape: &[FoldEvent]| -> Vec<(i64, halt::HaltState)> {
             closed(fold(), tape)
                 .iter()
                 .map(|read| ((read.at() - instant(0)).num_milliseconds(), read.halted()))
@@ -1954,7 +1975,7 @@ mod tests {
         let first_quote = quote("AAA", 1_000, two_sided(1000, 1001, 100, 100));
         assert_eq!(
             halted(&[halt("AAA", -600_000, Halt::Paused), first_quote.clone()]),
-            [(1_500, Some(HaltSignal::Condition))]
+            [(1_500, halt::HaltState::Halted(HaltSignal::Condition))]
         );
         assert_eq!(
             halted(&[
@@ -1962,7 +1983,7 @@ mod tests {
                 halt("AAA", -300_000, Halt::Resumed),
                 first_quote.clone(),
             ]),
-            [(1_500, None)]
+            [(1_500, halt::HaltState::Trading)]
         );
         assert_eq!(
             fold().apply(&quote("AAA", -1, two_sided(1000, 1001, 100, 100)), |_| {}),
@@ -1976,11 +1997,12 @@ mod tests {
 
     fn any_halts() -> impl Strategy<Value = HaltRule> {
         prop_oneof![
-            (0..5_000i64).prop_map(|milliseconds| HaltRule::Conditions {
-                unresumed_pause: TimeDelta::milliseconds(milliseconds)
+            (1..5_000i64).prop_map(|milliseconds| HaltRule::Conditions {
+                unresumed_pause: halt::HaltSpan::new(TimeDelta::milliseconds(milliseconds))
+                    .unwrap()
             }),
             (1..5_000i64).prop_map(|milliseconds| HaltRule::QuoteGap(
-                halt::QuoteGap::new(TimeDelta::milliseconds(milliseconds)).unwrap()
+                halt::HaltSpan::new(TimeDelta::milliseconds(milliseconds)).unwrap()
             )),
         ]
     }
@@ -2227,7 +2249,7 @@ mod tests {
                     Horizon::Close,
                     KnownAtSource::SipStamp,
                 );
-                EventFold::open(&session(), point_in_time, members(traded, &["AAA", "BBB"]), HALTS).unwrap()
+                EventFold::open(&session(), point_in_time, members(traded, &["AAA", "BBB"]), halts()).unwrap()
             };
             let without_ccc: Vec<FoldEvent> = tape
                 .iter()

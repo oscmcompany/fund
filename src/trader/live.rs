@@ -8,45 +8,20 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::common::fold::event::PrintVenue;
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
+use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::Read;
 use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, refused_before_open};
 use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
-use crate::common::market::ticks::Millionths;
+use crate::common::market::ticks::{Millionths, RefusedCasts};
 use crate::common::market::trade_bars::{Correction, MinuteLost, Print, TradeConditions};
-use crate::common::market::{Price, Shares, Symbol};
+use crate::common::market::{Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::order::{DecisionQuote, DecisionQuotes, QuoteAbsence};
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
 use super::{DecisionInterval, MINUTE, MinuteTape, MinuteUnread, decision_before, first_print};
-
-/// Where an event sits among one instant's events of one name, as the tape orders them: quotes by their sides in
-/// millionths and class, then prints by price, shares, sweep, venue and whether they set the high and low.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Placed {
-    Quote {
-        sides: [Option<i128>; 4],
-        class: QuoteClass,
-    },
-    Print {
-        price: Price,
-        shares: Shares,
-        sweep: bool,
-        off_exchange: bool,
-        sets_high_low: bool,
-    },
-}
-
-/// An event's place in the tape's order: by instant, then name, then `Placed`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TapeKey {
-    known_at: DateTime<Utc>,
-    symbol: Symbol,
-    placed: Placed,
-}
 
 /// A decoded event with its place in the tape's order.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +36,7 @@ impl Keyed {
     }
 
     pub fn known_at(&self) -> DateTime<Utc> {
-        self.key.known_at
+        self.key.known_at()
     }
 }
 
@@ -179,19 +154,23 @@ impl Decoder {
     }
 
     /// A frame's events for the fold, in the order sent, with each message that became none tallied, a quote or print
-    /// before the open among them; trades, cancels and corrections of the bars' names go to `tape`, and the latest
-    /// stamp among its quotes and trades.
+    /// before the open among them, and each value that did not cast counted into `casts` as the archive counts it;
+    /// trades, cancels and corrections of the bars' names go to `tape`, with the latest stamp among its quotes and
+    /// trades.
     pub fn frame(
         &self,
         messages: Vec<StreamMessage>,
         tape: &StreamedTape,
         undecoded: &mut Tally<Undecoded>,
+        casts: &mut RefusedCasts,
     ) -> Vec<Keyed> {
         let mut events = Vec::new();
         let mut delivered: Option<DateTime<Utc>> = None;
         for message in messages {
             match message {
-                StreamMessage::Quote(tick) => {
+                StreamMessage::Quote(quote) => {
+                    casts.absorb(&quote.refused);
+                    let tick = quote.tick;
                     delivered = delivered.max(tick.timestamp);
                     let Ok(symbol) = Symbol::new(&tick.ticker) else {
                         undecoded.add(Undecoded::Ticker);
@@ -218,11 +197,7 @@ impl Decoder {
                             let known_at =
                                 tick.timestamp.expect("a decoded quote carries its stamp");
                             events.push(Keyed {
-                                key: TapeKey {
-                                    known_at,
-                                    symbol,
-                                    placed: Placed::Quote { sides, class },
-                                },
+                                key: TapeKey::quote(known_at, symbol, sides, class),
                                 event,
                             });
                         }
@@ -231,6 +206,7 @@ impl Decoder {
                     }
                 }
                 StreamMessage::Trade(trade) => {
+                    casts.absorb(&trade.refused);
                     delivered = delivered.max(trade.tick.timestamp);
                     let Ok(symbol) = Symbol::new(&trade.tick.ticker) else {
                         undecoded.add(Undecoded::Ticker);
@@ -244,17 +220,7 @@ impl Decoder {
                     }
                     match lettered::print_event(symbol.clone(), &trade.tick, &self.conditions) {
                         Ok(print) => events.push(Keyed {
-                            key: TapeKey {
-                                known_at: print.known_at(),
-                                symbol,
-                                placed: Placed::Print {
-                                    price: print.price(),
-                                    shares: print.shares(),
-                                    sweep: print.sweep(),
-                                    off_exchange: print.venue() == PrintVenue::OffExchange,
-                                    sets_high_low: print.sets_high_low(),
-                                },
-                            },
+                            key: TapeKey::print(&print),
                             event: FoldEvent::Print(print),
                         }),
                         Err(TickRefusal::NoSipStamp)
@@ -264,7 +230,10 @@ impl Decoder {
                         | Err(TickRefusal::NoShares) => undecoded.add(Undecoded::Refused),
                     }
                 }
-                StreamMessage::Correction(correction) => tape.correct(correction),
+                StreamMessage::Correction(correction) => {
+                    casts.absorb(&correction.corrected.refused);
+                    tape.correct(correction);
+                }
                 StreamMessage::Cancel(cancel) => tape.cancel(&cancel),
                 StreamMessage::Success { .. }
                 | StreamMessage::Error { .. }
@@ -277,7 +246,7 @@ impl Decoder {
         }
         // Before the open only what the fold keeps is held, so a stream opened early holds no backlog of quotes.
         let decoded = events.len();
-        events.retain(|keyed| !refused_before_open(&keyed.event, keyed.key.known_at, self.open));
+        events.retain(|keyed| !refused_before_open(&keyed.event, keyed.key.known_at(), self.open));
         for _ in events.len()..decoded {
             undecoded.add(Undecoded::BeforeOpen);
         }
@@ -285,11 +254,17 @@ impl Decoder {
     }
 }
 
-/// A held event, ordered by its place in the tape and then by arrival.
-#[derive(Debug, Clone, PartialEq)]
+/// A held event, ordered and compared by its place in the tape and then by arrival, which no two share.
+#[derive(Debug, Clone)]
 struct Held {
     keyed: Keyed,
     arrival: u64,
+}
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
 }
 
 impl Eq for Held {}
@@ -368,7 +343,7 @@ impl LiveFold {
     pub fn tick(&mut self, now: DateTime<Utc>, mut emit: impl FnMut(Read)) {
         let through = now - self.window;
         while let Some(Reverse(held)) = self.held.peek()
-            && held.keyed.key.known_at <= through
+            && held.keyed.key.known_at() <= through
         {
             let Some(Reverse(held)) = self.held.pop() else {
                 break;
@@ -376,7 +351,7 @@ impl LiveFold {
             let after_read = self
                 .fold
                 .released_through()
-                .is_some_and(|released| held.keyed.key.known_at <= released);
+                .is_some_and(|released| held.keyed.key.known_at() <= released);
             match self.fold.apply(&held.keyed.event, &mut emit) {
                 Ok(_) if after_read => self.late.add(Late::AfterRead),
                 Ok(_) => {}
@@ -397,7 +372,7 @@ impl LiveFold {
         let held = self
             .held
             .peek()
-            .map(|Reverse(held)| held.keyed.key.known_at);
+            .map(|Reverse(held)| held.keyed.key.known_at());
         held.into_iter()
             .chain(self.fold.next_due())
             .min()
@@ -432,8 +407,8 @@ impl LiveFold {
     }
 }
 
-/// The fold's touch for each name, the quote in force's one home, unquoted for a name with no quote stamped after the
-/// stream was last lost.
+/// The fold's touch for each name, the quote in force's one home, unquoted for a name whose quote was stamped before
+/// the stream was last lost.
 #[derive(Debug, Clone, Copy)]
 pub struct FoldQuotes<'a> {
     fold: &'a EventFold,
@@ -451,15 +426,14 @@ fn quoted_at(quote: DecisionQuote) -> Option<DateTime<Utc>> {
 }
 
 impl FoldQuotes<'_> {
-    /// `touch` as an order may read it, unquoted when it was stamped at or before the stream was last lost.
+    /// `touch` as an order may read it, unquoted when it was stamped at or before the stream was last lost; a touch
+    /// already unquoted keeps its own cause.
     pub fn after_loss(&self, touch: DecisionQuote) -> DecisionQuote {
-        match self.lost {
-            Some(since) if quoted_at(touch).is_none_or(|latest| latest <= since) => {
-                DecisionQuote::Unquoted {
-                    cause: QuoteAbsence::StreamLost { since },
-                }
-            }
-            Some(_) | None => touch,
+        match (self.lost, quoted_at(touch)) {
+            (Some(since), Some(latest)) if latest <= since => DecisionQuote::Unquoted {
+                cause: QuoteAbsence::StreamLost { since },
+            },
+            (Some(_), Some(_)) | (None, _) | (_, None) => touch,
         }
     }
 }
@@ -480,13 +454,43 @@ pub enum Unmatched {
 }
 
 /// Where a kept trade stands: its stamp, then its arrival.
-type Place = (DateTime<Utc>, u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    stamp: DateTime<Utc>,
+    arrival: u64,
+}
+
+impl Place {
+    /// Before every trade stamped at `stamp`, as a range's bound.
+    fn before(stamp: DateTime<Utc>) -> Self {
+        Self { stamp, arrival: 0 }
+    }
+}
+
+/// The code of the exchange a trade printed on, as the stream spells it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ExchangeCode(String);
 
 /// A trade's name, the exchange it printed on and the id that exchange gave it, by which a cancel or correction names
 /// it; an id is unique only within one name's prints on one exchange.
-type Named = (Symbol, Option<String>, u64);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Named {
+    symbol: Symbol,
+    exchange: Option<ExchangeCode>,
+    id: u64,
+}
 
-/// A span the stream was down: from the start of the minute holding the latest stamp it had delivered, so a trade of
+impl Named {
+    fn new(symbol: Symbol, exchange: Option<String>, id: u64) -> Self {
+        Self {
+            symbol,
+            exchange: exchange.map(ExchangeCode),
+            id,
+        }
+    }
+}
+
+/// A span the stream was down: from the start of the minute holding the latest trade it had delivered, so a trade of
 /// that minute in flight at the loss is read back, until it subscribed again, open while down.
 #[derive(Debug, Clone, Copy)]
 struct Down {
@@ -505,6 +509,8 @@ struct Prints {
     refused: u64,
     down: Vec<Down>,
     delivered: Option<DateTime<Utc>>,
+    /// The latest stamp among the trades kept, which a quote stamped later does not advance.
+    traded: Option<DateTime<Utc>>,
     /// Each minute some of whose trades were let go for age, with the stamp of the trade whose arrival first let one
     /// go; trades go oldest first, so a minute before one listed holds none of its own.
     let_go: BTreeMap<DateTime<Utc>, DateTime<Utc>>,
@@ -548,6 +554,7 @@ impl StreamedTape {
                     until: None,
                 }],
                 delivered: None,
+                traded: None,
                 let_go: BTreeMap::new(),
             }),
             retain,
@@ -560,13 +567,14 @@ impl StreamedTape {
         prints.delivered = prints.delivered.max(Some(at));
     }
 
-    /// Opens a down span from the start of the minute holding the latest stamp delivered, or `now` before any, unless
-    /// one is open.
+    /// Opens a down span, unless one is open, from the start of the minute holding the later of the latest trade kept
+    /// and the last subscription, else `now`; a quote does not move it, since an earlier trade may be in flight.
     pub fn lost(&self, now: DateTime<Utc>) {
         let mut prints = self.lock();
         let open = prints.down.last().is_some_and(|down| down.until.is_none());
         if !open {
-            let since = minute_of(prints.delivered.unwrap_or(now));
+            let subscribed = prints.down.last().and_then(|down| down.until);
+            let since = minute_of(prints.traded.max(subscribed).unwrap_or(now));
             prints.down.push(Down { since, until: None });
         }
     }
@@ -609,7 +617,7 @@ impl StreamedTape {
         let prints = self.lock();
         prints
             .by_stamp
-            .range((start, 0)..(end, 0))
+            .range(Place::before(start)..Place::before(end))
             .map(|(_, (_, outcome))| outcome)
             .filter(|outcome| match outcome {
                 AlpacaTradeOutcome::Print { print, .. } => symbols.contains(print.symbol()),
@@ -637,16 +645,17 @@ impl StreamedTape {
                 return;
             }
         };
-        let named = id.map(|id| (symbol, exchange, id));
+        let named = id.map(|id| Named::new(symbol, exchange, id));
+        prints.traded = prints.traded.max(Some(stamp));
         Self::keep(&mut prints, stamp, named, outcome);
         let before = stamp - self.retain;
-        while let Some(((oldest, _), _)) = prints.by_stamp.first_key_value()
-            && *oldest < before
+        while let Some((oldest, _)) = prints.by_stamp.first_key_value()
+            && oldest.stamp < before
         {
             let Some((place, (named, _))) = prints.by_stamp.pop_first() else {
                 break;
             };
-            prints.let_go.entry(minute_of(place.0)).or_insert(stamp);
+            prints.let_go.entry(minute_of(place.stamp)).or_insert(stamp);
             if let Some(named) = named
                 && prints.by_id.get(&named) == Some(&place)
             {
@@ -662,7 +671,10 @@ impl StreamedTape {
         outcome: AlpacaTradeOutcome,
     ) {
         prints.arrivals += 1;
-        let place = (stamp, prints.arrivals);
+        let place = Place {
+            stamp,
+            arrival: prints.arrivals,
+        };
         if let Some(named) = &named {
             prints.by_id.insert(named.clone(), place);
         }
@@ -686,7 +698,7 @@ impl StreamedTape {
         let named = Symbol::new(&cancel.ticker)
             .ok()
             .zip(cancel.id)
-            .map(|(symbol, id)| (symbol, cancel.exchange.clone(), id));
+            .map(|(symbol, id)| Named::new(symbol, cancel.exchange.clone(), id));
         let unmatched = match named {
             None => Some(Unmatched::Unnamed),
             Some(named) => {
@@ -709,8 +721,8 @@ impl StreamedTape {
         };
         // A correction is reported by the exchange the original printed on.
         let exchange = correction.corrected.tick.exchange.clone();
-        let original = (symbol.clone(), exchange.clone(), original);
-        let Some((stamp, _)) = Self::withdraw(&mut prints, &original) else {
+        let original = Named::new(symbol.clone(), exchange.clone(), original);
+        let Some(Place { stamp, .. }) = Self::withdraw(&mut prints, &original) else {
             prints.unmatched.add(Unmatched::Unheld);
             return;
         };
@@ -745,7 +757,7 @@ impl StreamedTape {
             .corrected
             .tick
             .id
-            .map(|id| (symbol, exchange, id));
+            .map(|id| Named::new(symbol, exchange, id));
         Self::keep(&mut prints, stamp, named, corrected);
     }
 
@@ -847,9 +859,10 @@ impl<R: MinuteTape> MinuteTape for GapFilled<'_, R> {
 #[cfg(test)]
 pub(crate) fn keyed(event: FoldEvent) -> Keyed {
     use crate::common::fold::event::QuoteSides;
+    use crate::common::market::Price;
     let units = |price: Price| Some(i128::from(price.ticks()));
     let shares = |shares: Shares| Some(i128::from(shares.units()));
-    let (known_at, symbol, placed) = match &event {
+    let key = match &event {
         FoldEvent::Quote(update) => {
             let sides = match update.sides() {
                 QuoteSides::TwoSided(sides) => [
@@ -863,41 +876,23 @@ pub(crate) fn keyed(event: FoldEvent) -> Keyed {
                 }
                 QuoteSides::OneSided => [None; 4],
             };
-            let placed = Placed::Quote {
+            TapeKey::quote(
+                update.known_at(),
+                update.symbol().clone(),
                 sides,
-                class: QuoteClass::Touch,
-            };
-            (update.known_at(), update.symbol().clone(), placed)
+                QuoteClass::Touch,
+            )
         }
-        FoldEvent::Halt(update) => (
+        FoldEvent::Halt(update) => TapeKey::quote(
             update.known_at(),
             update.symbol().clone(),
-            Placed::Quote {
-                sides: [None; 4],
-                class: QuoteClass::Halt(update.halt()),
-            },
+            [None; 4],
+            QuoteClass::Halt(update.halt()),
         ),
-        FoldEvent::Print(print) => (
-            print.known_at(),
-            print.symbol().clone(),
-            Placed::Print {
-                price: print.price(),
-                shares: print.shares(),
-                sweep: print.sweep(),
-                off_exchange: print.venue() == PrintVenue::OffExchange,
-                sets_high_low: print.sets_high_low(),
-            },
-        ),
+        FoldEvent::Print(print) => TapeKey::print(print),
         FoldEvent::Depth(_) | FoldEvent::Clock(_) => panic!("only quotes and prints stream"),
     };
-    Keyed {
-        key: TapeKey {
-            known_at,
-            symbol,
-            placed,
-        },
-        event,
-    }
+    Keyed { key, event }
 }
 
 #[cfg(test)]
@@ -911,11 +906,12 @@ mod tests {
     use crate::common::fold::Members;
     use crate::common::fold::context::{DailyLookback, SessionContext};
     use crate::common::fold::event::{QuoteSides, QuoteUpdate};
-    use crate::common::fold::halt::{HaltRule, HaltSignal};
+    use crate::common::fold::halt::{HaltRule, HaltSignal, HaltState};
     use crate::common::fold::market::listed;
     use crate::common::fold::timing::{
-        EntryWindow, Horizon, KnownAtSource, LongestHorizon, ModelReadDelay, PointInTime, ReadDelay,
+        EntryWindow, ForecastTiming, Horizon, KnownAtSource, PointInTime, ReadDelay,
     };
+    use crate::common::market::Price;
     use crate::common::market::industry::Industry;
     use crate::common::time::SessionDate;
     use crate::common::time::SessionRange;
@@ -965,11 +961,14 @@ mod tests {
 
     /// A fold of 2026-10-07 trading AAA, watching BBB, reading a second after each update, under conditions alone.
     fn fold() -> EventFold {
-        fold_under(ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000)))
+        fold_under(ForecastTiming::Under {
+            read_delay: ReadDelay::from_milliseconds(1_000),
+            longest_horizon: Horizon::After(NonZeroU32::new(60).unwrap()),
+        })
     }
 
-    /// The same fold read after `read_delay`, held a minute when it forecasts and to the flatten when it does not.
-    fn fold_under(read_delay: ModelReadDelay) -> EventFold {
+    /// The same fold under `forecasting`.
+    fn fold_under(forecasting: ForecastTiming) -> EventFold {
         let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 7).unwrap());
         let calendar = TradingCalendar::new(
             vec![
@@ -994,20 +993,14 @@ mod tests {
         .unwrap();
         let members = Members::new([context], listed(date, &["AAA"]))
             .watching(BTreeSet::from([symbol("BBB")]));
-        let longest = match read_delay {
-            ModelReadDelay::Under(_) => {
-                LongestHorizon::Within(Horizon::After(NonZeroU32::new(60).unwrap()))
-            }
-            ModelReadDelay::Unforecast => LongestHorizon::Unforecast,
-        };
         let point_in_time = PointInTime::held_for(
-            read_delay,
+            forecasting,
             EntryWindow::new(0, 15),
-            longest,
             KnownAtSource::SipStamp,
         );
         let halts = HaltRule::Conditions {
-            unresumed_pause: TimeDelta::seconds(60),
+            unresumed_pause: crate::common::fold::halt::HaltSpan::new(TimeDelta::seconds(60))
+                .unwrap(),
         };
         EventFold::open(
             calendar.session(date).unwrap(),
@@ -1104,7 +1097,7 @@ mod tests {
     /// by, nothing released waits on a bound, and one arriving behind a later stamp is counted late.
     #[test]
     fn test_an_unforecast_fold_quotes_each_event_on_arrival() {
-        let mut live = LiveFold::new(fold_under(ModelReadDelay::Unforecast));
+        let mut live = LiveFold::new(fold_under(ForecastTiming::Unforecast));
         assert_eq!(live.stale_after(), TimeDelta::zero());
         live.receive(
             vec![quote("BBB", at("14:00:00.200"), 500)],
@@ -1149,7 +1142,7 @@ mod tests {
     }
 
     /// The fold's touch is an order's quote; a watched name has one and is never read, and once the stream is lost no
-    /// name has one until a quote stamped after the loss folds.
+    /// name has one until a quote stamped after the loss folds, while a name never quoted keeps its own cause.
     #[test]
     fn test_a_lost_stream_unquotes_each_name_until_it_quotes_again() {
         let mut live = LiveFold::new(fold());
@@ -1194,9 +1187,7 @@ mod tests {
         assert_eq!(
             live.quotes().decision_quote(&symbol("CCC")),
             DecisionQuote::Unquoted {
-                cause: QuoteAbsence::StreamLost {
-                    since: at("14:00:00")
-                }
+                cause: QuoteAbsence::NoneFolded
             }
         );
     }
@@ -1222,7 +1213,12 @@ mod tests {
             {"T":"q","S":"ZZZ","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T14:00:01Z"},
             {"T":"t","S":"AAA","i":7,"x":"D","p":10.005,"s":5,"c":["@"],"z":"C","t":"2026-10-07T14:00:02Z"}
         ]"#;
-        let events = decoder.frame(read_frame(frame).unwrap(), &tape, &mut undecoded);
+        let events = decoder.frame(
+            read_frame(frame).unwrap(),
+            &tape,
+            &mut undecoded,
+            &mut RefusedCasts::default(),
+        );
         let kinds: Vec<&str> = events
             .iter()
             .map(|keyed| match keyed.event() {
@@ -1250,8 +1246,8 @@ mod tests {
                 .map(|read| (read.at(), read.halted()))
                 .collect::<Vec<_>>(),
             [
-                (at("14:00:01"), Some(HaltSignal::Condition)),
-                (at("14:00:02"), Some(HaltSignal::Condition)),
+                (at("14:00:01"), HaltState::Halted(HaltSignal::Condition)),
+                (at("14:00:02"), HaltState::Halted(HaltSignal::Condition)),
             ]
         );
         assert_eq!(
@@ -1278,7 +1274,12 @@ mod tests {
             {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T13:25:00Z"},
             {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T13:30:05Z"}
         ]"#;
-        let events = decoder.frame(read_frame(frame).unwrap(), &tape, &mut undecoded);
+        let events = decoder.frame(
+            read_frame(frame).unwrap(),
+            &tape,
+            &mut undecoded,
+            &mut RefusedCasts::default(),
+        );
         assert_eq!(
             events
                 .iter()
@@ -1305,7 +1306,7 @@ mod tests {
                 .iter()
                 .map(|read| (read.at(), read.halted()))
                 .collect::<Vec<_>>(),
-            [(at("13:30:06"), Some(HaltSignal::Condition))]
+            [(at("13:30:06"), HaltState::Halted(HaltSignal::Condition))]
         );
         assert_eq!(live.late().total(), 0);
     }
@@ -1330,7 +1331,12 @@ mod tests {
                 {{"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T13:30:05Z"}}
             ]"#
             );
-            let events = decoder.frame(read_frame(&frame).unwrap(), &tape, &mut undecoded);
+            let events = decoder.frame(
+                read_frame(&frame).unwrap(),
+                &tape,
+                &mut undecoded,
+                &mut RefusedCasts::default(),
+            );
             let mut live = LiveFold::new(fold());
             let mut reads = Vec::new();
             live.receive(events, at("13:30:10"), |read| reads.push(read));
@@ -1350,13 +1356,16 @@ mod tests {
         assert_eq!(
             first_read("12:29:59.999"),
             (
-                vec![(at("13:30:06"), None)],
+                vec![(at("13:30:06"), HaltState::Trading)],
                 vec![(Undecoded::BeforeOpen, 1)]
             )
         );
         assert_eq!(
             first_read("12:30:00"),
-            (vec![(at("13:30:06"), Some(HaltSignal::Condition))], vec![])
+            (
+                vec![(at("13:30:06"), HaltState::Halted(HaltSignal::Condition))],
+                vec![]
+            )
         );
     }
 
@@ -1400,6 +1409,23 @@ mod tests {
             .collect()
     }
 
+    /// A loss opens its down span at the minute of the latest trade delivered, not of a later quote, so the minute a
+    /// trade may still be in flight from is read back rather than served as streamed.
+    #[test]
+    fn test_a_loss_opens_at_the_latest_trades_minute() {
+        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
+        tape.subscribed(at("13:59:00"));
+        tape.push(Some(1), trade(1, "14:00:50", 1000));
+        tape.delivered(at("14:01:10"));
+        tape.lost(at("14:01:20"));
+        assert_eq!(
+            tape.coverage(at("14:00:00"), at("14:01:00")),
+            Coverage::Down {
+                since: at("14:00:00")
+            }
+        );
+    }
+
     /// A cancel withdraws the trade it names; a correction withdraws its original and stands the corrected record at
     /// the original's stamp; one naming a trade not held withdraws nothing and is counted; a trade older than the tape
     /// keeps is let go.
@@ -1414,6 +1440,8 @@ mod tests {
             id: Some(1),
             exchange: Some("D".to_string()),
             action: Some("C".to_string()),
+            tape: None,
+            timestamp: None,
         });
         let frame = r#"[{"T":"c","S":"AAA","x":"D","oi":2,"op":10.01,"os":1,"oc":["@"],"ci":4,"cp":10.05,"cs":1,"cc":["@"],"z":"C","t":"2026-10-07T14:00:09Z"},
             {"T":"x","S":"AAA","i":99,"x":"D","p":1,"s":1,"a":"1","z":"C","t":"2026-10-07T14:00:09Z"}]"#;
@@ -1424,7 +1452,12 @@ mod tests {
             TradeConditions::new(BTreeMap::new()),
             at("13:30:00"),
         );
-        decoder.frame(read_frame(frame).unwrap(), &tape, &mut Tally::default());
+        decoder.frame(
+            read_frame(frame).unwrap(),
+            &tape,
+            &mut Tally::default(),
+            &mut RefusedCasts::default(),
+        );
         assert_eq!(
             served(&tape, "14:00:00", "14:01:00"),
             [
@@ -1453,6 +1486,8 @@ mod tests {
             id: Some(2),
             exchange: Some("D".to_string()),
             action: None,
+            tape: None,
+            timestamp: None,
         });
         assert_eq!(tape.unmatched().total(), 2);
     }
@@ -1468,6 +1503,8 @@ mod tests {
             id: Some(7),
             exchange: Some("N".to_string()),
             action: Some("1".to_string()),
+            tape: None,
+            timestamp: None,
         });
         assert_eq!(
             served(&tape, "14:00:00", "14:01:00"),

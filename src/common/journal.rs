@@ -207,9 +207,16 @@ impl Record {
 
 /// What happened, named `<subject>_<past participle>`. Each variant is one whole state change, so a crash can
 /// lose a record but never leave half of one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[derive(
+    Debug, Clone, PartialEq, Serialize, Deserialize, strum::IntoStaticStr, strum::EnumDiscriminants,
+)]
 #[serde(tag = "event_type", content = "payload", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[strum_discriminants(
+    name(ObservationKind),
+    derive(strum::IntoStaticStr),
+    strum(serialize_all = "snake_case")
+)]
 pub enum Observation {
     ConfigurationResolved(ConfigurationResolved),
     PartitionWritten(PartitionWritten),
@@ -906,6 +913,24 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    /// A kind is named as its observation's `event_type` is, so a reader matching a raw line by kind reads its name.
+    #[test]
+    fn test_an_observation_kind_is_named_as_its_event_type() {
+        let tallied = Observation::ReadsTallied(ReadsTallied::default());
+        assert_eq!(
+            <&str>::from(ObservationKind::from(&tallied)),
+            tallied.event_type()
+        );
+        assert_eq!(
+            [
+                ObservationKind::SessionOpened,
+                ObservationKind::TargetDecided
+            ]
+            .map(<&str>::from),
+            ["session_opened", "target_decided"]
+        );
+    }
+
     fn record(commit: Option<Commit>) -> Record {
         let parameters = BTreeMap::from([
             (
@@ -1395,9 +1420,22 @@ mod tests {
             Observation::ReadsTallied({
                 let mut tallied = crate::common::risk::ReadsTallied::default();
                 let symbol = Symbol::new("SPY").unwrap();
-                tallied.add_repeated(&symbol, DecideLatency::new(1_200, Some(40_000)));
-                tallied.add_repeated(&symbol, DecideLatency::new(900, Some(30_000)));
-                tallied.add_stale(&symbol, chrono::TimeDelta::milliseconds(2_500));
+                let at = |text: &str| text.parse().unwrap();
+                tallied.add_repeated(
+                    &symbol,
+                    at("2026-10-07T14:04:01Z"),
+                    DecideLatency::new(1_200, Some(40_000)),
+                );
+                tallied.add_repeated(
+                    &symbol,
+                    at("2026-10-07T14:04:30Z"),
+                    DecideLatency::new(900, Some(30_000)),
+                );
+                tallied.add_stale(
+                    &symbol,
+                    at("2026-10-07T14:04:02Z"),
+                    chrono::TimeDelta::milliseconds(2_500),
+                );
                 tallied
             }),
             Observation::DecisionSkipped(DecisionSkipped::new(
@@ -1465,7 +1503,7 @@ mod tests {
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
-                r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}}}}"#.to_string(),
+                r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}},"between":{"first":"2026-10-07T14:04:01Z","last":"2026-10-07T14:04:30Z"}}}"#.to_string(),
                 r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
                 r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back_exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),

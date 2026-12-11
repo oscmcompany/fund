@@ -866,7 +866,7 @@ pub(crate) mod tests {
             instant(seconds),
             touch,
             features,
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 
@@ -1053,7 +1053,7 @@ pub(crate) mod tests {
             read.at() + TimeDelta::nanoseconds(123),
             read.touch(),
             read.features().clone(),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         );
         let mut writer = SampleWriter::new(&[Feature::LogMid], Vec::new()).unwrap();
         writer
@@ -1221,7 +1221,10 @@ pub(crate) mod tests {
             resting,
             &trading,
             crate::common::laboratory::forward::HaltRule::Conditions {
-                unresumed_pause: chrono::TimeDelta::seconds(60),
+                unresumed_pause: crate::common::fold::halt::HaltSpan::new(
+                    chrono::TimeDelta::seconds(60),
+                )
+                .unwrap(),
             },
         );
         let mut writer =
@@ -1262,7 +1265,7 @@ pub(crate) mod tests {
                 .unwrap(),
             )),
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         );
         emit(Labeled::AwaitingClose(labeler.track(&early_read).unwrap()));
         // A print at the bid 9 s and 500 us after the read preserves submillisecond fill precision.
@@ -1299,7 +1302,7 @@ pub(crate) mod tests {
                 .unwrap(),
             )),
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         );
         emit(Labeled::AwaitingClose(labeler.track(&late_read).unwrap()));
         labeler.close(&mut emit);
@@ -1432,7 +1435,7 @@ pub(crate) mod tests {
                 .unwrap(),
             )),
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 
@@ -1442,7 +1445,10 @@ pub(crate) mod tests {
             RestingWindow::default(),
             &session(),
             crate::common::laboratory::forward::HaltRule::Conditions {
-                unresumed_pause: chrono::TimeDelta::seconds(60),
+                unresumed_pause: crate::common::fold::halt::HaltSpan::new(
+                    chrono::TimeDelta::seconds(60),
+                )
+                .unwrap(),
             },
         )
     }

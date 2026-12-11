@@ -363,12 +363,10 @@ impl DecideLatency {
 pub struct TargetDecided {
     /// The end of the decision bar decided at, or the read's instant; a bar missed by a late call has no record.
     bar: DateTime<Utc>,
-    /// `None` on a record journaled before triggers were.
-    #[serde(default)]
-    trigger: Option<DecisionTrigger>,
-    /// `None` on a record journaled before latency was.
-    #[serde(default)]
-    latency: Option<DecideLatency>,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    trigger: SinceSchema<DecisionTrigger>,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    latency: SinceSchema<DecideLatency>,
     /// `None` when the state had no clock, so no stretch decided.
     stretch: Option<Stretch>,
     wanted: Target,
@@ -378,6 +376,26 @@ pub struct TargetDecided {
     solver: Solver,
     #[serde(flatten)]
     decision: Decision,
+}
+
+/// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
+/// statement that the value was unmeasurable.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SinceSchema<T> {
+    Recorded(T),
+    #[default]
+    Predated,
+}
+
+impl<T> SinceSchema<T> {
+    /// Whether the record predates the field, so it is written absent.
+    fn predates(&self) -> bool {
+        match self {
+            Self::Recorded(_) => false,
+            Self::Predated => true,
+        }
+    }
 }
 
 /// The decision's outcome as journaled, keyed `solution` or `refused` beside the wanted target.
@@ -409,8 +427,8 @@ impl TargetDecided {
         };
         Self {
             bar,
-            trigger: Some(trigger),
-            latency: Some(latency),
+            trigger: SinceSchema::Recorded(trigger),
+            latency: SinceSchema::Recorded(latency),
             stretch,
             wanted,
             barred,
@@ -419,11 +437,23 @@ impl TargetDecided {
         }
     }
 
-    /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when.
+    /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when; a
+    /// solution repeats on its target and the kinds of its cuts, not the readings each cut carries.
     pub fn repeats(&self, earlier: &TargetDecided) -> bool {
-        self.wanted == earlier.wanted
-            && self.barred == earlier.barred
-            && self.decision == earlier.decision
+        let decision = match (&self.decision, &earlier.decision) {
+            (Decision::Solution(solution), Decision::Solution(earlier)) => {
+                solution.target() == earlier.target()
+                    && solution
+                        .cuts()
+                        .iter()
+                        .map(Cut::kind)
+                        .eq(earlier.cuts().iter().map(Cut::kind))
+            }
+            (Decision::Refused(refusal), Decision::Refused(earlier)) => refusal == earlier,
+            (Decision::Solution(_), Decision::Refused(_))
+            | (Decision::Refused(_), Decision::Solution(_)) => false,
+        };
+        self.wanted == earlier.wanted && self.barred == earlier.barred && decision
     }
 }
 
@@ -478,11 +508,40 @@ pub struct StaleReads {
 pub struct ReadsTallied {
     repeated: BTreeMap<Symbol, RepeatedReads>,
     stale: BTreeMap<Symbol, StaleReads>,
+    /// The instants of the first and last read tallied, `None` before any is.
+    #[serde(default)]
+    between: Option<ReadInstants>,
+}
+
+/// The first and last instants among a tally's reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadInstants {
+    first: DateTime<Utc>,
+    last: DateTime<Utc>,
+}
+
+impl ReadInstants {
+    fn spanning(self, other: Self) -> Self {
+        Self {
+            first: self.first.min(other.first),
+            last: self.last.max(other.last),
+        }
+    }
 }
 
 impl ReadsTallied {
-    /// Counts one more repeated read of `symbol`, whose decide step took `latency`.
-    pub fn add_repeated(&mut self, symbol: &Symbol, latency: DecideLatency) {
+    /// Widens the tally's span to a read at `at`.
+    fn read_at(&mut self, at: DateTime<Utc>) {
+        let read = ReadInstants {
+            first: at,
+            last: at,
+        };
+        self.between = Some(self.between.map_or(read, |between| between.spanning(read)));
+    }
+
+    /// Counts one more repeated read of `symbol` at `at`, whose decide step took `latency`.
+    pub fn add_repeated(&mut self, symbol: &Symbol, at: DateTime<Utc>, latency: DecideLatency) {
+        self.read_at(at);
         let tallied = self.repeated.entry(symbol.clone()).or_default();
         tallied.reads += 1;
         tallied.largest_step_microseconds = tallied
@@ -490,8 +549,9 @@ impl ReadsTallied {
             .max(latency.step_microseconds());
     }
 
-    /// Counts one more read of `symbol` skipped as stale, released `lag` after its instant.
-    pub fn add_stale(&mut self, symbol: &Symbol, lag: TimeDelta) {
+    /// Counts one more read of `symbol` at `at` skipped as stale, released `lag` after it.
+    pub fn add_stale(&mut self, symbol: &Symbol, at: DateTime<Utc>, lag: TimeDelta) {
+        self.read_at(at);
         let microseconds = lag
             .num_microseconds()
             .and_then(|microseconds| u64::try_from(microseconds).ok())
@@ -507,6 +567,10 @@ impl ReadsTallied {
 
     pub fn stale(&self) -> &BTreeMap<Symbol, StaleReads> {
         &self.stale
+    }
+
+    pub fn between(&self) -> Option<ReadInstants> {
+        self.between
     }
 }
 
@@ -530,6 +594,11 @@ impl Monoid for ReadsTallied {
                 .largest_lag_microseconds
                 .max(reads.largest_lag_microseconds);
         }
+        self.between = match (self.between, other.between) {
+            (Some(mine), Some(theirs)) => Some(mine.spanning(theirs)),
+            (Some(between), None) | (None, Some(between)) => Some(between),
+            (None, None) => None,
+        };
         self
     }
 }
@@ -578,6 +647,30 @@ pub enum Cut {
     },
     /// Every holding scaled down together, as the target's worth `wanted` exceeded the gross limit.
     Gross { wanted: Cash },
+}
+
+/// A cut without the reading that forced it: its kind, and the name it cut where it cut one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutKind<'a> {
+    OutsideTradingWindow,
+    LossLimit,
+    Unpriced(&'a Symbol),
+    PerNameLoss(&'a Symbol),
+    PerName(&'a Symbol),
+    Gross,
+}
+
+impl Cut {
+    pub fn kind(&self) -> CutKind<'_> {
+        match self {
+            Self::OutsideTradingWindow { .. } => CutKind::OutsideTradingWindow,
+            Self::LossLimit { .. } => CutKind::LossLimit,
+            Self::Unpriced { symbol, .. } => CutKind::Unpriced(symbol),
+            Self::PerNameLoss { symbol, .. } => CutKind::PerNameLoss(symbol),
+            Self::PerName { symbol, .. } => CutKind::PerName(symbol),
+            Self::Gross { .. } => CutKind::Gross,
+        }
+    }
 }
 
 impl From<Flat> for Cut {
@@ -1357,6 +1450,92 @@ mod tests {
         )));
     }
 
+    /// Inside the flat window every read's cut carries the time left, yet a decision flat a minute later repeats one
+    /// flat a minute earlier; a flat decision does not repeat a capped one, nor a capped one an uncut one.
+    #[test]
+    fn test_a_decision_repeats_across_its_cuts_readings() {
+        let wanted = target(&[("SPY", 3_000_000)]);
+        let decided = |phase: SessionPhase, per_name: i128, price_ticks: i64| {
+            let solution = formulate(
+                &limits(10_000, per_name),
+                phase,
+                dollars(10_000),
+                &funded(10_000),
+                Ok(&NameLosses::default()),
+                prices(&[("SPY", price_ticks)]),
+                wanted.clone(),
+            )
+            .map(|problem| Solver::Clip.solve(&problem));
+            TargetDecided::new(
+                DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
+                None,
+                wanted.clone(),
+                Vec::new(),
+                Solver::Clip,
+                solution,
+            )
+        };
+        let flat = |minutes: i64| {
+            decided(
+                SessionPhase::Open {
+                    until_close: TimeDelta::minutes(minutes),
+                },
+                10_000,
+                500_000_000,
+            )
+        };
+        assert!(flat(10).repeats(&flat(11)));
+        let capped = decided(open(), 1_000, 500_000_000);
+        assert!(!flat(10).repeats(&capped));
+        assert!(!capped.repeats(&decided(open(), 10_000, 500_000_000)));
+    }
+
+    /// A decision journaled before triggers and latency were reads them as predating the schema and writes them back
+    /// absent, while a recorded one round-trips as recorded.
+    #[test]
+    fn test_a_decision_before_triggers_reads_as_predating_them() {
+        let legacy = serde_json::json!({
+            "bar": "2026-10-07T14:05:00Z",
+            "stretch": null,
+            "wanted": {},
+            "solver": "clip",
+            "refused": {"unpriced": {"symbol": "SPY"}}
+        });
+        let read: TargetDecided = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(
+            (&read.trigger, &read.latency),
+            (&SinceSchema::Predated, &SinceSchema::Predated)
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), legacy);
+        let recorded = serde_json::to_value(TargetDecided::new(
+            DateTime::UNIX_EPOCH,
+            DecisionTrigger::Bar,
+            DecideLatency::new(1_200, None),
+            None,
+            Target::default(),
+            Vec::new(),
+            Solver::Clip,
+            Err(ValuationRefusal::Unpriced {
+                symbol: symbol("SPY"),
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            (&recorded["trigger"], &recorded["latency"]),
+            (
+                &serde_json::json!({"kind": "bar"}),
+                &serde_json::json!({"step_microseconds": 1_200, "read_lag_microseconds": null})
+            )
+        );
+        let read_back: TargetDecided = serde_json::from_value(recorded).unwrap();
+        assert_eq!(
+            read_back.trigger,
+            SinceSchema::Recorded(DecisionTrigger::Bar)
+        );
+    }
+
     const SYMBOLS: [&str; 4] = ["AAPL", "MSFT", "SPY", "QQQ"];
 
     fn arbitrary_long_target() -> impl Strategy<Value = Target> {
@@ -1627,10 +1806,12 @@ mod tests {
             let names = ["SPY", "QQQ", "AAA"];
             let add = |tallied: &mut ReadsTallied, (name, repeated, microseconds, _): (usize, bool, u64, bool)| {
                 let symbol = Symbol::new(names[name]).unwrap();
+                let at = DateTime::UNIX_EPOCH + TimeDelta::microseconds(i64::try_from(microseconds).unwrap());
                 match repeated {
-                    true => tallied.add_repeated(&symbol, DecideLatency::new(microseconds, None)),
+                    true => tallied.add_repeated(&symbol, at, DecideLatency::new(microseconds, None)),
                     false => tallied.add_stale(
                         &symbol,
+                        at,
                         TimeDelta::microseconds(i64::try_from(microseconds).unwrap()),
                     ),
                 }

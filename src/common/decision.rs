@@ -7,7 +7,7 @@ use crate::common::book::Side;
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, ExpectRefusal, expect};
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
-use crate::common::fold::halt::HaltSignal;
+use crate::common::fold::halt::{HaltSignal, HaltState};
 use crate::common::fold::read::{Feature, Read};
 use crate::common::laboratory::entry::{basis_points_millionths, displayed, trailing_spread};
 use crate::common::learning::boosting::ensemble::{Booster, WidthError};
@@ -260,8 +260,9 @@ pub fn assess(
     read: &Read,
     buffer: &mut Vec<f64>,
 ) -> Result<Admitted, Declined> {
-    if let Some(signal) = read.halted() {
-        return Err(Declined::Halted { signal });
+    match read.halted() {
+        HaltState::Halted(signal) => return Err(Declined::Halted { signal }),
+        HaltState::Trading => {}
     }
     let touch = read.touch().standing().ok_or(Declined::Untouched)?;
     let trailing = read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
@@ -385,7 +386,7 @@ pub(crate) mod fixtures {
                 .map(|(_, value)| value)
                 .ok_or(Unmeasured::BeforeFirstLookback)
             }),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 }
@@ -411,7 +412,7 @@ mod tests {
                 admitted.at(),
                 admitted.touch(),
                 admitted.features().clone(),
-                Some(signal),
+                crate::common::fold::halt::HaltState::Halted(signal),
             );
             assert_eq!(
                 assess(&model(), &cost(), &halted, &mut Vec::new()),
@@ -475,7 +476,7 @@ mod tests {
             super::fixtures::instant(1),
             read("AAA", 1, 1.0).touch(),
             crate::common::fold::read::Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         );
         assert_eq!(declined(&spreadless), Declined::UnmeasuredTrailingSpread);
     }

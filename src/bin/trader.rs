@@ -20,7 +20,7 @@ use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext}
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
-use fund::common::fold::timing::{LongestHorizon, ModelReadDelay};
+use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
 use fund::common::journal::{NamesWatched, Observation, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
@@ -30,6 +30,7 @@ use fund::common::learning::ridge::Ridge;
 use fund::common::market::quote_conditions::{LettersRefusal, QuoteLetters};
 use fund::common::market::record::BarInterval;
 use fund::common::market::state::MarketState;
+use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
@@ -379,7 +380,7 @@ async fn read_models(
     Ok(opened)
 }
 
-/// The session's fold under `settings`, the playbook's `read_delay` and its `longest` horizon: its traded names those
+/// The session's fold at `point_in_time` under `settings`: its traded names those
 /// of `symbols` the archive's daily bars rank, each with its context, the market set the same ranking selects, and
 /// every other name of `symbols` watched for its quote.
 async fn open_fold(
@@ -387,9 +388,8 @@ async fn open_fold(
     calendar: &TradingCalendar,
     today: SessionDate,
     symbols: &BTreeSet<Symbol>,
+    point_in_time: PointInTime,
     settings: FoldSettings,
-    read_delay: ModelReadDelay,
-    longest: LongestHorizon,
 ) -> Result<EventFold, StartRefusal> {
     let daily = StartRefusal::Daily;
     let lookback = DailyLookback::before(calendar, today);
@@ -481,13 +481,7 @@ async fn open_fold(
         .session(today)
         .expect("the fold opens only on a published session");
     let members = Members::new(contexts, market).watching(watched);
-    EventFold::open(
-        session,
-        settings.point_in_time(read_delay, longest),
-        members,
-        settings.halts(),
-    )
-    .map_err(StartRefusal::Fold)
+    EventFold::open(session, point_in_time, members, settings.halts()).map_err(StartRefusal::Fold)
 }
 
 /// Those of `symbols` the ranking gave no context, which the fold watches for their quotes alone.
@@ -591,9 +585,8 @@ async fn trade(
         &calendar,
         today,
         &symbols,
+        parameters.point_in_time(playbook.forecast_timing()),
         parameters.fold(),
-        playbook.read_delay(),
-        playbook.longest_horizon(),
     )
     .await
     .map_err(refused)?;
@@ -868,6 +861,7 @@ async fn stream_ticks(
     let window_opens = halt_window_opens(decoder.open());
     let mut latest: Option<DateTime<Utc>> = None;
     let mut undecoded: Tally<Undecoded> = Tally::default();
+    let mut casts = RefusedCasts::default();
     let mut first = true;
     loop {
         match alpaca.stream(&symbols, &symbols).await {
@@ -884,9 +878,13 @@ async fn stream_ticks(
                     match stream.next().await {
                         Ok(messages) => {
                             let before = mounting(&undecoded);
-                            let events = decoder.frame(messages, &tape, &mut undecoded);
+                            let uncast = casts.is_empty();
+                            let events = decoder.frame(messages, &tape, &mut undecoded, &mut casts);
                             if crosses_warning(before, mounting(&undecoded)) {
                                 tracing::warn!(?undecoded, "Undecoded messages mounting");
+                            }
+                            if uncast && !casts.is_empty() {
+                                tracing::warn!(?casts, "Streamed value did not cast");
                             }
                             latest = latest.max(events.iter().map(|keyed| keyed.known_at()).max());
                             if send_events(&sender, events).is_err() {
@@ -894,7 +892,7 @@ async fn stream_ticks(
                             }
                         }
                         Err(error) => {
-                            tracing::warn!(%error, ?undecoded, "Stream stopped");
+                            tracing::warn!(%error, ?undecoded, ?casts, "Stream stopped");
                             tape.lost(Utc::now());
                             let at = latest.unwrap_or_else(Utc::now);
                             if sender.send(Streamed::Lost { at }).is_err() {

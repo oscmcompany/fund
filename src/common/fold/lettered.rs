@@ -105,13 +105,24 @@ pub fn size(raw: Option<i128>) -> Option<Shares> {
         .map(Shares::from_units)
 }
 
+/// A size column a tick may lack, named as the ticks family spells it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr, strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum SizeColumn {
+    BidSize,
+    AskSize,
+    Size,
+}
+
 /// Why a tick was not read into an event, with the spelling or field at fault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TickRefusal {
     NoSipStamp,
     Letters(Unlettered),
     NoPrice,
-    NoSize { column: &'static str },
+    NoSize { column: SizeColumn },
     NoShares,
 }
 
@@ -137,8 +148,8 @@ pub fn quote_of(
             let sides = QuoteSides::of(
                 price(bid),
                 price(ask),
-                sized(bid_size, "bid_size")?,
-                sized(ask_size, "ask_size")?,
+                sized(bid_size, SizeColumn::BidSize)?,
+                sized(ask_size, SizeColumn::AskSize)?,
             );
             let update = QuoteUpdate::new(symbol, known_at, venue_time, sides)
                 .expect("a venue stamp is never after the SIP's here");
@@ -192,7 +203,9 @@ pub fn print_event(
 ) -> Result<PrintUpdate, TickRefusal> {
     let known_at = tick.timestamp.ok_or(TickRefusal::NoSipStamp)?;
     let price = price(millionths(tick.price)).ok_or(TickRefusal::NoPrice)?;
-    let shares = size(millionths(tick.size)).ok_or(TickRefusal::NoSize { column: "size" })?;
+    let shares = size(millionths(tick.size)).ok_or(TickRefusal::NoSize {
+        column: SizeColumn::Size,
+    })?;
     let (sweep, eligibility) = print_conditions(
         tick.tape.as_deref(),
         tick.conditions
@@ -217,4 +230,18 @@ pub fn print_event(
             unreachable!("a print here is stamped by the venue at its SIP stamp")
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use strum::IntoEnumIterator;
+
+    use super::*;
+
+    /// Each size column is named as the ticks family spells its column.
+    #[test]
+    fn test_each_size_column_is_named_as_the_ticks_spell_it() {
+        let names: Vec<&'static str> = SizeColumn::iter().map(Into::into).collect();
+        assert_eq!(names, ["bid_size", "ask_size", "size"]);
+    }
 }

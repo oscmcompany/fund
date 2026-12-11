@@ -69,7 +69,8 @@ pub struct DepthWriter {
 
 impl DepthWriter {
     pub fn new() -> Result<Self, DepthRefusal> {
-        let instant = || DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        // Zone-less nanoseconds holding the UTC value, which DuckDB reads to the nanosecond as `TIMESTAMP_NS`.
+        let instant = || DataType::Timestamp(TimeUnit::Nanosecond, None);
         let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
         let mut fields = vec![
             Field::new("ticker", DataType::Utf8, false),
@@ -143,22 +144,16 @@ impl DepthWriter {
             Arc::new(StringArray::from_iter_values(
                 states.iter().map(|(symbol, _)| symbol.as_str()),
             )),
-            Arc::new(
-                TimestampNanosecondArray::from_iter_values(
-                    states
-                        .iter()
-                        .map(|(_, state)| nanoseconds(state.known_at())),
-                )
-                .with_timezone("UTC"),
-            ),
-            Arc::new(
-                TimestampNanosecondArray::from_iter_values(
-                    states
-                        .iter()
-                        .map(|(_, state)| nanoseconds(state.venue_time())),
-                )
-                .with_timezone("UTC"),
-            ),
+            Arc::new(TimestampNanosecondArray::from_iter_values(
+                states
+                    .iter()
+                    .map(|(_, state)| nanoseconds(state.known_at())),
+            )),
+            Arc::new(TimestampNanosecondArray::from_iter_values(
+                states
+                    .iter()
+                    .map(|(_, state)| nanoseconds(state.venue_time())),
+            )),
         ];
         columns.extend(levels(DepthState::bids));
         columns.extend(levels(DepthState::asks));
@@ -176,5 +171,24 @@ impl DepthWriter {
         self.writer.write(&batch).map_err(DepthRefusal::writing)?;
         self.rows += u64::try_from(states.len()).expect("a batch's rows fit u64");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each instant is written as zone-less nanoseconds, as the walk's tables are, so DuckDB joins the two at the
+    /// nanosecond rather than truncating this one to a microsecond `TIMESTAMPTZ`.
+    #[test]
+    fn test_depth_instants_are_zone_less_nanoseconds() {
+        let writer = DepthWriter::new().unwrap();
+        for column in ["known_at", "venue_time"] {
+            assert_eq!(
+                writer.schema.field_with_name(column).unwrap().data_type(),
+                &DataType::Timestamp(TimeUnit::Nanosecond, None),
+                "{column}"
+            );
+        }
     }
 }

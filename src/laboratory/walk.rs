@@ -1280,9 +1280,12 @@ mod tests {
     use crate::common::time::SessionDate;
 
     /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
-    const HALTS: HaltRule = HaltRule::Conditions {
-        unresumed_pause: TimeDelta::seconds(60),
-    };
+    fn halts() -> HaltRule {
+        HaltRule::Conditions {
+            unresumed_pause: crate::common::fold::halt::HaltSpan::new(TimeDelta::seconds(60))
+                .unwrap(),
+        }
+    }
 
     /// The declared entry cap is carried as given, `Unlimited` included.
     #[test]
@@ -1527,7 +1530,7 @@ mod tests {
             &trading,
             point_in_time,
             members(&trading, market_set(&["AAA"])),
-            HALTS,
+            halts(),
         )
         .unwrap();
         // Imbalance (900 - 100) / 1000 = 0.8, which the ridge scores 160 bp.
@@ -1561,7 +1564,7 @@ mod tests {
             &trading,
             point_in_time,
             members(&trading, market_set(&["AAA"])),
-            HALTS,
+            halts(),
         )
         .unwrap();
         // Imbalance 0.8 again, gated on itself.
@@ -1832,7 +1835,7 @@ mod tests {
                     true => spread,
                     false => Err(Unmeasured::BeforeFirstLookback),
                 }),
-                None,
+                crate::common::fold::halt::HaltState::Trading,
             )
         };
         // Twenty basis points of a 10.01 mid is 20,020 millionths.
@@ -2027,7 +2030,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
-            HALTS,
+            halts(),
         )
         .unwrap();
 
@@ -2266,7 +2269,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
-            HALTS,
+            halts(),
         )
         .unwrap();
         assert_eq!(walked.reads(), 2);
@@ -2347,7 +2350,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
-            HALTS,
+            halts(),
         )
         .unwrap();
         assert_eq!(
@@ -2407,7 +2410,7 @@ mod tests {
             &design,
             &mut sample_writer,
             &mut label_writer,
-            HALTS,
+            halts(),
         )
         .unwrap();
         assert_eq!(
@@ -2480,7 +2483,7 @@ mod tests {
                 ),
                 &mut sample_writer,
                 &mut label_writer,
-                HALTS,
+                halts(),
             )
             .unwrap()
         };
@@ -2639,7 +2642,7 @@ mod tests {
             ),
             &mut sample_writer,
             &mut label_writer,
-            HALTS,
+            halts(),
         )
         .unwrap();
         assert_eq!(
@@ -2716,7 +2719,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
-                HALTS,
+                halts(),
             ),
             Err(WalkRefusal::DuplicateArm {
                 name: Name::new("same").unwrap()
@@ -2743,7 +2746,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
-                HALTS,
+                halts(),
             )
             .is_ok()
         );
@@ -2760,7 +2763,7 @@ mod tests {
                     &design,
                     &mut sample_writer,
                     &mut label_writer,
-                    HALTS,
+                    halts(),
                 ),
                 Err(WalkRefusal::CloseHorizonUnderFlatten {
                     flatten_before_close: 10,
@@ -2789,7 +2792,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
-                HALTS,
+                halts(),
             ),
             Err(WalkRefusal::QuotesOnlyTape)
         );
@@ -2813,7 +2816,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
-                HALTS,
+                halts(),
             ),
             Err(WalkRefusal::HorizonPastDeclared {
                 arm: Name::new("too_long").unwrap(),
@@ -2835,7 +2838,7 @@ mod tests {
                 &design,
                 &mut sample_writer,
                 &mut label_writer,
-                HALTS,
+                halts(),
             ),
             Err(WalkRefusal::UntrackedHorizon {
                 arm: Name::new("untracked").unwrap(),
@@ -2848,10 +2851,11 @@ mod tests {
             &horizons,
             RestingWindow::from_seconds(NonZeroU32::new(10).unwrap()),
             &trading,
-            HALTS,
+            halts(),
         );
         stale_labeler.observe(&sided_quote("AAA", 0, 990, 992, 100, 100), |_| {});
-        let mut fold = EventFold::open(&trading, thirty_point_in_time, members_one, HALTS).unwrap();
+        let mut fold =
+            EventFold::open(&trading, thirty_point_in_time, members_one, halts()).unwrap();
         // Pre-seed the fold at t=0 with 10.00 x 10.02 so its read at t=1 differs from stale_labeler's 9.90 x 9.92.
         fold.apply(&sided_quote("AAA", 0, 1_000, 1_002, 900, 100), |_| {})
             .unwrap();
@@ -2897,12 +2901,12 @@ mod tests {
             &trading,
             point_in_time,
             members(&trading, market_set(&["AAA"])),
-            HALTS,
+            halts(),
         )
         .unwrap();
         let horizons =
             ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
-        let labeler = Labeler::new(&horizons, RestingWindow::default(), &trading, HALTS);
+        let labeler = Labeler::new(&horizons, RestingWindow::default(), &trading, halts());
         let arm = WalkArm::new(
             Name::new("cross").unwrap(),
             ridge_model(),
@@ -2982,7 +2986,7 @@ mod tests {
         let mut sample_writer = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();
         let mut label_writer = new_label_writer();
         // The close quote of A, which sorts before AAA, leaves AAA's read waiting.
-        let mut other = Labeler::new(&horizons, RestingWindow::default(), &trading, HALTS);
+        let mut other = Labeler::new(&horizons, RestingWindow::default(), &trading, halts());
         other.observe(&quote("A", 0, 1_000, 1_002, 100), |_| {});
         let other_read = Read::new(
             symbol("A"),
@@ -2990,7 +2994,7 @@ mod tests {
             instant(1),
             DecisionQuote::Quoted(LastQuote::of_standing(&touch)),
             Features::measure(|_| Err(Unmeasured::NoDailyHistory)),
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         );
         other.track(&other_read).unwrap();
         let mut closes = Vec::new();
@@ -3116,7 +3120,7 @@ mod tests {
             RestingWindow::from_seconds(NonZeroU32::new(15).unwrap()),
             &arms,
             &design,
-            HALTS,
+            halts(),
         )
         .unwrap();
         for chunk in chunks {
@@ -3238,7 +3242,7 @@ mod tests {
             &design,
             &mut SampleWriter::new(columns, Vec::new()).unwrap(),
             &mut new_label_writer(),
-            HALTS,
+            halts(),
         )
     }
 
@@ -3362,7 +3366,7 @@ mod tests {
             &[],
             &design,
             depth,
-            HALTS,
+            halts(),
         )
         .unwrap();
         let mut sample = SampleWriter::new(FeatureSet::WithDepth.features(), Vec::new()).unwrap();
@@ -3424,7 +3428,7 @@ mod tests {
                     &[],
                     &design,
                     depth,
-                    HALTS,
+                    halts(),
                 ),
                 None => Walk::open(
                     &trading,
@@ -3435,7 +3439,7 @@ mod tests {
                     resting,
                     &[],
                     &design,
-                    HALTS,
+                    halts(),
                 ),
             }
             .unwrap()
@@ -3487,7 +3491,7 @@ mod tests {
             RestingWindow::default(),
             &[],
             &design,
-            HALTS,
+            halts(),
         )
         .unwrap();
         let mut sample = SampleWriter::new(&[Feature::QuoteImbalance], Vec::new()).unwrap();

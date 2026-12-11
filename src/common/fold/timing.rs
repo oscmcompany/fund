@@ -101,6 +101,35 @@ impl Display for ModelReadDelay {
     }
 }
 
+/// What a point in time's models were read under and held for: the read delay every forecast was read under and the
+/// longest horizon any holds for, or nothing when nothing forecasts, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForecastTiming {
+    Under {
+        read_delay: ReadDelay,
+        longest_horizon: Horizon,
+    },
+    Unforecast,
+}
+
+impl ForecastTiming {
+    pub fn read_delay(self) -> ModelReadDelay {
+        match self {
+            Self::Under { read_delay, .. } => ModelReadDelay::Under(read_delay),
+            Self::Unforecast => ModelReadDelay::Unforecast,
+        }
+    }
+
+    pub fn longest_horizon(self) -> LongestHorizon {
+        match self {
+            Self::Under {
+                longest_horizon, ..
+            } => LongestHorizon::Within(longest_horizon),
+            Self::Unforecast => LongestHorizon::Unforecast,
+        }
+    }
+}
+
 /// The last instant a read may fall at on a session closing at `close`: a second before it.
 pub fn last_read(close: DateTime<Utc>) -> DateTime<Utc> {
     close - TimeDelta::seconds(1)
@@ -181,9 +210,8 @@ pub const LONGEST_HORIZON_SETTING: &str = "longest_horizon_seconds";
 /// The instants a decision may read, declared once and stated identically by a study and by the trader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointInTime {
-    read_delay: ModelReadDelay,
+    forecasting: ForecastTiming,
     entry_window: EntryWindow,
-    longest_horizon: LongestHorizon,
     known_at: KnownAtSource,
 }
 
@@ -196,30 +224,30 @@ impl PointInTime {
         known_at: KnownAtSource,
     ) -> Self {
         Self::held_for(
-            ModelReadDelay::Under(read_delay),
+            ForecastTiming::Under {
+                read_delay,
+                longest_horizon,
+            },
             entry_window,
-            LongestHorizon::Within(longest_horizon),
             known_at,
         )
     }
 
-    /// A point in time whose read delay and longest horizon are derived, as the trader derives them from its playbook.
+    /// A point in time under a derived `forecasting`, as the trader derives it from its playbook.
     pub fn held_for(
-        read_delay: ModelReadDelay,
+        forecasting: ForecastTiming,
         entry_window: EntryWindow,
-        longest_horizon: LongestHorizon,
         known_at: KnownAtSource,
     ) -> Self {
         Self {
-            read_delay,
+            forecasting,
             entry_window,
-            longest_horizon,
             known_at,
         }
     }
 
     pub fn read_delay(self) -> ModelReadDelay {
-        self.read_delay
+        self.forecasting.read_delay()
     }
 
     pub fn entry_window(self) -> EntryWindow {
@@ -227,7 +255,7 @@ impl PointInTime {
     }
 
     pub fn longest_horizon(self) -> LongestHorizon {
-        self.longest_horizon
+        self.forecasting.longest_horizon()
     }
 
     pub fn known_at(self) -> KnownAtSource {
@@ -239,14 +267,14 @@ impl PointInTime {
         self,
         session: &TradingSession,
     ) -> Result<(DateTime<Utc>, DateTime<Utc>), EmptyWindow> {
-        self.entry_window.instants(session, self.longest_horizon)
+        self.entry_window.instants(session, self.longest_horizon())
     }
 
     /// Each value under its name, a trader parameter's where one sets it, so a study's declaration and the trader's
     /// configuration spell them alike.
     pub fn settings(self) -> [(&'static str, String); 4] {
         [
-            (READ_DELAY_SETTING, self.read_delay.to_string()),
+            (READ_DELAY_SETTING, self.read_delay().to_string()),
             (
                 Parameter::OpeningSettleMinutes.into(),
                 self.entry_window.after_open().to_string(),
@@ -255,7 +283,7 @@ impl PointInTime {
                 Parameter::FlatBeforeCloseMinutes.into(),
                 self.entry_window.flatten_before_close().to_string(),
             ),
-            (LONGEST_HORIZON_SETTING, self.longest_horizon.to_string()),
+            (LONGEST_HORIZON_SETTING, self.longest_horizon().to_string()),
         ]
     }
 }
@@ -380,9 +408,8 @@ mod tests {
             ("longest_horizon_seconds", "close".to_string())
         );
         let unforecast = PointInTime::held_for(
-            ModelReadDelay::Unforecast,
+            ForecastTiming::Unforecast,
             EntryWindow::new(15, 0),
-            LongestHorizon::Unforecast,
             KnownAtSource::SipStamp,
         );
         assert_eq!(

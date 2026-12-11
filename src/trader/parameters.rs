@@ -12,9 +12,7 @@ use chrono::TimeDelta;
 
 use crate::common::book::Cash;
 use crate::common::fold::halt::HaltRule;
-use crate::common::fold::timing::{
-    EntryWindow, KnownAtSource, LongestHorizon, ModelReadDelay, PointInTime,
-};
+use crate::common::fold::timing::{ForecastTiming, KnownAtSource, PointInTime};
 use crate::common::journal::ConfigurationResolved;
 use crate::common::laboratory::universe::UniverseSize;
 use crate::common::market::state::{Staleness, StalenessRefusal};
@@ -262,30 +260,15 @@ impl From<ParameterRefusal> for ParametersRefusal {
     }
 }
 
-/// What the live fold is declared under beside its playbook: the entry window, the halt rule, and the market set's size.
+/// What the live fold is declared under beside its playbook and session settings: the halt rule and the market set's
+/// size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldSettings {
-    entry_window: EntryWindow,
     halts: HaltRule,
     market: UniverseSize,
 }
 
 impl FoldSettings {
-    /// The instants a decision reads, after the read delay the playbook's models were read under and within the longest
-    /// horizon its forecasts hold for.
-    pub fn point_in_time(
-        &self,
-        read_delay: ModelReadDelay,
-        longest: LongestHorizon,
-    ) -> PointInTime {
-        PointInTime::held_for(
-            read_delay,
-            self.entry_window,
-            longest,
-            KnownAtSource::SipStamp,
-        )
-    }
-
     pub fn halts(&self) -> HaltRule {
         self.halts
     }
@@ -370,7 +353,6 @@ impl Parameters {
         let market: MarketSize =
             record_required(read(Parameter::MarketUniverseSize)?, &mut resolved)?;
         let fold = FoldSettings {
-            entry_window: EntryWindow::new(opening_settle.0, flat_before_close.0),
             halts,
             market: UniverseSize::new(market.0),
         };
@@ -411,6 +393,16 @@ impl Parameters {
         self.fold
     }
 
+    /// The instants a decision reads, under the playbook's `forecast_timing` and within the entry window the session's
+    /// opening settle and flat window set.
+    pub fn point_in_time(&self, forecast_timing: ForecastTiming) -> PointInTime {
+        PointInTime::held_for(
+            forecast_timing,
+            self.settings.entry_window(),
+            KnownAtSource::SipStamp,
+        )
+    }
+
     pub fn journal_directory(&self) -> &Path {
         self.directories.journal()
     }
@@ -427,7 +419,7 @@ mod tests {
     use super::*;
     use std::num::NonZeroU32;
 
-    use crate::common::fold::timing::{Horizon, ReadDelay};
+    use crate::common::fold::timing::{EntryWindow, Horizon, ReadDelay};
     use crate::common::journal::ParameterSource;
 
     const REQUIRED: [(Parameter, &str); 8] = [
@@ -505,12 +497,11 @@ mod tests {
             ]
         );
         let fold = parameters.fold();
-        let two_minutes = LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()));
         assert_eq!(
-            fold.point_in_time(
-                ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000)),
-                two_minutes
-            ),
+            parameters.point_in_time(ForecastTiming::Under {
+                read_delay: ReadDelay::from_milliseconds(1_000),
+                longest_horizon: Horizon::After(NonZeroU32::new(120).unwrap()),
+            }),
             PointInTime::new(
                 ReadDelay::from_milliseconds(1_000),
                 EntryWindow::new(10, 15),

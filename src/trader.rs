@@ -12,7 +12,8 @@ use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::fold::read::Read;
-use crate::common::journal::{Observation, ReadLine, RunId};
+use crate::common::fold::timing::EntryWindow;
+use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
@@ -34,7 +35,7 @@ use crate::common::risk::{
 use crate::common::solver::Solver;
 pub use crate::common::standing::Standing;
 use crate::common::standing::{BookFlattened, HaltCause, SessionHalted, backstop_at, backstop_due};
-use crate::common::strategy::{Decide, Decision, Trigger};
+use crate::common::strategy::{Decide, Decision, Trigger, orders};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
@@ -225,6 +226,15 @@ impl SessionSettings {
     pub fn decision(&self) -> DecisionInterval {
         self.decision
     }
+
+    /// The entry window the opening settle and the flat window set, each in whole minutes rounded down.
+    pub fn entry_window(&self) -> EntryWindow {
+        let minutes = |span: TimeDelta| u16::try_from(span.num_minutes()).unwrap_or(u16::MAX);
+        EntryWindow::new(
+            minutes(self.opening_settle.get()),
+            minutes(self.limits.flat_before_close()),
+        )
+    }
 }
 
 /// Why a range of minutes was not read whole.
@@ -383,6 +393,8 @@ pub struct Session<D: Decide> {
     /// journaled.
     tallied: ReadsTallied,
     stale_warnings: StaleWarnings,
+    /// The reads the step under way took from the stream, held here so a step dropped for the backstop tallies them.
+    released: Vec<Read>,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -404,7 +416,11 @@ fn journal_refused(error: &std::io::Error) -> HaltCause {
 pub fn coverage(lines: &[ReadLine], this_run: RunId, started: DateTime<Utc>) -> Coverage {
     let other_run = lines.iter().any(|line| match line {
         ReadLine::Read(line) => {
-            matches!(line.event_type(), "session_opened" | "target_decided")
+            [
+                <&str>::from(ObservationKind::SessionOpened),
+                <&str>::from(ObservationKind::TargetDecided),
+            ]
+            .contains(&line.event_type())
                 && line.run_id() != this_run
         }
         ReadLine::Unreadable { .. } => false,
@@ -499,6 +515,7 @@ impl<D: Decide> Session<D> {
             last_journaled: None,
             tallied: ReadsTallied::default(),
             stale_warnings: StaleWarnings::default(),
+            released: Vec::new(),
         }
     }
 
@@ -614,6 +631,10 @@ impl<D: Decide> Session<D> {
                 stepped = self.step(started, clock, tape, broker, journal, intake) => stepped,
                 () = tokio::time::sleep_until(deadline) => {
                     tracing::warn!("Step left for the backstop");
+                    let now = clock();
+                    for read in std::mem::take(&mut self.released) {
+                        self.tallied.add_stale(read.symbol(), read.at(), now - read.at());
+                    }
                     Ok(Vec::new())
                 }
             },
@@ -656,9 +677,11 @@ impl<D: Decide> Session<D> {
                 // Building may await the tape, so the decision reads the clock and the stream again rather than
                 // trusting the quotes it began with.
                 let now = clock();
-                let reads = self.receive(now, intake());
+                self.released = self.receive(now, intake());
                 self.fold_in(MarketEvent::Clock(now));
-                self.decide(now, broker, journal).await.map(|()| reads)
+                let decided = self.decide(now, broker, journal).await;
+                let reads = std::mem::take(&mut self.released);
+                decided.map(|()| reads)
             }
             Err(error) => Err(error),
         };
@@ -948,7 +971,7 @@ impl<D: Decide> Session<D> {
         }
         let (lag, bound) = (now - read.at(), self.live.stale_after());
         if lag > bound {
-            self.tallied.add_stale(read.symbol(), lag);
+            self.tallied.add_stale(read.symbol(), read.at(), lag);
             if self.stale_warnings.due(read.symbol(), now) {
                 tracing::warn!(
                     symbol = %read.symbol(),
@@ -1037,7 +1060,9 @@ impl<D: Decide> Session<D> {
         // A read repeating the last decision is only tallied, since a liquid name's every quote is a read; it still
         // trades below, as an unchanged target against a moved book may.
         match (trigger, repeated) {
-            (Trigger::Read(read), true) => self.tallied.add_repeated(read.symbol(), latency),
+            (Trigger::Read(read), true) => {
+                self.tallied.add_repeated(read.symbol(), read.at(), latency)
+            }
             (Trigger::Read(_), false) | (Trigger::Bar { .. }, _) => {
                 if let Err(error) = journal.append(now, Observation::TargetDecided(decided.clone()))
                 {
@@ -1054,6 +1079,11 @@ impl<D: Decide> Session<D> {
             // An unpriced holding leaves the loss unread, so the book is left as it stands; the refusal is journaled above.
             Err(_) => return Ok(()),
         };
+        // A read that changes nothing sends nothing and reconciles nothing; bars and waves reconcile the book.
+        match (trigger, orders(&self.book, solution.target()).is_empty()) {
+            (Trigger::Read(_), true) => return Ok(()),
+            (Trigger::Read(_), false) | (Trigger::Bar { .. }, true | false) => {}
+        }
         let prices: BTreeMap<Symbol, Price> = self
             .book
             .positions()
@@ -1389,7 +1419,8 @@ mod tests {
             KnownAtSource::SipStamp,
         );
         let halts = HaltRule::Conditions {
-            unresumed_pause: TimeDelta::seconds(60),
+            unresumed_pause: crate::common::fold::halt::HaltSpan::new(TimeDelta::seconds(60))
+                .unwrap(),
         };
         LiveFold::new(
             EventFold::open(
@@ -2223,12 +2254,35 @@ mod tests {
             payloads(&directory).last().unwrap(),
             &serde_json::json!({
                 "repeated": {"SPY": {"reads": 2, "largest_step_microseconds": 0}},
-                "stale": {}
+                "stale": {},
+                "between": {"first": "2026-10-07T14:10:01Z", "last": "2026-10-07T14:10:02Z"}
             })
         );
         assert_eq!(
             session.book.position(&spy()),
             Position::from_units(1_000_000)
+        );
+    }
+
+    /// A read whose target the book already holds sends nothing and reconciles nothing: of three reads wanting one
+    /// share, only the first, which buys it, reads the broker's book.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_read_with_no_orders_skips_the_broker() {
+        let mut session = session_reading(OneShare);
+        let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let (mut journal, directory) = journal();
+        for instant in ["14:10:00", "14:10:01", "14:10:02"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        let events = journaled(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == "book_reconciled")
+                .count(),
+            1,
+            "{events:?}"
         );
     }
 
@@ -2286,7 +2340,8 @@ mod tests {
             serde_json::to_value(crate::common::monoid::concatenate(tallies)).unwrap(),
             serde_json::json!({
                 "repeated": {"SPY": {"reads": 8, "largest_step_microseconds": 0}},
-                "stale": {}
+                "stale": {},
+                "between": {"first": "2026-10-07T14:03:01Z", "last": "2026-10-07T14:11:03Z"}
             })
         );
         std::fs::remove_dir_all(&directory).unwrap();
@@ -2327,7 +2382,8 @@ mod tests {
             payloads(&directory).last().unwrap(),
             &serde_json::json!({
                 "repeated": {},
-                "stale": {"SPY": {"reads": 1, "largest_lag_microseconds": 1_501_000}}
+                "stale": {"SPY": {"reads": 1, "largest_lag_microseconds": 1_501_000}},
+                "between": {"first": "2026-10-07T14:10:00Z", "last": "2026-10-07T14:10:00Z"}
             })
         );
     }
@@ -3001,6 +3057,61 @@ mod tests {
         assert_eq!(flattened, [at("19:58:00")]);
         assert!(journaled(&directory).contains(&"order_submitted"));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A read the stream released into a step the backstop then dropped is tallied stale rather than lost.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_read_drained_by_a_dropped_step_is_tallied_stale() {
+        use crate::common::fold::event::{QuoteSides, QuoteUpdate};
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let funded = Book::funded(dollars(10_000));
+        let mut broker = Filling::new(701_000_000, funded.clone());
+        broker.submit_takes = Duration::from_secs(3_600);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::zero(),
+        )
+        .unwrap();
+        let mut session = session_limited(
+            TimeDelta::minutes(5),
+            funded,
+            limits,
+            at("19:50:00"),
+            DecisionInterval::FiveMinute,
+        );
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("19:54:30", 701_000_000));
+        let sides = QuoteSides::of(
+            Some(Price::from_ticks(700_000_000).unwrap()),
+            Some(Price::from_ticks(700_010_000).unwrap()),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        );
+        // Inside the fold's entry window, the open's first quarter hour.
+        let update = QuoteUpdate::new(spy(), at("13:40:00"), at("13:40:00"), sides).unwrap();
+        let event = live::keyed(crate::common::fold::FoldEvent::Quote(update));
+        let started = tokio::time::Instant::now();
+        let clock = || at("19:55:02") + TimeDelta::from_std(started.elapsed()).unwrap();
+        let reads = session
+            .advance(&clock, &tape, &broker, &mut journal, || {
+                [Streamed::Events(vec![event])]
+            })
+            .await
+            .unwrap();
+        assert!(reads.is_empty());
+        session
+            .journal_reads_tallied(at("19:58:01"), &mut journal)
+            .unwrap();
+        let tallied = payloads(&directory).last().unwrap().clone();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            tallied["stale"],
+            serde_json::json!({"SPY": {"reads": 1, "largest_lag_microseconds": 22_679_000_000_i64}})
+        );
     }
 
     /// The SPY share a session buys at 14:05 on a calendar closing at `close` Eastern, under a flat window of
@@ -5038,7 +5149,12 @@ mod tests {
             message["S"] = serde_json::json!(tick.ticker());
             let messages =
                 read_frame(&serde_json::Value::Array(vec![message]).to_string()).unwrap();
-            let events = decoder.frame(messages, &streamed_tape, &mut undecoded);
+            let events = decoder.frame(
+                messages,
+                &streamed_tape,
+                &mut undecoded,
+                &mut crate::common::market::ticks::RefusedCasts::default(),
+            );
             live.receive(events, arrived, |read| live_reads.push(read));
         }
         let close = trading.hours().1;
@@ -5107,7 +5223,12 @@ mod tests {
         proptest::prop_assert_eq!(live_reads.len(), replay_reads.len());
         proptest::prop_assert_eq!(&live_reads, &replay_reads);
         let paused = tape.iter().any(|tick| tick.kind == TapeKind::Paused);
-        proptest::prop_assert!(paused || live_reads.iter().all(|read| read.halted().is_none()));
+        proptest::prop_assert!(
+            paused
+                || live_reads
+                    .iter()
+                    .all(|read| read.halted() == crate::common::fold::halt::HaltState::Trading)
+        );
         proptest::prop_assert!(
             session_tape
                 .events()

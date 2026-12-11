@@ -281,7 +281,7 @@ mod tests {
                 cause: QuoteAbsence::NoneFolded,
             },
             features,
-            None,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 
