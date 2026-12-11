@@ -121,11 +121,6 @@ impl Monoid for Constraints {
 }
 
 impl Constraints {
-    /// Whether only the empty target is allowed.
-    pub fn flat(&self) -> bool {
-        self.flat
-    }
-
     /// Whether nothing may be held in `symbol`.
     pub fn excludes(&self, symbol: &Symbol) -> bool {
         self.excluded.contains(symbol)
