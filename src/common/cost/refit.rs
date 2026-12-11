@@ -626,28 +626,56 @@ mod tests {
         }
     }
 
-    /// The seam to the next session: a refit stored and pinned opens as itself, and as fills accrue the floor it prices
-    /// descends, with each estimate's error journaled beside it.
-    #[test]
-    fn test_a_pinned_refit_prices_a_lower_floor_on_the_next_session() {
-        let prior = by_name();
-        let floor = |model: &CostModel| {
-            model
-                .price(
-                    &symbol("AAA"),
-                    Spread::from_ticks(10_000),
-                    price(50_000_000),
-                    Side::Buy,
-                    Liquidity::Removing,
-                )
-                .unwrap()
-                .floor()
-        };
-        let session: Vec<CostedFill> = [1_000, 3_000]
-            .repeat(20)
+    /// The floor `model` prices for AAA at a 10,000-tick spread.
+    fn floor(model: &CostModel) -> PerShare {
+        model
+            .price(
+                &symbol("AAA"),
+                Spread::from_ticks(10_000),
+                price(50_000_000),
+                Side::Buy,
+                Liquidity::Removing,
+            )
+            .unwrap()
+            .floor()
+    }
+
+    /// `copies` copies of `distribution`'s costs for AAA at a 10,000-tick spread.
+    fn drawn(distribution: &[i64], copies: usize) -> Vec<CostedFill> {
+        distribution
+            .repeat(copies)
             .into_iter()
             .map(|cost| CostedFill::new(symbol("AAA"), Spread::from_ticks(10_000), per_share(cost)))
-            .collect();
+            .collect()
+    }
+
+    proptest! {
+        /// More fills drawn from one fixed distribution never raise the floor: copies of a fixed set of costs hold its
+        /// mean and spread fixed, so only the count moves the error, which falls with it.
+        #[test]
+        fn property_more_fills_from_one_distribution_never_raise_the_floor(
+            distribution in prop::collection::vec(-20_000i64..20_000, 2..6)
+                .prop_filter("costs that vary", |costs| costs.iter().any(|cost| *cost != costs[0])),
+            fewer in 0usize..8,
+            more in 0usize..8,
+        ) {
+            let (fewer, more) = (fewer.min(more), fewer.max(more));
+            // Enough copies that the prior measures an error.
+            let prior_copies = 20usize.div_ceil(distribution.len());
+            let prior = CostModel::new(CostBasis::ByName(BTreeMap::new()), free())
+                .refit(&drawn(&distribution, prior_copies));
+            let with_fewer = prior.refit(&drawn(&distribution, fewer));
+            let with_more = prior.refit(&drawn(&distribution, more));
+            prop_assert!(floor(&with_more) <= floor(&with_fewer));
+        }
+    }
+
+    /// The seam to the next session: a refit stored and pinned opens as itself and is journaled with each estimate's
+    /// error beside it.
+    #[test]
+    fn test_a_pinned_refit_opens_as_itself_and_journals_its_estimates() {
+        let prior = by_name();
+        let session = drawn(&[1_000, 3_000], 20);
         let refit = prior.refit(&session);
         let name = ModelName::new("by_name").unwrap();
         let bytes = refit.encode_folding(&BTreeSet::from([run(1)]));

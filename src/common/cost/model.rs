@@ -52,6 +52,18 @@ pub enum EstimateRefusal {
     Overflowed { fills: u64 },
 }
 
+impl EstimateRefusal {
+    /// The fills the refused estimate holds.
+    pub fn fills(self) -> u64 {
+        match self {
+            Self::TooFewFills { fills }
+            | Self::IdenticalFills { fills }
+            | Self::Unrepresentable { fills }
+            | Self::Overflowed { fills } => fills,
+        }
+    }
+}
+
 impl CostEstimate {
     /// One fill's execution cost per share.
     pub fn of(cost: PerShare) -> Self {
@@ -305,10 +317,9 @@ impl SpreadBins {
         if held < least {
             lower_bounds.pop();
         }
-        let mut bins = Self {
-            estimates: vec![CostEstimate::empty(); lower_bounds.len() + 1],
-            lower_bounds,
-        };
+        let estimates = vec![CostEstimate::empty(); lower_bounds.len() + 1];
+        let mut bins = Self::new(lower_bounds, estimates)
+            .expect("bounds cut between distinct sorted spreads ascend, at most ten bins of a tenth each");
         for (spread, cost) in realized {
             bins.absorb(*spread, CostEstimate::of(*cost));
         }
@@ -507,11 +518,13 @@ pub enum EstimateKey {
     },
 }
 
-/// What an estimate measures: its point and the error that is its floor, or why it measures none.
+/// What an estimate measures from its fills: its point and the error that is its floor, or why it measures none,
+/// whose refusal counts the fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "read", rename_all = "snake_case")]
 pub enum EstimateRead {
     Measured {
+        fills: u64,
         point: PerShare,
         error: PerShare,
     },
@@ -521,12 +534,11 @@ pub enum EstimateRead {
     },
 }
 
-/// One estimate of a model as journaled: its key, its fills and what it measures.
+/// One estimate of a model as journaled: its key and what it measures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyedEstimate {
     #[serde(flatten)]
     key: EstimateKey,
-    fills: u64,
     #[serde(flatten)]
     read: EstimateRead,
 }
@@ -537,14 +549,14 @@ impl KeyedEstimate {
             .point()
             .and_then(|point| Ok((point, estimate.error()?)))
         {
-            Ok((point, error)) => EstimateRead::Measured { point, error },
+            Ok((point, error)) => EstimateRead::Measured {
+                fills: estimate.fills(),
+                point,
+                error,
+            },
             Err(refusal) => EstimateRead::Unmeasured { refusal },
         };
-        Self {
-            key,
-            fills: estimate.fills(),
-            read,
-        }
+        Self { key, read }
     }
 
     pub fn key(&self) -> &EstimateKey {
@@ -552,7 +564,10 @@ impl KeyedEstimate {
     }
 
     pub fn fills(&self) -> u64 {
-        self.fills
+        match self.read {
+            EstimateRead::Measured { fills, .. } => fills,
+            EstimateRead::Unmeasured { refusal } => refusal.fills(),
+        }
     }
 
     pub fn measured(&self) -> EstimateRead {
@@ -1639,10 +1654,11 @@ mod tests {
         assert_eq!(
             journaled,
             serde_json::json!({
-                "key": "bin", "bin": 2, "lower_ticks": 10_000, "fills": 3,
+                "key": "bin", "bin": 2, "lower_ticks": 10_000,
                 "read": "unmeasured", "refusal": {"refusal": "too_few_fills", "fills": 3}
             })
         );
+        assert_eq!(keyed.fills(), 3);
         assert_eq!(
             serde_json::from_value::<KeyedEstimate>(journaled).unwrap(),
             keyed
