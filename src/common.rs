@@ -17,6 +17,7 @@ pub mod market;
 pub mod monoid;
 pub mod order;
 pub mod parameter;
+pub mod performance;
 pub mod playbook;
 pub mod problem;
 pub mod reconcile;

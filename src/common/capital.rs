@@ -515,6 +515,17 @@ impl From<Units> for String {
 }
 
 impl NavRow {
+    /// A row no fold produced, for tests of what reads rows.
+    #[cfg(test)]
+    pub(crate) fn new(session: SessionDate, equity: Cash, net_flow: Cash, units: Units) -> Self {
+        Self {
+            session,
+            equity,
+            net_flow,
+            units,
+        }
+    }
+
     pub fn session(&self) -> SessionDate {
         self.session
     }
