@@ -1344,6 +1344,26 @@ mod tests {
         }
     }
 
+    /// A fill pending when a session that folded nothing ends is ended at the stop, there being no last clock to end it
+    /// at.
+    #[test]
+    fn test_a_markout_pending_when_nothing_was_folded_ends_at_the_stop() {
+        let mut live = LiveFold::new(fold());
+        live.mark(
+            symbol("AAA"),
+            filled("pending", at("14:00:01")),
+            MarkoutHorizon::from_seconds(2),
+        );
+        let ended = live.end_markouts(at("14:05:10"), SessionEnding::StoppedTrading);
+        assert_eq!(
+            ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
+            [Marked::Ended {
+                ended_at: at("14:05:10"),
+                ending: SessionEnding::StoppedTrading
+            }]
+        );
+    }
+
     /// A markout reads the touch in force at its instant: a quote stamped after it, even one folded in the same tick,
     /// is not seen, one stamped at it is; a fill learned after the fold has passed its instant is missed, a pending one
     /// wakes the fold, and one the session ends before is ended at the fold's last clock, not the later stop.
