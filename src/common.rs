@@ -4,6 +4,7 @@ pub mod book;
 pub mod constraint;
 pub mod cost;
 pub mod decision;
+pub mod drift;
 pub mod fetch;
 pub mod fold;
 pub mod guard;

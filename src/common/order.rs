@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Fill, Side};
-use crate::common::journal::{Observation, ReadLine, RunId, UnreadableCause};
+use crate::common::cost::admission::Admitted;
+use crate::common::drift::Priced;
+use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
@@ -393,8 +395,8 @@ pub struct OrderSubmitted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntrySpread {
-    /// The spread the admission licensing the entry priced its exit at.
-    Admitted(Spread),
+    /// The spread the admission licensing the entry priced its exit at, and that admission's priced terms.
+    Admitted(AdmittedEntry),
     /// The spread measured at the decision of an entry on the paper account's licence, which no admission priced.
     Exercised(Spread),
     /// An entry on the paper account's licence whose decision measured no trailing spread.
@@ -403,6 +405,66 @@ pub enum EntrySpread {
     Unpriced,
     /// A reducing leg, keyed by the entry of its position rather than a spread of its own.
     Reducing,
+}
+
+impl EntrySpread {
+    /// The entry `admitted` licenses, keyed by the trailing spread it priced the exit at.
+    pub fn admitted(admitted: &Admitted) -> Self {
+        Self::Admitted(AdmittedEntry::new(
+            admitted.expected().trailing(),
+            Priced::of(admitted.expected()),
+        ))
+    }
+}
+
+/// An admitted entry's trailing spread, which keys its exit, and its admission's priced terms, which drift reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AdmittedWritten")]
+pub struct AdmittedEntry {
+    spread: Spread,
+    #[serde(skip_serializing_if = "SinceSchema::predates")]
+    priced: SinceSchema<Priced>,
+}
+
+/// An admitted entry as journaled: its spread alone before the priced terms were, or both.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AdmittedWritten {
+    Spread(Spread),
+    Entry {
+        spread: Spread,
+        #[serde(default)]
+        priced: SinceSchema<Priced>,
+    },
+}
+
+impl From<AdmittedWritten> for AdmittedEntry {
+    fn from(written: AdmittedWritten) -> Self {
+        match written {
+            AdmittedWritten::Spread(spread) => Self {
+                spread,
+                priced: SinceSchema::Predated,
+            },
+            AdmittedWritten::Entry { spread, priced } => Self { spread, priced },
+        }
+    }
+}
+
+impl AdmittedEntry {
+    pub fn new(spread: Spread, priced: Priced) -> Self {
+        Self {
+            spread,
+            priced: SinceSchema::Recorded(priced),
+        }
+    }
+
+    pub fn spread(&self) -> Spread {
+        self.spread
+    }
+
+    pub fn priced(&self) -> SinceSchema<Priced> {
+        self.priced
+    }
 }
 
 impl OrderSubmitted {
@@ -736,15 +798,10 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
     let mut acknowledged: BTreeMap<BrokerOrderId, ClientOrderId> = BTreeMap::new();
     let mut unread: BTreeMap<Option<String>, u64> = BTreeMap::new();
     for line in lines {
-        let observation = match line {
-            ReadLine::Read(line) => line
-                .typed()
-                .map_err(|_| Some(line.event_type().to_string())),
-            ReadLine::Unreadable { cause, .. } => Err(match cause {
-                UnreadableCause::Malformed { event_type, .. } => event_type.clone(),
-                UnreadableCause::NotJson { .. } | UnreadableCause::NoVersion => None,
-            }),
-        };
+        let observation = line
+            .observation()
+            .map(|(_, observation)| observation)
+            .map_err(|unread| unread.event_type().map(str::to_string));
         match observation {
             Ok(Observation::OrderAcknowledged(order)) => {
                 acknowledged.insert(order.broker_order_id().clone(), order.client_order_id());
@@ -795,6 +852,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
             | Ok(Observation::ViabilityRead(_))
             | Ok(Observation::ReadsTallied(_))
             | Ok(Observation::MarkoutRead(_))
+            | Ok(Observation::DriftRead(_))
             | Ok(Observation::SessionClosed(_)) => {}
             Err(event_type) => *unread.entry(event_type).or_default() += 1,
         }
@@ -1065,6 +1123,7 @@ pub enum OrderTrouble {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokerFailure {
+    /// Journaled before the stated account picked the trading API, when live keys were refused; kept so those read.
     NotPaper,
     Unanswered {
         cause: String,
@@ -1835,8 +1894,11 @@ mod tests {
         }
         for (entry_spread, journaled) in [
             (
-                EntrySpread::Admitted(Spread::from_ticks(20_000)),
-                r#"{"admitted":20000}"#,
+                EntrySpread::Admitted(AdmittedEntry::new(
+                    Spread::from_ticks(20_000),
+                    crate::common::drift::priced_fixture(15_000, 5_000, 2_000),
+                )),
+                r#"{"admitted":{"spread":20000,"priced":{"edge":15000,"point":5000,"floor":2000}}}"#,
             ),
             (
                 EntrySpread::Exercised(Spread::from_ticks(30_000)),
@@ -1858,6 +1920,21 @@ mod tests {
                 submitted
             );
         }
+        // An admitted entry journaled before its priced terms were, as its spread alone, still reads, without them.
+        let legacy = EntrySpread::Admitted(AdmittedEntry {
+            spread: Spread::from_ticks(20_000),
+            priced: SinceSchema::Predated,
+        });
+        for written in [r#"{"admitted":20000}"#, r#"{"admitted":{"spread":20000}}"#] {
+            assert_eq!(
+                serde_json::from_str::<EntrySpread>(written).unwrap(),
+                legacy
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"admitted":{"spread":20000}}"#
+        );
         let crossed = format!(
             r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}}}}"#
         );

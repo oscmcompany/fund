@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::common::book::{Book, Cash, Position};
 use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
+use crate::common::drift::DriftRead;
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
     Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
@@ -265,6 +266,7 @@ pub enum Observation {
     ViabilityRead(Box<ViabilityRead>),
     ReadsTallied(ReadsTallied),
     MarkoutRead(MarkoutRead),
+    DriftRead(DriftRead),
     SessionClosed(SessionClosed),
 }
 
@@ -842,6 +844,42 @@ impl Line {
         });
         serde_json::from_value(value)
             .unwrap_or_else(|error| panic!("{} does not type: {error}", self.event_type))
+    }
+}
+
+impl ReadLine {
+    /// The line with its payload typed, or why it did not read; every reader of a session's lines counts what is
+    /// unread through this one rule.
+    pub fn observation(&self) -> Result<(&Line, Observation), Unread<'_>> {
+        match self {
+            Self::Read(line) => match line.typed() {
+                Ok(observation) => Ok((line, observation)),
+                Err(_) => Err(Unread::Untyped { line }),
+            },
+            Self::Unreadable { cause, .. } => Err(Unread::Torn { cause }),
+        }
+    }
+}
+
+/// Why a journal line did not read: its envelope did not, or its payload did not type as its event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unread<'a> {
+    Torn { cause: &'a UnreadableCause },
+    Untyped { line: &'a Line },
+}
+
+impl Unread<'_> {
+    /// The event type the line names, `None` when its envelope did not read far enough to name one.
+    pub fn event_type(&self) -> Option<&str> {
+        match self {
+            Self::Torn {
+                cause: UnreadableCause::Malformed { event_type, .. },
+            } => event_type.as_deref(),
+            Self::Torn {
+                cause: UnreadableCause::NotJson { .. } | UnreadableCause::NoVersion,
+            } => None,
+            Self::Untyped { line } => Some(line.event_type()),
+        }
     }
 }
 

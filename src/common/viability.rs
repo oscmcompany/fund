@@ -58,7 +58,7 @@ impl FloorSpan {
 }
 
 /// `amount` a share on `shares`, exact in `Cash` units: a millionth of a dollar times a millionth of a share.
-fn per_share_times(amount: PerShare, shares: Shares) -> Cash {
+pub(crate) fn per_share_times(amount: PerShare, shares: Shares) -> Cash {
     Cash::from_units(i128::from(amount.millionths()) * i128::from(shares.units()))
 }
 
@@ -442,6 +442,10 @@ impl ViabilityRead {
     /// that moves without a fill (a transfer, a broker-billed fee, a borrow charge) is not in it.
     pub fn gross(&self) -> &Gross {
         &self.gross
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        self.coverage.coverage
     }
 
     /// The gross less the fees, the net per session the target is read against; `None` when the gross is unvalued.

@@ -20,6 +20,7 @@ use crate::common::market::{Dollars, Symbol, SymbolRefusal};
 use crate::common::parameter::{Parameter, ParameterRefusal, record, record_required};
 use crate::common::risk::{Limits, LimitsRefusal};
 use crate::execution::{Patience, PatienceRefusal};
+use crate::ingest::alpaca::Account;
 use crate::parameter::{Directories, environment_variable};
 use crate::trader::{
     DecisionInterval, MinuteWait, MinuteWaitRefusal, OpeningSettle, OpeningSettleRefusal,
@@ -32,6 +33,8 @@ const DEFAULT_MINUTE_WAIT: MinuteWaitSeconds = MinuteWaitSeconds(10);
 const DEFAULT_ORDER_POLL: OrderPoll = OrderPoll(NonZeroU16::new(500).expect("500 is not zero"));
 const DEFAULT_ORDER_OPEN: OrderOpen = OrderOpen(NonZeroU16::new(30).expect("30 is not zero"));
 const DEFAULT_OPENING_SETTLE: OpeningSettleMinutes = OpeningSettleMinutes(10);
+/// Live is never a default: a run trades it only where a profile states it.
+const DEFAULT_TRADING_ACCOUNT: Account = Account::Paper;
 
 /// The symbols a run trades: at least one, written comma-separated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +287,7 @@ pub struct Parameters {
     universe: Universe,
     settings: SessionSettings,
     fold: FoldSettings,
+    account: Account,
     directories: Directories,
 }
 
@@ -356,6 +360,11 @@ impl Parameters {
             halts,
             market: UniverseSize::new(market.0),
         };
+        let account = record(
+            read(Parameter::TradingAccount)?,
+            DEFAULT_TRADING_ACCOUNT,
+            &mut resolved,
+        )?;
         let patience =
             Patience::new(poll.into(), open_for.into()).map_err(ParametersRefusal::Patience)?;
         let stale_after =
@@ -376,6 +385,7 @@ impl Parameters {
             universe,
             settings,
             fold,
+            account,
             directories: Directories::resolved(supplied, &mut resolved)?,
         };
         Ok((parameters, ConfigurationResolved::new(resolved)))
@@ -401,6 +411,11 @@ impl Parameters {
             self.settings.entry_window(),
             KnownAtSource::SipStamp,
         )
+    }
+
+    /// The account the run trades, which alone picks the Alpaca trading API its keys are sent to.
+    pub fn account(&self) -> Account {
+        self.account
     }
 
     pub fn journal_directory(&self) -> &Path {
@@ -494,8 +509,10 @@ mod tests {
                     "conditions_and_quote_gap_milliseconds=30000",
                     ParameterSource::Environment
                 ),
+                ("trading_account", "paper", ParameterSource::Default),
             ]
         );
+        assert_eq!(parameters.account(), Account::Paper);
         let fold = parameters.fold();
         assert_eq!(
             parameters.point_in_time(ForecastTiming::Under {
@@ -539,6 +556,30 @@ mod tests {
         let (parameters, _) = Parameters::resolved(&supplied).unwrap();
         assert_eq!(parameters.journal_directory(), Path::new("/tmp/journal"));
         assert_eq!(parameters.log_directory(), Path::new("/tmp/logs"));
+    }
+
+    /// Live is read only as stated, in its one spelling.
+    #[test]
+    fn test_a_stated_account_resolves_and_any_other_spelling_is_refused() {
+        let stated = |raw: &'static str| {
+            let mut values = REQUIRED.to_vec();
+            values.push((Parameter::TradingAccount, raw));
+            Parameters::resolved(&supplied(&values)).map(|(parameters, _)| parameters.account())
+        };
+        assert_eq!(stated("live"), Ok(Account::Live));
+        assert_eq!(stated("paper"), Ok(Account::Paper));
+        for raw in ["Live", "LIVE", "true", ""] {
+            assert!(
+                matches!(
+                    stated(raw),
+                    Err(ParametersRefusal::Parameter(ParameterRefusal::Unparsable {
+                        parameter: Parameter::TradingAccount,
+                        ..
+                    }))
+                ),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

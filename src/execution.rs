@@ -157,15 +157,13 @@ impl JournalFailure {
     }
 }
 
-/// Sends the orders that take `book` to `target` that the guard passes at `prices`, journaling the held-back ones
-/// first. Orders go in waves, every reducing leg before any increasing one and sells before buys within each, every
-/// order of a wave followed at once so no name waits on another's fill or cancel, and the wave's fills read together
-/// once all have closed; execution stops after a wave with an unresolved order so none overlaps it, and a submission
-/// the journal refuses still follows those of its wave already journaled, so no write-ahead record is left without its
-/// order. Ids are drawn from `sequence`, and an open beyond zero is held unless the close before it filled whole. A
-/// failed tradability read is journaled and holds every order as unread; each submission carries its symbol's top of
-/// book from `quotes`, or why it had none, and is priced from it by `Pricing::of`, an increasing leg whose touch rounds
-/// to no limit held by the guard, and an increasing leg carries the spread its admission priced the exit at.
+/// Sends the orders that take `book` to `target` that the guard passes at `prices`, journaling held-back ones first, in
+/// waves of reducing legs before increasing ones, sells before buys, each wave's orders followed at once and their
+/// fills read together once all have closed. Execution stops after a wave with an unresolved order, a submission the
+/// journal refuses still follows those of its wave already journaled, ids come from `sequence`, and an open beyond zero
+/// is held unless the close before it filled whole. A failed tradability read holds every order as unread; each
+/// submission carries its top of book from `quotes`, or why it had none, and its entry spread, priced by `Pricing::of`,
+/// which holds an increasing leg whose touch rounds to no limit.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -603,8 +601,7 @@ async fn follow(broker: &impl Broker, request: &OrderRequest, patience: Patience
         }
         // Anything short of a refusal may have landed, so the order is read back by its id rather than resent.
         Err(
-            BrokerError::NotPaper
-            | BrokerError::Unanswered { .. }
+            BrokerError::Unanswered { .. }
             | BrokerError::Fetch(FetchError::Exhausted { .. } | FetchError::Malformed { .. })
             | BrokerError::Malformed { .. }
             | BrokerError::Symbol(_)
@@ -821,7 +818,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::broker::{BrokerOrder, BrokerOrderId, PaperAccount};
+    use crate::broker::{AlpacaAccount, BrokerOrder, BrokerOrderId};
     use crate::common::book::{Cash, Position, Side};
     use crate::common::guard::{OrderGuarded, Shortability, Tradability};
     use crate::common::journal::{ReadLine, Record, RunId, read};
@@ -829,7 +826,7 @@ mod tests {
     use crate::common::market::{DollarVolume, Price, Shares, Symbol};
     use crate::common::monoid::{Monoid, concatenate};
     use crate::common::order::{OrderEnding, OrderReport, OrderStatus};
-    use crate::ingest::alpaca::Alpaca;
+    use crate::ingest::alpaca::{Account, Alpaca};
 
     /// One scripted answer from the broker: where the order stands with the whole shares executed, or a failure.
     #[derive(Debug, Clone, Copy)]
@@ -2628,8 +2625,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "trades on the Alpaca paper account; run deliberately under a development secretspec profile"]
     async fn live_an_order_open_past_its_patience_is_canceled_and_journaled() {
-        let account =
-            PaperAccount::new(Alpaca::from_environment(reqwest::Client::new()).unwrap()).unwrap();
+        let account = AlpacaAccount::new(
+            Alpaca::for_account(reqwest::Client::new(), Account::Paper).unwrap(),
+        );
         let before = account.book().await.unwrap();
         let spy = Symbol::new("SPY").unwrap();
         assert_eq!(
@@ -2720,7 +2718,8 @@ mod tests {
                 | Observation::OrderAcknowledged(_)
                 | Observation::OrderFilled(_)
                 | Observation::OrderFillsUnmatched(_)
-                | Observation::MarkoutRead(_) => None,
+                | Observation::MarkoutRead(_)
+                | Observation::DriftRead(_) => None,
             })
             .unwrap();
         assert_eq!(
@@ -2738,13 +2737,8 @@ mod tests {
     async fn live_a_paper_short_is_opened_covered_and_its_fees_read() {
         use crate::ingest::retry::{send, with_retries};
 
-        assert_eq!(
-            std::env::var("ALPACA_IS_PAPER").as_deref(),
-            Ok("true"),
-            "run only against the paper account"
-        );
         let get = |path: String| async move {
-            let alpaca = Alpaca::from_environment(reqwest::Client::new()).unwrap();
+            let alpaca = Alpaca::for_account(reqwest::Client::new(), Account::Paper).unwrap();
             let body = with_retries(|| send(alpaca.trading(reqwest::Method::GET, &path)))
                 .await
                 .unwrap();
@@ -2752,8 +2746,9 @@ mod tests {
         };
         let clock = get("/v2/clock".to_string()).await;
         assert_eq!(clock["is_open"], true, "run while the market is open");
-        let account =
-            PaperAccount::new(Alpaca::from_environment(reqwest::Client::new()).unwrap()).unwrap();
+        let account = AlpacaAccount::new(
+            Alpaca::for_account(reqwest::Client::new(), Account::Paper).unwrap(),
+        );
         let before = account.book().await.unwrap();
         let spy = Symbol::new("SPY").unwrap();
         assert_eq!(

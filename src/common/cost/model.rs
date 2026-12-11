@@ -378,7 +378,7 @@ pub enum PricingRefusal {
 }
 
 /// The expected cost of a fill per share, its execution estimate plus its fees, and the floor its error sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PricedCost {
     point: PerShare,
     floor: PerShare,

@@ -646,6 +646,55 @@ struct Prints {
     let_go: BTreeMap<DateTime<Utc>, DateTime<Utc>>,
 }
 
+impl Prints {
+    /// How much of `[start, end)` the stream holds; a down span touches every minute it overlaps in any part, and a
+    /// range whose start's minute or a later one had trades let go for age has lost trades.
+    fn coverage(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Coverage {
+        let touched = self.down.iter().find(|down| {
+            down.since < end
+                && down
+                    .until
+                    .is_none_or(|until| start < minute_of(until) + MINUTE)
+        });
+        let discarded = self.let_go.range(minute_of(start)..).next();
+        match (touched, discarded, self.delivered) {
+            (Some(down), _, _) => Coverage::Down { since: down.since },
+            (None, Some((_, at)), _) => Coverage::Discarded { at: *at },
+            (None, None, Some(delivered)) if delivered >= end => Coverage::Streamed,
+            (None, None, delivered) => Coverage::Undelivered { delivered },
+        }
+    }
+
+    /// Every kept trade of `symbols` stamped in `[start, end)`.
+    fn kept(
+        &self,
+        symbols: &[Symbol],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Vec<AlpacaTradeOutcome> {
+        self.by_stamp
+            .range(Place::before(start)..Place::before(end))
+            .map(|(_, (_, outcome))| outcome)
+            .filter(|outcome| match outcome {
+                AlpacaTradeOutcome::Print { print, .. } => symbols.contains(print.symbol()),
+                AlpacaTradeOutcome::Refused(_) => false,
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// A range as the stream holds it: its kept trades when delivered past it or not yet, or the trades it lost there.
+#[derive(Debug)]
+enum Hold {
+    Streamed(Vec<AlpacaTradeOutcome>),
+    Undelivered {
+        delivered: Option<DateTime<Utc>>,
+        kept: Vec<AlpacaTradeOutcome>,
+    },
+    Lost(MinuteLost),
+}
+
 /// How much of a range the stream holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Coverage {
@@ -718,43 +767,36 @@ impl StreamedTape {
         }
     }
 
-    /// How much of `[start, end)` the stream holds; a down span touches every minute it overlaps in any part, and a
-    /// range whose start's minute or a later one had trades let go for age has lost trades.
+    /// How much of `[start, end)` the stream holds.
+    #[cfg(test)]
     fn coverage(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Coverage {
-        let prints = self.lock();
-        let touched = prints.down.iter().find(|down| {
-            down.since < end
-                && down
-                    .until
-                    .is_none_or(|until| start < minute_of(until) + MINUTE)
-        });
-        let discarded = prints.let_go.range(minute_of(start)..).next();
-        match (touched, discarded, prints.delivered) {
-            (Some(down), _, _) => Coverage::Down { since: down.since },
-            (None, Some((_, at)), _) => Coverage::Discarded { at: *at },
-            (None, None, Some(delivered)) if delivered >= end => Coverage::Streamed,
-            (None, None, delivered) => Coverage::Undelivered { delivered },
-        }
+        self.lock().coverage(start, end)
     }
 
     /// Every kept trade of `symbols` stamped in `[start, end)`, whatever the stream has delivered of it.
+    #[cfg(test)]
     pub(crate) fn kept(
         &self,
         symbols: &[Symbol],
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Vec<AlpacaTradeOutcome> {
+        self.lock().kept(symbols, start, end)
+    }
+
+    /// `[start, end)` as the stream holds it, its coverage and its kept trades of `symbols` read under one lock, so no
+    /// trade let go between the two is served as streamed.
+    fn hold(&self, symbols: &[Symbol], start: DateTime<Utc>, end: DateTime<Utc>) -> Hold {
         let prints = self.lock();
-        prints
-            .by_stamp
-            .range(Place::before(start)..Place::before(end))
-            .map(|(_, (_, outcome))| outcome)
-            .filter(|outcome| match outcome {
-                AlpacaTradeOutcome::Print { print, .. } => symbols.contains(print.symbol()),
-                AlpacaTradeOutcome::Refused(_) => false,
-            })
-            .cloned()
-            .collect()
+        match prints.coverage(start, end) {
+            Coverage::Streamed => Hold::Streamed(prints.kept(symbols, start, end)),
+            Coverage::Undelivered { delivered } => Hold::Undelivered {
+                delivered,
+                kept: prints.kept(symbols, start, end),
+            },
+            Coverage::Down { since } => Hold::Lost(MinuteLost::StreamDown { since }),
+            Coverage::Discarded { at } => Hold::Lost(MinuteLost::Discarded { at }),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Prints> {
@@ -947,19 +989,12 @@ impl<R: MinuteTape> MinuteTape for GapFilled<'_, R> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
-        match self.streamed.coverage(start, end) {
-            Coverage::Streamed => Ok(self.streamed.kept(symbols, start, end)),
-            Coverage::Undelivered { delivered } => {
+        match self.streamed.hold(symbols, start, end) {
+            Hold::Streamed(trades) => Ok(trades),
+            Hold::Undelivered { delivered, .. } => {
                 Err(MinuteUnread::Undelivered { delivered, end })
             }
-            Coverage::Down { since } => {
-                self.read_back(symbols, start, end, MinuteLost::StreamDown { since })
-                    .await
-            }
-            Coverage::Discarded { at } => {
-                self.read_back(symbols, start, end, MinuteLost::Discarded { at })
-                    .await
-            }
+            Hold::Lost(lost) => self.read_back(symbols, start, end, lost).await,
         }
     }
 
@@ -969,16 +1004,12 @@ impl<R: MinuteTape> MinuteTape for GapFilled<'_, R> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>, MinuteUnread> {
-        match self.streamed.coverage(start, end) {
-            Coverage::Streamed | Coverage::Undelivered { .. } => {
-                Ok(first_print(&self.streamed.kept(symbols, start, end)))
+        match self.streamed.hold(symbols, start, end) {
+            Hold::Streamed(trades) | Hold::Undelivered { kept: trades, .. } => {
+                Ok(first_print(&trades))
             }
-            Coverage::Down { since } => self
-                .read_back(symbols, start, end, MinuteLost::StreamDown { since })
-                .await
-                .map(|trades| first_print(&trades)),
-            Coverage::Discarded { at } => self
-                .read_back(symbols, start, end, MinuteLost::Discarded { at })
+            Hold::Lost(lost) => self
+                .read_back(symbols, start, end, lost)
                 .await
                 .map(|trades| first_print(&trades)),
         }

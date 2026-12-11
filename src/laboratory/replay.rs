@@ -523,6 +523,7 @@ pub(crate) mod tests {
                     | Observation::OrderSubmitted(_)
                     | Observation::OrderClosed(_)
                     | Observation::MarkoutRead(_)
+                    | Observation::DriftRead(_)
                     | Observation::CostModelRefitted(_)
                     | Observation::CostModelRefitRefused(_)
                     | Observation::FillUncosted(_)

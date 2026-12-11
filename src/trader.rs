@@ -12,6 +12,7 @@ use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::decision::read_trailing_spread;
+use crate::common::drift::{ForecastJournaled, ForecastNoise, ForecastRead};
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::{EntryWindow, Horizon};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
@@ -389,6 +390,8 @@ pub struct Session<D: Decide> {
     stale_warnings: StaleWarnings,
     /// The reads the step under way took from the stream, held here so a step dropped for the backstop tallies them.
     released: Vec<Read>,
+    /// Each read name's forecasts this run, which journal a repeated decision once its forecast moves past its noise.
+    forecasts: BTreeMap<Symbol, ForecastNoise>,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -527,6 +530,7 @@ impl<D: Decide> Session<D> {
             tallied: ReadsTallied::default(),
             stale_warnings: StaleWarnings::default(),
             released: Vec::new(),
+            forecasts: BTreeMap::new(),
         }
     }
 
@@ -1018,6 +1022,7 @@ impl<D: Decide> Session<D> {
             &self.cost,
         );
         self.viability = self.viability.combine(decided.tally());
+        let scored = decided.forecast();
         let wanted = decided.target();
         let live = &self.live;
         let admitted = entry_spreads(&decided, |symbol| {
@@ -1076,19 +1081,44 @@ impl<D: Decide> Session<D> {
             .last_journaled
             .as_ref()
             .is_some_and(|last| decided.repeats(last));
-        // A read repeating the last decision is only tallied, since a liquid name's every quote is a read; it still
-        // trades below, as an unchanged target against a moved book may.
-        match (trigger, repeated) {
-            (Trigger::Read(read), true) => {
+        // A read repeating the last decision is only tallied, since a liquid name's every quote is a read, unless its
+        // forecast moved past its own noise; it still trades below, as an unchanged target against a moved book may.
+        let journaled_forecast = match (trigger, scored) {
+            (Trigger::Read(read), Some(scored)) => {
+                let noise = self.forecasts.entry(read.symbol().clone()).or_default();
+                match (repeated, noise.observe(scored.forecast())) {
+                    (false, _) => Some(ForecastRead::new(scored, ForecastJournaled::Decided)),
+                    (true, Some(journaled)) => Some(ForecastRead::new(scored, journaled)),
+                    (true, None) => None,
+                }
+            }
+            (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => None,
+        };
+        match (trigger, repeated, journaled_forecast) {
+            (Trigger::Read(read), true, None) => {
                 self.tallied.add_repeated(read.symbol(), read.at(), latency)
             }
-            (Trigger::Read(_), false) | (Trigger::Bar { .. }, _) => {
+            (Trigger::Read(_), true | false, Some(_))
+            | (Trigger::Read(_), false, None)
+            | (Trigger::Bar { .. }, _, _) => {
+                let decided = match journaled_forecast {
+                    Some(forecast) => decided.with_forecast(forecast),
+                    None => decided,
+                };
                 if let Err(error) = journal.append(now, Observation::TargetDecided(decided.clone()))
                 {
                     self.halt(journal, journal_refused(&error));
                     return Err(SessionError::Journal(JournalFailure::before_any_order(
                         error,
                     )));
+                }
+                match (trigger, journaled_forecast) {
+                    (Trigger::Read(read), Some(forecast)) => self
+                        .forecasts
+                        .entry(read.symbol().clone())
+                        .or_default()
+                        .journaled(forecast.forecast().forecast()),
+                    (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => {}
                 }
                 self.last_journaled = Some(decided);
             }
@@ -1282,9 +1312,7 @@ fn entry_spreads(
         .iter()
         .filter_map(|(symbol, want)| {
             let spread = match want {
-                Want::Enter { admitted, .. } => {
-                    EntrySpread::Admitted(admitted.expected().trailing())
-                }
+                Want::Enter { admitted, .. } => EntrySpread::admitted(admitted),
                 Want::Exercise { .. } => {
                     measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
                 }
@@ -1435,8 +1463,10 @@ mod tests {
     use super::*;
     use crate::broker::{BrokerError, BrokerOrder, BrokerOrderId};
     use crate::common::book::Position;
+    use crate::common::cost::PerShare;
     use crate::common::cost::{BasisPoints, FillStyle};
     use crate::common::decision::fixtures::cost;
+    use crate::common::drift::Forecast;
     use crate::common::guard::{Shortability, Tradability, TradabilityRead};
     use crate::common::journal::{ReadLine, Record, RunId, read};
     use crate::common::market::aggregate::{TradeTotals, session_bars};
@@ -1450,6 +1480,7 @@ mod tests {
         OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
+    use crate::common::strategy::Decided;
     use crate::common::strategy::{Exercised, Paper, Strategy, Target};
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
@@ -2301,6 +2332,11 @@ mod tests {
 
     /// A funded session of SPY opened at 14:00 exercising `strategy`, SPY's last close $700 at 14:09.
     fn session_reading<S: Strategy>(strategy: S) -> Session<Exercised<S>> {
+        session_reading_with(Exercised::new(strategy, Paper::attested()))
+    }
+
+    /// A funded session of SPY opened at 14:00 deciding with `decider`, SPY's last close $700 at 14:09.
+    fn session_reading_with<D: Decide>(decider: D) -> Session<D> {
         let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
         let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
         let dollars = |count: i128| Cash::from_units(count * DOLLAR);
@@ -2320,8 +2356,8 @@ mod tests {
             MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
             OpeningSettle::new(TimeDelta::zero()).unwrap(),
         );
-        let mut session = session_of(
-            strategy,
+        let mut session = session_deciding(
+            decider,
             settings,
             vec![spy()],
             funded,
@@ -2431,6 +2467,52 @@ mod tests {
             1,
             "{events:?}"
         );
+    }
+
+    /// Wants nothing at every read, scored to the next of `forecasts` in millionths a share, unpriced.
+    struct Forecasts(std::collections::VecDeque<i64>);
+
+    impl Decide for Forecasts {
+        fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
+            let forecast = self.0.pop_front().expect("a forecast for every read");
+            let forecast = Forecast::new(PerShare::from_millionths(forecast).unwrap(), None);
+            Decided::flat().forecasting(Some(forecast))
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
+        }
+    }
+
+    /// Reads deciding the same flat target journal the first decision and, of the rest, only the read whose forecast
+    /// moved past the root mean square of the name's read-to-read changes, naming where it moved from; the others are
+    /// tallied.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_repeated_decision_journals_when_its_forecast_moves_past_its_noise() {
+        let mut session = session_reading_with(Forecasts([100, 110, 100, 130, 130].into()));
+        let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let (mut journal, directory) = journal();
+        for instant in ["14:10:00", "14:10:01", "14:10:02", "14:10:03", "14:10:04"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        let forecasts: Vec<serde_json::Value> = journaled(&directory)
+            .iter()
+            .zip(payloads(&directory))
+            .filter(|(event, _)| **event == "target_decided")
+            .map(|(_, payload)| payload["forecast"].clone())
+            .collect();
+        assert_eq!(
+            forecasts,
+            [
+                serde_json::json!({"forecast": 100, "priced": null, "journaled": {"kind": "decided"}}),
+                serde_json::json!({
+                    "forecast": 130,
+                    "priced": null,
+                    "journaled": {"kind": "moved", "from": 100, "noise": 19}
+                }),
+            ]
+        );
+        assert_eq!(session.tallied.repeated()[&spy()].reads(), 3);
     }
 
     /// Two bar decisions and the close each journal the reads tallied since the last, and the three combine to the
@@ -2847,6 +2929,10 @@ mod tests {
             crate::common::fold::halt::HaltState::Trading,
         );
         let admitted = assess(&fixtures::model(), &cost(), &read, &mut Vec::new()).unwrap();
+        let entry = EntrySpread::Admitted(crate::common::order::AdmittedEntry::new(
+            Spread::from_ticks(30_000),
+            crate::common::drift::Priced::of(admitted.expected()),
+        ));
         let decided = Decided::flat()
             .enter(
                 &Book::default(),
@@ -2856,13 +2942,7 @@ mod tests {
             )
             .unwrap();
         let admitted = entry_spreads(&decided, |_| None);
-        assert_eq!(
-            admitted,
-            BTreeMap::from([(
-                name.clone(),
-                EntrySpread::Admitted(Spread::from_ticks(30_000))
-            )])
-        );
+        assert_eq!(admitted, BTreeMap::from([(name.clone(), entry)]));
         let order = orders(&Book::default(), &decided.target()).remove(0);
         let request = OrderRequest::priced(
             order.clone(),
@@ -2872,9 +2952,7 @@ mod tests {
         let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
         assert_eq!(
             submitted.entry_spread(),
-            &crate::common::risk::SinceSchema::Recorded(EntrySpread::Admitted(Spread::from_ticks(
-                30_000
-            )))
+            &crate::common::risk::SinceSchema::Recorded(entry)
         );
     }
 

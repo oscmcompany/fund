@@ -53,7 +53,7 @@ fn test_the_named_profiles_read_their_literal_buckets() {
     );
 }
 
-const REQUIRED: [&str; 8] = [
+const REQUIRED: [&str; 9] = [
     "FUND_UNIVERSE",
     "FUND_GROSS_LIMIT",
     "FUND_PER_NAME_LIMIT",
@@ -62,6 +62,7 @@ const REQUIRED: [&str; 8] = [
     "FUND_FLAT_BEFORE_CLOSE_MINUTES",
     "FUND_MARKET_UNIVERSE_SIZE",
     "FUND_HALT_RULE",
+    "FUND_TRADING_ACCOUNT",
 ];
 
 /// Each way `manifest` breaks the rule for `required`: a name no profile declares, or a declaring line with a default.
@@ -115,4 +116,62 @@ fn test_a_required_parameter_is_judged_per_declaring_line() {
         required_breaches("", &["FUND_UNIVERSE"]),
         ["FUND_UNIVERSE is declared by no profile"]
     );
+}
+
+/// Every `[profiles.<name>]` section with its declaring lines.
+fn profiles(manifest: &str) -> Vec<(String, Vec<&str>)> {
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in manifest.lines() {
+        if let Some(profile) = line
+            .strip_prefix("[profiles.")
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            sections.push((profile.trim_matches('"').to_string(), Vec::new()));
+        } else if let Some((_, lines)) = sections.last_mut()
+            && line.contains(" = {")
+        {
+            lines.push(line);
+        }
+    }
+    sections
+}
+
+/// The trader's account is stated once, by `FUND_TRADING_ACCOUNT`, and its keys are required with no default in each
+/// profile that states it, so no profile trades on keys nobody set.
+#[test]
+fn test_each_trading_profile_requires_its_alpaca_keys() {
+    let manifest = std::fs::read_to_string("secretspec.toml").unwrap();
+    let trading: Vec<String> = profiles(&manifest)
+        .into_iter()
+        .filter(|(_, lines)| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("FUND_TRADING_ACCOUNT "))
+        })
+        .flat_map(|(profile, lines)| {
+            ["ALPACA_API_KEY_ID", "ALPACA_API_SECRET"]
+                .into_iter()
+                .filter(move |key| {
+                    let prefix = format!("{key} ");
+                    !lines.iter().any(|line| {
+                        line.starts_with(&prefix)
+                            && line.contains("required = true")
+                            && !line.contains("default =")
+                    })
+                })
+                .map(move |key| format!("{profile} {key}"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(trading, Vec::<String>::new());
+    let stating: Vec<String> = profiles(&manifest)
+        .into_iter()
+        .filter(|(_, lines)| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("FUND_TRADING_ACCOUNT "))
+        })
+        .map(|(profile, _)| profile)
+        .collect();
+    assert_eq!(stating, ["production", "development/john.forstmeier"]);
 }

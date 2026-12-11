@@ -1,5 +1,5 @@
 //! Broker clients: where an order leaves the process and a broker's account comes back, mapped into `common` types.
-//! Alpaca's paper account is the one broker: refused for keys that trade live, so nothing here can reach real money.
+//! Alpaca is the one broker: the account the caller states picks the trading API, so no default reaches money.
 
 use crate::common::strategy::Paper;
 use std::collections::BTreeMap;
@@ -71,8 +71,9 @@ const PRICE_DIGITS: u32 = 6;
 const _: () = assert!(10_i64.pow(PRICE_DIGITS) == PRICE_SCALE);
 const _: () = assert!(10_u64.pow(SHARE_DIGITS) == SHARE_SCALE);
 
-/// Alpaca's paper account, held only for keys that trade against it.
-pub struct PaperAccount {
+/// The Alpaca account its client was built for, whose trading API its keys are sent to; Alpaca refuses keys of the
+/// other account there.
+pub struct AlpacaAccount {
     alpaca: Alpaca,
 }
 
@@ -104,9 +105,6 @@ impl BrokerOrder {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
-    /// The keys trade live; this client refuses them.
-    #[error("the Alpaca keys trade live, not on paper")]
-    NotPaper,
     /// A submission whose answer was lost or unreadable, so the order may or may not exist; read it back by its
     /// client order id.
     #[error("the order submission got no answer: {cause}")]
@@ -127,7 +125,6 @@ pub enum BrokerError {
 impl From<&BrokerError> for BrokerFailure {
     fn from(error: &BrokerError) -> Self {
         match error {
-            BrokerError::NotPaper => Self::NotPaper,
             BrokerError::Unanswered { cause } => Self::Unanswered {
                 cause: cause.clone(),
             },
@@ -340,17 +337,18 @@ fn order_body(request: &OrderRequest, pricing: Pricing) -> Vec<u8> {
     serde_json::to_vec(&body).expect("an order body serializes")
 }
 
-impl PaperAccount {
-    pub fn new(alpaca: Alpaca) -> Result<Self, BrokerError> {
-        match alpaca.account() {
-            Account::Paper => Ok(Self { alpaca }),
-            Account::Live => Err(BrokerError::NotPaper),
-        }
+impl AlpacaAccount {
+    /// The account `alpaca` was built for, which the trader builds from the account it states.
+    pub fn new(alpaca: Alpaca) -> Self {
+        Self { alpaca }
     }
 
-    /// The attestation that orders go to the paper account, which alone licenses holdings no cost priced.
-    pub fn paper(&self) -> Paper {
-        Paper::attested()
+    /// The attestation that orders go to the paper account, which alone licenses holdings no cost priced; none live.
+    pub fn paper(&self) -> Option<Paper> {
+        match self.alpaca.account() {
+            Account::Paper => Some(Paper::attested()),
+            Account::Live => None,
+        }
     }
 
     async fn send_order(
@@ -463,7 +461,7 @@ fn fill_activities(body: &[u8]) -> Result<(Vec<BrokerFill>, Option<String>), Bro
     Ok((fills, last))
 }
 
-impl Broker for PaperAccount {
+impl Broker for AlpacaAccount {
     /// The account's cash and positions as a book.
     async fn book(&self) -> Result<Book, BrokerError> {
         book(
@@ -777,7 +775,7 @@ fn units_to_decimal(units: u128, digits: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
     use uuid::Uuid;
@@ -911,13 +909,51 @@ mod tests {
         }
     }
 
+    /// The stated account alone sets where orders go, and only the paper account attests paper.
     #[test]
-    fn test_live_keys_are_refused() {
-        assert!(matches!(
-            PaperAccount::new(Alpaca::unkeyed("false")),
-            Err(BrokerError::NotPaper)
-        ));
-        assert!(PaperAccount::new(Alpaca::unkeyed("TRUE")).is_ok());
+    fn test_the_stated_account_alone_sets_where_orders_go() {
+        let opened = [Account::Paper, Account::Live].map(|stated| {
+            let account = AlpacaAccount::new(Alpaca::unkeyed(stated));
+            let request = account.alpaca.trading(Method::POST, "/v2/orders").build();
+            (request.unwrap().url().to_string(), account.paper())
+        });
+        assert_eq!(
+            opened,
+            [
+                (
+                    "https://paper-api.alpaca.markets/v2/orders".to_string(),
+                    Some(Paper::attested())
+                ),
+                ("https://api.alpaca.markets/v2/orders".to_string(), None),
+            ]
+        );
+    }
+
+    /// The seam between the account and the playbook: noise holds names no cost priced, so the live account, which
+    /// attests no paper, refuses to play it while the paper account plays it.
+    #[test]
+    fn test_a_live_account_refuses_a_noise_playbook() {
+        use crate::common::playbook::{PlayRefusal, Playbook};
+        let noise = "roll_off_minutes = 10\n\n[[entries]]\nfrom = \"09:30\"\nuntil = \"16:00\"\n\
+                     strategy = { kind = \"noise\", shares = 2, seed = 7 }\nnote = \"n\"\n\n[cost]\n\
+                     name = \"spread_deciles\"\nversion = 1\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n";
+        let playbook = Playbook::parse(noise).unwrap();
+        let universe = BTreeSet::from([Symbol::new("SPY").unwrap()]);
+        let played = [Account::Live, Account::Paper].map(|stated| {
+            let account = AlpacaAccount::new(Alpaca::unkeyed(stated));
+            playbook
+                .play(&universe, &BTreeMap::new(), account.paper())
+                .map(|_| ())
+        });
+        assert_eq!(
+            played,
+            [
+                Err(PlayRefusal::ExerciseOffPaper {
+                    from: chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap()
+                }),
+                Ok(()),
+            ]
+        );
     }
 
     #[test]
@@ -1250,8 +1286,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "reads the Alpaca paper account; run deliberately under a development secretspec profile"]
     async fn live_a_sessions_fills_read_across_pages() {
-        let account =
-            PaperAccount::new(Alpaca::from_environment(reqwest::Client::new()).unwrap()).unwrap();
+        let account = AlpacaAccount::new(
+            Alpaca::for_account(reqwest::Client::new(), Account::Paper).unwrap(),
+        );
         let session = crate::common::time::SessionDate::from_date(
             chrono::NaiveDate::from_ymd_opt(2026, 11, 6).unwrap(),
         );
@@ -1274,7 +1311,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "trades on the Alpaca paper account; run deliberately under a development secretspec profile"]
     async fn live_a_paper_order_is_submitted_read_back_and_canceled() {
-        let alpaca = Alpaca::from_environment(reqwest::Client::new()).unwrap();
+        let alpaca = Alpaca::for_account(reqwest::Client::new(), Account::Paper).unwrap();
         let clock: serde_json::Value = parse(
             &with_retries(|| send(alpaca.trading(Method::GET, "/v2/clock")))
                 .await
@@ -1285,7 +1322,7 @@ mod tests {
             clock["is_open"], false,
             "run while the market is closed, so the order cannot fill"
         );
-        let account = PaperAccount::new(alpaca).unwrap();
+        let account = AlpacaAccount::new(alpaca);
         let before = account.book().await.unwrap();
         let spy = Symbol::new("SPY").unwrap();
         let order = orders(
@@ -1334,7 +1371,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "trades on the Alpaca paper account; run deliberately under a development secretspec profile"]
     async fn live_close_all_cancels_open_orders_on_a_flat_paper_account() {
-        let alpaca = Alpaca::from_environment(reqwest::Client::new()).unwrap();
+        let alpaca = Alpaca::for_account(reqwest::Client::new(), Account::Paper).unwrap();
         let clock: serde_json::Value = parse(
             &with_retries(|| send(alpaca.trading(Method::GET, "/v2/clock")))
                 .await
@@ -1345,7 +1382,7 @@ mod tests {
             clock["is_open"], false,
             "run while the market is closed, so the order cannot fill"
         );
-        let account = PaperAccount::new(alpaca).unwrap();
+        let account = AlpacaAccount::new(alpaca);
         let before = account.book().await.unwrap();
         assert!(
             before.positions().is_empty(),

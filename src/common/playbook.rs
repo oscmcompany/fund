@@ -640,10 +640,18 @@ impl<D: Decide> Decide for Played<D> {
         }
     }
 
-    /// The horizon of the stretch at the state's clock, the one a roll moves toward, and none before any clock.
+    /// The horizon of the stretch at the state's clock, or while it rolls in, of the stretch before it when it
+    /// forecasts none, since that stretch's admissions license the roll's entries; none before any clock.
     fn horizon(&self, state: &MarketState) -> Option<Horizon> {
-        let (index, _) = self.indexed_stretch_at(state)?;
-        self.stretches[index].1.horizon(state)
+        let (index, stretch) = self.indexed_stretch_at(state)?;
+        let rolling = match stretch.progress == Progress::WHOLE {
+            true => None,
+            false => index.checked_sub(1),
+        };
+        self.stretches[index]
+            .1
+            .horizon(state)
+            .or_else(|| self.stretches[rolling?].1.horizon(state))
     }
 }
 
@@ -1164,6 +1172,37 @@ note = "Exercise the afternoon on paper"
             );
         }
         assert_eq!((played.stretches[0].1.0, played.stretches[1].1.0), (1, 3));
+    }
+
+    /// Wants nothing and forecasts over its horizon, if any.
+    #[derive(Debug)]
+    struct Over(Option<Horizon>);
+
+    impl Decide for Over {
+        fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
+            Decided::flat()
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            self.0
+        }
+    }
+
+    /// A roll into a stretch that forecasts nothing keeps the outgoing stretch's horizon, since its admissions license
+    /// the roll's entries, and drops it once rolled whole.
+    #[test]
+    fn test_a_roll_into_flat_keeps_the_outgoing_horizon() {
+        let two_minutes = Horizon::After(std::num::NonZeroU32::new(120).unwrap());
+        let played = Played {
+            roll_off: TimeDelta::minutes(10),
+            stretches: vec![
+                (time(9, 30), Over(Some(two_minutes))),
+                (time(12, 0), Over(None)),
+            ],
+        };
+        let horizons =
+            [time(11, 0), time(12, 5), time(12, 10)].map(|eastern| played.horizon(&at(eastern)));
+        assert_eq!(horizons, [Some(two_minutes), Some(two_minutes), None]);
     }
 
     const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;

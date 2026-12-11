@@ -64,6 +64,8 @@ pub enum Parameter {
     MarketUniverseSize,
     /// How a name reads as halted: its quote conditions alone, or those and a silence of a gap, in milliseconds.
     HaltRule,
+    /// The Alpaca account the trader trades, `paper` or `live`, which alone picks the trading API its keys are sent to.
+    TradingAccount,
 }
 
 impl Parameter {
@@ -210,6 +212,7 @@ mod tests {
                 "FUND_OPENING_SETTLE_MINUTES",
                 "FUND_MARKET_UNIVERSE_SIZE",
                 "FUND_HALT_RULE",
+                "FUND_TRADING_ACCOUNT",
             ]
         );
     }
