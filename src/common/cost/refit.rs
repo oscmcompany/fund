@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, KeyedEstimate};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
-use crate::common::journal::{ReadLine, RunId};
+use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, Tally};
@@ -86,7 +86,8 @@ pub enum Uncosted {
     NoDecisionQuote,
     /// The cost lies past what an amount per share holds.
     OutOfRange,
-    /// The record's payload did not read as its event type.
+    /// A line did not type as this build's observation, so whether it was a fill, or the order one was costed against,
+    /// is unknown.
     Unreadable,
 }
 
@@ -152,30 +153,64 @@ pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
         ReadLine::Read(_) | ReadLine::Unreadable { .. } => None,
     });
     for line in unfolded {
-        match line.event_type() {
-            "order_submitted" => {
-                match serde_json::from_value::<OrderSubmitted>(line.payload().clone()) {
-                    Ok(submitted) => {
-                        orders.insert(submitted.client_order_id(), submitted);
-                    }
-                    Err(_) => uncosted.add(Uncosted::Unreadable),
+        let observation = match line.typed() {
+            Ok(observation) => observation,
+            Err(_) => {
+                uncosted.add(Uncosted::Unreadable);
+                continue;
+            }
+        };
+        match observation {
+            Observation::OrderSubmitted(submitted) => {
+                orders.insert(submitted.client_order_id(), submitted);
+            }
+            Observation::OrderFilled(filled) => {
+                runs.insert(line.run_id());
+                match cost(&orders, &filled) {
+                    Ok(costed) => fills.push(costed),
+                    Err(cause) => uncosted.add(cause),
                 }
             }
-            "order_filled" => {
-                runs.insert(line.run_id());
-                let cause = match serde_json::from_value::<OrderFilled>(line.payload().clone()) {
-                    Ok(filled) => match cost(&orders, &filled) {
-                        Ok(costed) => {
-                            fills.push(costed);
-                            continue;
-                        }
-                        Err(cause) => cause,
-                    },
-                    Err(_) => Uncosted::Unreadable,
-                };
-                uncosted.add(cause);
-            }
-            _ => {}
+                Observation::ConfigurationResolved(_)
+                | Observation::PartitionWritten(_)
+                | Observation::PartitionFailed(_)
+                | Observation::ConditionsWritten(_)
+                | Observation::TicksCopied(_)
+                | Observation::TicksFound(_)
+                | Observation::TicksDeleted(_)
+                | Observation::HealFinished(_)
+                | Observation::ArchiveSurveyed(_)
+                | Observation::ViewsChecked(_)
+                | Observation::DatasetRead(_)
+                | Observation::ExperimentRan(_)
+                | Observation::QuestionDeclared(_)
+                | Observation::VerdictReached(_)
+                | Observation::OrderAcknowledged(_)
+                | Observation::OrderClosed(_)
+                | Observation::OrderFillsUnmatched(_)
+                | Observation::OrderRefused(_)
+                | Observation::OrderUnresolved(_)
+                | Observation::OrderGuarded(_)
+                | Observation::TradabilityRead(_)
+                | Observation::TradabilityUnread(_)
+                | Observation::BookReconciled(_)
+                | Observation::TargetDecided(_)
+                | Observation::DecisionSkipped(_)
+                | Observation::SessionOpened(_)
+                | Observation::NamesWatched(_)
+                | Observation::BarBuilt(_)
+                | Observation::MinuteAbandoned(_)
+                | Observation::PlaybookRead(_)
+                | Observation::PlaybookUploaded(_)
+                | Observation::ModelUploaded(_)
+                | Observation::CostModelUploaded(_)
+                | Observation::CostModelRefitted(_)
+                | Observation::SessionHalted(_)
+                | Observation::BookFlattened(_)
+                | Observation::ViabilityRead(_)
+                | Observation::ReadsTallied(_)
+                | Observation::MarkoutRead(_)
+                | Observation::SessionClosed(_) => {}
         }
     }
     Costed {
@@ -252,7 +287,7 @@ mod tests {
     use crate::common::book::Book;
     use crate::common::cost::fees::{FeeRegime, Liquidity, RegulatoryFees};
     use crate::common::cost::model::{CostBasis, CostEstimate, SpreadBins};
-    use crate::common::journal::{Observation, Record, read};
+    use crate::common::journal::{Record, read};
     use crate::common::learning::registry::ModelName;
     use crate::common::market::state::LastQuote;
     use crate::common::market::{Dollars, Shares};

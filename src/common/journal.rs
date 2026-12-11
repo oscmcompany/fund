@@ -813,6 +813,14 @@ impl Line {
         &self.payload
     }
 
+    /// The line's observation typed as this build's, refused when its payload does not read as its event type.
+    pub fn typed(&self) -> Result<Observation, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "event_type": self.event_type,
+            "payload": self.payload,
+        }))
+    }
+
     /// The session the line happened in, which files it.
     pub fn session(&self) -> SessionDate {
         SessionDate::at(self.timestamp)
