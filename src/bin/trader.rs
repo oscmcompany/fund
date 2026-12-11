@@ -688,14 +688,18 @@ async fn trade(
                     let remaining = grace_remaining(now, close);
                     // Nothing is decided once the clock is past the close, so bounding a later advance cuts off only
                     // its reads.
+                    // What the stream queued while minutes were built is taken before the bar's decision reads quotes.
+                    let intake = || queued(&mut receiver);
                     let advanced = match (remaining, now >= close) {
                         (None, _) => None,
-                        (Some(_), false) => {
-                            Some(session.advance(&Utc::now, &minutes, &broker, journal).await)
-                        }
+                        (Some(_), false) => Some(
+                            session
+                                .advance(&Utc::now, &minutes, &broker, journal, intake)
+                                .await,
+                        ),
                         (Some(remaining), true) => tokio::time::timeout(
                             remaining,
-                            session.advance(&Utc::now, &minutes, &broker, journal),
+                            session.advance(&Utc::now, &minutes, &broker, journal, intake),
                         )
                         .await
                         .ok(),
@@ -704,9 +708,10 @@ async fn trade(
                         tracing::warn!(%close, "Last minutes not built by the close grace");
                         break;
                     };
-                    if let Err(error) = advanced {
-                        return Err(Stopped::Trading(TradingStop::Session(error)));
-                    }
+                    let reads = match advanced {
+                        Ok(reads) => reads,
+                        Err(error) => return Err(Stopped::Trading(TradingStop::Session(error))),
+                    };
                     match session.standing() {
                         Standing::Trading => {}
                         Standing::Halted(cause) => {
@@ -722,7 +727,7 @@ async fn trade(
                     if session.built_through_close() {
                         break;
                     }
-                    Vec::new()
+                    reads
                 }
                 () = sleep_until_wake(wake) => session.receive(Utc::now(), queued(&mut receiver)),
                 received = receiver.recv(), if !streaming_ended => match received {
@@ -740,7 +745,7 @@ async fn trade(
             // Only a forecast reads the fold's reads; a bar strategy decides at its bars alone.
             if forecasts {
                 for read in reads {
-                    if let Err(error) = session.on_read(Utc::now(), &read, &broker, journal).await {
+                    if let Err(error) = session.on_read(&Utc::now, &read, &broker, journal).await {
                         return Err(Stopped::Trading(TradingStop::Session(error)));
                     }
                 }

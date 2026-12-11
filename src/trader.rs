@@ -569,24 +569,46 @@ impl<D: Decide> Session<D> {
         self.built_through >= self.close
     }
 
-    /// Builds every minute whose wait has passed by the clock, and once a decision bar is built, trades the book toward
-    /// the strategy's target within the limits and reconciles it with the broker's,
-    /// then reads again each built minute due a recheck; closes every position through the broker once halted or
-    /// `FLAT_BACKSTOP` before the close. A late call decides once, for the latest bar built, rather than for each it
+    /// Builds every minute whose wait has passed by the clock, takes what `intake` holds of the stream, and once a
+    /// decision bar is built, trades the book toward the strategy's target within the limits and reconciles it with the
+    /// broker's, then reads again each built minute due a recheck; closes every position through the broker once halted
+    /// or `FLAT_BACKSTOP` before the close. A late call decides once, for the latest bar built, rather than for each it
     /// passed, and work still running when the backstop falls due is dropped so it cannot hold the backstop past the
-    /// close.
-    pub async fn advance(
+    /// close. Returns the reads the intake released, for the caller to decide on.
+    pub async fn advance<I: IntoIterator<Item = Streamed>>(
         &mut self,
         clock: &impl Fn() -> DateTime<Utc>,
         tape: &impl MinuteTape,
         broker: &impl Broker,
         journal: &mut Journal,
-    ) -> Result<(), SessionError> {
+        intake: impl FnOnce() -> I,
+    ) -> Result<Vec<Read>, SessionError> {
         let started = clock();
         self.fold_in(MarketEvent::Clock(started));
         // A backstop already due runs before any read, so a step past it cannot act before it.
         self.backstop(clock, broker, journal).await;
-        let deadline = match (&self.flattened, started < self.close) {
+        let stepped = match self.backstop_deadline(started) {
+            // Biased toward the step, so a step that finishes without waiting is never dropped for a lapsed deadline.
+            Some(deadline) => tokio::select! {
+                biased;
+                stepped = self.step(started, clock, tape, broker, journal, intake) => stepped,
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!("Step left for the backstop");
+                    Ok(Vec::new())
+                }
+            },
+            None => {
+                self.step(started, clock, tape, broker, journal, intake)
+                    .await
+            }
+        };
+        self.backstop(clock, broker, journal).await;
+        stepped
+    }
+
+    /// When work begun at `started` is dropped for the backstop, none once the book is flattened or the close passed.
+    fn backstop_deadline(&self, started: DateTime<Utc>) -> Option<Instant> {
+        match (&self.flattened, started < self.close) {
             (None, true) => Some(
                 Instant::now()
                     + (backstop_at(self.close) - started)
@@ -594,40 +616,29 @@ impl<D: Decide> Session<D> {
                         .unwrap_or(Duration::ZERO),
             ),
             (Some(_), _) | (None, false) => None,
-        };
-        let stepped = match deadline {
-            // Biased toward the step, so a step that finishes without waiting is never dropped for a lapsed deadline.
-            Some(deadline) => tokio::select! {
-                biased;
-                stepped = self.step(started, clock, tape, broker, journal) => stepped,
-                () = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!("Step left for the backstop");
-                    Ok(())
-                }
-            },
-            None => self.step(started, clock, tape, broker, journal).await,
-        };
-        self.backstop(clock, broker, journal).await;
-        stepped
+        }
     }
 
-    /// Builds, decides and, unless halted so the backstop runs at once, rechecks; dropped at any await, it leaves the
-    /// session as the last finished change left it, with an order in flight then canceled or closed out by the
-    /// backstop's close request.
-    async fn step(
+    /// Builds, takes the stream's queued messages, decides and, unless halted so the backstop runs at once, rechecks;
+    /// dropped at any await, it leaves the session as the last finished change left it, with an order in flight then
+    /// canceled or closed out by the backstop's close request.
+    async fn step<I: IntoIterator<Item = Streamed>>(
         &mut self,
         started: DateTime<Utc>,
         clock: &impl Fn() -> DateTime<Utc>,
         tape: &impl MinuteTape,
         broker: &impl Broker,
         journal: &mut Journal,
-    ) -> Result<(), SessionError> {
+        intake: impl FnOnce() -> I,
+    ) -> Result<Vec<Read>, SessionError> {
         let decided = match self.build(started, tape, journal).await {
             Ok(()) => {
-                // Building may await the tape, so the decision reads the clock again rather than trusting when it began.
+                // Building may await the tape, so the decision reads the clock and the stream again rather than
+                // trusting the quotes it began with.
                 let now = clock();
+                let reads = self.receive(now, intake());
                 self.fold_in(MarketEvent::Clock(now));
-                self.decide(now, broker, journal).await
+                self.decide(now, broker, journal).await.map(|()| reads)
             }
             Err(error) => Err(error),
         };
@@ -873,9 +884,36 @@ impl<D: Decide> Session<D> {
             .await
     }
 
-    /// Decides on `read`, released by the live fold, as a bar decides, with the clock at `now`, while the session trades
-    /// and before its close; a read released later than the fold's `stale_after` its instant is tallied, not decided.
+    /// Decides on `read`, released by the live fold, as a bar decides, under the same backstop: a backstop due runs
+    /// first and after, and a decision still running when it falls due is dropped so it cannot hold the book past the
+    /// close.
     pub async fn on_read(
+        &mut self,
+        clock: &impl Fn() -> DateTime<Utc>,
+        read: &Read,
+        broker: &impl Broker,
+        journal: &mut Journal,
+    ) -> Result<(), SessionError> {
+        let started = clock();
+        self.backstop(clock, broker, journal).await;
+        let decided = match self.backstop_deadline(started) {
+            Some(deadline) => tokio::select! {
+                biased;
+                decided = self.decide_read(started, read, broker, journal) => decided,
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!("Read decision left for the backstop");
+                    Ok(())
+                }
+            },
+            None => self.decide_read(started, read, broker, journal).await,
+        };
+        self.backstop(clock, broker, journal).await;
+        decided
+    }
+
+    /// Decides on `read` with the clock at `now`, while the session trades and before its close; a read released later
+    /// than the fold's `stale_after` its instant is tallied, not decided.
+    async fn decide_read(
         &mut self,
         now: DateTime<Utc>,
         read: &Read,
@@ -1116,7 +1154,11 @@ impl<'a> Quotes<'a> {
     fn of(fold: FoldQuotes<'a>, trigger: Trigger<'a>) -> Self {
         match trigger {
             Trigger::Bar { .. } => Self::Fold(fold),
-            Trigger::Read(read) => Self::Read(ReadQuotes::new(fold, read.symbol(), read.touch())),
+            Trigger::Read(read) => Self::Read(ReadQuotes::new(
+                fold,
+                read.symbol(),
+                fold.after_loss(read.touch()),
+            )),
         }
     }
 }
@@ -1239,7 +1281,9 @@ mod tests {
             broker: &impl Broker,
             journal: &mut Journal,
         ) -> Result<(), SessionError> {
-            self.advance(clock, tape, broker, journal).await
+            self.advance(clock, tape, broker, journal, std::iter::empty)
+                .await
+                .map(|_| ())
         }
 
         /// Streams `quote` into the session's fold and folds it, as a frame received a second after it would.
@@ -1853,20 +1897,18 @@ mod tests {
         )
     }
 
-    /// A read the forecast admits buys `AAA` through risk at its fresh price: the decision journals the read as its
-    /// trigger with the decide step's latency and the read's lag, the order carries the read's touch rather than the
-    /// state's, and the session's viability counts the admission.
-    #[tokio::test(start_paused = true)]
-    async fn test_an_admitted_read_trades_and_journals_its_trigger_and_quote() {
+    /// A session forecasting `AAA` on a calendar closing at 20:00 UTC, funded with $10,000 and holding nothing from
+    /// `flat_before_close` before the close, `AAA`'s last one-minute close $10 at `closed_at`.
+    fn forecasting_session(
+        flat_before_close: TimeDelta,
+        closed_at: &str,
+    ) -> Session<crate::common::strategy::forecasting::Forecasting> {
         use crate::common::decision::{DepthCap, Sizing, fixtures};
         use crate::common::fold::timing::Horizon;
-        use crate::common::market::state::LastQuote;
-        use crate::common::order::DecisionQuote;
         use crate::common::strategy::forecasting::Forecasting;
 
         let aaa = Symbol::new("AAA").unwrap();
         let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
-        let broker = Filling::new(10_010_000, funded.clone());
         let forecasting = Forecasting::new(
             fixtures::model(),
             Horizon::After(std::num::NonZeroU32::new(60).unwrap()),
@@ -1882,7 +1924,7 @@ mod tests {
             dollars(5_000),
             dollars(1_000),
             dollars(1_000),
-            TimeDelta::minutes(15),
+            flat_before_close,
         )
         .unwrap();
         let settings = SessionSettings::new(
@@ -1896,18 +1938,34 @@ mod tests {
         let mut session = session_deciding(
             forecasting,
             settings,
-            vec![aaa.clone()],
+            vec![aaa],
             funded,
             dollars(10_000),
             NameLosses::default(),
             (at("13:30:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
         );
-        session.fold_in(MarketEvent::Trades(closing("AAA", "14:09:00", 10_000_000)));
+        session.fold_in(MarketEvent::Trades(closing("AAA", closed_at, 10_000_000)));
+        session
+    }
+
+    /// A read the forecast admits buys `AAA` through risk at its fresh price: the decision journals the read as its
+    /// trigger with the decide step's latency and the read's lag, the order carries the read's touch rather than the
+    /// state's, and the session's viability counts the admission.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_admitted_read_trades_and_journals_its_trigger_and_quote() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let aaa = Symbol::new("AAA").unwrap();
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(10_010_000, funded);
+        let mut session = forecasting_session(TimeDelta::minutes(15), "14:09:00");
         let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
         let read = fixtures::read_when("AAA", at("14:10:00"), 1.0, touch);
         let (mut journal, directory) = journal();
         session
-            .on_read(at("14:10:01"), &read, &broker, &mut journal)
+            .on_read(&|| at("14:10:01"), &read, &broker, &mut journal)
             .await
             .unwrap();
         let records = payloads(&directory);
@@ -1930,6 +1988,74 @@ mod tests {
             session.book.position(&aaa),
             Position::from_units(99_900_099)
         );
+    }
+
+    /// A read released in the receive that also took the stream's loss orders as unquoted since the loss, not at the
+    /// touch it carried from before it, as every other name's order does.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_read_taken_with_a_loss_orders_without_its_touch() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(10_010_000, funded);
+        let mut session = forecasting_session(TimeDelta::minutes(15), "14:09:00");
+        session.receive(
+            at("14:10:00.500"),
+            [Streamed::Lost {
+                at: at("14:10:00.200"),
+            }],
+        );
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let read = fixtures::read_when("AAA", at("14:10:00"), 1.0, touch);
+        let (mut journal, directory) = journal();
+        session
+            .on_read(&|| at("14:10:01"), &read, &broker, &mut journal)
+            .await
+            .unwrap();
+        let events = journaled(&directory);
+        let submitted = &payloads(&directory)[events
+            .iter()
+            .position(|event| *event == "order_submitted")
+            .unwrap_or_else(|| panic!("{events:?}"))];
+        assert_eq!(
+            submitted["quote"],
+            serde_json::json!({"unquoted": {"cause": {"stream_lost": {"since": "2026-10-07T14:10:00.200Z"}}}})
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A read whose order goes unanswered for an hour is dropped when the backstop falls due, as a bar's decision is,
+    /// so the book is still closed out two minutes before the close.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_stalled_read_decision_does_not_delay_the_backstop() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let mut broker = Filling::new(10_010_000, funded);
+        broker.submit_takes = Duration::from_secs(3_600);
+        let mut session = forecasting_session(TimeDelta::zero(), "19:54:00");
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let read = fixtures::read_when("AAA", at("19:55:00"), 1.0, touch);
+        let (mut journal, directory) = journal();
+        let started = tokio::time::Instant::now();
+        let clock = || at("19:55:01") + TimeDelta::from_std(started.elapsed()).unwrap();
+        session
+            .on_read(&clock, &read, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(*broker.closes.lock().unwrap(), 1);
+        let flattened = records(&directory)
+            .into_iter()
+            .filter(|record| record.observation().event_type() == "book_flattened")
+            .map(|record| record.timestamp())
+            .collect::<Vec<_>>();
+        assert_eq!(flattened, [at("19:58:00")]);
+        assert!(journaled(&directory).contains(&"order_submitted"));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// A strategy that wants one SPY share while SPY's last one-minute close is at most $700, and two above it.
@@ -1997,7 +2123,12 @@ mod tests {
         let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
         let read = fixtures::read_when("SPY", at(instant), 1.0, touch);
         session
-            .on_read(at(instant) + TimeDelta::seconds(1), &read, broker, journal)
+            .on_read(
+                &|| at(instant) + TimeDelta::seconds(1),
+                &read,
+                broker,
+                journal,
+            )
             .await
             .unwrap();
     }
@@ -2129,14 +2260,14 @@ mod tests {
         let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
         let stalled = fixtures::read_when("SPY", at("14:10:00"), 1.0, touch);
         session
-            .on_read(at("14:10:01.501"), &stalled, &broker, &mut journal)
+            .on_read(&|| at("14:10:01.501"), &stalled, &broker, &mut journal)
             .await
             .unwrap();
         assert!(journaled(&directory).is_empty());
         assert_eq!(session.book.position(&spy()), Position::default());
         let inside = fixtures::read_when("SPY", at("14:10:02"), 1.0, touch);
         session
-            .on_read(at("14:10:03.500"), &inside, &broker, &mut journal)
+            .on_read(&|| at("14:10:03.500"), &inside, &broker, &mut journal)
             .await
             .unwrap();
         assert_eq!(
@@ -2297,6 +2428,72 @@ mod tests {
             assert_eq!(submitted["quote"], expected);
             std::fs::remove_dir_all(&directory).unwrap();
         }
+    }
+
+    /// What the stream queued while minutes were built is taken before the bar decides, so a loss among it leaves the
+    /// order unquoted rather than at the quote the loss replaced.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_bar_decision_takes_what_the_stream_queued_while_building() {
+        let quoted = Quote::new(
+            spy(),
+            at("14:04:50"),
+            Price::from_ticks(700_990_000).unwrap(),
+            Price::from_ticks(701_010_000).unwrap(),
+            Shares::whole(300).unwrap(),
+            Shares::whole(40).unwrap(),
+        )
+        .unwrap();
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let mut session = session(TimeDelta::minutes(5), funded);
+        session.stream_quote(&quoted);
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:04:30", 701_000_000));
+        session
+            .advance(&|| at("14:05:02"), &tape, &broker, &mut journal, || {
+                [Streamed::Lost { at: at("14:05:00") }]
+            })
+            .await
+            .unwrap();
+        let kinds = journaled(&directory);
+        let submitted = &payloads(&directory)[kinds
+            .iter()
+            .position(|kind| *kind == "order_submitted")
+            .unwrap()];
+        assert_eq!(
+            submitted["quote"],
+            serde_json::json!({"unquoted": {"cause": {"stream_lost": {"since": "2026-10-07T14:05:00Z"}}}})
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A minute whose streamed trades the tape let go for age before it was built is read back from REST whole, while
+    /// a minute after everything let go is still served from the stream.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_minute_the_tape_let_go_is_read_back() {
+        let rest = Scripted::default();
+        for stamp in ["14:00:30", "14:00:40"] {
+            rest.file(print(stamp, 700_000_000));
+        }
+        let streamed = live::StreamedTape::new(TimeDelta::minutes(15), at("13:58:00"));
+        streamed.subscribed(at("13:58:00"));
+        streamed.push(None, print("14:00:40", 700_000_000));
+        streamed.push(None, print("14:16:00", 701_000_000));
+        streamed.delivered(at("14:16:00"));
+        let minutes = live::GapFilled::new(&streamed, &rest);
+        let trades = minutes
+            .trades_between(&[spy()], at("14:00:00"), at("14:01:00"))
+            .await
+            .unwrap();
+        assert_eq!(trades.len(), 2);
+        assert_eq!(rest.times_asked("14:00:00", "14:01:00"), 1);
+        let later = minutes
+            .trades_between(&[spy()], at("14:01:00"), at("14:02:00"))
+            .await
+            .unwrap();
+        assert!(later.is_empty());
+        assert_eq!(rest.times_asked("14:01:00", "14:02:00"), 0);
     }
 
     /// A holding the broker reports outside the session's book and target is closed at reconciliation, and the close's

@@ -417,9 +417,9 @@ fn quoted_at(quote: DecisionQuote) -> Option<DateTime<Utc>> {
     }
 }
 
-impl DecisionQuotes for FoldQuotes<'_> {
-    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
-        let touch = self.fold.touch(symbol);
+impl FoldQuotes<'_> {
+    /// `touch` as an order may read it, unquoted when it was stamped at or before the stream was last lost.
+    pub fn after_loss(&self, touch: DecisionQuote) -> DecisionQuote {
         match self.lost {
             Some(since) if quoted_at(touch).is_none_or(|latest| latest <= since) => {
                 DecisionQuote::Unquoted {
@@ -428,6 +428,12 @@ impl DecisionQuotes for FoldQuotes<'_> {
             }
             Some(_) | None => touch,
         }
+    }
+}
+
+impl DecisionQuotes for FoldQuotes<'_> {
+    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
+        self.after_loss(self.fold.touch(symbol))
     }
 }
 
@@ -466,6 +472,8 @@ struct Prints {
     refused: u64,
     down: Vec<Down>,
     delivered: Option<DateTime<Utc>>,
+    /// The latest stamp let go for age; every kept trade stamped at or before it is gone.
+    discarded: Option<DateTime<Utc>>,
 }
 
 /// How much of a range the stream holds.
@@ -477,6 +485,8 @@ enum Coverage {
     Undelivered { delivered: Option<DateTime<Utc>> },
     /// A down span from `since` touches one of its minutes.
     Down { since: DateTime<Utc> },
+    /// Trades stamped in it were let go for age.
+    Discarded,
 }
 
 /// The stream's trades of the bars' names served as REST serves a minute's trades, a cancel withdrawing its trade
@@ -504,6 +514,7 @@ impl StreamedTape {
                     until: None,
                 }],
                 delivered: None,
+                discarded: None,
             }),
             retain,
         }
@@ -535,7 +546,8 @@ impl StreamedTape {
         }
     }
 
-    /// How much of `[start, end)` the stream holds; a down span touches every minute it overlaps in any part.
+    /// How much of `[start, end)` the stream holds; a down span touches every minute it overlaps in any part, and a
+    /// range starting at or before the latest stamp let go for age has lost trades.
     fn coverage(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Coverage {
         let prints = self.lock();
         let touched = prints.down.iter().find(|down| {
@@ -544,10 +556,12 @@ impl StreamedTape {
                     .until
                     .is_none_or(|until| start < minute_of(until) + MINUTE)
         });
-        match (touched, prints.delivered) {
-            (Some(down), _) => Coverage::Down { since: down.since },
-            (None, Some(delivered)) if delivered >= end => Coverage::Streamed,
-            (None, delivered) => Coverage::Undelivered { delivered },
+        let discarded = prints.discarded.filter(|through| start <= *through);
+        match (touched, discarded, prints.delivered) {
+            (Some(down), _, _) => Coverage::Down { since: down.since },
+            (None, Some(_), _) => Coverage::Discarded,
+            (None, None, Some(delivered)) if delivered >= end => Coverage::Streamed,
+            (None, None, delivered) => Coverage::Undelivered { delivered },
         }
     }
 
@@ -598,6 +612,7 @@ impl StreamedTape {
             let Some((place, (named, _))) = prints.by_stamp.pop_first() else {
                 break;
             };
+            prints.discarded = prints.discarded.max(Some(place.0));
             if let Some(named) = named
                 && prints.by_id.get(&named) == Some(&place)
             {
@@ -716,8 +731,8 @@ fn minute_of(instant: DateTime<Utc>) -> DateTime<Utc> {
     decision_before(instant, DecisionInterval::OneMinute)
 }
 
-/// The streamed tape with the minutes the stream was down across read back from `rest`, so no minute missing the
-/// trades of a stream gap is served as whole.
+/// The streamed tape with the minutes the stream was down across, or whose trades it let go for age, read back from
+/// `rest`, so no minute missing trades is served as whole.
 #[derive(Debug)]
 pub struct GapFilled<'a, R> {
     streamed: &'a StreamedTape,
@@ -762,6 +777,7 @@ impl<R: MinuteTape> MinuteTape for GapFilled<'_, R> {
                 Err(MinuteUnread::Undelivered { delivered, end })
             }
             Coverage::Down { since } => self.read_back(symbols, start, end, since).await,
+            Coverage::Discarded => self.read_back(symbols, start, end, start).await,
         }
     }
 
@@ -777,6 +793,10 @@ impl<R: MinuteTape> MinuteTape for GapFilled<'_, R> {
             }
             Coverage::Down { since } => self
                 .read_back(symbols, start, end, since)
+                .await
+                .map(|trades| first_print(&trades)),
+            Coverage::Discarded => self
+                .read_back(symbols, start, end, start)
                 .await
                 .map(|trades| first_print(&trades)),
         }
