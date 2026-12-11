@@ -217,6 +217,9 @@ pub enum LedgerRefusal {
     },
     #[error("inception {inception} is not a trading day")]
     InceptionNotATradingDay { inception: SessionDate },
+    /// Two flows under one id, which the fold could neither sum nor choose between.
+    #[error("flow {id:?} was reported twice")]
+    ReportedTwice { id: FlowId },
     /// A trading day from inception on with no equity observed, which the fold will not chain across.
     #[error("no equity was observed for {session}")]
     EquityMissing { session: SessionDate },
@@ -568,8 +571,8 @@ impl Folded {
 
 /// The unit ledger of `flows` through `through`, recomputed whole from inception so a corrected equity heals every
 /// session after it. A flow dated on a day that does not trade lands on the next that does; flows landing on or before
-/// inception open the ledger pro rata to each founder's net deposits, and each later flow issues or redeems units at its
-/// session's price per unit before the flows.
+/// inception open the ledger pro rata to each founder's net deposits, each later flow issues or redeems units at its
+/// session's price per unit before the flows, and a flow dated after `through` waits for a later fold.
 pub fn fold(
     flows: &[AttributedFlow],
     inception: Inception,
@@ -597,7 +600,13 @@ pub fn fold(
     }
     // Keyed on session, then id, so no reordering of the input can change a sum, a rounding or the refusal named.
     let mut landed: BTreeMap<SessionDate, BTreeMap<&FlowId, &AttributedFlow>> = BTreeMap::new();
-    for flow in flows {
+    let mut reported = BTreeSet::new();
+    if let Some(flow) = flows.iter().find(|flow| !reported.insert(flow.flow.id())) {
+        return Err(LedgerRefusal::ReportedTwice {
+            id: flow.flow.id().clone(),
+        });
+    }
+    for flow in flows.iter().filter(|flow| flow.flow.date <= through) {
         let date = flow.flow.date;
         let session = match (calendar.is_trading_day(date), date < inception) {
             (true, true | false) => date,
@@ -1162,6 +1171,23 @@ mod tests {
             holdings(&ledger),
             [("founder-a", 7_350_000), ("founder-b", 4_200_000)]
         );
+        // Saturday the 30th is past the calendar's last session, so only a fold through it may land it.
+        let mut later = opening();
+        later.push(attributed("a-3", day(30), 105, "founder-a"));
+        let early = folded(
+            fold(
+                &later,
+                Inception::Set(day(4)),
+                &observed,
+                &calendar(),
+                day(4),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            holdings(&early),
+            [("founder-a", 6_300_000), ("founder-b", 4_200_000)]
+        );
     }
 
     #[test]
@@ -1189,6 +1215,18 @@ mod tests {
                 first: day(4),
                 last: day(31).plus_calendar_days(3)
             })
+        );
+        let mut twice = opening();
+        twice.push(attributed("a-1", day(5), 600, "founder-a"));
+        assert_eq!(
+            fold(
+                &twice,
+                Inception::Set(day(4)),
+                &equity(&[(4, 1050), (5, 1650)]),
+                &calendar(),
+                day(5)
+            ),
+            Err(LedgerRefusal::ReportedTwice { id: id("a-1") })
         );
         assert_eq!(
             fold(
