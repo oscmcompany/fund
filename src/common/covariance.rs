@@ -725,6 +725,49 @@ mod tests {
         assert!((0.9..1.1).contains(&model.loading(&symbol("CCC")).unwrap().market()));
     }
 
+    /// The market sits at index zero and each industry after it, in the enum's order.
+    #[test]
+    fn test_an_industry_factor_follows_the_market() {
+        assert_eq!(
+            [
+                factor_index(Industry::ConsumerNondurables),
+                factor_index(Industry::Energy),
+                factor_index(Industry::Other),
+            ],
+            [1, 4, 12]
+        );
+    }
+
+    /// A name that moves twice the market reads a market loading near two and a small positive residual.
+    #[test]
+    fn test_a_loading_reads_its_beta_and_its_residual() {
+        let periods: Vec<Period> = (0..250)
+            .map(|index| {
+                let step = u64::try_from(index).unwrap();
+                let market = 0.01 * wobble(1, step);
+                let returns = BTreeMap::from([
+                    (symbol("AAA"), 2.0 * market + 0.002 * wobble(3, step)),
+                    (symbol("BBB"), market + 0.002 * wobble(4, step)),
+                    (symbol("CCC"), market + 0.002 * wobble(5, step)),
+                ]);
+                Period::new(at(index), market, returns)
+            })
+            .collect();
+        let industries = BTreeMap::from([
+            (symbol("AAA"), Industry::Energy),
+            (symbol("BBB"), Industry::Energy),
+            (symbol("CCC"), Industry::Energy),
+        ]);
+        let model = CovarianceModel::fit(&periods, &industries, at(1_000)).unwrap();
+        let loading = model.loading(&symbol("AAA")).unwrap();
+        assert!((1.8..2.2).contains(&loading.market()), "{}", loading.market());
+        assert!(
+            (1e-7..1e-3).contains(&loading.residual()),
+            "{}",
+            loading.residual()
+        );
+    }
+
     /// A name alone in its industry has no industry loading nor an error on one, rather than a loading of zero.
     #[test]
     fn test_a_lone_name_has_no_industry_loading() {
