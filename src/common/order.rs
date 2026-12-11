@@ -635,18 +635,19 @@ pub enum Pricing {
 
 impl Pricing {
     /// How `order` goes out given the decision's `quote` for its symbol: a leg adding exposure is limited to the far
-    /// side of a standing quote, so it crosses at no worse than the touch it was decided on, and goes at the market
-    /// when none stands or the touch is off the broker's increment; a reducing leg always goes at the market, so a
+    /// side of a standing quote, rounded onto the broker's increment on the side that keeps it no worse than the touch
+    /// it was decided on, and goes at the market only when none stands; a reducing leg always goes at the market, so a
     /// position is never left held for want of a fill at its price.
     pub fn of(order: &Order, quote: DecisionQuote) -> Self {
-        let touch = match (order.leg(), quote.standing()) {
+        let limit = match (order.leg(), quote.standing()) {
             (Leg::Increasing, Some(standing)) => match order.side() {
-                Side::Buy => standing.ask(),
-                Side::Sell => standing.bid(),
+                Side::Buy => LimitPrice::at_or_below(standing.ask()),
+                Side::Sell => LimitPrice::at_or_above(standing.bid()),
             },
             (Leg::Increasing, None) | (Leg::Reducing, Some(_) | None) => return Self::Market,
         };
-        LimitPrice::try_from(touch).map_or(Self::Market, Self::Limit)
+        // Only an ask under the smallest increment rounds to nothing, and no exchange quotes one.
+        limit.map_or(Self::Market, Self::Limit)
     }
 
     /// The limit, `None` at the market.
@@ -680,10 +681,7 @@ impl TryFrom<Price> for LimitPrice {
     type Error = LimitPriceRefusal;
 
     fn try_from(price: Price) -> Result<Self, Self::Error> {
-        let increment_ticks = match price.ticks() >= DOLLAR_TICKS {
-            true => CENT_TICKS,
-            false => HUNDREDTH_OF_A_CENT_TICKS,
-        };
+        let increment_ticks = increment_ticks(price.ticks());
         match price.ticks() % increment_ticks == 0 {
             true => Ok(Self(price)),
             false => Err(LimitPriceRefusal::OffIncrement {
@@ -697,6 +695,29 @@ impl TryFrom<Price> for LimitPrice {
 impl LimitPrice {
     pub fn price(self) -> Price {
         self.0
+    }
+
+    /// The highest limit at or below `price`, none when that is zero.
+    pub fn at_or_below(price: Price) -> Option<Self> {
+        let ticks = price.ticks();
+        let floored = ticks - ticks % increment_ticks(ticks);
+        Price::from_ticks(floored).ok().map(Self)
+    }
+
+    /// The lowest limit at or above `price`; rounding up under a dollar reaches at most the dollar, a whole cent.
+    pub fn at_or_above(price: Price) -> Option<Self> {
+        let ticks = price.ticks();
+        let increment = increment_ticks(ticks);
+        let ceiled = ticks + (increment - ticks % increment) % increment;
+        Price::from_ticks(ceiled).ok().map(Self)
+    }
+}
+
+/// The increment a limit at `ticks` takes.
+fn increment_ticks(ticks: i64) -> i64 {
+    match ticks >= DOLLAR_TICKS {
+        true => CENT_TICKS,
+        false => HUNDREDTH_OF_A_CENT_TICKS,
     }
 }
 
@@ -827,8 +848,8 @@ mod tests {
         );
     }
 
-    /// A leg adding exposure is limited to the far side of the touch it was decided on, a reducing leg or one with no
-    /// standing quote goes at the market, and a touch off the broker's increment leaves it at the market too.
+    /// A leg adding exposure is limited to the far side of the touch it was decided on, rounded inside it when the
+    /// touch is off the broker's increment, and a reducing leg or one with no standing quote goes at the market.
     #[test]
     fn test_an_increasing_leg_is_limited_to_its_decision_touch() {
         use crate::common::market::state::LastQuote;
@@ -883,6 +904,22 @@ mod tests {
         );
         assert_eq!(
             Pricing::of(&buy, quoted(10_000_000, 10_005_000)),
+            limit(10_000_000)
+        );
+        assert_eq!(
+            Pricing::of(short, quoted(10_005_000, 10_020_000)),
+            limit(10_010_000)
+        );
+        assert_eq!(
+            Pricing::of(&buy, quoted(990_000, 1_000_050)),
+            limit(1_000_000)
+        );
+        assert_eq!(
+            Pricing::of(short, quoted(999_950, 1_010_000)),
+            limit(1_000_000)
+        );
+        assert_eq!(
+            Pricing::of(reduce, quoted(10_005_000, 10_020_000)),
             Pricing::Market
         );
         assert_eq!(
@@ -1280,6 +1317,23 @@ mod tests {
             for (index, latest) in reports.iter().enumerate() {
                 let state = observe_all(&order, &reports[..=index]).unwrap();
                 prop_assert_eq!(state.observe(&order, *latest), Ok(state));
+            }
+        }
+
+        /// A limit rounded from any price is on the increment, on its own side of the price and within one increment
+        /// of it, and a price already on the increment is its own limit either way.
+        #[test]
+        fn property_a_rounded_limit_is_on_the_increment_and_bounds_its_price(ticks in 100_i64..=100_000_000_000) {
+            let price = Price::from_ticks(ticks).unwrap();
+            let below = LimitPrice::at_or_below(price).unwrap().price();
+            let above = LimitPrice::at_or_above(price).unwrap().price();
+            prop_assert!(LimitPrice::try_from(below).is_ok());
+            prop_assert!(LimitPrice::try_from(above).is_ok());
+            prop_assert!(below <= price && ticks - below.ticks() < 10_000);
+            prop_assert!(above >= price && above.ticks() - ticks < 10_000);
+            match LimitPrice::try_from(price) {
+                Ok(exact) => prop_assert!(exact.price() == below && exact.price() == above),
+                Err(_) => prop_assert!(below < price && above > price),
             }
         }
 
