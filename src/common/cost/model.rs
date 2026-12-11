@@ -1,5 +1,6 @@
-//! What a fill is expected to cost per share and how well that is known, per name or per spread bin, under a fee
-//! regime; the error is the floor a net edge must clear before a candidate is admitted.
+//! What a fill is expected to cost per share and how well, per name or spread bin, under a fee regime; the error is
+//! the floor a net edge must clear. Code before the lineage cannot read a version it writes, so a rollback is a revert,
+//! the playbook re-pinned exactly at a version written before it, and every version above that one moved or deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
