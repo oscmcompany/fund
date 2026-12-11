@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use super::aggregate::{BarKey, RollsUp, Rollup, TradeTotals};
 use super::record::{BarInterval, Trade};
 use super::{DollarVolume, Price, Shares, StampedPrice, Symbol, TradeCount};
+use crate::common::fetch::FetchError;
 use crate::common::monoid::{Monoid, Semigroup, Tally};
 use crate::common::time::SessionDate;
 
@@ -710,16 +711,17 @@ impl std::fmt::Display for MinuteLost {
     }
 }
 
-/// Why reading a minute back failed.
+/// Why reading a minute back failed: the read back's own refusal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Incomplete {
-    /// The read back was refused with `status`.
-    ReadBackRefused { status: u16, body: String },
-    /// The read back still failed after `attempts`.
-    ReadBackExhausted { attempts: u32, last: String },
-    /// The read back answered a body that did not parse.
-    ReadBackMalformed { reason: String },
+    ReadBack(FetchError),
+}
+
+impl From<FetchError> for Incomplete {
+    fn from(error: FetchError) -> Self {
+        Self::ReadBack(error)
+    }
 }
 
 impl RollsUp for TradeBar {

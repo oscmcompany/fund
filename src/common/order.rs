@@ -637,29 +637,31 @@ pub enum MarketCause {
     Reducing,
     /// An increasing leg whose decision held no standing quote; the submission's `quote` says why.
     Unquoted,
-    /// An increasing leg whose `touch` rounds to no limit on the broker's increment.
-    RoundsToNothing { touch: Price },
+}
+
+/// An increasing leg whose `touch` rounds to no limit on the broker's increment, so it has no price protection to go
+/// out under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundsToNothing {
+    pub touch: Price,
 }
 
 impl Pricing {
     /// How `order` goes out given the decision's `quote` for its symbol: a leg adding exposure is limited to the far
     /// side of a standing quote, rounded onto the broker's increment on the side that keeps it no worse than the touch
-    /// it was decided on, and goes at the market when none stands or its touch rounds to nothing; a reducing leg always
-    /// goes at the market, so a position is never left held for want of a fill at its price.
-    pub fn of(order: &Order, quote: DecisionQuote) -> Self {
+    /// it was decided on, goes at the market when none stands, and is refused when its touch rounds to nothing; a
+    /// reducing leg always goes at the market, so a position is never left held for want of a fill at its price.
+    pub fn of(order: &Order, quote: DecisionQuote) -> Result<Self, RoundsToNothing> {
         let (touch, limit) = match (order.leg(), quote.standing()) {
             (Leg::Increasing, Some(standing)) => match order.side() {
                 Side::Buy => (standing.ask(), LimitPrice::at_or_below(standing.ask())),
                 Side::Sell => (standing.bid(), LimitPrice::at_or_above(standing.bid())),
             },
-            (Leg::Increasing, None) => return Self::Market(MarketCause::Unquoted),
-            (Leg::Reducing, Some(_) | None) => return Self::Market(MarketCause::Reducing),
+            (Leg::Increasing, None) => return Ok(Self::Market(MarketCause::Unquoted)),
+            (Leg::Reducing, Some(_) | None) => return Ok(Self::Market(MarketCause::Reducing)),
         };
         // Only an ask under the smallest increment rounds to nothing, and no exchange quotes one.
-        limit.map_or(
-            Self::Market(MarketCause::RoundsToNothing { touch }),
-            Self::Limit,
-        )
+        limit.map(Self::Limit).ok_or(RoundsToNothing { touch })
     }
 }
 
@@ -890,7 +892,9 @@ mod tests {
         let sell_through = orders(&book, &target(Holding::short(whole(1)).unwrap()));
         let (reduce, short) = (&sell_through[0], &sell_through[1]);
         let limit = |ticks: i64| {
-            Pricing::Limit(LimitPrice::try_from(Price::from_ticks(ticks).unwrap()).unwrap())
+            Ok(Pricing::Limit(
+                LimitPrice::try_from(Price::from_ticks(ticks).unwrap()).unwrap(),
+            ))
         };
         assert_eq!(
             Pricing::of(&buy, quoted(10_000_000, 10_010_000)),
@@ -902,7 +906,7 @@ mod tests {
         );
         assert_eq!(
             Pricing::of(reduce, quoted(10_000_000, 10_010_000)),
-            Pricing::Market(MarketCause::Reducing)
+            Ok(Pricing::Market(MarketCause::Reducing))
         );
         assert_eq!(
             Pricing::of(
@@ -911,11 +915,11 @@ mod tests {
                     cause: QuoteAbsence::NoneFolded
                 }
             ),
-            Pricing::Market(MarketCause::Unquoted)
+            Ok(Pricing::Market(MarketCause::Unquoted))
         );
         assert_eq!(
             Pricing::of(&buy, quoted(10, 50)),
-            Pricing::Market(MarketCause::RoundsToNothing {
+            Err(RoundsToNothing {
                 touch: Price::from_ticks(50).unwrap()
             })
         );
@@ -937,7 +941,7 @@ mod tests {
         );
         assert_eq!(
             Pricing::of(reduce, quoted(10_005_000, 10_020_000)),
-            Pricing::Market(MarketCause::Reducing)
+            Ok(Pricing::Market(MarketCause::Reducing))
         );
     }
 
@@ -1073,12 +1077,6 @@ mod tests {
             (
                 Pricing::Market(MarketCause::Unquoted),
                 r#"{"market":"unquoted"}"#,
-            ),
-            (
-                Pricing::Market(MarketCause::RoundsToNothing {
-                    touch: Price::from_ticks(50).unwrap(),
-                }),
-                r#"{"market":{"rounds_to_nothing":{"touch":50}}}"#,
             ),
         ] {
             let submitted =

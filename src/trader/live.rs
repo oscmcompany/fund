@@ -292,6 +292,9 @@ pub enum Late {
     OutsideSession,
     /// Of a name the fold does not hold.
     NotAMember,
+    /// Folded, but after an event of its own instant that the tape places after it, so its name's state is not the
+    /// tape's.
+    Misplaced,
 }
 
 /// The session's fold fed by the stream: events held for half the read delay so one late within it still
@@ -304,6 +307,8 @@ pub struct LiveFold {
     arrivals: u64,
     lost: Option<DateTime<Utc>>,
     late: Tally<Late>,
+    /// The place of the latest event folded, behind which one of the same instant folds misplaced.
+    folded: Option<TapeKey>,
 }
 
 impl LiveFold {
@@ -318,6 +323,7 @@ impl LiveFold {
             arrivals: 0,
             lost: None,
             late: Tally::default(),
+            folded: None,
         }
     }
 
@@ -352,9 +358,19 @@ impl LiveFold {
                 .fold
                 .released_through()
                 .is_some_and(|released| held.keyed.key.known_at() <= released);
+            let misplaced = self
+                .folded
+                .as_ref()
+                .is_some_and(|folded| held.keyed.key < *folded);
             match self.fold.apply(&held.keyed.event, &mut emit) {
-                Ok(_) if after_read => self.late.add(Late::AfterRead),
-                Ok(_) => {}
+                Ok(_) => {
+                    match (after_read, misplaced) {
+                        (true, true | false) => self.late.add(Late::AfterRead),
+                        (false, true) => self.late.add(Late::Misplaced),
+                        (false, false) => {}
+                    }
+                    self.folded = self.folded.take().max(Some(held.keyed.key));
+                }
                 Err(FoldRefusal::OutOfOrder { .. }) => self.late.add(Late::OutOfOrder),
                 Err(FoldRefusal::OutsideSession { .. } | FoldRefusal::BeforeHaltWindow { .. }) => {
                     self.late.add(Late::OutsideSession)
@@ -1021,6 +1037,28 @@ mod tests {
         keyed(FoldEvent::Quote(
             QuoteUpdate::new(symbol(raw), known_at, known_at, sides).unwrap(),
         ))
+    }
+
+    /// An event folded after one of its own instant that the tape places after it, as when both arrive at the window's
+    /// edge in the other order, is counted late, since the touch it leaves is not the tape's.
+    #[test]
+    fn test_an_event_folded_behind_a_later_placed_one_of_its_instant_is_late() {
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1001)],
+            at("14:00:00.500"),
+            |_| {},
+        );
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1000)],
+            at("14:00:00.500"),
+            |_| {},
+        );
+        assert_eq!(live.late().total(), 1);
+        assert_eq!(
+            live.late().counts().keys().copied().collect::<Vec<_>>(),
+            [Late::Misplaced]
+        );
     }
 
     /// An event arriving within the window of its stamp folds in stamp order whatever order it came in, and its read

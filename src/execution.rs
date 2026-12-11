@@ -22,7 +22,7 @@ use crate::common::monoid::Monoid;
 use crate::common::order::{
     BrokerFailure, ClientOrderId, DecisionQuotes, OrderClosed, OrderExecution, OrderRefused,
     OrderRequest, OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved,
-    Pricing, UnresolvedCause,
+    Pricing, RoundsToNothing, UnresolvedCause,
 };
 use crate::common::reconcile::{Allowance, BookReconciled, reconcile};
 use crate::common::risk::DollarLimit;
@@ -158,7 +158,7 @@ impl JournalFailure {
 /// journaled, so no write-ahead record is left without its order. Ids are drawn from `sequence`, and an open beyond
 /// zero is held unless the close before it filled whole. A failed tradability read is journaled and holds every order
 /// as unread; each submission carries its symbol's top of book from `quotes`, or why it had none, and is priced from
-/// it by `Pricing::of`.
+/// it by `Pricing::of`, an increasing leg whose touch rounds to no limit held by the guard.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -220,11 +220,21 @@ pub async fn execute(
                 continue;
             }
             let quote = quotes.decision_quote(order.symbol());
-            let request = OrderRequest::priced(
-                order.clone(),
-                sequence.draw(journal.run_id()),
-                Pricing::of(order, quote),
-            );
+            let pricing = match Pricing::of(order, quote) {
+                Ok(pricing) => pricing,
+                Err(RoundsToNothing { touch }) => {
+                    let held = OrderGuarded::new(order, GuardCause::RoundsToNothing { touch });
+                    outcomes.push(OrderOutcome::Guarded(held.cause()));
+                    if let Err(error) = journal.append(Utc::now(), Observation::OrderGuarded(held))
+                    {
+                        refused = Some(error);
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let request =
+                OrderRequest::priced(order.clone(), sequence.draw(journal.run_id()), pricing);
             if let Err(error) = journal.append(
                 Utc::now(),
                 Observation::OrderSubmitted(OrderSubmitted::of(&request, quote)),
@@ -1058,6 +1068,48 @@ mod tests {
             })
             .collect();
         assert_eq!(sides, [serde_json::json!("sell"), serde_json::json!("buy")]);
+    }
+
+    /// A buy whose ask rounds to no limit on the broker's increment is held by the guard, never sent at the market.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_buy_whose_touch_rounds_to_nothing_is_guarded() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1)], &[]);
+        let quote = crate::common::market::record::Quote::new(
+            Symbol::new("SPY").unwrap(),
+            "2026-10-05T14:00:00Z".parse().unwrap(),
+            Price::from_ticks(10).unwrap(),
+            Price::from_ticks(50).unwrap(),
+            Shares::whole(1).unwrap(),
+            Shares::whole(1).unwrap(),
+        )
+        .unwrap();
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        execute(
+            &broker,
+            &mut journal,
+            &mut OrderSequence::default(),
+            &Book::default(),
+            &buying(&["SPY"], 1),
+            &BTreeMap::new(),
+            &MarketState::of(MarketEvent::Quote(quote)),
+            wide(),
+            patient(),
+        )
+        .await
+        .unwrap();
+        let records = journal_records(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(broker.calls().is_empty(), "{:?}", broker.calls());
+        assert_eq!(
+            last_payload(&records),
+            serde_json::json!({
+                "symbol": "SPY",
+                "side": "buy",
+                "shares": 1_000_000,
+                "cause": {"rounds_to_nothing": {"touch": 50}}
+            })
+        );
     }
 
     /// Each submission carries its own symbol's quote, and a symbol with none carries why.

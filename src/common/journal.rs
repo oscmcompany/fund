@@ -1449,10 +1449,10 @@ mod tests {
                 MinuteLost::Discarded {
                     at: "2026-10-07T14:04:31Z".parse().unwrap(),
                 },
-                Incomplete::ReadBackExhausted {
+                Incomplete::from(crate::common::fetch::FetchError::Exhausted {
                     attempts: 3,
                     last: "timed out".to_string(),
-                },
+                }),
             )),
             Observation::PlaybookRead(crate::common::playbook::PlaybookRead::new(
                 "roll_off_minutes = 5\n".to_string(),
@@ -1505,7 +1505,7 @@ mod tests {
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
                 r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}},"between":{"first":"2026-10-07T14:04:01Z","last":"2026-10-07T14:04:30Z"}}}"#.to_string(),
                 r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
-                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back_exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
+                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back":{"exhausted":{"attempts":3,"last":"timed out"}}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":null}}"#.to_string(),

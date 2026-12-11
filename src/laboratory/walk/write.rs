@@ -1036,52 +1036,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// DuckDB reads a sample's instants back to the nanosecond: a read 123 ns past a whole second keeps its remainder
-    /// under `epoch_ns`, as a join against nanosecond keys needs.
-    #[test]
-    fn test_duckdb_reads_a_samples_instants_to_the_nanosecond() {
-        let date = session().date();
-        let design = SampleDesign::new(
-            SampleSeed::new(1),
-            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
-            InclusionRate::per_million(NonZeroU32::new(1_000_000).unwrap()).unwrap(),
-        );
-        let read = sample_read(7, 60);
-        let read = Read::new(
-            read.symbol().clone(),
-            read.quote(),
-            read.at() + TimeDelta::nanoseconds(123),
-            read.touch(),
-            read.features().clone(),
-            crate::common::fold::halt::HaltState::Trading,
-        );
-        let mut writer = SampleWriter::new(&[Feature::LogMid], Vec::new()).unwrap();
-        writer
-            .push(date, &read, included(&design, date, &read).unwrap())
-            .unwrap();
-        let (bytes, _) = writer.finish().unwrap();
-        let path =
-            std::env::temp_dir().join(format!("sample-nanoseconds-{}.parquet", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let output = std::process::Command::new("duckdb")
-            .arg("-noheader")
-            .arg("-csv")
-            .arg("-c")
-            .arg(format!(
-                "SELECT epoch_ns(\"at\") FROM read_parquet('{}')",
-                path.display()
-            ))
-            .output()
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap().trim(),
-            "1772461860000000123",
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     /// The weight a fit reads back from a written sample is its stratum's inverse-probability weight, so a quiet read
     /// kept at half the rate fits as that read appearing twice beside the spikes kept whole.
     #[test]

@@ -292,17 +292,6 @@ impl MinuteTape for Alpaca {
     }
 }
 
-/// Why a minute's read back failed with `error`, as journaled.
-fn incomplete(error: FetchError) -> Incomplete {
-    match error {
-        FetchError::Refused { status, body } => Incomplete::ReadBackRefused { status, body },
-        FetchError::Exhausted { attempts, last } => {
-            Incomplete::ReadBackExhausted { attempts, last }
-        }
-        FetchError::Malformed { reason } => Incomplete::ReadBackMalformed { reason },
-    }
-}
-
 /// The earliest print among `trades`, ignoring refused rows.
 fn first_print(trades: &[AlpacaTradeOutcome]) -> Option<DateTime<Utc>> {
     trades
@@ -743,7 +732,7 @@ impl<D: Decide> Session<D> {
                     if end + self.wait(start) + READ_BACK_PATIENCE <= now =>
                 {
                     tracing::warn!(minute = %start, %lost, %error, "Minute abandoned");
-                    let abandoned = MinuteAbandoned::new(start, lost, incomplete(error));
+                    let abandoned = MinuteAbandoned::new(start, lost, Incomplete::from(error));
                     if let Err(error) = journal.append(now, Observation::MinuteAbandoned(abandoned))
                     {
                         self.halt(journal, journal_refused(&error));
@@ -3870,10 +3859,10 @@ mod tests {
             [serde_json::json!({
                 "start": "2026-10-07T14:01:00Z",
                 "lost": {"stream_down": {"since": "2026-10-07T14:01:00Z"}},
-                "cause": {"read_back_exhausted": {
+                "cause": {"read_back": {"exhausted": {
                     "attempts": 3,
                     "last": "timed out"
-                }}
+                }}}
             })]
         );
         assert_eq!(
@@ -4891,6 +4880,9 @@ mod tests {
         Corrected,
         /// A quote whose condition pauses its name.
         Paused,
+        /// A cancel, which only the stream sends, of the latest trade of its name to arrive before it from an earlier
+        /// minute, which the raw tee then labels canceled; with no such trade it names none.
+        Canceled,
     }
 
     /// One message of a synthetic tape, with whether the raw tee ends its page after it.
@@ -4916,8 +4908,9 @@ mod tests {
             }
         }
 
-        /// The row as the raw tee files it under its ticker; the stream sends it with its kind and ticker added.
-        fn row(&self, index: usize) -> serde_json::Value {
+        /// The row as the raw tee files it under its ticker; the stream sends it with its kind and ticker added. A
+        /// cancel names `target`, or an id no trade holds.
+        fn row(&self, index: usize, target: Option<usize>) -> serde_json::Value {
             let stamp = (at("14:00:00") + TimeDelta::nanoseconds(self.nanoseconds_after_14))
                 .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
             let dollars = |cents: i64| cents as f64 / 100.0;
@@ -4941,6 +4934,12 @@ mod tests {
                         "ci": index + 1, "cp": dollars(self.cents), "cs": 1, "cc": ["@"], "z": "C",
                     });
                 }
+                TapeKind::Canceled => {
+                    return serde_json::json!({
+                        "t": stamp, "x": "D", "i": target.unwrap_or(index), "p": dollars(self.cents),
+                        "s": 1, "a": "C", "z": "C",
+                    });
+                }
             };
             let condition = match self.kind {
                 TapeKind::Paused => "M",
@@ -4948,7 +4947,8 @@ mod tests {
                 | TapeKind::OneSided
                 | TapeKind::Crossed
                 | TapeKind::Trade
-                | TapeKind::Corrected => "R",
+                | TapeKind::Corrected
+                | TapeKind::Canceled => "R",
             };
             serde_json::json!({
                 "t": stamp, "bx": "V", "bp": dollars(bid), "bs": self.bid_size,
@@ -4964,12 +4964,13 @@ mod tests {
                 }
                 TapeKind::Trade => ("t", Some("trades")),
                 TapeKind::Corrected => ("c", None),
+                TapeKind::Canceled => ("x", None),
             }
         }
     }
 
     /// The tape's `family` as the raw tee writes it gzipped: each ticker's rows in tape order, one page per line.
-    fn raw_tee(tape: &[Tick], family: &str) -> Vec<u8> {
+    fn raw_tee(tape: &[Tick], family: &str, canceled: &BTreeSet<usize>) -> Vec<u8> {
         use std::io::Write as _;
 
         let mut lines = Vec::new();
@@ -4983,7 +4984,11 @@ mod tests {
                 })
                 .collect();
             for (position, (index, tick)) in filed.iter().enumerate() {
-                rows.push(tick.row(*index));
+                let mut row = tick.row(*index, None);
+                if canceled.contains(index) {
+                    row["u"] = serde_json::json!("canceled");
+                }
+                rows.push(row);
                 if tick.ends_page || position + 1 == filed.len() {
                     let page = serde_json::json!({
                         family: {ticker: std::mem::take(&mut rows)},
@@ -4998,21 +5003,24 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    /// Ticks of the kinds a case turned on, packed within a microsecond, so stamps collide, or spread over five minutes.
+    /// Ticks of the kinds a case turned on, packed within a microsecond so stamps collide, spread over five minutes, or
+    /// spread from before the pre-open halt window into the session; some ticks repeat the stamp of the one before.
     fn any_swarm_tape() -> impl proptest::strategy::Strategy<Value = Vec<Tick>> {
         use proptest::strategy::Strategy as _;
         use strum::IntoEnumIterator as _;
 
-        let kinds = proptest::sample::subsequence(TapeKind::iter().collect::<Vec<_>>(), 1..=6);
+        let kinds = proptest::sample::subsequence(TapeKind::iter().collect::<Vec<_>>(), 1..=7);
+        // From 14:00, or from 12:20, ten minutes before the halt window opens and seventy before the open.
         let span = proptest::prop_oneof![
-            proptest::strategy::Just(1_000_i64),
-            proptest::strategy::Just(300_000_000_000_i64)
+            proptest::strategy::Just((0_i64, 1_000_i64)),
+            proptest::strategy::Just((0_i64, 300_000_000_000_i64)),
+            proptest::strategy::Just((-6_000_000_000_000_i64, 6_300_000_000_000_i64)),
         ];
-        (kinds, span).prop_flat_map(|(kinds, span)| {
+        (kinds, span).prop_flat_map(|(kinds, (start, span))| {
             let tick = (
                 proptest::sample::select(kinds),
                 proptest::bool::ANY,
-                0..span,
+                start..start + span,
                 (1_000..1_010_i64, 0..3_i64),
                 (1..500_u64, 1..500_u64),
                 (proptest::bool::ANY, proptest::bool::ANY),
@@ -5037,7 +5045,18 @@ mod tests {
                         ends_page,
                     },
                 );
-            proptest::collection::vec(tick, 0..60)
+            proptest::collection::vec((tick, proptest::bool::weighted(0.2)), 0..60).prop_map(
+                |ticks| {
+                    let mut tape: Vec<Tick> = Vec::with_capacity(ticks.len());
+                    for (mut tick, repeats) in ticks {
+                        if let Some(previous) = tape.last().filter(|_| repeats) {
+                            tick.nanoseconds_after_14 = previous.nanoseconds_after_14;
+                        }
+                        tape.push(tick);
+                    }
+                    tape
+                },
+            )
         })
     }
 
@@ -5081,26 +5100,63 @@ mod tests {
             .collect()
     }
 
-    /// A swarm tape with each message's arrival after its stamp, within a quarter of `live_fold`'s read delay.
-    fn any_jittered_tape() -> impl proptest::strategy::Strategy<Value = (Vec<Tick>, Vec<i64>)> {
+    /// A swarm tape with each message's arrival after its stamp, mostly within a quarter of `live_fold`'s read delay
+    /// and sometimes at the reorder window or a nanosecond past it, and where the stream is lost, after which arrival.
+    fn any_jittered_tape()
+    -> impl proptest::strategy::Strategy<Value = (Vec<Tick>, Vec<i64>, Option<proptest::sample::Index>)>
+    {
         use proptest::strategy::Strategy as _;
 
         any_swarm_tape().prop_flat_map(|tape| {
             let length = tape.len();
+            let jitter = proptest::prop_oneof![
+                8 => 0..250_000_000_i64,
+                1 => proptest::strategy::Just(500_000_000_i64),
+                1 => proptest::strategy::Just(500_000_001_i64),
+            ];
             (
                 proptest::strategy::Just(tape),
-                proptest::collection::vec(0..250_000_000_i64, length),
+                proptest::collection::vec(jitter, length),
+                proptest::option::of(proptest::prelude::any::<proptest::sample::Index>()),
             )
         })
     }
 
+    /// Each cancel's target: the latest trade of its name to arrive before it from a minute before the cancel's, not
+    /// already canceled; a cancel with none is absent.
+    fn cancel_targets(
+        tape: &[Tick],
+        arrivals: &[(DateTime<Utc>, usize)],
+    ) -> BTreeMap<usize, usize> {
+        let minute = |tick: &Tick| tick.nanoseconds_after_14.div_euclid(60_000_000_000);
+        let mut arrived: Vec<usize> = Vec::new();
+        let mut targets = BTreeMap::new();
+        for (_, index) in arrivals {
+            let tick = &tape[*index];
+            if tick.kind == TapeKind::Canceled
+                && let Some(target) = arrived.iter().rev().copied().find(|candidate| {
+                    let trade = &tape[*candidate];
+                    trade.kind == TapeKind::Trade
+                        && trade.is_spy == tick.is_spy
+                        && minute(trade) < minute(tick)
+                        && !targets.values().any(|taken| taken == candidate)
+                })
+            {
+                targets.insert(*index, target);
+            }
+            arrived.push(*index);
+        }
+        targets
+    }
+
     /// Law 6, live equals replay: the tape streamed message by message through the trader's decoding into its fold,
-    /// each arriving `jitter` after its stamp, against the same tape's raw tee cast and stored as the ticks family stores
-    /// it and read back through the laboratory's tape: the same reads, the same touches, and each name's trades for the
-    /// bars alike. Precondition: every arrival is within half the read delay of its stamp, the reorder window.
+    /// each arriving `jitter` after its stamp and the stream lost after the `lost_after`th arrival, against the same
+    /// tape's raw tee read back through the laboratory's tape: the same reads and touches unless an event was late, a
+    /// touch stamped by the loss unquoted, and each name's session trades for the bars alike.
     async fn streamed_and_replayed(
         tape: Vec<Tick>,
         jitter: Vec<i64>,
+        lost_after: Option<proptest::sample::Index>,
     ) -> Result<(), proptest::test_runner::TestCaseError> {
         use parquet::arrow::ArrowWriter;
         use parquet::file::metadata::KeyValue;
@@ -5131,7 +5187,8 @@ mod tests {
             conditions.clone(),
             trading.hours().0,
         );
-        let streamed_tape = StreamedTape::new(TimeDelta::minutes(15), at("14:00:00"));
+        // Kept long enough that no trade of the tape, which spans at most 105 minutes, is let go for age.
+        let streamed_tape = StreamedTape::new(TimeDelta::hours(2), at("14:00:00"));
         let mut undecoded: Tally<Undecoded> = Tally::default();
         let stamp =
             |tick: &Tick| at("14:00:00") + TimeDelta::nanoseconds(tick.nanoseconds_after_14);
@@ -5141,10 +5198,16 @@ mod tests {
             .map(|(index, tick)| (stamp(tick) + TimeDelta::nanoseconds(jitter[index]), index))
             .collect();
         arrivals.sort();
+        let targets = cancel_targets(&tape, &arrivals);
+        let canceled: BTreeSet<usize> = targets.values().copied().collect();
+        let lost_after = lost_after.map(|position| position.index(arrivals.len().max(1)));
+        let mut lost = None;
+        let mut latest: Option<DateTime<Utc>> = None;
         let mut live_reads = Vec::new();
-        for (arrived, index) in arrivals {
+        for (position, (arrived, index)) in arrivals.iter().copied().enumerate() {
             let tick = &tape[index];
-            let mut message = tick.row(index);
+            latest = latest.max(Some(stamp(tick)));
+            let mut message = tick.row(index, targets.get(&index).copied());
             message["T"] = serde_json::json!(tick.letter_and_family().0);
             message["S"] = serde_json::json!(tick.ticker());
             let messages =
@@ -5156,15 +5219,21 @@ mod tests {
                 &mut crate::common::market::ticks::RefusedCasts::default(),
             );
             live.receive(events, arrived, |read| live_reads.push(read));
+            // The stream is lost at the latest stamp it delivered, as the trader journals the loss.
+            if lost_after == Some(position)
+                && let Some(at) = latest
+            {
+                live.lost(at);
+                lost = Some(at);
+            }
         }
         let close = trading.hours().1;
         live.tick(close + TimeDelta::seconds(1), |read| live_reads.push(read));
-        proptest::prop_assert_eq!(live.late().total(), 0);
 
         let decompressed = |family: &str| -> Vec<String> {
             let mut text = String::new();
             std::io::Read::read_to_string(
-                &mut flate2::read::MultiGzDecoder::new(&raw_tee(&tape, family)[..]),
+                &mut flate2::read::MultiGzDecoder::new(&raw_tee(&tape, family, &canceled)[..]),
                 &mut text,
             )
             .unwrap();
@@ -5209,19 +5278,42 @@ mod tests {
         for event in session_tape.events() {
             replay.apply(event, |read| replay_reads.push(read)).unwrap();
         }
+        // A late event folded where the replay did not, so live and replay agree only where nothing was late.
+        let late = live.late().total() > 0;
         for symbol in &symbols {
-            proptest::prop_assert_eq!(
+            let touch = replay.touch(symbol);
+            let quoted_at = match touch {
+                DecisionQuote::Quoted(last) => Some(last.quoted_at()),
+                DecisionQuote::OneSided { quoted_at }
+                | DecisionQuote::Crossed { quoted_at, .. } => Some(quoted_at),
+                DecisionQuote::Unquoted { .. } => None,
+            };
+            let expected = match (lost, quoted_at) {
+                (Some(since), Some(quoted_at)) if quoted_at <= since => DecisionQuote::Unquoted {
+                    cause: crate::common::order::QuoteAbsence::StreamLost { since },
+                },
+                (Some(_), Some(_)) | (None, _) | (_, None) => touch,
+            };
+            proptest::prop_assert!(
+                late || live.quotes().decision_quote(symbol) == expected,
+                "{}: {:?} against {:?}",
+                symbol,
                 live.quotes().decision_quote(symbol),
-                replay.touch(symbol),
-                "{}",
-                symbol
+                expected
             );
         }
         replay.close(|read| replay_reads.push(read));
-        let quoted = tape.iter().any(|tick| tick.kind == TapeKind::TwoSided);
-        proptest::prop_assert_eq!(quoted, !replay_reads.is_empty());
-        proptest::prop_assert_eq!(live_reads.len(), replay_reads.len());
-        proptest::prop_assert_eq!(&live_reads, &replay_reads);
+        let (open, _) = trading.hours();
+        let quoted = tape
+            .iter()
+            .any(|tick| tick.kind == TapeKind::TwoSided && stamp(tick) >= open);
+        proptest::prop_assert_eq!(quoted, !replay_reads.is_empty(), "quoted");
+        proptest::prop_assert!(
+            late || live_reads == replay_reads,
+            "{:?} against {:?}",
+            live_reads,
+            replay_reads
+        );
         let paused = tape.iter().any(|tick| tick.kind == TapeKind::Paused);
         proptest::prop_assert!(
             paused
@@ -5237,30 +5329,34 @@ mod tests {
         );
 
         let mut replayed_trades = Vec::new();
-        read_raw_trades(&raw_tee(&tape, "trades")[..], |outcome| {
+        read_raw_trades(&raw_tee(&tape, "trades", &canceled)[..], |outcome| {
             replayed_trades.push(outcome)
         })
         .unwrap();
-        let (open, _) = trading.hours();
+        // The stream keeps trades from before the open too, so both are compared over the session.
+        replayed_trades.retain(|outcome| match outcome {
+            AlpacaTradeOutcome::Print { print, .. } => print.timestamp() >= open,
+            AlpacaTradeOutcome::Refused(_) => true,
+        });
         let streamed = streamed_tape.kept(&symbols, open, close);
-        proptest::prop_assert_eq!(by_print(streamed), by_print(replayed_trades));
+        proptest::prop_assert_eq!(by_print(streamed), by_print(replayed_trades), "bar trades");
         Ok(())
     }
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
 
-        /// Law 6: a swarm tape streamed live, each message arriving within the reorder window of its stamp, folds into
-        /// the reads, touches and bar trades the same tape replayed through the laboratory's tape does, whichever kinds of
-        /// message the case holds.
+        /// Law 6: a swarm tape streamed live, messages arriving inside, at or just past the reorder window, folds into
+        /// the reads and touches the same tape replayed through the laboratory's tape does unless one arrived late, and
+        /// keeps its bar trades alike, whatever kinds of message it holds, before the open or not, lost or not.
         #[test]
-        fn property_live_and_replay_fold_the_same_reads((tape, jitter) in any_jittered_tape()) {
+        fn property_live_and_replay_fold_the_same_reads((tape, jitter, lost) in any_jittered_tape()) {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
                 .build()
                 .unwrap()
-                .block_on(streamed_and_replayed(tape, jitter))?;
+                .block_on(streamed_and_replayed(tape, jitter, lost))?;
         }
     }
 

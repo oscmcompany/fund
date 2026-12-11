@@ -94,6 +94,11 @@ pub enum GuardCause {
         price: Price,
         notional: DollarVolume,
     },
+    /// The order adds exposure at a `touch` that rounds to no limit on the broker's increment, so it would go out with
+    /// no price protection.
+    RoundsToNothing {
+        touch: Price,
+    },
 }
 
 /// An order the guard held back, journaled so the gap between a target and the book it reached is explained.
@@ -509,7 +514,8 @@ mod tests {
             | GuardCause::Unshortable
             | GuardCause::HardToBorrow
             | GuardCause::Unclosed
-            | GuardCause::BeyondPerName { .. } => (),
+            | GuardCause::BeyondPerName { .. }
+            | GuardCause::RoundsToNothing { .. } => (),
         };
         let causes = [
             GuardCause::Untradable,
@@ -526,6 +532,9 @@ mod tests {
                 price: Price::from_ticks(12_500_000).unwrap(),
                 notional: DollarVolume::from_units(25_000_000_000_000),
             },
+            GuardCause::RoundsToNothing {
+                touch: Price::from_ticks(50).unwrap(),
+            },
         ];
         let names: Vec<&str> = causes.iter().map(Into::into).collect();
         assert_eq!(
@@ -539,7 +548,8 @@ mod tests {
                 "unshortable",
                 "hard_to_borrow",
                 "unclosed",
-                "beyond_per_name"
+                "beyond_per_name",
+                "rounds_to_nothing"
             ]
         );
         let written: Vec<String> = causes
@@ -558,6 +568,7 @@ mod tests {
                 r#""hard_to_borrow""#,
                 r#""unclosed""#,
                 r#"{"beyond_per_name":{"price":12500000,"notional":"25000000000000"}}"#,
+                r#"{"rounds_to_nothing":{"touch":50}}"#,
             ]
         );
         for (cause, json) in causes.iter().zip(&written) {
