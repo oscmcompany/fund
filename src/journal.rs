@@ -73,14 +73,14 @@ impl Journal {
         }
     }
 
-    /// Every record in this journal's directory, from every run, oldest file first, skipping a line that is not JSON
-    /// since a crash can tear the last line it wrote; panics on any other line that does not type.
     /// Refuses every append from the `sequence`th record on.
     #[cfg(test)]
     pub fn refuse_from(&mut self, sequence: u64) {
         self.refuses_from = Some(sequence);
     }
 
+    /// Every record in this journal's directory, from every run, oldest file first, skipping a line that is not JSON
+    /// since a crash can tear the last line it wrote; panics on any other line that does not type.
     #[cfg(test)]
     pub fn history(&self) -> Vec<Record> {
         use crate::common::journal::{ReadLine, UnreadableCause, read};

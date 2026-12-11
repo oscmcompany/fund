@@ -684,10 +684,10 @@ async fn trade(
                 _ = ticks.tick() => {
                     let now = Utc::now();
                     let remaining = grace_remaining(now, close);
-                    // Nothing is decided once the clock is past the close, so bounding a later advance cuts off only
-                    // its reads.
                     // What the stream queued while minutes were built is taken before the bar's decision reads quotes.
                     let intake = || queued(&mut receiver);
+                    // Nothing is decided once the clock is past the close, so bounding a later advance cuts off only
+                    // its reads.
                     let advanced = match (remaining, now >= close) {
                         (None, _) => None,
                         (Some(_), false) => Some(
