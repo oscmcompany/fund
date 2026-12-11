@@ -1493,7 +1493,7 @@ pub(crate) mod tests {
                 candidate.held().len(),
                 candidate.restraints().len()
             ],
-            [0, 6, 6]
+            [0, 0, 6]
         );
         assert_eq!(
             [

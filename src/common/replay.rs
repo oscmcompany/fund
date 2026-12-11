@@ -1,6 +1,6 @@
 //! Replays a strategy over archived bars: each decision bar's close is decided on and filled at the next bar's open,
-//! through risk and the guard when restrained as the trader is live. The stream acts on a replay, so replaying two
-//! consecutive stretches in turn equals replaying both at once.
+//! through the trader's solver over the names' tradability, risk and the guard when restrained; bars carry no halts, so
+//! none is read. The stream acts on a replay, so replaying two consecutive stretches in turn equals replaying both.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -179,13 +179,18 @@ impl Restraint {
         &self.tradability
     }
 
-    /// Every symbol `orders` name, read from the map or else fractionable; no borrow is read, so the guard holds every
-    /// order that would open or add to a short as unread.
+    /// Every symbol `orders` name, read as `read_of` reads them.
     fn tradability_of(&self, orders: &[Order]) -> TradabilityRead {
-        let readings = orders
-            .iter()
-            .map(|order| {
-                let symbol = order.symbol().clone();
+        self.read_of(orders.iter().map(Order::symbol))
+    }
+
+    /// Each of `symbols` read from the map or else fractionable; no borrow is read, so the solve holds a short to what
+    /// the book shorts and the guard holds every order that would open or add to one as unread.
+    fn read_of<'a>(&self, symbols: impl IntoIterator<Item = &'a Symbol>) -> TradabilityRead {
+        let readings = symbols
+            .into_iter()
+            .map(|symbol| {
+                let symbol = symbol.clone();
                 let tradability = self
                     .tradability
                     .get(&symbol)
@@ -607,6 +612,17 @@ impl<S: Strategy> Replayer<S> {
                     if let Ok(losses) = losses {
                         losses.bar(&restraint.limits, price);
                     }
+                    let read = restraint.read_of(
+                        wanted
+                            .holdings()
+                            .keys()
+                            .chain(replay.book.positions().keys()),
+                    );
+                    let halted = BTreeMap::new();
+                    let venue = Venue::Read {
+                        tradability: &read,
+                        halted: &halted,
+                    };
                     let solution = session_opening(&replay.marks, ends).and_then(|opening| {
                         formulate(
                             &restraint.limits,
@@ -616,9 +632,9 @@ impl<S: Strategy> Replayer<S> {
                             losses.as_ref(),
                             price,
                             wanted,
-                            &Venue::Unrestricted,
+                            &venue,
                         )
-                        .map(|problem| Solver::Clip.solve(&problem))
+                        .map(|problem| Solver::Quadratic.solve(&problem))
                     });
                     match solution {
                         Ok(solution) => {
@@ -1449,14 +1465,23 @@ mod tests {
         );
     }
 
-    /// The guard holds the untradable buy at each decision, as the trader retries it each tick.
+    /// The solve cuts the untradable buy at each decision, as the trader's does, so the guard has nothing to hold.
     #[test]
-    fn test_a_restrained_replay_holds_what_the_guard_holds() {
+    fn test_a_restrained_replay_cuts_an_untradable_name_in_the_solve() {
         let untradable = BTreeMap::from([(symbol("AAPL"), Tradability::Untradable)]);
         let replay = one_minute_of(restraint(untradable), 240);
         assert_eq!(replay.fills().len(), 0);
-        let held: Vec<_> = replay.held().iter().map(|(at, _)| *at).collect();
-        assert_eq!(held, [before_close(239), before_close(238)]);
+        assert!(replay.held().is_empty());
+        let untraded: Vec<_> = replay
+            .restraints()
+            .iter()
+            .filter(|(_, cuts)| match cuts.as_deref() {
+                Ok([Cut::Untraded { symbol, .. }]) => symbol.as_str() == "AAPL",
+                Ok(_) | Err(_) => false,
+            })
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(untraded, [before_close(239), before_close(238)]);
     }
 
     /// A session opens at the previous session's last mark, and the first session at its own first mark.

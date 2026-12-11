@@ -13,12 +13,22 @@ use crate::common::market::Symbol;
 use crate::common::risk::DollarLimit;
 use crate::common::strategy::{Decided, Holding, Target, Want};
 
-/// One name's field: each share toward `wanted`, on its side and no further, is worth `value`, the forecast net of
-/// the exit's priced cost; a share past `wanted` or on the other side is worth nothing.
+/// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says; a share past
+/// `wanted` or on the other side is worth nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field {
     wanted: Holding,
-    value: PerShare,
+    pull: Pull,
+}
+
+/// What each share toward a field's holding is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pull {
+    /// The forecast net of the exit's priced cost, per share.
+    Priced(PerShare),
+    /// Wanted at its holding with no price on it, as a keep, a paper exercise or a nearest target's holding is, so a
+    /// priced solve holds it as fixed exposure rather than read it as worth nothing.
+    Held,
 }
 
 impl Field {
@@ -26,8 +36,8 @@ impl Field {
         self.wanted
     }
 
-    pub fn value(&self) -> PerShare {
-        self.value
+    pub fn pull(&self) -> Pull {
+        self.pull
     }
 }
 
@@ -53,8 +63,8 @@ pub enum TemperatureRefusal {
 
 impl Temperature {
     /// The temperature at the target Sharpe, `index_sharpe_hundredths` plus the margin over it, and `equity`: a mean
-    /// `m` and variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and that ratio
-    /// is the price of variance at which the target book is the ground state; it is the same over any horizon.
+    /// `m` and variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k`
+    /// times the target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`; the same over any horizon.
     pub fn derived(index_sharpe_hundredths: i64, equity: Cash) -> Result<Self, TemperatureRefusal> {
         // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
         let margin = (SHARPE_MARGIN_OVER_INDEX * 100.0).round() as i64;
@@ -83,7 +93,7 @@ impl Temperature {
             .ok_or(TemperatureRefusal::TargetBeyondRange { hundredths: target })?;
         Ok(Self {
             numerator,
-            denominator: sessions * daily * millionths,
+            denominator: 2 * sessions * daily * millionths,
         })
     }
 
@@ -162,11 +172,11 @@ impl Energy {
         for term in terms {
             match term {
                 Term::Field { symbol, field } => {
-                    if field.value < PerShare::ZERO {
-                        return Err(AssemblyRefusal::Negative {
-                            symbol,
-                            value: field.value,
-                        });
+                    match field.pull {
+                        Pull::Priced(value) if value < PerShare::ZERO => {
+                            return Err(AssemblyRefusal::Negative { symbol, value });
+                        }
+                        Pull::Priced(_) | Pull::Held => {}
                     }
                     if fields.insert(symbol.clone(), field).is_some() {
                         return Err(AssemblyRefusal::TwoFields { symbol });
@@ -221,14 +231,14 @@ impl Energy {
 
     /// The energy a live decision's wants set, couplings declared none: an admitted entry's field is its forecast net
     /// of the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears
-    /// the transition exactly when the net clears the floor; a keep or a paper exercise is a field worth nothing that
-    /// costs nothing to reach. A rebate that would make either negative is held at zero, which keeps that order.
+    /// the transition exactly when the net clears the floor; a keep or a paper exercise is held at its holding with no
+    /// transition. A rebate that would make either negative is held at zero, which keeps that order.
     pub fn of(decided: &Decided) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
-            let value = match want {
-                Want::Keep(_) | Want::Exercise { .. } => PerShare::ZERO,
+            let pull = match want {
+                Want::Keep(_) | Want::Exercise { .. } => Pull::Held,
                 Want::Enter { admitted, .. } => {
                     let entry = admitted.expected().entry();
                     let value = admitted
@@ -239,12 +249,12 @@ impl Energy {
                         .plus(admitted.floor())
                         .expect("an entry cost and a floor lie within a price");
                     transitions.insert(symbol.clone(), cost.max(PerShare::ZERO));
-                    value.max(PerShare::ZERO)
+                    Pull::Priced(value.max(PerShare::ZERO))
                 }
             };
             let field = Field {
                 wanted: want.holding(),
-                value,
+                pull,
             };
             fields.insert(symbol.clone(), field);
         }
@@ -255,7 +265,7 @@ impl Energy {
         }
     }
 
-    /// The energy whose ground state, under no cut, is `target`: a field worth nothing at each holding, no couplings.
+    /// The energy whose ground state, under no cut, is `target`: each holding held, no couplings.
     pub fn reaching(target: &Target) -> Self {
         Self {
             fields: target
@@ -264,7 +274,7 @@ impl Energy {
                 .map(|(symbol, holding)| {
                     let field = Field {
                         wanted: *holding,
-                        value: PerShare::ZERO,
+                        pull: Pull::Held,
                     };
                     (symbol.clone(), field)
                 })
@@ -286,6 +296,18 @@ impl Energy {
             .unwrap_or(PerShare::ZERO)
     }
 
+    /// Whether `symbol` is taken to its room's end: no field, a held one, or a priced one strictly above its
+    /// transition, as `PricedCost::admit` admits a net strictly above its floor.
+    pub fn clears(&self, symbol: &Symbol) -> bool {
+        match self.fields.get(symbol).map(Field::pull) {
+            None | Some(Pull::Held) => true,
+            Some(Pull::Priced(value)) => self
+                .transitions
+                .get(symbol)
+                .is_none_or(|cost| value > *cost),
+        }
+    }
+
     pub fn couplings(&self) -> &Couplings {
         &self.couplings
     }
@@ -303,12 +325,19 @@ impl Energy {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::{Field, Holding, PerShare};
+    use super::{Field, Holding, PerShare, Pull};
 
     pub fn field(wanted: Holding, value: i64) -> Field {
         Field {
             wanted,
-            value: PerShare::from_millionths(value).unwrap(),
+            pull: Pull::Priced(PerShare::from_millionths(value).unwrap()),
+        }
+    }
+
+    pub fn held(wanted: Holding) -> Field {
+        Field {
+            wanted,
+            pull: Pull::Held,
         }
     }
 }
@@ -331,15 +360,15 @@ mod tests {
         PerShare::from_millionths(millionths).unwrap()
     }
 
-    /// An S of 2.5 (an index at 0.5 plus the margin of 2), 8 basis points a day and $20,000: 6.25 / (252 x 0.0008 x
-    /// 20,000) is about 0.00155 per dollar, 1.55e-9 per millionth.
+    /// An S of 2.5 (an index at 0.5 plus the margin of 2), 8 basis points a day and $20,000: 6.25 / (2 x 252 x 0.0008
+    /// x 20,000) is about 0.000775 per dollar, 7.75e-10 per millionth.
     #[test]
     fn test_the_temperature_is_derived_from_the_targets_and_the_equity() {
         let equity = Cash::from_units(20_000 * 1_000_000_000_000);
         let temperature = Temperature::derived(50, equity).unwrap();
         assert_eq!(
             (temperature.numerator(), temperature.denominator()),
-            (6_250_000, 4_032_000_000_000_000)
+            (6_250_000, 8_064_000_000_000_000)
         );
         assert_eq!(
             Temperature::derived(-200, equity),

@@ -162,16 +162,32 @@ impl Admitted {
 }
 
 /// The exposure-adding legs of a delta admitted as one decision: the shares each adds on the side its admission
-/// priced, and their summed net strictly above their summed floor; built only by `admit_delta`, so holding one proves
-/// the whole delta was priced.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// priced, and their summed net strictly above their summed floor; built only by `admit_delta`, and never read back
+/// from a journal, so holding one proves the whole delta was priced.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedDelta {
     legs: BTreeMap<Symbol, (Side, Shares)>,
     net: Cash,
     floor: Cash,
 }
 
+/// An admitted delta as journaled, which licenses nothing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdmittedDeltaRecord {
+    legs: BTreeMap<Symbol, (Side, Shares)>,
+    net: Cash,
+    floor: Cash,
+}
+
 impl AdmittedDelta {
+    pub fn record(&self) -> AdmittedDeltaRecord {
+        AdmittedDeltaRecord {
+            legs: self.legs.clone(),
+            net: self.net,
+            floor: self.floor,
+        }
+    }
+
     pub fn legs(&self) -> &BTreeMap<Symbol, (Side, Shares)> {
         &self.legs
     }
@@ -187,20 +203,23 @@ impl AdmittedDelta {
     }
 }
 
-/// Why a delta's exposure was not admitted, with the sums that refused it.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
-)]
+/// Why a delta's exposure was not admitted, with the sums or the name that refused it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum DeltaRefusal {
     #[error("a summed net of {} units is inside the summed floor of {} units", .net.units(), .floor.units())]
     InsideFloor { net: Cash, floor: Cash },
+    /// Two legs name `symbol`, which one licence entry cannot hold.
+    #[error("{symbol} is named by two legs")]
+    Repeated { symbol: Symbol },
+    #[error("a summed net or floor passes the integer range")]
+    BeyondRange,
 }
 
-/// Admits every leg or none: `legs`, the shares each adds under the candidate that priced its name, are licensed when
-/// the sum of each leg's net times its shares lies strictly above the sum of each leg's floor times its shares, so a
-/// leg inside its own floor rides on the rest; the first version of the whole-delta rule, which takes the errors to
-/// move together and so over-refuses.
+/// Admits every leg or none: `legs`, the shares each adds under the candidate that priced its name, one leg a name, are
+/// licensed when the sum of each leg's net times its shares lies strictly above the sum of each leg's floor times its
+/// shares, so a leg inside its own floor rides on the rest; the first version of the whole-delta rule, which takes the
+/// errors to move together and so over-refuses.
 pub fn admit_delta<'a>(
     legs: impl IntoIterator<Item = (Shares, &'a Expected)>,
 ) -> Result<AdmittedDelta, DeltaRefusal> {
@@ -212,13 +231,23 @@ pub fn admit_delta<'a>(
     for (shares, leg) in legs {
         let units = i128::from(shares.units());
         let summed = |total: Cash, per_share: PerShare| {
-            Cash::from_units(total.units() + units * i128::from(per_share.millionths()))
+            units
+                .checked_mul(i128::from(per_share.millionths()))
+                .and_then(|added| total.units().checked_add(added))
+                .map(Cash::from_units)
+                .ok_or(DeltaRefusal::BeyondRange)
         };
-        admitted.net = summed(admitted.net, leg.net());
-        admitted.floor = summed(admitted.floor, leg.priced().floor());
-        admitted
+        admitted.net = summed(admitted.net, leg.net())?;
+        admitted.floor = summed(admitted.floor, leg.priced().floor())?;
+        if admitted
             .legs
-            .insert(leg.symbol().clone(), (leg.side(), shares));
+            .insert(leg.symbol().clone(), (leg.side(), shares))
+            .is_some()
+        {
+            return Err(DeltaRefusal::Repeated {
+                symbol: leg.symbol().clone(),
+            });
+        }
     }
     match admitted.net > admitted.floor {
         true => Ok(admitted),
@@ -305,15 +334,16 @@ mod tests {
         StandingQuote::new(DateTime::UNIX_EPOCH, price(bid), price(ask), size, size).unwrap()
     }
 
-    /// `AAA` costing `point` with an error of `error`, fee-free.
+    /// `AAA` and `BBB` each costing `point` with an error of `error`, fee-free.
     fn model(point: i64, error: i64) -> CostModel {
         let pair = CostEstimate::of(per_share(point - 5 * error))
             .combine(CostEstimate::of(per_share(point + 5 * error)));
+        let estimate = concatenate(std::iter::repeat_n(pair, 13));
         CostModel::new(
-            CostBasis::ByName(BTreeMap::from([(
-                Symbol::new("AAA").unwrap(),
-                concatenate(std::iter::repeat_n(pair, 13)),
-            )])),
+            CostBasis::ByName(BTreeMap::from([
+                (Symbol::new("AAA").unwrap(), estimate),
+                (Symbol::new("BBB").unwrap(), estimate),
+            ])),
             FeeRegime::CommissionFree {
                 regulatory: RegulatoryFees::new(Dollars::from_millionths(0), PerShare::ZERO)
                     .unwrap(),
@@ -322,9 +352,20 @@ mod tests {
     }
 
     fn expected(forecast: i64, bid: i64, ask: i64, point: i64, error: i64) -> Expected {
+        expected_in("AAA", forecast, bid, ask, point, error)
+    }
+
+    fn expected_in(
+        symbol: &str,
+        forecast: i64,
+        bid: i64,
+        ask: i64,
+        point: i64,
+        error: i64,
+    ) -> Expected {
         expect(
             &model(point, error),
-            &Symbol::new("AAA").unwrap(),
+            &Symbol::new(symbol).unwrap(),
             &quote(bid, ask),
             Spread::from_ticks(1),
             per_share(forecast),
@@ -359,7 +400,7 @@ mod tests {
     fn test_a_delta_is_admitted_whole_or_not_at_all() {
         // Each nets its forecast less a half spread of 1,000 and a cost of 1,000, over a floor of 300.
         let strong = expected(5_000, 49_999_000, 50_001_000, 1_000, 300);
-        let weak = expected(2_200, 49_999_000, 50_001_000, 1_000, 300);
+        let weak = expected_in("BBB", 2_200, 49_999_000, 50_001_000, 1_000, 300);
         assert!(weak.clone().admit().is_err());
         let shares = Shares::whole(10).unwrap();
         let both = admit_delta([(shares, &strong), (shares, &weak)]).unwrap();
@@ -371,9 +412,8 @@ mod tests {
             )
         );
         assert_eq!(
-            both.legs().len(),
-            1,
-            "both legs price AAA, so one entry is kept"
+            both.legs().keys().map(Symbol::as_str).collect::<Vec<_>>(),
+            ["AAA", "BBB"]
         );
         assert_eq!(
             admit_delta([(shares, &weak)]),
@@ -387,6 +427,20 @@ mod tests {
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::default(),
                 floor: Cash::default()
+            })
+        );
+    }
+
+    /// Two legs naming one symbol are refused rather than summed twice into a licence that keeps only the later leg.
+    #[test]
+    fn test_a_delta_naming_a_symbol_twice_is_refused() {
+        let strong = expected(5_000, 49_999_000, 50_001_000, 1_000, 300);
+        let weak = expected(2_200, 49_999_000, 50_001_000, 1_000, 300);
+        let shares = Shares::whole(10).unwrap();
+        assert_eq!(
+            admit_delta([(shares, &strong), (shares, &weak)]),
+            Err(DeltaRefusal::Repeated {
+                symbol: Symbol::new("AAA").unwrap()
             })
         );
     }

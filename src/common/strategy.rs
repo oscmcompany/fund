@@ -12,7 +12,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
 use crate::common::cost::PerShare;
-use crate::common::cost::admission::{Admitted, AdmittedDelta, DeltaRefusal, admit_delta};
+use crate::common::cost::admission::{
+    Admitted, AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, admit_delta,
+};
 use crate::common::cost::model::CostModel;
 use crate::common::drift::Forecast;
 use crate::common::fold::read::Read;
@@ -20,6 +22,8 @@ use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Monoid;
+use crate::common::problem::Problem;
+use crate::common::solver::{Solution, Solver};
 use crate::common::viability::ViabilityTally;
 
 /// Decides the holdings wanted after each decision bar; pure, so replay and the live loop share one `decide`.
@@ -371,16 +375,19 @@ pub enum Unlicensed {
 #[serde(rename_all = "snake_case")]
 pub enum Licensing {
     Reducing,
-    Admitted(AdmittedDelta),
+    Admitted(AdmittedDeltaRecord),
     Paper,
     Unlicensed(Unlicensed),
 }
 
-/// A licensed target as journaled beside the ground state it was licensed from.
+/// A licensed target as journaled beside the ground state it was licensed from, and the refusal of the ground state
+/// solved before it when its exposure-adding legs were held and the book solved again.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LicensedRecord {
     target: Target,
     licensing: Licensing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<Unlicensed>,
 }
 
 /// The target a decision may trade to: the solve's ground state when its delta is licensed whole, else the ground state
@@ -389,6 +396,7 @@ pub struct LicensedRecord {
 pub struct Licensed {
     target: Target,
     licence: Result<DeltaLicence, Unlicensed>,
+    refused: Option<Unlicensed>,
 }
 
 impl Licensed {
@@ -404,13 +412,14 @@ impl Licensed {
         LicensedRecord {
             target: self.target.clone(),
             licensing: self.licensing(),
+            refused: self.refused.clone(),
         }
     }
 
     pub fn licensing(&self) -> Licensing {
         match &self.licence {
             Ok(DeltaLicence::Reducing) => Licensing::Reducing,
-            Ok(DeltaLicence::Admitted(admitted)) => Licensing::Admitted(admitted.clone()),
+            Ok(DeltaLicence::Admitted(admitted)) => Licensing::Admitted(admitted.record()),
             Ok(DeltaLicence::Paper(_)) => Licensing::Paper,
             Err(unlicensed) => Licensing::Unlicensed(unlicensed.clone()),
         }
@@ -467,7 +476,46 @@ pub fn license(book: &Book, ground: &Target, decided: &Decided) -> Licensed {
                 .collect::<BTreeMap<_, _>>(),
         ),
     };
-    Licensed { target, licence }
+    Licensed {
+        target,
+        licence,
+        refused: None,
+    }
+}
+
+/// Each name whose holding in `ground` adds exposure beyond what `book` holds.
+fn adding(book: &Book, ground: &Target) -> BTreeSet<Symbol> {
+    ground
+        .holdings()
+        .iter()
+        .filter(|(symbol, holding)| capped_to(book.position(symbol), **holding) != **holding)
+        .map(|(symbol, _)| symbol.clone())
+        .collect()
+}
+
+/// Solves `problem` and licenses the ground state's delta from `book`; a refused licence holds every exposure-adding
+/// leg where the book holds it and solves again, so the cuts that made room for the refused legs are undone, and that
+/// second ground state is licensed with the first refusal kept beside it.
+pub fn solve_licensed(
+    solver: Solver,
+    problem: &Problem,
+    book: &Book,
+    decided: &Decided,
+) -> (Solution, Licensed) {
+    let solution = solver.solve(problem);
+    let licensed = license(book, solution.target(), decided);
+    match licensed.licence {
+        Ok(_) => (solution, licensed),
+        Err(refused) => {
+            let held = problem.unlicensed(&adding(book, solution.target()));
+            let solution = solver.solve(&held);
+            let licensed = Licensed {
+                refused: Some(refused),
+                ..license(book, solution.target(), decided)
+            };
+            (solution, licensed)
+        }
+    }
 }
 
 /// The holdings a strategy wants; a symbol absent from it is wanted flat.
@@ -1068,6 +1116,80 @@ mod tests {
             license(&book, &ground, &mixed).licence(),
             &Err(Unlicensed::Mixed)
         );
+    }
+
+    /// A refused delta holds its exposure-adding legs and solves again, so a keep the gross limit cut only to make room
+    /// for them is kept whole: $90 of AAA entered, $40 of CCC exercised and $50 of BBB kept under a $100 gross limit
+    /// share no licence, and the book stands at its 2 AAA and 5 BBB rather than selling BBB down to 2.78 shares.
+    #[test]
+    fn test_a_refused_delta_is_solved_again_with_its_additions_held() {
+        use super::{DeltaLicence, Unlicensed, solve_licensed};
+        use crate::common::energy::Energy;
+        use crate::common::market::Price;
+        use crate::common::problem::{Objective, Venue, formulate};
+        use crate::common::risk::{Limits, NameLosses};
+        use crate::common::solver::Solver;
+        use crate::common::time::calendar::SessionPhase;
+
+        let dollars = |count: i128| Cash::from_units(count * 1_000_000_000_000);
+        let book = Book::reported(
+            dollars(1_000),
+            [
+                (symbol("AAA"), Position::from_units(2_000_000)),
+                (symbol("BBB"), Position::from_units(5_000_000)),
+            ],
+        );
+        let mut decided = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(9).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        decided.wants.insert(
+            symbol("BBB"),
+            Want::Keep(Holding::from(Shares::whole(5).unwrap())),
+        );
+        decided.wants.insert(
+            symbol("CCC"),
+            Want::Exercise {
+                holding: Holding::from(Shares::whole(4).unwrap()),
+                paper: Paper::attested(),
+            },
+        );
+        let ten = |_: &Symbol| Price::from_ticks(10_000_000).ok();
+        let limits = Limits::new(
+            dollars(100),
+            dollars(1_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let problem = formulate(
+            &limits,
+            SessionPhase::Open {
+                until_close: TimeDelta::hours(2),
+            },
+            book.value(ten).unwrap(),
+            &book,
+            Ok(&NameLosses::default()),
+            ten,
+            Objective::Joint(Energy::of(&decided)),
+            &Venue::Unrestricted,
+        )
+        .unwrap();
+        let (_, licensed) = solve_licensed(Solver::Quadratic, &problem, &book, &decided);
+        assert_eq!(
+            licensed.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), Shares::whole(2).unwrap()),
+                (symbol("BBB"), Shares::whole(5).unwrap()),
+            ]))
+        );
+        assert_eq!(licensed.licence(), &Ok(DeltaLicence::Reducing));
+        assert_eq!(licensed.refused, Some(Unlicensed::Mixed));
     }
 
     /// A wanted holding is capped to the book on its own side, short as long, and flat against the other side, against

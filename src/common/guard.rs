@@ -154,6 +154,14 @@ impl OrderGuarded {
         }
     }
 
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn shares(&self) -> Shares {
+        self.shares
+    }
+
     pub fn cause(&self) -> GuardCause {
         self.cause
     }

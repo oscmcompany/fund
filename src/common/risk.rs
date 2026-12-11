@@ -695,6 +695,8 @@ pub enum Cut {
         kept: Holding,
         borrow: Option<Shortability>,
     },
+    /// Every name held to no more than the book holds, as the priced couplings could not price the book's risk.
+    Uncoupled { cause: Uncoupled },
     /// `symbol` moved from where it would stand alone by the priced risk of holding it beside the rest of the book.
     Coupled {
         symbol: Symbol,
@@ -711,6 +713,16 @@ pub enum Cut {
     },
 }
 
+/// Why priced couplings could not price a book's risk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Uncoupled {
+    /// `symbol` is held where it cannot move and the covariance has no row for it.
+    Uncovered { symbol: Symbol },
+    /// A coupled step's arithmetic passed the integer range.
+    BeyondRange,
+}
+
 /// A cut without the reading that forced it: its kind, and the name it cut where it cut one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutKind<'a> {
@@ -722,6 +734,7 @@ pub enum CutKind<'a> {
     Gross,
     Untraded(&'a Symbol),
     Unborrowable(&'a Symbol),
+    Uncoupled,
     Coupled(&'a Symbol),
     Net,
     WholeShares(&'a Symbol),
@@ -738,6 +751,7 @@ impl Cut {
             Self::Gross { .. } => CutKind::Gross,
             Self::Untraded { symbol, .. } => CutKind::Untraded(symbol),
             Self::Unborrowable { symbol, .. } => CutKind::Unborrowable(symbol),
+            Self::Uncoupled { .. } => CutKind::Uncoupled,
             Self::Coupled { symbol, .. } => CutKind::Coupled(symbol),
             Self::Net { .. } => CutKind::Net,
             Self::WholeShares { symbol, .. } => CutKind::WholeShares(symbol),

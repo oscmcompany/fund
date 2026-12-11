@@ -8,7 +8,7 @@ use crate::common::constraint::{Constraint, Constraints};
 use crate::common::energy::{Couplings, Energy};
 use crate::common::fold::halt::HaltSignal;
 use crate::common::guard::{Shortability, Tradability, TradabilityRead};
-use crate::common::market::{Price, Symbol};
+use crate::common::market::{Price, SHARE_SCALE, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
 use crate::common::risk::{Limits, NameLosses, Risk};
 use crate::common::strategy::Target;
@@ -70,6 +70,10 @@ pub enum Untraded {
     Halted {
         signal: HaltSignal,
     },
+    /// Its leg added exposure in a delta the decision's licence refused, so the solve that follows holds it.
+    Unlicensed,
+    /// It trades whole shares only and the book holds a fractional short, from which no whole trade reaches a holding.
+    FractionalShort,
 }
 
 /// How one name trades this session.
@@ -84,7 +88,7 @@ pub enum Trading {
 }
 
 impl Trading {
-    fn of(venue: &Venue<'_>, symbol: &Symbol) -> Self {
+    fn of(venue: &Venue<'_>, symbol: &Symbol, held: Position) -> Self {
         let (tradability, halted) = match venue {
             Venue::Unrestricted => {
                 return Self::Traded {
@@ -106,10 +110,15 @@ impl Trading {
                 whole: false,
                 borrow,
             },
-            Some(Tradability::WholeSharesOnly) => Self::Traded {
-                whole: true,
-                borrow,
-            },
+            Some(Tradability::WholeSharesOnly) => {
+                match held.units() < 0 && held.units() % i128::from(SHARE_SCALE) != 0 {
+                    true => Self::Untraded(Untraded::FractionalShort),
+                    false => Self::Traded {
+                        whole: true,
+                        borrow,
+                    },
+                }
+            }
             Some(Tradability::Untradable) => Self::Untraded(Untraded::Untradable),
             Some(Tradability::Unlisted) => Self::Untraded(Untraded::Unlisted),
             None => Self::Untraded(Untraded::Unread),
@@ -199,6 +208,16 @@ impl Problem {
         self.held.keys()
     }
 
+    /// This problem with each of `symbols` held where the book holds it, as a refused licence's legs are.
+    pub fn unlicensed(&self, symbols: &BTreeSet<Symbol>) -> Self {
+        let mut held = self.clone();
+        for symbol in symbols {
+            held.trading
+                .insert(symbol.clone(), Trading::Untraded(Untraded::Unlicensed));
+        }
+        held
+    }
+
     /// How `symbol` trades this session; a name neither wanted nor held is read as unread.
     pub fn trading(&self, symbol: &Symbol) -> Trading {
         self.trading
@@ -246,7 +265,10 @@ pub fn formulate(
     };
     let trading = named
         .iter()
-        .map(|symbol| ((*symbol).clone(), Trading::of(venue, symbol)))
+        .map(|symbol| {
+            let trading = Trading::of(venue, symbol, book.position(symbol));
+            ((*symbol).clone(), trading)
+        })
         .collect();
     Ok(Problem {
         objective,

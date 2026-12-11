@@ -52,8 +52,8 @@ fn quote_like(expression: &syn::Expr) -> String {
     }
 }
 
-/// Every struct literal of `Admitted` and every call of `Paper::attested` or `Paper`'s constructor outside test-only
-/// items.
+/// Every struct literal of `Admitted`, `AdmittedDelta` or `Expected`, and every `Deserialize` derived on one, which
+/// builds it from any bytes, and every call of `Paper::attested` or `Paper`'s constructor outside test-only items.
 #[derive(Default)]
 struct Builders {
     admitted: usize,
@@ -79,6 +79,32 @@ impl<'ast> Visit<'ast> for Builders {
         if !is_test_only(&item.attrs) {
             visit::visit_impl_item_fn(self, item);
         }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let deserialized = item.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("derive")
+                && attribute
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|derived| {
+                        derived.iter().any(|path| {
+                            path.segments
+                                .last()
+                                .is_some_and(|segment| segment.ident == "Deserialize")
+                        })
+                    })
+        });
+        if deserialized {
+            match item.ident.to_string().as_str() {
+                "Admitted" => self.admitted += 1,
+                "AdmittedDelta" => self.admitted_delta += 1,
+                "Expected" => self.expected += 1,
+                _ => {}
+            }
+        }
+        visit::visit_item_struct(self, item);
     }
 
     fn visit_expr_struct(&mut self, expression: &'ast syn::ExprStruct) {
