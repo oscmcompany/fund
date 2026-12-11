@@ -115,6 +115,26 @@ impl From<Unpriced> for GuardCause {
     }
 }
 
+impl GuardCause {
+    /// Whether the cause is one the session's tradability read sets, which a solve cuts before any order is made, so
+    /// an order held for it is the solve's failure rather than the market's.
+    pub fn read_bars(self) -> bool {
+        match self {
+            Self::Untradable
+            | Self::Unlisted
+            | Self::Fractional
+            | Self::Unread
+            | Self::Unshortable
+            | Self::HardToBorrow => true,
+            Self::BelowMinimum { .. }
+            | Self::Unclosed
+            | Self::BeyondPerName { .. }
+            | Self::RoundsToNothing { .. }
+            | Self::Unquoted { .. } => false,
+        }
+    }
+}
+
 /// An order the guard held back, journaled so the gap between a target and the book it reached is explained.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderGuarded {
@@ -430,6 +450,33 @@ mod tests {
     /// A read of `readings` with no shortability, so any order that borrows is held as unread.
     fn unshorted(readings: &BTreeMap<Symbol, Tradability>) -> TradabilityRead {
         TradabilityRead::new(readings.clone(), BTreeMap::new())
+    }
+
+    /// Only the causes a tradability read sets bar an order, pinned so a new cause must be placed on one side.
+    #[test]
+    fn test_only_the_read_s_causes_bar_an_order() {
+        let price = Price::from_ticks(1_000_000).unwrap();
+        let barring: Vec<bool> = [
+            GuardCause::Untradable,
+            GuardCause::Unlisted,
+            GuardCause::Fractional,
+            GuardCause::Unread,
+            GuardCause::Unshortable,
+            GuardCause::HardToBorrow,
+            GuardCause::BelowMinimum { price },
+            GuardCause::Unclosed,
+            GuardCause::BeyondPerName {
+                price,
+                notional: DollarVolume::default(),
+            },
+        ]
+        .into_iter()
+        .map(GuardCause::read_bars)
+        .collect();
+        assert_eq!(
+            barring,
+            [true, true, true, true, true, true, false, false, false]
+        );
     }
 
     #[test]

@@ -207,42 +207,40 @@ impl Energy {
         })
     }
 
-    /// The energy a live decision's wants set: an admitted entry's field is its forecast net of the exit's priced
-    /// cost and its transition the entry's priced cost plus the cost's error, so the two differ by its net less its
-    /// floor; a keep or a paper exercise is a field worth nothing that costs nothing to reach.
-    pub fn of(decided: &Decided, couplings: Couplings) -> Result<Self, AssemblyRefusal> {
-        let mut terms = vec![Term::Couplings(couplings)];
+    /// The energy a live decision's wants set, couplings declared none: an admitted entry's field is its forecast net
+    /// of the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears
+    /// the transition exactly when the net clears the floor; a keep or a paper exercise is a field worth nothing that
+    /// costs nothing to reach. A rebate that would make either negative is held at zero, which keeps that order.
+    pub fn of(decided: &Decided) -> Self {
+        let mut fields = BTreeMap::new();
+        let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
-            let (value, transition) = match want {
-                Want::Keep(_) | Want::Exercise { .. } => (PerShare::ZERO, None),
+            let value = match want {
+                Want::Keep(_) | Want::Exercise { .. } => PerShare::ZERO,
                 Want::Enter { admitted, .. } => {
-                    let expected = admitted.expected();
+                    let entry = admitted.expected().entry();
                     let value = admitted
                         .net()
-                        .plus(expected.entry())
+                        .plus(entry)
                         .expect("a net and its entry cost lie within a price");
-                    let cost = expected
-                        .entry()
+                    let cost = entry
                         .plus(admitted.floor())
                         .expect("an entry cost and a floor lie within a price");
-                    (value, Some(cost))
+                    transitions.insert(symbol.clone(), cost.max(PerShare::ZERO));
+                    value.max(PerShare::ZERO)
                 }
             };
-            terms.push(Term::Field {
-                symbol: symbol.clone(),
-                field: Field {
-                    wanted: want.holding(),
-                    value,
-                },
-            });
-            if let Some(cost) = transition {
-                terms.push(Term::Transition {
-                    symbol: symbol.clone(),
-                    cost,
-                });
-            }
+            let field = Field {
+                wanted: want.holding(),
+                value,
+            };
+            fields.insert(symbol.clone(), field);
         }
-        Self::assemble(terms)
+        Self {
+            fields,
+            transitions,
+            couplings: Couplings::Declared,
+        }
     }
 
     /// The energy whose ground state, under no cut, is `target`: a field worth nothing at each holding, no couplings.

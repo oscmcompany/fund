@@ -17,7 +17,7 @@ use crate::common::order::DecisionQuote;
 use crate::common::playbook::Stretch;
 use crate::common::problem::Untraded;
 use crate::common::solver::{Solution, Solver};
-use crate::common::strategy::{Holding, Target};
+use crate::common::strategy::{Holding, LicensedRecord, Target};
 use crate::common::time::calendar::SessionPhase;
 
 /// The grid a gross cut's scale is taken on; flooring onto it keeps a cut target inside the limit.
@@ -382,6 +382,10 @@ pub struct TargetDecided {
     /// The deciding read's forecast; `None` at a bar, a read unscored, or a record journaled before forecasts were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forecast: Option<ForecastRead>,
+    /// The target the solution's delta licensed and what licensed it, `None` on a record journaled before licences
+    /// were, or when risk could not price the book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    licensed: Option<Box<LicensedRecord>>,
 }
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
@@ -441,7 +445,14 @@ impl TargetDecided {
             solver,
             decision,
             forecast: None,
+            licensed: None,
         }
+    }
+
+    /// This decision with the target its solution's delta licensed.
+    pub fn licensed(mut self, licensed: LicensedRecord) -> Self {
+        self.licensed = Some(Box::new(licensed));
+        self
     }
 
     /// The decision journaled with its read's `forecast`.
@@ -460,7 +471,8 @@ impl TargetDecided {
     }
 
     /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when; a
-    /// solution repeats on its target and the kinds of its cuts, not the readings each cut carries.
+    /// solution repeats on its target and the kinds of its cuts, not the readings each cut carries, and its licence is
+    /// left out, since the same solution licenses differently once the book has moved toward it.
     pub fn repeats(&self, earlier: &TargetDecided) -> bool {
         let decision = match (&self.decision, &earlier.decision) {
             (Decision::Solution(solution), Decision::Solution(earlier)) => {

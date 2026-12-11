@@ -376,6 +376,13 @@ pub enum Licensing {
     Unlicensed(Unlicensed),
 }
 
+/// A licensed target as journaled beside the ground state it was licensed from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LicensedRecord {
+    target: Target,
+    licensing: Licensing,
+}
+
 /// The target a decision may trade to: the solve's ground state when its delta is licensed whole, else the ground state
 /// with every exposure-adding leg returned to the book, since a reduction needs no licence and a forced exit must go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +398,13 @@ impl Licensed {
 
     pub fn licence(&self) -> &Result<DeltaLicence, Unlicensed> {
         &self.licence
+    }
+
+    pub fn record(&self) -> LicensedRecord {
+        LicensedRecord {
+            target: self.target.clone(),
+            licensing: self.licensing(),
+        }
     }
 
     pub fn licensing(&self) -> Licensing {
