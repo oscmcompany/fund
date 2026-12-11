@@ -384,7 +384,7 @@ pub struct TargetDecided {
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
 /// statement that the value was unmeasurable.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SinceSchema<T> {
     Recorded(T),

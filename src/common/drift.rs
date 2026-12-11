@@ -307,12 +307,12 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         };
         match observation {
             Observation::OrderSubmitted(submitted) => match submitted.entry_spread() {
-                SinceSchema::Recorded(EntrySpread::Admitted(entry)) => {
-                    entries.insert(
-                        submitted.client_order_id(),
-                        (submitted.side(), entry.priced()),
-                    );
-                }
+                SinceSchema::Recorded(EntrySpread::Admitted(entry)) => match entry.priced() {
+                    SinceSchema::Recorded(priced) => {
+                        entries.insert(submitted.client_order_id(), (submitted.side(), priced));
+                    }
+                    SinceSchema::Predated => {}
+                },
                 SinceSchema::Recorded(
                     EntrySpread::Exercised(_)
                     | EntrySpread::Unmeasured
@@ -692,8 +692,8 @@ mod tests {
     /// An order journaled with the admission that licensed it is that admission's entry: a buy of AAA filled at 50.01
     /// and marked at a 50.025 mid reads 0.015 a share on ten shares against a 0.015 edge and a 0.005 exit, and its
     /// other fills are unmarked by cause. BBB's unpriced sell is no entry, nor is the reducing sell closing a held AAA
-    /// long, though an admitted sell forecast for AAA was journaled before it and the sell was handed an admission. The
-    /// valuation is the last viability reading's.
+    /// long, though an admitted sell forecast for AAA was journaled before it and the sell was handed an admission, nor
+    /// CCC's, admitted before admissions journaled their terms. The valuation is the last viability reading's.
     #[test]
     fn test_a_session_reads_its_entries_by_the_admission_journaled_on_each_order() {
         let first = run(1);
@@ -705,6 +705,8 @@ mod tests {
         let unjournaled = filled(first, 0, "unjournaled", 5, 50_012_000);
         let unadmitted = filled(first, 1, "unadmitted", 10, 50_000_000);
         let exit = filled(first, 2, "exit", 10, 50_000_000);
+        let bare = filled(first, 3, "bare", 10, 50_000_000);
+        let journaled_bare: EntrySpread = serde_json::from_str(r#"{"admitted":20000}"#).unwrap();
         let horizon = Marked::Read {
             quote: touch(50_020_000, 50_030_000),
         };
@@ -775,6 +777,9 @@ mod tests {
             ),
             (first, Observation::OrderFilled(exit.clone())),
             (first, marked(&exit, horizon)),
+            (first, submitted(first, 3, &flat, "CCC", 10, journaled_bare)),
+            (first, Observation::OrderFilled(bare.clone())),
+            (first, marked(&bare, horizon)),
             (first, viability(7, 1, Coverage::Session)),
             (run(2), viability(9_000, 3, Coverage::Session)),
         ]);

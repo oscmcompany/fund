@@ -419,21 +419,50 @@ impl EntrySpread {
 
 /// An admitted entry's trailing spread, which keys its exit, and its admission's priced terms, which drift reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AdmittedWritten")]
 pub struct AdmittedEntry {
     spread: Spread,
-    priced: Priced,
+    #[serde(skip_serializing_if = "SinceSchema::predates")]
+    priced: SinceSchema<Priced>,
+}
+
+/// An admitted entry as journaled: its spread alone before the priced terms were, or both.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AdmittedWritten {
+    Spread(Spread),
+    Entry {
+        spread: Spread,
+        #[serde(default)]
+        priced: SinceSchema<Priced>,
+    },
+}
+
+impl From<AdmittedWritten> for AdmittedEntry {
+    fn from(written: AdmittedWritten) -> Self {
+        match written {
+            AdmittedWritten::Spread(spread) => Self {
+                spread,
+                priced: SinceSchema::Predated,
+            },
+            AdmittedWritten::Entry { spread, priced } => Self { spread, priced },
+        }
+    }
 }
 
 impl AdmittedEntry {
     pub fn new(spread: Spread, priced: Priced) -> Self {
-        Self { spread, priced }
+        Self {
+            spread,
+            priced: SinceSchema::Recorded(priced),
+        }
     }
 
     pub fn spread(&self) -> Spread {
         self.spread
     }
 
-    pub fn priced(&self) -> Priced {
+    pub fn priced(&self) -> SinceSchema<Priced> {
         self.priced
     }
 }
@@ -1891,6 +1920,21 @@ mod tests {
                 submitted
             );
         }
+        // An admitted entry journaled before its priced terms were, as its spread alone, still reads, without them.
+        let legacy = EntrySpread::Admitted(AdmittedEntry {
+            spread: Spread::from_ticks(20_000),
+            priced: SinceSchema::Predated,
+        });
+        for written in [r#"{"admitted":20000}"#, r#"{"admitted":{"spread":20000}}"#] {
+            assert_eq!(
+                serde_json::from_str::<EntrySpread>(written).unwrap(),
+                legacy
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"admitted":{"spread":20000}}"#
+        );
         let crossed = format!(
             r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}}}}"#
         );
