@@ -2085,9 +2085,9 @@ mod tests {
         }
 
         /// The fold's halt at each read is the labeler's at that read, the labeler advanced over the same events as a
-        /// walk advances it, pauses and resumptions before the open among them on both sides of the pre-open halt
-        /// window's edge, under either rule: one halt rule, whichever copy reads it, and one window, whichever path
-        /// ignores what falls before it.
+        /// walk advances it, pauses, resumptions and firm quotes before the open among them on both sides of the
+        /// pre-open halt window's edge, under either rule, and each member's halt state agrees after every event: one
+        /// halt rule, whichever copy reads it, and one window, whichever path ignores what falls before it.
         #[test]
         fn property_the_fold_and_the_labeler_read_one_halt(
             tape in any_tape(),
@@ -2095,7 +2095,7 @@ mod tests {
             rule in any_halts(),
             delay in 0..2_000u32,
             before_open in prop::collection::vec(
-                (prop_oneof![1..7_200_000i64, 3_599_999..3_600_002i64], 0..4usize, any::<bool>()),
+                (prop_oneof![1..7_200_000i64, 3_599_999..3_600_002i64], 0..4usize, 0..3u8),
                 0..6,
             ),
         ) {
@@ -2106,12 +2106,10 @@ mod tests {
             before_open.sort_by_key(|(milliseconds, ..)| std::cmp::Reverse(*milliseconds));
             let tape: Vec<FoldEvent> = before_open
                 .into_iter()
-                .map(|(milliseconds, name, paused)| {
-                    let kind = match paused {
-                        true => Halt::Paused,
-                        false => Halt::Resumed,
-                    };
-                    halt(names[name], -milliseconds, kind)
+                .map(|(milliseconds, name, kind)| match kind {
+                    0 => halt(names[name], -milliseconds, Halt::Paused),
+                    1 => halt(names[name], -milliseconds, Halt::Resumed),
+                    _ => quote(names[name], -milliseconds, two_sided(1_000, 1_001, 1, 1)),
                 })
                 .chain(with_halts(tape, halts))
                 .collect();
@@ -2135,12 +2133,19 @@ mod tests {
                 match fold.apply(event, |read| emitted.push(read)) {
                     Ok(_) => {}
                     Err(FoldRefusal::BeforeHaltWindow { known_at, .. }) => prop_assert!(known_at < opens),
+                    Err(FoldRefusal::OutsideSession { known_at, open, .. }) if matches!(event, FoldEvent::Quote(_)) => {
+                        prop_assert!(known_at < open);
+                    }
                     Err(refusal) => prop_assert!(false, "refused {refusal}"),
                 }
                 for read in &emitted {
                     prop_assert_eq!(read.halted(), labeler.halted(read.symbol(), read.at()));
                 }
                 labeler.observe(event, |_| {});
+                for member in [symbol("AAA"), symbol("BBB")] {
+                    let folded = fold.names.get(&member).map(NameState::halt).unwrap_or_default();
+                    prop_assert_eq!(folded, labeler.halt(&member), "{} after {:?}", member, event);
+                }
             }
             let mut emitted = Vec::new();
             fold.close(|read| emitted.push(read));

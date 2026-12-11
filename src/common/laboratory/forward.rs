@@ -10,13 +10,13 @@ use strum::IntoEnumIterator;
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
-use crate::common::fold::FoldEvent;
 use crate::common::fold::event::{EventNumber, QuoteSides};
 pub use crate::common::fold::halt::{HaltRule, HaltSignal, QuoteGap, QuoteGapRefusal};
-use crate::common::fold::halt::{NameHalt, Span, within_halt_window};
+use crate::common::fold::halt::{NameHalt, Span};
 use crate::common::fold::read::{Feature, FeatureValue, IndexName, Read};
 pub use crate::common::fold::timing::Horizon;
 use crate::common::fold::timing::last_read;
+use crate::common::fold::{FoldEvent, kept_before_open};
 use crate::common::laboratory::entry::{
     EventRow, ExitQuote, ExitUnread, RestingLabels, TouchAfterArrival, UnknownCause, bound_index,
     side_index, trailing_spread,
@@ -645,11 +645,15 @@ impl Labeler {
     }
 
     /// Resolves every probe falling before the event's `known_at` (or, for a `Clock`, at or before its instant),
-    /// emitting each label as it resolves, then takes a quote, or fills what an eligible print reaches.
+    /// emitting each label as it resolves, then takes a quote, or fills what an eligible print reaches; an event the
+    /// fold refuses as before the open is ignored.
     pub fn observe(&mut self, event: &FoldEvent, mut emit: impl FnMut(Labeled)) {
         match event {
             FoldEvent::Quote(update) => {
                 let known_at = update.known_at();
+                if self.refused_before_open(event, known_at) {
+                    return;
+                }
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
                 let symbol = update.symbol();
@@ -680,6 +684,9 @@ impl Labeler {
             }
             FoldEvent::Print(print) => {
                 let known_at = print.known_at();
+                if self.refused_before_open(event, known_at) {
+                    return;
+                }
                 self.resolve(|instant| instant < known_at, &mut emit);
                 self.advance(known_at);
                 if print.sets_high_low() {
@@ -695,8 +702,7 @@ impl Labeler {
             }
             FoldEvent::Halt(update) => {
                 let known_at = update.known_at();
-                // The fold refuses a pause or resumption before the pre-open halt window, so the labeler ignores it too.
-                if !within_halt_window(known_at, self.open) {
+                if self.refused_before_open(event, known_at) {
                     return;
                 }
                 self.resolve(|instant| instant < known_at, &mut emit);
@@ -722,6 +728,11 @@ impl Labeler {
                 self.advance(*now);
             }
         }
+    }
+
+    /// Whether the fold refuses `event`, known at `known_at`, as before the session, so the labeler ignores it too.
+    fn refused_before_open(&self, event: &FoldEvent, known_at: DateTime<Utc>) -> bool {
+        known_at < self.open && !kept_before_open(event, known_at, self.open)
     }
 
     fn advance(&mut self, instant: DateTime<Utc>) {
