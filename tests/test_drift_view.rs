@@ -40,13 +40,11 @@ fn pointed(records: &Path) -> String {
     script
 }
 
-/// A trader journal line at `instant` UTC holding a drift read of `Cash` units, two fills marked and one not.
-fn drift(instant: &str, forecast: &str, markout: &str, net: &str, admitted: u64) -> String {
-    let payload = format!(
-        r#"{{"session":"{}","tally":{{"marked":2,"unmarked":1,"forecast":"{forecast}","priced":"500000000000","markout":"{markout}"}},"net":{net},"admitted":{admitted}}}"#,
-        &instant[..10]
-    );
-    line(instant, "drift_read", &payload)
+/// The drift reads the trader journals, as `drift`'s own unit test pins them from `Observation::DriftRead`.
+fn payloads() -> Vec<String> {
+    let fixture = std::fs::read_to_string(root().join("tests/fixtures/drift_reads.json")).unwrap();
+    let reads: Vec<serde_json::Value> = serde_json::from_str(&fixture).unwrap();
+    reads.iter().map(serde_json::Value::to_string).collect()
 }
 
 fn line(instant: &str, event_type: &str, payload: &str) -> String {
@@ -57,8 +55,8 @@ fn line(instant: &str, event_type: &str, payload: &str) -> String {
 }
 
 /// A session's later drift read stands in for its earlier one; its dollars are its `Cash` units over a trillion, the
-/// markout's share of the forecast is the realized share, and a session that forecast or admitted nothing reads no
-/// ratio rather than a division by zero.
+/// markout's share of the edge is the realized share, its unmarked fills and unread lines are read by cause, and a
+/// session whose resumed run left the admitted count unread reads no net per decision but where the run resumed.
 #[test]
 fn test_each_session_reads_its_last_drift_in_dollars() {
     let directory = std::env::temp_dir().join(format!("drift-{}", uuid::Uuid::new_v4()));
@@ -70,31 +68,23 @@ fn test_each_session_reads_its_last_drift_in_dollars() {
         std::fs::create_dir_all(&journal).unwrap();
         journal
     };
+    let payloads = payloads();
+    assert_eq!(payloads.len(), 3, "{payloads:?}");
     let second = [
-        drift(
-            "2026-11-02 20:00:00",
-            "9000000000000",
-            "1000000000000",
-            "null",
-            0,
-        ),
-        drift(
-            "2026-11-02 20:05:00",
-            "2000000000000",
-            "1500000000000",
-            r#""3000000000000""#,
-            4,
-        ),
+        line("2026-11-02 20:00:00", "drift_read", &payloads[0]),
+        line("2026-11-02 20:05:00", "drift_read", &payloads[1]),
         line("2026-11-02 21:00:00", "session_closed", "{}"),
     ];
-    let third = [drift("2026-11-03 20:00:00", "0", "0", "null", 0)];
+    let third = [line("2026-11-03 20:00:00", "drift_read", &payloads[2])];
     let script = format!(
         "SET TimeZone = 'UTC';\n\
          COPY ({}) TO '{}/data.parquet';\n\
          COPY ({}) TO '{}/data.parquet';\n\
          {}\n\
-         SELECT session, marked, unmarked, forecast, priced, markout, coalesce(CAST(realized AS VARCHAR), 'none'), \
-         coalesce(CAST(net AS VARCHAR), 'none'), admitted, coalesce(CAST(net_per_decision AS VARCHAR), 'none') \
+         SELECT session, marked, missed, ended, unquoted, unrealized, unjournaled, edge, priced, markout, \
+         coalesce(CAST(realized AS VARCHAR), 'none'), coalesce(CAST(net AS VARCHAR), 'none'), \
+         coalesce(CAST(admitted AS VARCHAR), 'none'), coalesce(CAST(resumed_at AS VARCHAR), 'none'), \
+         coalesce(CAST(net_per_decision AS VARCHAR), 'none'), unread \
          FROM drift ORDER BY session;\n",
         second.join(" UNION ALL "),
         day(2).display(),
@@ -116,8 +106,8 @@ fn test_each_session_reads_its_last_drift_in_dollars() {
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            "2026-11-02,2,1,2.000000000000,0.500000000000,1.500000000000,0.75,3.000000000000,4,0.75",
-            "2026-11-03,2,1,0.000000000000,0.500000000000,0.000000000000,none,none,0,none",
+            "2026-11-02,1,0,0,0,0,1,2.000000000000,0.500000000000,1.500000000000,0.75,3.000000000000,4,none,0.75,1",
+            "2026-11-03,0,0,0,0,0,0,0.000000000000,0.000000000000,0.000000000000,none,-1.000000000000,none,2026-10-06 15:00:00+00,none,0",
         ]
     );
 }

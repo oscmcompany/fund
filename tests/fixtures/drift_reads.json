@@ -1,0 +1,66 @@
+[
+  {
+    "session": "2026-11-02",
+    "tally": {
+      "edge": "2000000000000",
+      "marked": 1,
+      "markout": "1500000000000",
+      "priced": "500000000000",
+      "unmarked": {
+        "ended": 0,
+        "missed": 0,
+        "unjournaled": 1,
+        "unquoted": 0,
+        "unrealized": 0
+      }
+    },
+    "unread": 0,
+    "valued": null
+  },
+  {
+    "session": "2026-11-02",
+    "tally": {
+      "edge": "2000000000000",
+      "marked": 1,
+      "markout": "1500000000000",
+      "priced": "500000000000",
+      "unmarked": {
+        "ended": 0,
+        "missed": 0,
+        "unjournaled": 1,
+        "unquoted": 0,
+        "unrealized": 0
+      }
+    },
+    "unread": 1,
+    "valued": {
+      "admitted": {
+        "session": 4
+      },
+      "net": "3000000000000"
+    }
+  },
+  {
+    "session": "2026-11-03",
+    "tally": {
+      "edge": "0",
+      "marked": 0,
+      "markout": "0",
+      "priced": "0",
+      "unmarked": {
+        "ended": 0,
+        "missed": 0,
+        "unjournaled": 0,
+        "unquoted": 0,
+        "unrealized": 0
+      }
+    },
+    "unread": 0,
+    "valued": {
+      "admitted": {
+        "resumed_at": "2026-10-06T15:00:00Z"
+      },
+      "net": "-1000000000000"
+    }
+  }
+]

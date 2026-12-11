@@ -847,6 +847,42 @@ impl Line {
     }
 }
 
+impl ReadLine {
+    /// The line with its payload typed, or why it did not read; every reader of a session's lines counts what is
+    /// unread through this one rule.
+    pub fn observation(&self) -> Result<(&Line, Observation), Unread<'_>> {
+        match self {
+            Self::Read(line) => match line.typed() {
+                Ok(observation) => Ok((line, observation)),
+                Err(_) => Err(Unread::Untyped { line }),
+            },
+            Self::Unreadable { cause, .. } => Err(Unread::Torn { cause }),
+        }
+    }
+}
+
+/// Why a journal line did not read: its envelope did not, or its payload did not type as its event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unread<'a> {
+    Torn { cause: &'a UnreadableCause },
+    Untyped { line: &'a Line },
+}
+
+impl Unread<'_> {
+    /// The event type the line names, `None` when its envelope did not read far enough to name one.
+    pub fn event_type(&self) -> Option<&str> {
+        match self {
+            Self::Torn {
+                cause: UnreadableCause::Malformed { event_type, .. },
+            } => event_type.as_deref(),
+            Self::Torn {
+                cause: UnreadableCause::NotJson { .. } | UnreadableCause::NoVersion,
+            } => None,
+            Self::Untyped { line } => Some(line.event_type()),
+        }
+    }
+}
+
 /// Why a line's envelope did not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnreadableCause {

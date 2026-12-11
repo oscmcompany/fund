@@ -299,15 +299,10 @@ pub fn assessed(
         return unscored(Declined::ForecastOutOfRange { basis_points });
     };
     match expect(cost, read.symbol(), &touch, trailing, forecast) {
-        Ok(expected) => {
-            let candidate = expected.clone();
-            let admitted = expected.admit().map_err(Declined::from);
-            let priced = Priced::of(&candidate, admitted.is_ok());
-            Assessed {
-                forecast: Some(Forecast::new(forecast, Some(priced))),
-                admitted,
-            }
-        }
+        Ok(expected) => Assessed {
+            forecast: Some(Forecast::new(forecast, Some(Priced::of(&expected)))),
+            admitted: expected.admit().map_err(Declined::from),
+        },
         Err(refusal) => Assessed {
             forecast: Some(Forecast::new(forecast, None)),
             admitted: Err(Declined::from(refusal)),
@@ -509,8 +504,7 @@ mod tests {
                 forecast,
             )
             .unwrap();
-            let admitted = expected.clone().admit().is_ok();
-            Forecast::new(forecast, Some(Priced::of(&expected, admitted)))
+            Forecast::new(forecast, Some(Priced::of(&expected)))
         };
         for (imbalance, admitted) in [(1.0, true), (0.1, false)] {
             let read = read("AAA", 1, imbalance);

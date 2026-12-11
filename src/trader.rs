@@ -1312,9 +1312,7 @@ fn entry_spreads(
         .iter()
         .filter_map(|(symbol, want)| {
             let spread = match want {
-                Want::Enter { admitted, .. } => {
-                    EntrySpread::Admitted(admitted.expected().trailing())
-                }
+                Want::Enter { admitted, .. } => EntrySpread::admitted(admitted),
                 Want::Exercise { .. } => {
                     measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
                 }
@@ -2931,6 +2929,10 @@ mod tests {
             crate::common::fold::halt::HaltState::Trading,
         );
         let admitted = assess(&fixtures::model(), &cost(), &read, &mut Vec::new()).unwrap();
+        let entry = EntrySpread::Admitted(crate::common::order::AdmittedEntry::new(
+            Spread::from_ticks(30_000),
+            crate::common::drift::Priced::of(admitted.expected()),
+        ));
         let decided = Decided::flat()
             .enter(
                 &Book::default(),
@@ -2940,13 +2942,7 @@ mod tests {
             )
             .unwrap();
         let admitted = entry_spreads(&decided, |_| None);
-        assert_eq!(
-            admitted,
-            BTreeMap::from([(
-                name.clone(),
-                EntrySpread::Admitted(Spread::from_ticks(30_000))
-            )])
-        );
+        assert_eq!(admitted, BTreeMap::from([(name.clone(), entry)]));
         let order = orders(&Book::default(), &decided.target()).remove(0);
         let request = OrderRequest::priced(
             order.clone(),
@@ -2956,9 +2952,7 @@ mod tests {
         let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
         assert_eq!(
             submitted.entry_spread(),
-            &crate::common::risk::SinceSchema::Recorded(EntrySpread::Admitted(Spread::from_ticks(
-                30_000
-            )))
+            &crate::common::risk::SinceSchema::Recorded(entry)
         );
     }
 

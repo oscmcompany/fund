@@ -278,19 +278,25 @@ SELECT * FROM snapshots('data/equity/stage=parsed/reference/provider=alpaca/tabl
 CREATE OR REPLACE VIEW journal AS
 SELECT * FROM sessions('profile_bucket', 'records/journal/producer=*/');
 
--- Each trading session's last drift read: its entries' forecast and priced exit against their markouts, and its net per
--- admitted decision, in dollars; edge decay is read down the sessions and gates nothing.
+-- Each trading session's last drift read: its entries' edge and priced exit against their markouts, its unmarked fills
+-- by cause, and its net per admitted decision in dollars, none when no reading valued it or a resumed run's tally left
+-- the count unread; edge decay is read down the sessions and gates nothing.
 CREATE OR REPLACE VIEW drift AS
 SELECT
     session,
     CAST(payload ->> '$.tally.marked' AS UBIGINT) AS marked,
-    CAST(payload ->> '$.tally.unmarked' AS UBIGINT) AS unmarked,
-    trillionths(payload ->> '$.tally.forecast') AS forecast,
+    CAST(payload ->> '$.tally.unmarked.missed' AS UBIGINT) AS missed,
+    CAST(payload ->> '$.tally.unmarked.ended' AS UBIGINT) AS ended,
+    CAST(payload ->> '$.tally.unmarked.unquoted' AS UBIGINT) AS unquoted,
+    CAST(payload ->> '$.tally.unmarked.unrealized' AS UBIGINT) AS unrealized,
+    CAST(payload ->> '$.tally.unmarked.unjournaled' AS UBIGINT) AS unjournaled,
+    trillionths(payload ->> '$.tally.edge') AS edge,
     trillionths(payload ->> '$.tally.priced') AS priced,
     trillionths(payload ->> '$.tally.markout') AS markout,
-    markout / nullif(forecast, 0) AS realized,
-    trillionths(payload ->> '$.net') AS net,
-    CAST(payload ->> '$.admitted' AS UBIGINT) AS admitted,
+    markout / nullif(edge, 0) AS realized,
+    trillionths(payload ->> '$.valued.net') AS net,
+    CAST(payload ->> '$.valued.admitted.session' AS UBIGINT) AS admitted,
+    CAST(payload ->> '$.valued.admitted.resumed_at' AS TIMESTAMPTZ) AS resumed_at,
     net / nullif(admitted, 0) AS net_per_decision,
     CAST(payload ->> '$.unread' AS UBIGINT) AS unread
 FROM sessions('profile_bucket', 'records/journal/producer=trader/')

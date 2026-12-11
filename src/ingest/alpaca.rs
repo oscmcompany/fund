@@ -109,26 +109,36 @@ struct ErrorBody {
 impl Alpaca {
     /// Reads `ALPACA_API_KEY_ID`, `ALPACA_API_SECRET` and `ALPACA_IS_PAPER`, which is `true` or `false` in any case.
     pub fn from_environment(http_client: reqwest::Client) -> Result<Self, VariableRefusal> {
+        let account = account(variable("ALPACA_IS_PAPER")?)?;
+        Self::for_account(http_client, account)
+    }
+
+    /// Reads `ALPACA_API_KEY_ID` and `ALPACA_API_SECRET` for the trading API of `account`, which keys of the other
+    /// account are refused by at their first request.
+    pub fn for_account(
+        http_client: reqwest::Client,
+        account: Account,
+    ) -> Result<Self, VariableRefusal> {
         Ok(Self {
             http_client,
             credentials: Credentials {
                 key_id: Secret::new(variable("ALPACA_API_KEY_ID")?),
                 secret: Secret::new(variable("ALPACA_API_SECRET")?),
             },
-            account: account(variable("ALPACA_IS_PAPER")?)?,
+            account,
         })
     }
 
-    /// A client with no keys whose paper flag reads `is_paper`, for tests that never send a request.
+    /// A client with no keys for `account`'s trading API, for tests that never send a request.
     #[cfg(test)]
-    pub(crate) fn unkeyed(is_paper: &str) -> Self {
+    pub(crate) fn unkeyed(account: Account) -> Self {
         Self {
             http_client: reqwest::Client::new(),
             credentials: Credentials {
                 key_id: Secret::new(String::new()),
                 secret: Secret::new(String::new()),
             },
-            account: account(is_paper.to_string()).expect("a test passes a valid paper flag"),
+            account,
         }
     }
 

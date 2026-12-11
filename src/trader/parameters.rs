@@ -413,7 +413,7 @@ impl Parameters {
         )
     }
 
-    /// The account the run states it trades, which its keys must trade too.
+    /// The account the run trades, which alone picks the Alpaca trading API its keys are sent to.
     pub fn account(&self) -> Account {
         self.account
     }

@@ -52,7 +52,7 @@ use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
 use fund::common::viability::{CoverageRead, CoverageSource};
 use fund::execution::CachedTradability;
-use fund::ingest::alpaca::{Account, Alpaca};
+use fund::ingest::alpaca::Alpaca;
 use fund::ingest::{FetchError, VariableRefusal};
 use fund::journal::Journal;
 use fund::records::{RefusedToStart, resolved, ship_logged, start};
@@ -238,8 +238,6 @@ enum StartRefusal {
     CostAbsent { key: ConfigurationKey },
     #[error("the cost model was refused: {0}")]
     Cost(CostOpenRefusal),
-    #[error("the {stated} account refused: {error}")]
-    Account { stated: Account, error: BrokerError },
     #[error("the calendar was not read: {0}")]
     Calendar(FetchError),
     #[error("the session closed at {close}")]
@@ -401,13 +399,14 @@ async fn read_models(
     Ok(opened)
 }
 
-/// The session's fold at `point_in_time` under `settings`: its traded names those
-/// of `symbols` the archive's daily bars rank, each with its context, the market set the same ranking selects, and
-/// every other name of `symbols` watched for its quote.
+/// The session's fold at `point_in_time` under `settings`: its traded names those of the `configured` universe the
+/// archive's daily bars rank, each with its context, the market set the same ranking selects, and every other name of
+/// `symbols` watched for its quote, so a name held or filled outside the universe is priced for its exit, never read.
 async fn open_fold(
     archive: &Bucket,
     calendar: &TradingCalendar,
     today: SessionDate,
+    configured: &BTreeSet<Symbol>,
     symbols: &BTreeSet<Symbol>,
     point_in_time: PointInTime,
     settings: FoldSettings,
@@ -472,10 +471,14 @@ async fn open_fold(
     }
     let empty = BTreeMap::new();
     let index = closes.get(&IndexName::Spy.symbol()).unwrap_or(&empty);
+    let read = traded(
+        configured,
+        ranked.members().iter().map(|member| member.symbol()),
+    );
     let contexts = ranked
         .members()
         .iter()
-        .filter(|member| symbols.contains(member.symbol()))
+        .filter(|member| read.contains(member.symbol()))
         .map(|member| {
             SessionContext::new(
                 &lookback,
@@ -505,6 +508,18 @@ async fn open_fold(
     EventFold::open(session, point_in_time, members, settings.halts()).map_err(StartRefusal::Fold)
 }
 
+/// Those of the `universe` among the `ranked` names, the only names the fold reads; a name held or filled outside the
+/// universe is ranked too, but only watched.
+fn traded<'a>(
+    universe: &BTreeSet<Symbol>,
+    ranked: impl IntoIterator<Item = &'a Symbol>,
+) -> BTreeSet<&'a Symbol> {
+    ranked
+        .into_iter()
+        .filter(|symbol| universe.contains(*symbol))
+        .collect()
+}
+
 /// Those of `symbols` the ranking gave no context, which the fold watches for their quotes alone.
 fn unranked(symbols: &BTreeSet<Symbol>, traded: BTreeSet<&Symbol>) -> BTreeSet<Symbol> {
     symbols
@@ -525,22 +540,19 @@ async fn trade(
     let refused = Stopped::BeforeTheOpen;
     let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
+    // The stated account alone picks the trading API, so `ALPACA_IS_PAPER` is never read on this path.
+    let stated = parameters.account();
     let (rest, account, streaming) = match (
-        Alpaca::from_environment(http_client.clone()),
-        Alpaca::from_environment(http_client.clone()),
-        Alpaca::from_environment(http_client),
+        Alpaca::for_account(http_client.clone(), stated),
+        Alpaca::for_account(http_client.clone(), stated),
+        Alpaca::for_account(http_client, stated),
     ) {
         (Ok(rest), Ok(account), Ok(streaming)) => (rest, account, streaming),
         (Err(refusal), _, _) | (_, Err(refusal), _) | (_, _, Err(refusal)) => {
             return Err(refused(StartRefusal::Alpaca(refusal)));
         }
     };
-    let broker = AlpacaAccount::new(account, parameters.account()).map_err(|error| {
-        refused(StartRefusal::Account {
-            stated: parameters.account(),
-            error,
-        })
-    })?;
+    let broker = AlpacaAccount::new(account);
     let opened = read_models(profile, &playbook).await.map_err(refused)?;
     let strategy: Played = playbook
         .play(parameters.universe().symbols(), &opened, broker.paper())
@@ -606,6 +618,7 @@ async fn trade(
         archive,
         &calendar,
         today,
+        parameters.universe().symbols(),
         &symbols,
         parameters.point_in_time(playbook.forecast_timing()),
         parameters.fold(),
@@ -1206,6 +1219,13 @@ mod tests {
     use chrono::NaiveDate;
     use fund::execution::{JournalFailure, ReconcileFailure};
 
+    /// A broker error for tests that need one, whose display reads `timed out`.
+    fn unanswered() -> BrokerError {
+        BrokerError::Unanswered {
+            cause: "timed out".to_string(),
+        }
+    }
+
     fn disk_full() -> io::Error {
         io::Error::other("disk full")
     }
@@ -1222,6 +1242,26 @@ mod tests {
 
     fn symbol(raw: &str) -> Symbol {
         Symbol::new(raw).unwrap()
+    }
+
+    /// Only the universe's ranked names are read: a name held or filled outside it is ranked but watched, and a
+    /// universe name the ranking missed is watched too.
+    #[test]
+    fn test_only_the_universes_ranked_names_are_read() {
+        let universe = BTreeSet::from([symbol("AAPL"), symbol("MSFT")]);
+        let symbols = BTreeSet::from([
+            symbol("AAPL"),
+            symbol("MSFT"),
+            symbol("SPY"),
+            symbol("TSLA"),
+        ]);
+        let ranked = [symbol("AAPL"), symbol("SPY"), symbol("TSLA")];
+        let read = traded(&universe, &ranked);
+        assert_eq!(read, BTreeSet::from([&symbol("AAPL")]));
+        assert_eq!(
+            unranked(&symbols, read),
+            BTreeSet::from([symbol("MSFT"), symbol("SPY"), symbol("TSLA")])
+        );
     }
 
     #[test]
@@ -1287,14 +1327,6 @@ mod tests {
             },
             StartRefusal::PlaybookNotText(String::from_utf8(vec![0xff]).unwrap_err()),
             StartRefusal::Playbook(PlaybookRefusal::Empty),
-            StartRefusal::Account {
-                stated: Account::Paper,
-                error: BrokerError::NotPaper,
-            },
-            StartRefusal::Account {
-                stated: Account::Live,
-                error: BrokerError::NotLive,
-            },
             StartRefusal::Calendar(FetchError::Refused {
                 status: 503,
                 body: "busy".to_string(),
@@ -1308,8 +1340,8 @@ mod tests {
             StartRefusal::ModelAbsent {
                 key: ConfigurationKey::Playbook,
             },
-            StartRefusal::Book(BrokerError::NotPaper),
-            StartRefusal::Fills(BrokerError::NotPaper),
+            StartRefusal::Book(unanswered()),
+            StartRefusal::Fills(unanswered()),
             StartRefusal::FillsMoved {
                 before: 3,
                 after: 4,
@@ -1332,16 +1364,14 @@ mod tests {
                 "no playbook is uploaded at configuration/playbook.toml",
                 "the playbook is not UTF-8 text: invalid utf-8 sequence of 1 bytes from index 0",
                 "the playbook was refused: the playbook has no entries",
-                "the paper account refused: the Alpaca keys trade live, not on paper",
-                "the live account refused: the Alpaca keys trade on paper, not live",
                 "the calendar was not read: refused with 503: busy",
                 "the session closed at 2026-10-08 20:00:00 UTC",
                 "the conditions were not read: no conditions table in the archive",
                 "the quote conditions were not read: no conditions table in the archive",
                 "no security details snapshot before 2026-10-08",
                 "no model is uploaded at configuration/playbook.toml",
-                "the book was not read: the Alpaca keys trade live, not on paper",
-                "the session's fills were not read: the Alpaca keys trade live, not on paper",
+                "the book was not read: the order submission got no answer: timed out",
+                "the session's fills were not read: the order submission got no answer: timed out",
                 "the session's fills moved from 3 to 4 while the book was read",
                 &format!("{PREVIOUS_PATH} is not archived"),
                 "the opening was not valued: the book holds AAPL with no price",
@@ -1392,9 +1422,9 @@ mod tests {
                 JournalFailure::before_any_order(disk_full()),
             ))),
             TradingStop::Session(SessionError::Reconcile(ReconcileFailure::Unread(
-                BrokerError::NotPaper,
+                unanswered(),
             ))),
-            TradingStop::Book(BrokerError::NotPaper),
+            TradingStop::Book(unanswered()),
             TradingStop::Terminated,
         ]
         .map(|stop| stop.to_string());
@@ -1403,8 +1433,8 @@ mod tests {
             [
                 "the journal refused a write after 0 orders: disk full",
                 "the journal refused a write after 0 orders: disk full",
-                "the broker's book was not read to reconcile: the Alpaca keys trade live, not on paper",
-                "the book was not read at the close: the Alpaca keys trade live, not on paper",
+                "the broker's book was not read to reconcile: the order submission got no answer: timed out",
+                "the book was not read at the close: the order submission got no answer: timed out",
                 "the host sent the run its terminate signal",
             ]
         );
@@ -1434,37 +1464,37 @@ mod tests {
             &self,
             _: &fund::common::order::OrderRequest,
         ) -> Result<fund::broker::BrokerOrder, BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn order(
             &self,
             _: fund::common::order::ClientOrderId,
         ) -> Result<fund::broker::BrokerOrder, BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn cancel(&self, _: &fund::broker::BrokerOrderId) -> Result<(), BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn tradability(
             &self,
             _: &[Symbol],
         ) -> Result<fund::common::guard::TradabilityRead, BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn book(&self) -> Result<Book, BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn close_all(&self) -> Result<(), BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn any_order_open(&self) -> Result<bool, BrokerError> {
-            Err(BrokerError::NotPaper)
+            Err(unanswered())
         }
 
         async fn fills_after(
@@ -1566,7 +1596,7 @@ mod tests {
             Ok(Ran::Halted(HaltCause::Diverged)),
             Ok(Ran::HeldAtTheClose { positions: 3 }),
             Err(Stopped::BeforeTheOpen(StartRefusal::AfterClose { close })),
-            Err(Stopped::Trading(TradingStop::Book(BrokerError::NotPaper))),
+            Err(Stopped::Trading(TradingStop::Book(unanswered()))),
         ]
         .map(|traded| serde_json::to_string(&ending(&traded)).unwrap());
         assert_eq!(

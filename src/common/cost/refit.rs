@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use super::model::{CostKey, CostModel, CostPin, Folding, KeyedEstimate};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
-use crate::common::journal::{Observation, ReadLine, RunId};
+use crate::common::journal::{Observation, ReadLine, RunId, Unread};
 use crate::common::learning::registry::ModelName;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
@@ -231,39 +231,38 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
     let mut runs: BTreeMap<SessionDate, BTreeSet<RunId>> = BTreeMap::new();
     let mut fills = Vec::new();
     let mut uncosted = Tally::empty();
-    let read = sessions.iter().flat_map(|(session, lines)| {
-        lines.iter().map(move |line| match line {
-            ReadLine::Read(line) => Some((*session, line)),
-            ReadLine::Unreadable { .. } => None,
-        })
-    });
+    let read = sessions
+        .iter()
+        .flat_map(|(session, lines)| lines.iter().map(move |line| (*session, line.observation())));
     let mut entering_session = None;
-    for read in read {
-        let Some((session, line)) = read else {
-            uncosted.add(Uncosted::Torn);
-            continue;
-        };
+    for (session, read) in read {
         // The book is flat at every close, so no admission of an earlier session entered a position held in this one.
         if entering_session.replace(session) != Some(session) {
             entered.clear();
         }
-        let unfolded = !folded.contains(&line.run_id());
-        let observation = match (line.typed(), unfolded) {
-            (Ok(observation), _) => observation,
-            (Err(_), true) => {
-                uncosted.add(Uncosted::Unreadable);
+        let (line, observation) = match read {
+            Ok(read) => read,
+            Err(Unread::Torn { .. }) => {
+                uncosted.add(Uncosted::Torn);
                 continue;
             }
-            (Err(_), false) => continue,
+            Err(Unread::Untyped { line }) => {
+                if !folded.contains(&line.run_id()) {
+                    uncosted.add(Uncosted::Unreadable);
+                }
+                continue;
+            }
         };
+        let unfolded = !folded.contains(&line.run_id());
         match observation {
             Observation::OrderSubmitted(submitted) => {
                 let exit = match submitted.leg() {
                     Some(Leg::Increasing) => {
                         let keyed = match submitted.entry_spread() {
-                            SinceSchema::Recorded(
-                                EntrySpread::Admitted(spread) | EntrySpread::Exercised(spread),
-                            ) => Ok(*spread),
+                            SinceSchema::Recorded(EntrySpread::Admitted(entry)) => {
+                                Ok(entry.spread())
+                            }
+                            SinceSchema::Recorded(EntrySpread::Exercised(spread)) => Ok(*spread),
                             SinceSchema::Recorded(EntrySpread::Unmeasured) => {
                                 Err(Uncosted::UnmeasuredSpread)
                             }
@@ -573,7 +572,10 @@ mod tests {
             0,
             raw,
             touch(),
-            EntrySpread::Admitted(Spread::from_ticks(ADMITTED)),
+            EntrySpread::Admitted(crate::common::order::AdmittedEntry::new(
+                Spread::from_ticks(ADMITTED),
+                crate::common::drift::priced_fixture(20_000, 5_000, 1_000),
+            )),
         );
         line(run(99), 1, entering)
     }
@@ -726,7 +728,10 @@ mod tests {
                     0,
                     "AAA",
                     touch(),
-                    EntrySpread::Admitted(Spread::from_ticks(ADMITTED)),
+                    EntrySpread::Admitted(crate::common::order::AdmittedEntry::new(
+                        Spread::from_ticks(ADMITTED),
+                        crate::common::drift::priced_fixture(20_000, 5_000, 1_000),
+                    )),
                 ),
             ),
             line(run, 2, filled(run, 0, "entered", 50_000_000)),
@@ -821,7 +826,10 @@ mod tests {
                     0,
                     "AAA",
                     touch(),
-                    EntrySpread::Admitted(Spread::from_ticks(25_000)),
+                    EntrySpread::Admitted(crate::common::order::AdmittedEntry::new(
+                        Spread::from_ticks(25_000),
+                        crate::common::drift::priced_fixture(20_000, 5_000, 1_000),
+                    )),
                 ),
             ),
             line(run(1), 2, submitted(run(1), 1, "AAA", narrow)),

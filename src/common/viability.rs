@@ -444,6 +444,10 @@ impl ViabilityRead {
         &self.gross
     }
 
+    pub fn coverage(&self) -> Coverage {
+        self.coverage.coverage
+    }
+
     /// The gross less the fees, the net per session the target is read against; `None` when the gross is unvalued.
     pub fn net(&self) -> Option<Cash> {
         match &self.gross {
