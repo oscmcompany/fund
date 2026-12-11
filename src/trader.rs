@@ -2778,6 +2778,61 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// The write half of the refit's seam: an entry's order journals the trailing spread its admission priced the exit
+    /// at, 30 basis points here, not its touch's 20.
+    #[test]
+    fn test_an_entry_journals_the_trailing_spread_its_admission_priced() {
+        use crate::common::decision::{assess, fixtures};
+        use crate::common::fold::event::EventNumber;
+        use crate::common::fold::read::{Feature, Features, Unmeasured};
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::{OrderSubmitted, Pricing};
+        let name = fixtures::symbol("AAA");
+        let quote = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let read = Read::new(
+            name.clone(),
+            EventNumber::FIRST,
+            fixtures::instant(1),
+            quote,
+            Features::measure(|feature| {
+                [
+                    (Feature::QuoteImbalance, 1.0),
+                    (Feature::ScreenTrailingSpread, 30.0),
+                ]
+                .into_iter()
+                .find(|(measured, _)| *measured == feature)
+                .map(|(_, value)| value)
+                .ok_or(Unmeasured::BeforeFirstLookback)
+            }),
+            crate::common::fold::halt::HaltState::Trading,
+        );
+        let admitted = assess(&fixtures::model(), &cost(), &read, &mut Vec::new()).unwrap();
+        let decided = Decided::flat()
+            .enter(
+                &Book::default(),
+                name.clone(),
+                Shares::whole(1).unwrap(),
+                admitted,
+            )
+            .unwrap();
+        let admitted = admitted_spreads(&decided);
+        assert_eq!(
+            admitted,
+            BTreeMap::from([(name.clone(), Spread::from_ticks(30_000))])
+        );
+        let order = orders(&Book::default(), &decided.target()).remove(0);
+        let request = OrderRequest::priced(
+            order.clone(),
+            ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
+            Pricing::of(&order, quote).unwrap(),
+        );
+        let submitted = OrderSubmitted::of(&request, quote, admitted.get(&name).copied());
+        assert_eq!(
+            submitted.admitted_spread(),
+            Some(Spread::from_ticks(30_000))
+        );
+    }
+
     /// A bar strategy's fill waits for its markout until the fold passes its decision interval after it, five minutes
     /// here, since a bar's decision stands until the next bar, and is then read once.
     #[tokio::test(start_paused = true)]

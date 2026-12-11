@@ -621,20 +621,19 @@ pub struct OrderAcknowledged {
 }
 
 impl OrderAcknowledged {
-    /// A `round_trip` past `u64` microseconds saturates; a monotonic clock's elapsed time is never negative.
+    /// `round_trip` is elapsed on the monotonic clock; one past `u64` microseconds saturates.
     pub fn new(
         client_order_id: ClientOrderId,
         broker_order_id: BrokerOrderId,
         sent_at: DateTime<Utc>,
-        round_trip: chrono::TimeDelta,
+        round_trip: std::time::Duration,
         acknowledgement: Acknowledgement,
     ) -> Self {
-        let microseconds = round_trip.num_microseconds().unwrap_or(i64::MAX);
         Self {
             client_order_id,
             broker_order_id,
             sent_at,
-            round_trip_microseconds: u64::try_from(microseconds).unwrap_or(0),
+            round_trip_microseconds: u64::try_from(round_trip.as_micros()).unwrap_or(u64::MAX),
             acknowledgement,
         }
     }
@@ -1253,7 +1252,7 @@ mod tests {
                 id,
                 BrokerOrderId::new("broker-1".to_string()),
                 at("14:00:00"),
-                chrono::TimeDelta::milliseconds(250),
+                std::time::Duration::from_millis(250),
                 Acknowledgement::ReadBack,
             )),
             Observation::OrderFilled(filled.clone()),
@@ -1394,7 +1393,7 @@ mod tests {
                 id,
                 BrokerOrderId::new("broker-1".to_string()),
                 at("14:00:00"),
-                chrono::TimeDelta::milliseconds(250),
+                std::time::Duration::from_millis(250),
                 Acknowledgement::Answered,
             )),
             Observation::OrderFilled(OrderFilled::new(

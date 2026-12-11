@@ -618,7 +618,7 @@ async fn follow(broker: &impl Broker, request: &OrderRequest, patience: Patience
         id,
         submitted.id().clone(),
         sent_at,
-        TimeDelta::from_std(started.elapsed()).unwrap_or(TimeDelta::MAX),
+        started.elapsed(),
         acknowledgement,
     ))];
     let order = request.order();

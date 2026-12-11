@@ -98,8 +98,8 @@ pub enum Uncosted {
     NoQuoteRecorded,
     /// The order's decision held no two-sided quote, so it has no mid to be costed against.
     NoDecisionQuote,
-    /// No increasing order of its name before it, in the sessions read, carried the spread an admission priced its
-    /// exit at, so it has no spread the model is read at.
+    /// No increasing order of its name before it in its session carried the spread an admission priced its exit at, so
+    /// it has no spread the model is read at.
     NoAdmittedSpread,
     /// The cost lies past what an amount per share holds.
     OutOfRange,
@@ -217,7 +217,7 @@ impl Walk {
 
 /// Costs every reducing leg's fill in `sessions`, each session's journal lines, of a run not in `folded` against its
 /// order's decision quote, keyed by the spread the admission behind the latest increasing order of its name before it
-/// priced the exit at, in the order the fills were journaled, naming each run that journaled a fill under its session
+/// in its session priced the exit at, in the order the fills were journaled, naming each run that journaled a fill under its session
 /// so the version the refit writes names it. An order is read from any run's lines, since a later run journals a late
 /// fill of an order a folded run sent.
 pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId>) -> Costed {
@@ -232,11 +232,16 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
             ReadLine::Unreadable { .. } => None,
         })
     });
+    let mut entering_session = None;
     for read in read {
         let Some((session, line)) = read else {
             uncosted.add(Uncosted::Torn);
             continue;
         };
+        // The book is flat at every close, so no admission of an earlier session entered a position held in this one.
+        if entering_session.replace(session) != Some(session) {
+            entered.clear();
+        }
         let unfolded = !folded.contains(&line.run_id());
         let observation = match (line.typed(), unfolded) {
             (Ok(observation), _) => observation,
@@ -723,6 +728,35 @@ mod tests {
                 (Uncosted::Torn, 1),
             ]
         );
+    }
+
+    /// An exit whose position an earlier session's admission entered is not keyed by that admission's spread, since
+    /// the book is flat at every close and no entry of this session was admitted.
+    #[test]
+    fn test_an_earlier_sessions_admission_keys_no_exit() {
+        let later = run(2);
+        let sessions = vec![
+            (day(5), read(&entry("AAA"))),
+            (
+                day(6),
+                read(
+                    &[
+                        line(later, 1, submitted(later, 0, "AAA", touch())),
+                        line(later, 2, filled(later, 0, "stale", 50_020_000)),
+                    ]
+                    .join("\n"),
+                ),
+            ),
+        ];
+        let costed = costed(&sessions, &BTreeSet::new());
+        assert_eq!(costed.fills(), []);
+        let uncosted: Vec<(Uncosted, u64)> = costed
+            .uncosted()
+            .counts()
+            .iter()
+            .map(|(cause, count)| (*cause, count.get()))
+            .collect();
+        assert_eq!(uncosted, [(Uncosted::NoAdmittedSpread, 1)]);
     }
 
     /// The seam to admission: an exit's fills fold into the bin of the spread its entry's admission priced the exit
