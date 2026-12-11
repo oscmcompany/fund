@@ -4,29 +4,42 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use strum::EnumCount;
 
+use crate::common::laboratory::residual::SimpleReturn;
 use crate::common::market::Symbol;
 use crate::common::market::industry::Industry;
 
-/// The market factor and the twelve industry factors, the market first.
-const FACTORS: usize = 13;
+/// The market factor and one factor per industry, the market first.
+const FACTORS: usize = 1 + Industry::COUNT;
 
-/// The fewest periods a name is measured over: a slope and a mean leave one degree of freedom for its residual.
+/// The fewest periods a name is measured over: a mean and a beta leave one degree of freedom for its residual.
 const LEAST_OBSERVATIONS: usize = 3;
+
+/// The fewest periods a name shares with an industry peer for an industry loading: a mean, a beta and the loading leave
+/// one degree of freedom for its residual.
+const SHARED_OBSERVATIONS: usize = 4;
 
 /// The millionths a return is counted in; a covariance entry is in their square.
 const RETURN_SCALE: f64 = 1_000_000.0;
+
+/// A covariance entry's units in one squared return, which a dollar variance divides out.
+const SQUARED_RETURN_SCALE: i128 = 1_000_000_000_000;
 
 /// One period's returns, known at `known_at`: the market's and each name's that traded through it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Period {
     known_at: DateTime<Utc>,
-    market: f64,
-    returns: BTreeMap<Symbol, f64>,
+    market: SimpleReturn,
+    returns: BTreeMap<Symbol, SimpleReturn>,
 }
 
 impl Period {
-    pub fn new(known_at: DateTime<Utc>, market: f64, returns: BTreeMap<Symbol, f64>) -> Self {
+    pub fn new(
+        known_at: DateTime<Utc>,
+        market: SimpleReturn,
+        returns: BTreeMap<Symbol, SimpleReturn>,
+    ) -> Self {
         Self {
             known_at,
             market,
@@ -35,15 +48,15 @@ impl Period {
     }
 }
 
-/// Why no covariance was fitted, with the count or instant that refused it.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+/// Why no covariance was fitted, with the count that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CovarianceRefusal {
     #[error("{periods} periods were known by then, fewer than {LEAST_OBSERVATIONS}")]
     TooFewPeriods { periods: usize },
     #[error("the market return did not vary over the periods")]
     FlatMarket,
-    #[error("a return of {value} is not finite")]
-    NotFinite { value: f64 },
+    #[error("none of the {unmeasured} names seen was measured")]
+    NoMeasuredNames { unmeasured: usize },
 }
 
 /// Why a name has no loading, with the observations it had.
@@ -51,24 +64,48 @@ pub enum CovarianceRefusal {
 pub enum Unmeasured {
     #[error("{observations} observations, fewer than {LEAST_OBSERVATIONS}")]
     TooFewObservations { observations: usize },
+    #[error("the market did not vary over the name's {observations} observations")]
+    FlatMarket { observations: usize },
     #[error("no industry was supplied for the name")]
     NoIndustry,
 }
 
-/// One name's exposure: its market beta, its loading on its industry's factor, none when the industry has no other
-/// measured name, and its residual variance, each shrunk, with the standard errors they were shrunk by.
+/// Why a measured name has no loading on its industry's factor, with the observations it shared with a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NoIndustryLoading {
+    #[error("no other measured name shares the industry")]
+    Alone,
+    #[error(
+        "{observations} observations shared a period with a peer, fewer than {SHARED_OBSERVATIONS}"
+    )]
+    TooFewShared { observations: usize },
+    #[error("the peers' residuals did not vary over the {observations} shared observations")]
+    FlatPeers { observations: usize },
+}
+
+/// One name's exposure: its market beta, its loading on its industry's factor, and its residual variance, each shrunk,
+/// with the standard errors they were shrunk by.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Loading {
     industry: Industry,
     market: f64,
-    industry_loading: Option<f64>,
+    market_error: f64,
+    industry_loading: Result<IndustryLoading, NoIndustryLoading>,
     residual: f64,
-    error: LoadingError,
-    /// The share of the name's variance over the periods that the two factors carry.
+    residual_error: f64,
+    /// The share of the name's variance over the periods that the factors carry, negative when they fit worse than its
+    /// mean.
     explained: f64,
 }
 
-/// The standard errors of a loading's three estimates before shrinkage, the industry's none when its loading is.
+/// A shrunk industry loading and the standard error it was shrunk by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct IndustryLoading {
+    loading: f64,
+    error: f64,
+}
+
+/// The standard errors of a loading's three estimates before shrinkage, the industry's none when it has no loading.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoadingError {
     pub market: f64,
@@ -81,8 +118,8 @@ impl Loading {
         self.market
     }
 
-    pub fn industry_loading(&self) -> Option<f64> {
-        self.industry_loading
+    pub fn industry_loading(&self) -> Result<f64, NoIndustryLoading> {
+        self.industry_loading.map(|industry| industry.loading)
     }
 
     pub fn residual(&self) -> f64 {
@@ -90,7 +127,11 @@ impl Loading {
     }
 
     pub fn error(&self) -> LoadingError {
-        self.error
+        LoadingError {
+            market: self.market_error,
+            industry: self.industry_loading.ok().map(|industry| industry.error),
+            residual: self.residual_error,
+        }
     }
 }
 
@@ -119,24 +160,38 @@ fn mean(values: impl Iterator<Item = f64>) -> f64 {
     }
 }
 
+/// Whether any value differs from the first, read exactly so a constant series never passes on rounding.
+fn varies(mut values: impl Iterator<Item = f64>) -> bool {
+    match values.next() {
+        Some(first) => values.any(|value| value != first),
+        None => false,
+    }
+}
+
 /// Each estimate pulled toward the cross-sectional mean by the share of the spread its own sampling variance does not
 /// explain, the spread net of noise read by the method of moments, so no prior strength is set.
 fn shrink(estimates: &[(f64, f64)]) -> Vec<f64> {
-    let center = mean(estimates.iter().map(|(value, _)| *value));
-    let spread = mean(
-        estimates
-            .iter()
-            .map(|(value, _)| (value - center) * (value - center)),
-    );
-    let noise = mean(estimates.iter().map(|(_, sampling)| *sampling));
-    let signal = (spread - noise).max(0.0);
-    estimates
-        .iter()
-        .map(|(value, sampling)| match signal + sampling {
-            0.0 => center,
-            total => center + signal / total * (value - center),
-        })
-        .collect()
+    match estimates {
+        // One estimate has no cross-section to be pulled toward.
+        [] | [_] => estimates.iter().map(|(value, _)| *value).collect(),
+        [_, _, ..] => {
+            let center = mean(estimates.iter().map(|(value, _)| *value));
+            let spread = estimates
+                .iter()
+                .map(|(value, _)| (value - center) * (value - center))
+                .sum::<f64>()
+                / (estimates.len() - 1) as f64;
+            let noise = mean(estimates.iter().map(|(_, sampling)| *sampling));
+            let signal = (spread - noise).max(0.0);
+            estimates
+                .iter()
+                .map(|(value, sampling)| match signal + sampling {
+                    0.0 => center,
+                    total => center + signal / total * (value - center),
+                })
+                .collect()
+        }
+    }
 }
 
 /// One name's observations against the market, demeaned over the periods it traded.
@@ -147,10 +202,11 @@ struct Series {
 }
 
 impl CovarianceModel {
-    /// The covariance as known at `as_of`: only periods known by then are read, `industries` placing each name.
+    /// The covariance as known at `as_of`: only periods known by then are read, and each name is placed in the
+    /// industry `industries` gives it as of `as_of`.
     pub fn fit(
         periods: &[Period],
-        industries: &BTreeMap<Symbol, Industry>,
+        industries: impl Fn(&Symbol, DateTime<Utc>) -> Option<Industry>,
         as_of: DateTime<Utc>,
     ) -> Result<Self, CovarianceRefusal> {
         let known: Vec<&Period> = periods
@@ -162,13 +218,8 @@ impl CovarianceModel {
                 periods: known.len(),
             });
         }
-        for value in known
-            .iter()
-            .flat_map(|period| std::iter::once(&period.market).chain(period.returns.values()))
-        {
-            if !value.is_finite() {
-                return Err(CovarianceRefusal::NotFinite { value: *value });
-            }
+        if !varies(known.iter().map(|period| period.market.get())) {
+            return Err(CovarianceRefusal::FlatMarket);
         }
         let known_at = known
             .iter()
@@ -182,21 +233,24 @@ impl CovarianceModel {
             for (symbol, value) in &period.returns {
                 raw.entry(symbol)
                     .or_default()
-                    .push((index, *value, period.market));
+                    .push((index, value.get(), period.market.get()));
             }
         }
         for (symbol, points) in raw {
-            let Some(industry) = industries.get(symbol) else {
+            let Some(industry) = industries(symbol, as_of) else {
                 unmeasured.insert(symbol.clone(), Unmeasured::NoIndustry);
                 continue;
             };
-            if points.len() < LEAST_OBSERVATIONS {
+            let observations = points.len();
+            if observations < LEAST_OBSERVATIONS {
                 unmeasured.insert(
                     symbol.clone(),
-                    Unmeasured::TooFewObservations {
-                        observations: points.len(),
-                    },
+                    Unmeasured::TooFewObservations { observations },
                 );
+                continue;
+            }
+            if !varies(points.iter().map(|(_, _, market)| *market)) {
+                unmeasured.insert(symbol.clone(), Unmeasured::FlatMarket { observations });
                 continue;
             }
             let center = mean(points.iter().map(|(_, value, _)| *value));
@@ -204,7 +258,7 @@ impl CovarianceModel {
             series.insert(
                 symbol.clone(),
                 Series {
-                    industry: *industry,
+                    industry,
                     points: points
                         .into_iter()
                         .map(|(index, value, market)| {
@@ -214,12 +268,10 @@ impl CovarianceModel {
                 },
             );
         }
-        let market_spread: f64 = series
-            .values()
-            .flat_map(|name| name.points.iter().map(|(_, _, market)| market * market))
-            .sum();
-        if market_spread == 0.0 {
-            return Err(CovarianceRefusal::FlatMarket);
+        if series.is_empty() {
+            return Err(CovarianceRefusal::NoMeasuredNames {
+                unmeasured: unmeasured.len(),
+            });
         }
         // Market betas, each with its sampling variance, then shrunk together.
         let betas: Vec<(f64, f64)> = series
@@ -235,21 +287,14 @@ impl CovarianceModel {
                     .iter()
                     .map(|(_, value, market)| value * market)
                     .sum();
-                let beta = match spread {
-                    0.0 => 0.0,
-                    _ => covariance / spread,
-                };
+                let beta = covariance / spread;
                 let squared_error: f64 = name
                     .points
                     .iter()
                     .map(|(_, value, market)| (value - beta * market).powi(2))
                     .sum::<f64>()
                     / (name.points.len() - 2) as f64;
-                let sampling = match spread {
-                    0.0 => 0.0,
-                    _ => squared_error / spread,
-                };
-                (beta, sampling)
+                (beta, squared_error / spread)
             })
             .collect();
         let shrunk_betas = shrink(&betas);
@@ -274,125 +319,127 @@ impl CovarianceModel {
                 entry.1 += 1;
             }
         }
-        let factor = |industry: Industry, index: usize| -> f64 {
+        // An industry's factor is measured only in a period one of its names traded.
+        let factor = |industry: Industry, index: usize| -> Option<f64> {
             sums.get(&(industry, index))
-                .map_or(0.0, |(sum, count)| sum / *count as f64)
+                .map(|(sum, count)| sum / *count as f64)
         };
         // A name's loading is read against its industry's other names, so its own residual never explains itself.
-        let others = |industry: Industry, index: usize, own: f64| -> f64 {
+        let others = |industry: Industry, index: usize, own: f64| -> Option<f64> {
             sums.get(&(industry, index))
-                .map_or(0.0, |(sum, count)| match *count {
-                    0 | 1 => 0.0,
-                    _ => (sum - own) / (count - 1) as f64,
+                .and_then(|(sum, count)| match *count {
+                    0 | 1 => None,
+                    peers => Some((sum - own) / (peers - 1) as f64),
                 })
         };
-        // A lone name has no other in its industry, so it carries no industry loading.
-        let shared = |industry: Industry| members.get(&industry).is_some_and(|count| *count > 1);
-        let industry_loadings: Vec<(f64, f64)> = series
+        let industry_estimates: Vec<Result<(f64, f64), NoIndustryLoading>> = series
             .values()
             .zip(&residuals)
             .map(|(name, residual)| {
-                if !shared(name.industry) {
-                    return (0.0, 0.0);
+                if members.get(&name.industry).is_none_or(|count| *count < 2) {
+                    return Err(NoIndustryLoading::Alone);
                 }
-                let spread: f64 = residual
+                let shared: Vec<(f64, f64)> = residual
                     .iter()
-                    .map(|(index, value)| others(name.industry, *index, *value).powi(2))
-                    .sum();
-                let covariance: f64 = residual
-                    .iter()
-                    .map(|(index, value)| value * others(name.industry, *index, *value))
-                    .sum();
-                let loading = match spread {
-                    0.0 => 0.0,
-                    _ => covariance / spread,
-                };
-                let squared_error: f64 = residual
-                    .iter()
-                    .map(|(index, value)| {
-                        (value - loading * others(name.industry, *index, *value)).powi(2)
+                    .filter_map(|(index, value)| {
+                        others(name.industry, *index, *value).map(|peer| (*value, peer))
                     })
+                    .collect();
+                let observations = shared.len();
+                if observations < SHARED_OBSERVATIONS {
+                    return Err(NoIndustryLoading::TooFewShared { observations });
+                }
+                let spread: f64 = shared.iter().map(|(_, peer)| peer * peer).sum();
+                if spread == 0.0 {
+                    return Err(NoIndustryLoading::FlatPeers { observations });
+                }
+                let loading = shared.iter().map(|(value, peer)| value * peer).sum::<f64>() / spread;
+                let squared_error = shared
+                    .iter()
+                    .map(|(value, peer)| (value - loading * peer).powi(2))
                     .sum::<f64>()
-                    / (residual.len() - 2) as f64;
-                let sampling = match spread {
-                    0.0 => 0.0,
-                    _ => squared_error / spread,
-                };
-                (loading, sampling)
+                    / (observations - 3) as f64;
+                Ok((loading, squared_error / spread))
             })
             .collect();
-        let shared_loadings: Vec<(f64, f64)> = series
-            .values()
-            .zip(&industry_loadings)
-            .filter(|(name, _)| shared(name.industry))
-            .map(|(_, loading)| *loading)
+        let measured: Vec<(f64, f64)> = industry_estimates
+            .iter()
+            .copied()
+            .filter_map(Result::ok)
             .collect();
-        let mut shrunk_shared = shrink(&shared_loadings).into_iter();
-        let shrunk_industry: Vec<Option<f64>> = series
-            .values()
-            .map(|name| match shared(name.industry) {
-                true => Some(
-                    shrunk_shared
+        let mut shrunk_measured = shrink(&measured).into_iter();
+        let industry_loadings: Vec<Result<IndustryLoading, NoIndustryLoading>> = industry_estimates
+            .iter()
+            .map(|estimate| {
+                estimate.map(|(_, sampling)| IndustryLoading {
+                    loading: shrunk_measured
                         .next()
-                        .expect("one shrunk loading per shared name"),
-                ),
-                false => None,
+                        .expect("one shrunk loading per measured estimate"),
+                    error: sampling.sqrt(),
+                })
             })
             .collect();
-        let variances: Vec<(f64, f64)> = series
+        // The residual is read against the full industry factor the covariance prices, the loading against the others.
+        let residual_sums: Vec<(f64, usize)> = series
             .values()
             .zip(&residuals)
-            .zip(&shrunk_industry)
-            .map(|((name, residual), loading)| {
-                let freedom = (residual.len() - 2) as f64;
-                let variance = residual
-                    .iter()
-                    .map(|(index, value)| match loading {
-                        Some(loading) => {
-                            (value - loading * others(name.industry, *index, *value)).powi(2)
-                        }
-                        None => value.powi(2),
-                    })
-                    .sum::<f64>()
-                    / freedom;
+            .zip(&industry_loadings)
+            .map(|((name, residual), loading)| match loading {
+                Ok(industry) => (
+                    residual
+                        .iter()
+                        .map(|(index, value)| {
+                            let full = factor(name.industry, *index)
+                                .expect("a name's industry is measured in every period it traded");
+                            (value - industry.loading * full).powi(2)
+                        })
+                        .sum::<f64>(),
+                    residual.len() - 3,
+                ),
+                Err(_) => (
+                    residual.iter().map(|(_, value)| value.powi(2)).sum::<f64>(),
+                    residual.len() - 2,
+                ),
+            })
+            .collect();
+        let variances: Vec<(f64, f64)> = residual_sums
+            .iter()
+            .map(|(sum, freedom)| {
+                let freedom = *freedom as f64;
+                let variance = sum / freedom;
                 (variance, 2.0 * variance * variance / freedom)
             })
             .collect();
         let shrunk_variances = shrink(&variances);
-        let mut factor_rows = vec![[0.0; FACTORS]; known.len()];
-        for (index, row) in factor_rows.iter_mut().enumerate() {
-            row[0] = known[index].market;
-            for industry in members.keys().copied().filter(|industry| shared(*industry)) {
-                row[factor_index(industry)] = factor(industry, index);
-            }
-        }
-        let factors = sample_covariance(&factor_rows);
+        let factor_rows: Vec<[Option<f64>; FACTORS]> = known
+            .iter()
+            .enumerate()
+            .map(|(index, period)| {
+                let mut row = [None; FACTORS];
+                row[0] = Some(period.market.get());
+                for industry in members.keys() {
+                    row[factor_index(*industry)] = factor(*industry, index);
+                }
+                row
+            })
+            .collect();
+        let factors = factor_covariance(&factor_rows);
         let loadings = series
             .iter()
             .enumerate()
             .map(|(position, (symbol, name))| {
-                let total = name
-                    .points
-                    .iter()
-                    .map(|(_, value, _)| value * value)
-                    .sum::<f64>()
-                    / (name.points.len() - 1) as f64;
-                let residual = shrunk_variances[position].max(0.0);
+                let total: f64 = name.points.iter().map(|(_, value, _)| value * value).sum();
                 let explained = match total {
                     0.0 => 0.0,
-                    _ => (1.0 - variances[position].0 / total).clamp(0.0, 1.0),
+                    _ => 1.0 - residual_sums[position].0 / total,
                 };
                 let loading = Loading {
                     industry: name.industry,
                     market: shrunk_betas[position],
-                    industry_loading: shrunk_industry[position],
-                    residual,
-                    error: LoadingError {
-                        market: betas[position].1.sqrt(),
-                        industry: shrunk_industry[position]
-                            .map(|_| industry_loadings[position].1.sqrt()),
-                        residual: variances[position].1.sqrt(),
-                    },
+                    market_error: betas[position].1.sqrt(),
+                    industry_loading: industry_loadings[position],
+                    residual: shrunk_variances[position],
+                    residual_error: variances[position].1.sqrt(),
                     explained,
                 };
                 (symbol.clone(), loading)
@@ -434,9 +481,8 @@ impl CovarianceModel {
         let exposure = |loading: &Loading| {
             let mut row = [0.0; FACTORS];
             row[0] = loading.market;
-            // A lone name's industry factor is all zero, so it carries no exposure to it.
-            if let Some(industry_loading) = loading.industry_loading {
-                row[factor_index(loading.industry)] = industry_loading;
+            if let Ok(industry) = loading.industry_loading {
+                row[factor_index(loading.industry)] = industry.loading;
             }
             row
         };
@@ -454,6 +500,9 @@ impl CovarianceModel {
     }
 
     /// The covariance among `symbols` in squared millionths of a return, refused for a name the model did not measure.
+    /// Each pair is priced once and mirrored, and every variance carries half the distinct names' count plus one more
+    /// than its rounded value, past the most the entries' rounding can lower an eigenvalue by, so the integers stay
+    /// positive semidefinite.
     pub fn priced(&self, symbols: &[Symbol]) -> Result<Covariance, CovarianceAbsence> {
         let mut sorted = symbols.to_vec();
         sorted.sort();
@@ -462,19 +511,24 @@ impl CovarianceModel {
             .iter()
             .map(|symbol| self.loading(symbol))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut entries = Vec::with_capacity(loadings.len() * loadings.len());
+        let count = loadings.len();
+        let rounding = i64::try_from(count / 2 + 1).unwrap_or(i64::MAX);
+        let mut entries = vec![0; count * count];
         for (row, first) in loadings.iter().enumerate() {
-            for (column, second) in loadings.iter().enumerate() {
+            for (column, second) in loadings.iter().enumerate().skip(row) {
                 let value =
                     self.between(first, second, row == column) * RETURN_SCALE * RETURN_SCALE;
                 // A covariance past the integer range is no return any book holds.
-                entries.push(value.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64);
+                let rounded = value.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                let entry = match row == column {
+                    true => rounded.saturating_add(rounding),
+                    false => rounded,
+                };
+                entries[row * count + column] = entry;
+                entries[column * count + row] = entry;
             }
         }
-        Ok(Covariance {
-            symbols: sorted,
-            entries,
-        })
+        Ok(Covariance::new(sorted, entries).expect("a mirrored square over sorted distinct names"))
     }
 }
 
@@ -485,23 +539,34 @@ pub enum CovarianceAbsence {
     Unmeasured { symbol: Symbol, cause: Unmeasured },
     #[error("{symbol} had no return in any period read")]
     Unseen { symbol: Symbol },
+    #[error("{symbol} is not among the covariance's names")]
+    Unpriced { symbol: Symbol },
 }
 
-/// The sample covariance of the columns of `rows`.
-fn sample_covariance(rows: &[[f64; FACTORS]]) -> [[f64; FACTORS]; FACTORS] {
-    let mut centers = [0.0; FACTORS];
-    for (column, center) in centers.iter_mut().enumerate() {
-        *center = mean(rows.iter().map(|row| row[column]));
+/// The factors' covariance as the Gram matrix of each factor centered and scaled over the periods it was measured in,
+/// zero where it was not, so it is positive semidefinite and each variance reads only measured periods.
+fn factor_covariance(rows: &[[Option<f64>; FACTORS]]) -> [[f64; FACTORS]; FACTORS] {
+    let mut scaled = vec![[0.0; FACTORS]; rows.len()];
+    for column in 0..FACTORS {
+        let measured: Vec<f64> = rows.iter().filter_map(|row| row[column]).collect();
+        if measured.len() < 2 {
+            continue;
+        }
+        let center = mean(measured.iter().copied());
+        let scale = ((measured.len() - 1) as f64).sqrt().recip();
+        for (row, target) in rows.iter().zip(scaled.iter_mut()) {
+            if let Some(value) = row[column] {
+                target[column] = (value - center) * scale;
+            }
+        }
     }
-    let freedom = (rows.len() - 1) as f64;
     let mut covariance = [[0.0; FACTORS]; FACTORS];
     for (row_index, covariance_row) in covariance.iter_mut().enumerate() {
         for (column, entry) in covariance_row.iter_mut().enumerate() {
-            *entry = rows
+            *entry = scaled
                 .iter()
-                .map(|row| (row[row_index] - centers[row_index]) * (row[column] - centers[column]))
-                .sum::<f64>()
-                / freedom;
+                .map(|values| values[row_index] * values[column])
+                .sum();
         }
     }
     covariance
@@ -509,10 +574,26 @@ fn sample_covariance(rows: &[[f64; FACTORS]]) -> [[f64; FACTORS]; FACTORS] {
 
 /// The covariance among a set of names in squared millionths of a return, the integers the solver reads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "CovarianceFields")]
 pub struct Covariance {
     symbols: Vec<Symbol>,
     /// Row-major, `symbols.len()` squared.
     entries: Vec<i64>,
+}
+
+/// A stored covariance's fields, read back only through `Covariance::new`.
+#[derive(serde::Deserialize)]
+struct CovarianceFields {
+    symbols: Vec<Symbol>,
+    entries: Vec<i64>,
+}
+
+impl TryFrom<CovarianceFields> for Covariance {
+    type Error = CovarianceShape;
+
+    fn try_from(fields: CovarianceFields) -> Result<Self, Self::Error> {
+        Self::new(fields.symbols, fields.entries)
+    }
 }
 
 /// A variance of a book's worth in squared millionths of a dollar.
@@ -557,32 +638,35 @@ impl Covariance {
     }
 
     /// The variance a holding worth `worth` millionths of a dollar in `symbol` adds to a book worth `book` in each
-    /// name, signed by side; zero for a name outside the covariance, which priced couplings never let a solve hold.
+    /// name, signed by side and floored to a unit, exact wherever it fits in `i128` and saturating past it; refused for
+    /// a name, added or held, outside the covariance.
     pub fn added_variance(
         &self,
         book: &BTreeMap<Symbol, i128>,
         symbol: &Symbol,
         worth: i128,
-    ) -> DollarVariance {
-        let Some(row) = self.index(symbol) else {
-            return DollarVariance::default();
+    ) -> Result<DollarVariance, CovarianceAbsence> {
+        let unpriced = |symbol: &Symbol| CovarianceAbsence::Unpriced {
+            symbol: symbol.clone(),
         };
-        let crossed = book
-            .iter()
-            .filter_map(|(other, held)| {
-                Some(i128::from(self.entry(row, self.index(other)?)).saturating_mul(*held))
-            })
-            .fold(0_i128, i128::saturating_add);
-        // Saturating, as a variance past `i128` is no book's.
-        let squared = 2_i128
-            .saturating_mul(worth)
-            .saturating_mul(crossed)
-            .saturating_add(
-                worth
-                    .saturating_mul(worth)
-                    .saturating_mul(i128::from(self.entry(row, row))),
-            );
-        DollarVariance(squared / 1_000_000_000_000)
+        let row = self.index(symbol).ok_or_else(|| unpriced(symbol))?;
+        let mut crossed = 0_i128;
+        for (other, held) in book {
+            let column = self.index(other).ok_or_else(|| unpriced(other))?;
+            crossed =
+                crossed.saturating_add(i128::from(self.entry(row, column)).saturating_mul(*held));
+        }
+        // `worth * paired` is the variance in entry units; splitting `paired` by the scale keeps every product in range.
+        let paired = crossed
+            .saturating_mul(2)
+            .saturating_add(worth.saturating_mul(i128::from(self.entry(row, row))));
+        let (whole, part) = (
+            paired.div_euclid(SQUARED_RETURN_SCALE),
+            paired.rem_euclid(SQUARED_RETURN_SCALE),
+        );
+        Ok(DollarVariance(worth.saturating_mul(whole).saturating_add(
+            worth.saturating_mul(part).div_euclid(SQUARED_RETURN_SCALE),
+        )))
     }
 }
 
@@ -593,20 +677,34 @@ pub struct CovarianceShape {
     names: usize,
 }
 
-/// The share of variance the factors carry on the panel and on the same panel with each name's series rotated out of
-/// step with the market and, up to `periods - 1` names, with every other, which keeps each name's returns and breaks
-/// their co-movement.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The share of variance the factors carry on the panel and on each of its rotations, which move every name's series
+/// out of step with the market and its peers, keeping each name's returns and breaking their co-movement.
+#[derive(Debug, Clone, PartialEq)]
 pub struct NullReading {
     explained: f64,
-    rotated: f64,
+    rotated: Vec<f64>,
+}
+
+/// The panel's share against its rotations': its margin over their mean, their standard deviation as its error, and,
+/// when uncleared, how many rotations reached it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Clearance {
+    Cleared {
+        margin: f64,
+        error: f64,
+    },
+    Uncleared {
+        margin: f64,
+        error: f64,
+        reached: usize,
+    },
 }
 
 impl NullReading {
-    /// Reads `periods` as `CovarianceModel::fit` does, and again rotated.
+    /// Reads `periods` as `CovarianceModel::fit` does, and once for each of the `periods - 1` rotations.
     pub fn read(
         periods: &[Period],
-        industries: &BTreeMap<Symbol, Industry>,
+        industries: impl Fn(&Symbol, DateTime<Utc>) -> Option<Industry>,
         as_of: DateTime<Utc>,
     ) -> Result<Self, CovarianceRefusal> {
         let known: Vec<Period> = periods
@@ -614,28 +712,55 @@ impl NullReading {
             .filter(|period| period.known_at <= as_of)
             .cloned()
             .collect();
-        let explained = CovarianceModel::fit(&known, industries, as_of)?.explained();
-        let rotated = CovarianceModel::fit(&rotate(&known), industries, as_of)?.explained();
+        let explained = CovarianceModel::fit(&known, &industries, as_of)?.explained();
+        let rotated = (0..known.len() - 1)
+            .map(|shift| {
+                CovarianceModel::fit(&rotate(&known, shift), &industries, as_of)
+                    .map(|model| model.explained())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { explained, rotated })
     }
 
-    pub fn explained(self) -> f64 {
+    pub fn explained(&self) -> f64 {
         self.explained
     }
 
-    pub fn rotated(self) -> f64 {
-        self.rotated
+    pub fn rotated(&self) -> &[f64] {
+        &self.rotated
     }
 
-    /// Whether the factors carry more of the panel than of its rotation, so the couplings measure co-movement.
-    pub fn clears(self) -> bool {
-        self.explained > self.rotated
+    /// Cleared only when the panel's share exceeds every rotation's, so the couplings measure co-movement.
+    pub fn clears(&self) -> Clearance {
+        let center = mean(self.rotated.iter().copied());
+        let margin = self.explained - center;
+        let error = (self
+            .rotated
+            .iter()
+            .map(|share| (share - center).powi(2))
+            .sum::<f64>()
+            / (self.rotated.len() - 1) as f64)
+            .sqrt();
+        match self
+            .rotated
+            .iter()
+            .filter(|share| **share >= self.explained)
+            .count()
+        {
+            0 => Clearance::Cleared { margin, error },
+            reached => Clearance::Uncleared {
+                margin,
+                error,
+                reached,
+            },
+        }
     }
 }
 
-/// Each name's returns moved forward by one to `periods - 1` periods in turn, wrapping, so no name stays aligned with
-/// the market, and two names share an offset only past `periods - 1` names; deterministic, so a null reading replays.
-fn rotate(periods: &[Period]) -> Vec<Period> {
+/// Each name's returns moved forward by a nonzero offset, wrapping: the name at position `p` among the sorted names by
+/// `1 + (p + shift) % (periods - 1)`, so over the `periods - 1` shifts each name takes every offset once and none stays
+/// aligned with the market; deterministic, so a null reading replays.
+fn rotate(periods: &[Period], shift: usize) -> Vec<Period> {
     let count = periods.len();
     let mut names: Vec<&Symbol> = periods
         .iter()
@@ -648,8 +773,7 @@ fn rotate(periods: &[Period]) -> Vec<Period> {
         .map(|period| Period::new(period.known_at, period.market, BTreeMap::new()))
         .collect();
     for (position, symbol) in names.into_iter().enumerate() {
-        // Offsets run 1, 2, ... wrapping past `count - 1`, so no name keeps its own alignment with the market.
-        let offset = 1 + position % (count - 1);
+        let offset = 1 + (position + shift) % (count - 1);
         for (index, period) in periods.iter().enumerate() {
             if let Some(value) = period.returns.get(symbol) {
                 rotated[(index + offset) % count]
@@ -672,8 +796,30 @@ mod tests {
         Symbol::new(raw).unwrap()
     }
 
+    fn simple(value: f64) -> SimpleReturn {
+        SimpleReturn::new(value).unwrap()
+    }
+
     fn at(index: i64) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 3, 2, 21, 0, 0).unwrap() + TimeDelta::days(index)
+    }
+
+    fn period(index: i64, market: f64, returns: &[(&str, f64)]) -> Period {
+        Period::new(
+            at(index),
+            simple(market),
+            returns
+                .iter()
+                .map(|(raw, value)| (symbol(raw), simple(*value)))
+                .collect(),
+        )
+    }
+
+    /// Each name's industry read from a fixed map, whatever the instant.
+    fn placed(
+        industries: &BTreeMap<Symbol, Industry>,
+    ) -> impl Fn(&Symbol, DateTime<Utc>) -> Option<Industry> + '_ {
+        |symbol, _| industries.get(symbol).copied()
     }
 
     /// A deterministic sequence in [-1, 1], so fixtures carry noise without a generator.
@@ -692,13 +838,16 @@ mod tests {
                 let step = u64::try_from(index).unwrap();
                 let market = 0.01 * wobble(1, step);
                 let energy = 0.02 * wobble(2, step);
-                let returns = BTreeMap::from([
-                    (symbol("AAA"), market + energy + 0.002 * wobble(3, step)),
-                    (symbol("BBB"), market + energy + 0.002 * wobble(4, step)),
-                    (symbol("CCC"), market + 0.01 * wobble(5, step)),
-                    (symbol("DDD"), market + 0.01 * wobble(6, step)),
-                ]);
-                Period::new(at(index), market, returns)
+                period(
+                    index,
+                    market,
+                    &[
+                        ("AAA", market + energy + 0.002 * wobble(3, step)),
+                        ("BBB", market + energy + 0.002 * wobble(4, step)),
+                        ("CCC", market + 0.01 * wobble(5, step)),
+                        ("DDD", market + 0.01 * wobble(6, step)),
+                    ],
+                )
             })
             .collect();
         let industries = BTreeMap::from([
@@ -710,10 +859,37 @@ mod tests {
         (rows, industries)
     }
 
+    /// A sequence in [-1, 1] mixed by splitmix64, so two seeds do not move together at one index as `wobble`'s do.
+    fn independent(seed: u64, index: u64) -> f64 {
+        let mut mixed = (seed << 32 | index).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        (mixed >> 11) as f64 / (1_u64 << 53) as f64 * 2.0 - 1.0
+    }
+
+    /// Pure noise: no name moves with the market or with another.
+    fn noise(periods: u64) -> Vec<Period> {
+        (0..periods)
+            .map(|index| {
+                let returns: Vec<(&str, f64)> = ["AAA", "BBB", "CCC", "DDD"]
+                    .iter()
+                    .enumerate()
+                    .map(|(position, raw)| (*raw, 0.01 * independent(10 + position as u64, index)))
+                    .collect();
+                period(index as i64, 0.01 * independent(9, index), &returns)
+            })
+            .collect()
+    }
+
+    fn insert(period: &mut Period, raw: &str, value: f64) {
+        period.returns.insert(symbol(raw), simple(value));
+    }
+
     #[test]
     fn test_names_sharing_an_industry_factor_covary_more_than_names_that_do_not() {
         let (periods, industries) = panel(250);
-        let model = CovarianceModel::fit(&periods, &industries, at(1_000)).unwrap();
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
         let covariance = model
             .priced(&[symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD")])
             .unwrap();
@@ -733,24 +909,29 @@ mod tests {
                 factor_index(Industry::ConsumerNondurables),
                 factor_index(Industry::Energy),
                 factor_index(Industry::Other),
+                FACTORS,
             ],
-            [1, 4, 12]
+            [1, 4, 12, 13]
         );
     }
 
-    /// A name that moves twice the market reads a market loading near two and a small positive residual.
+    /// A name that moves twice the market reads a market loading near two and a residual within a factor of two of the
+    /// planted noise's variance, 0.002 squared over three.
     #[test]
     fn test_a_loading_reads_its_beta_and_its_residual() {
         let periods: Vec<Period> = (0..250)
             .map(|index| {
                 let step = u64::try_from(index).unwrap();
                 let market = 0.01 * wobble(1, step);
-                let returns = BTreeMap::from([
-                    (symbol("AAA"), 2.0 * market + 0.002 * wobble(3, step)),
-                    (symbol("BBB"), market + 0.002 * wobble(4, step)),
-                    (symbol("CCC"), market + 0.002 * wobble(5, step)),
-                ]);
-                Period::new(at(index), market, returns)
+                period(
+                    index,
+                    market,
+                    &[
+                        ("AAA", 2.0 * market + 0.002 * wobble(3, step)),
+                        ("BBB", market + 0.002 * wobble(4, step)),
+                        ("CCC", market + 0.002 * wobble(5, step)),
+                    ],
+                )
             })
             .collect();
         let industries = BTreeMap::from([
@@ -758,7 +939,7 @@ mod tests {
             (symbol("BBB"), Industry::Energy),
             (symbol("CCC"), Industry::Energy),
         ]);
-        let model = CovarianceModel::fit(&periods, &industries, at(1_000)).unwrap();
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
         let loading = model.loading(&symbol("AAA")).unwrap();
         assert!(
             (1.8..2.2).contains(&loading.market()),
@@ -766,7 +947,7 @@ mod tests {
             loading.market()
         );
         assert!(
-            (1e-7..1e-3).contains(&loading.residual()),
+            (0.000_000_67..0.000_002_7).contains(&loading.residual()),
             "{}",
             loading.residual()
         );
@@ -777,45 +958,96 @@ mod tests {
     fn test_a_lone_name_has_no_industry_loading() {
         let (periods, mut industries) = panel(60);
         industries.insert(symbol("DDD"), Industry::Other);
-        let model = CovarianceModel::fit(&periods, &industries, at(1_000)).unwrap();
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
         let lone = model.loading(&symbol("DDD")).unwrap();
         assert_eq!(
             (lone.industry_loading(), lone.error().industry),
-            (None, None)
+            (Err(NoIndustryLoading::Alone), None)
         );
         let shared = model.loading(&symbol("AAA")).unwrap();
-        assert!(
-            shared
-                .industry_loading()
-                .is_some_and(|loading| loading > 0.5)
-        );
+        assert!(shared.industry_loading().is_ok_and(|loading| loading > 0.5));
         assert!(shared.error().industry.is_some());
+    }
+
+    /// A name sharing its industry over three periods has too few to read a loading as well as a mean and a beta.
+    #[test]
+    fn test_a_shared_name_needs_four_observations_for_an_industry_loading() {
+        let (mut periods, mut industries) = panel(10);
+        for (index, period) in periods.iter_mut().enumerate().take(3) {
+            insert(period, "EEE", 0.01 * wobble(20, index as u64));
+        }
+        industries.insert(symbol("EEE"), Industry::Energy);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        assert_eq!(
+            model.loading(&symbol("EEE")).unwrap().industry_loading(),
+            Err(NoIndustryLoading::TooFewShared { observations: 3 })
+        );
+    }
+
+    /// Two members of one industry that never trade in the same period have no peer to load on.
+    #[test]
+    fn test_members_observed_in_disjoint_periods_have_no_industry_loading() {
+        let (mut periods, mut industries) = panel(10);
+        for (index, period) in periods.iter_mut().enumerate() {
+            match index < 5 {
+                true => insert(period, "EEE", 0.01 * wobble(20, index as u64)),
+                false => insert(period, "FFF", 0.01 * wobble(21, index as u64)),
+            }
+        }
+        industries.insert(symbol("EEE"), Industry::Other);
+        industries.insert(symbol("FFF"), Industry::Other);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        assert_eq!(
+            model.loading(&symbol("EEE")).unwrap().industry_loading(),
+            Err(NoIndustryLoading::TooFewShared { observations: 0 })
+        );
     }
 
     /// A period known after the as-of instant is never read, so a refit as of an earlier instant ignores it.
     #[test]
     fn test_a_period_known_later_is_not_read() {
         let (mut periods, industries) = panel(40);
-        let before = CovarianceModel::fit(&periods, &industries, at(39)).unwrap();
-        periods.push(Period::new(
-            at(40),
-            0.5,
-            BTreeMap::from([(symbol("AAA"), 0.9), (symbol("EEE"), 0.1)]),
-        ));
-        let after = CovarianceModel::fit(&periods, &industries, at(39)).unwrap();
+        let before = CovarianceModel::fit(&periods, placed(&industries), at(39)).unwrap();
+        periods.push(period(40, 0.5, &[("AAA", 0.9), ("EEE", 0.1)]));
+        let after = CovarianceModel::fit(&periods, placed(&industries), at(39)).unwrap();
         assert_eq!(before, after);
         assert_eq!(after.known_at(), at(39));
     }
 
+    /// A name is placed in the industry it held as of the fit, not the one it holds later.
     #[test]
-    fn test_a_name_without_enough_observations_or_an_industry_is_unmeasured_with_its_cause() {
+    fn test_a_name_is_placed_in_its_industry_as_of_the_fit() {
+        let (periods, _) = panel(10);
+        let moved = |_: &Symbol, instant: DateTime<Utc>| match instant < at(5) {
+            true => Some(Industry::Energy),
+            false => Some(Industry::Finance),
+        };
+        let earlier = CovarianceModel::fit(&periods, moved, at(3)).unwrap();
+        let later = CovarianceModel::fit(&periods, moved, at(9)).unwrap();
+        assert_eq!(
+            (
+                earlier.loading(&symbol("AAA")).unwrap().industry,
+                later.loading(&symbol("AAA")).unwrap().industry,
+            ),
+            (Industry::Energy, Industry::Finance)
+        );
+    }
+
+    #[test]
+    fn test_a_name_without_enough_observations_a_moving_market_or_an_industry_is_unmeasured_with_its_cause()
+     {
         let (mut periods, mut industries) = panel(10);
-        periods[0].returns.insert(symbol("EEE"), 0.01);
-        periods[1].returns.insert(symbol("FFF"), 0.01);
-        periods[2].returns.insert(symbol("FFF"), 0.02);
-        periods[3].returns.insert(symbol("FFF"), 0.03);
+        insert(&mut periods[0], "EEE", 0.01);
+        insert(&mut periods[1], "FFF", 0.01);
+        insert(&mut periods[2], "FFF", 0.02);
+        insert(&mut periods[3], "FFF", 0.03);
+        for (index, period) in periods.iter_mut().enumerate().skip(4).take(3) {
+            *period = Period::new(period.known_at, simple(0.005), period.returns.clone());
+            insert(period, "GGG", 0.01 * wobble(20, index as u64));
+        }
         industries.insert(symbol("EEE"), Industry::Other);
-        let model = CovarianceModel::fit(&periods, &industries, at(100)).unwrap();
+        industries.insert(symbol("GGG"), Industry::Other);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
         assert_eq!(
             model.loading(&symbol("EEE")),
             Err(CovarianceAbsence::Unmeasured {
@@ -831,6 +1063,13 @@ mod tests {
             })
         );
         assert_eq!(
+            model.loading(&symbol("GGG")),
+            Err(CovarianceAbsence::Unmeasured {
+                symbol: symbol("GGG"),
+                cause: Unmeasured::FlatMarket { observations: 3 }
+            })
+        );
+        assert_eq!(
             model.loading(&symbol("ZZZ")),
             Err(CovarianceAbsence::Unseen {
                 symbol: symbol("ZZZ")
@@ -839,44 +1078,143 @@ mod tests {
     }
 
     #[test]
-    fn test_too_few_periods_or_a_flat_market_refuse_the_fit() {
+    fn test_too_few_periods_a_flat_market_or_no_measured_name_refuse_the_fit() {
         let (periods, industries) = panel(10);
         assert_eq!(
-            CovarianceModel::fit(&periods, &industries, at(1)),
+            CovarianceModel::fit(&periods, placed(&industries), at(1)),
             Err(CovarianceRefusal::TooFewPeriods { periods: 2 })
         );
         let flat: Vec<Period> = periods
-            .into_iter()
-            .map(|period| Period::new(period.known_at, 0.0, period.returns))
+            .iter()
+            .map(|period| Period::new(period.known_at, simple(0.0), period.returns.clone()))
             .collect();
         assert_eq!(
-            CovarianceModel::fit(&flat, &industries, at(100)),
+            CovarianceModel::fit(&flat, placed(&industries), at(100)),
             Err(CovarianceRefusal::FlatMarket)
+        );
+        let thin: Vec<Period> = periods
+            .into_iter()
+            .enumerate()
+            .map(|(index, period)| match index < 2 {
+                true => period,
+                false => Period::new(period.known_at, period.market, BTreeMap::new()),
+            })
+            .collect();
+        assert_eq!(
+            CovarianceModel::fit(&thin, placed(&industries), at(100)),
+            Err(CovarianceRefusal::NoMeasuredNames { unmeasured: 4 })
         );
     }
 
-    /// The factors carry the panel's co-movement and not its rotation's, so the null is cleared; a panel of pure noise
-    /// does not clear it.
+    /// One name, alone in its industry, explains the plain share of its sum of squares its beta carries.
+    #[test]
+    fn test_the_explained_share_reads_both_sums_alike() {
+        let periods = vec![
+            period(0, 0.01, &[("AAA", 0.012)]),
+            period(1, -0.01, &[("AAA", -0.007)]),
+            period(2, 0.02, &[("AAA", 0.018)]),
+            period(3, -0.02, &[("AAA", -0.025)]),
+        ];
+        let industries = BTreeMap::from([(symbol("AAA"), Industry::Energy)]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        assert!(
+            (model.explained() - 0.966_257_668_711_656_4).abs() < 1e-12,
+            "{}",
+            model.explained()
+        );
+    }
+
+    /// An industry factor's variance reads the periods it was measured in, not zeros where no member traded.
+    #[test]
+    fn test_a_factor_variance_reads_only_the_periods_it_was_measured_in() {
+        let (periods, industries) = panel(250);
+        let full = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+        let sparse: Vec<Period> = periods
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut period)| {
+                if index % 2 == 0 {
+                    period.returns.remove(&symbol("AAA"));
+                    period.returns.remove(&symbol("BBB"));
+                }
+                period
+            })
+            .collect();
+        let sparse = CovarianceModel::fit(&sparse, placed(&industries), at(1_000)).unwrap();
+        let energy = factor_index(Industry::Energy);
+        let ratio = sparse.factors[energy][energy] / full.factors[energy][energy];
+        assert!((0.8..1.25).contains(&ratio), "{ratio}");
+    }
+
+    /// Two names at the market plus and minus one offset: the industry factor nets to zero, so the residuals must keep
+    /// the offset, about twice 0.01 squared over three for the long-short pair.
+    #[test]
+    fn test_an_offsetting_pair_keeps_its_long_short_variance() {
+        let periods: Vec<Period> = (0..250_u64)
+            .map(|index| {
+                let market = 0.01 * wobble(1, index);
+                let offset = 0.01 * wobble(2, index);
+                period(
+                    index as i64,
+                    market,
+                    &[("AAA", market + offset), ("BBB", market - offset)],
+                )
+            })
+            .collect();
+        let industries = BTreeMap::from([
+            (symbol("AAA"), Industry::Energy),
+            (symbol("BBB"), Industry::Energy),
+        ]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+        let covariance = model.priced(&[symbol("AAA"), symbol("BBB")]).unwrap();
+        let long_short =
+            covariance.entry(0, 0) + covariance.entry(1, 1) - 2 * covariance.entry(0, 1);
+        assert!(
+            (50_000_000..90_000_000).contains(&long_short),
+            "{long_short}"
+        );
+    }
+
+    /// Two names at 1.00001 and 1 times a market of -1%, 0 and 1%, whose independently rounded entries had a negative
+    /// determinant.
+    #[test]
+    fn test_rounding_keeps_a_priced_covariance_positive_semidefinite() {
+        let periods = vec![
+            period(0, -0.01, &[("AAA", -0.010_000_1), ("BBB", -0.01)]),
+            period(1, 0.0, &[("AAA", 0.0), ("BBB", 0.0)]),
+            period(2, 0.01, &[("AAA", 0.010_000_1), ("BBB", 0.01)]),
+        ];
+        let industries = BTreeMap::from([
+            (symbol("AAA"), Industry::Energy),
+            (symbol("BBB"), Industry::Finance),
+        ]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        let covariance = model.priced(&[symbol("AAA"), symbol("BBB")]).unwrap();
+        let determinant = i128::from(covariance.entry(0, 0)) * i128::from(covariance.entry(1, 1))
+            - i128::from(covariance.entry(0, 1)) * i128::from(covariance.entry(1, 0));
+        assert!(determinant >= 0, "{determinant} {covariance:?}");
+    }
+
+    /// The factors carry the panel's co-movement beyond every rotation's, so the null is cleared; a panel of pure
+    /// noise does not clear it.
     #[test]
     fn test_the_null_is_cleared_by_co_movement_and_not_by_noise() {
         let (periods, industries) = panel(250);
-        let reading = NullReading::read(&periods, &industries, at(1_000)).unwrap();
-        assert!(reading.clears(), "{reading:?}");
+        let reading = NullReading::read(&periods, placed(&industries), at(1_000)).unwrap();
+        assert_eq!(reading.rotated().len(), 249);
+        assert!(
+            matches!(reading.clears(), Clearance::Cleared { margin, error } if margin > 3.0 * error),
+            "{:?}",
+            reading.clears()
+        );
         assert!(reading.explained() > 0.5, "{reading:?}");
-        let noise: Vec<Period> = (0..250_u64)
-            .map(|index| {
-                let returns = ["AAA", "BBB", "CCC", "DDD"]
-                    .iter()
-                    .enumerate()
-                    .map(|(position, raw)| {
-                        (symbol(raw), 0.01 * wobble(10 + position as u64, index))
-                    })
-                    .collect();
-                Period::new(at(index as i64), 0.01 * wobble(9, index), returns)
-            })
-            .collect();
-        let reading = NullReading::read(&noise, &industries, at(1_000)).unwrap();
+        let reading = NullReading::read(&noise(250), placed(&industries), at(1_000)).unwrap();
         assert!(reading.explained() < 0.1, "{reading:?}");
+        assert!(
+            matches!(reading.clears(), Clearance::Uncleared { .. }),
+            "{:?}",
+            reading.clears()
+        );
     }
 
     #[test]
@@ -897,6 +1235,31 @@ mod tests {
         );
     }
 
+    /// A stored covariance is read back through `Covariance::new`, so a short, unsorted or asymmetric one is refused.
+    #[test]
+    fn test_a_stored_covariance_proves_its_shape_when_read() {
+        let stored = serde_json::to_string(
+            &Covariance::new(vec![symbol("AAA"), symbol("BBB")], vec![4, 1, 1, 9]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Covariance>(&stored)
+                .unwrap()
+                .entry(1, 1),
+            9
+        );
+        for refused in [
+            r#"{"symbols":["AAA"],"entries":[]}"#,
+            r#"{"symbols":["BBB","AAA"],"entries":[4,1,1,9]}"#,
+            r#"{"symbols":["AAA","BBB"],"entries":[4,1,2,9]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Covariance>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
     /// $100 of a name with a 1% standard deviation, 1e8 squared millionths, adds a variance of $1 squared to a flat
     /// book, and twice its covariance with a held name on top; held against the name, the two cancel.
     #[test]
@@ -910,22 +1273,62 @@ mod tests {
         assert_eq!(
             covariance
                 .added_variance(&BTreeMap::new(), &symbol("AAA"), hundred)
-                .units(),
-            1_000_000_000_000
+                .map(DollarVariance::units),
+            Ok(1_000_000_000_000)
         );
         let book = BTreeMap::from([(symbol("BBB"), hundred)]);
         assert_eq!(
             covariance
                 .added_variance(&book, &symbol("AAA"), hundred)
-                .units(),
-            2_000_000_000_000
+                .map(DollarVariance::units),
+            Ok(2_000_000_000_000)
         );
         assert_eq!(
             covariance
                 .added_variance(&book, &symbol("AAA"), -hundred)
-                .units(),
-            0
+                .map(DollarVariance::units),
+            Ok(0)
         );
+    }
+
+    /// A name outside the covariance, added or held, is refused rather than read as uncorrelated.
+    #[test]
+    fn test_a_name_outside_the_covariance_has_no_added_variance() {
+        let covariance = Covariance::new(vec![symbol("AAA")], vec![100_000_000]).unwrap();
+        assert_eq!(
+            covariance.added_variance(&BTreeMap::new(), &symbol("ZZZ"), 100_000_000),
+            Err(CovarianceAbsence::Unpriced {
+                symbol: symbol("ZZZ")
+            })
+        );
+        let book = BTreeMap::from([(symbol("ZZZ"), 100_000_000)]);
+        assert_eq!(
+            covariance.added_variance(&book, &symbol("AAA"), 100_000_000),
+            Err(CovarianceAbsence::Unpriced {
+                symbol: symbol("ZZZ")
+            })
+        );
+    }
+
+    /// $2 billion of a name with a 1% standard deviation adds 4e26 units, which fits though its unscaled product does
+    /// not.
+    #[test]
+    fn test_an_added_variance_that_fits_is_exact() {
+        let covariance = Covariance::new(vec![symbol("AAA")], vec![100_000_000]).unwrap();
+        assert_eq!(
+            covariance
+                .added_variance(&BTreeMap::new(), &symbol("AAA"), 2_000_000_000_000_000)
+                .map(DollarVariance::units),
+            Ok(400_000_000_000_000_000_000_000_000)
+        );
+    }
+
+    /// Two estimates of plus and minus one, each with sampling variance one, spread two about their mean, so half
+    /// of it is signal.
+    #[test]
+    fn test_shrinkage_reads_the_spread_over_the_sample_count() {
+        assert_eq!(shrink(&[(1.0, 1.0), (-1.0, 1.0)]), vec![0.5, -0.5]);
+        assert_eq!(shrink(&[(3.0, 1.0)]), vec![3.0]);
     }
 
     proptest! {
@@ -945,7 +1348,7 @@ mod tests {
         #[test]
         fn property_a_priced_covariance_is_symmetric_with_a_nonnegative_diagonal(periods in 5_i64..60) {
             let (rows, industries) = panel(periods);
-            let model = CovarianceModel::fit(&rows, &industries, at(1_000)).unwrap();
+            let model = CovarianceModel::fit(&rows, placed(&industries), at(1_000)).unwrap();
             let covariance = model
                 .priced(&[symbol("DDD"), symbol("AAA"), symbol("CCC"), symbol("BBB")])
                 .unwrap();
@@ -955,6 +1358,117 @@ mod tests {
                 for column in 0..4 {
                     prop_assert_eq!(covariance.entry(row, column), covariance.entry(column, row));
                 }
+            }
+        }
+
+        /// Every book's variance under a priced covariance is nonnegative, on names nearly collinear with the market.
+        #[test]
+        fn property_a_priced_covariance_is_positive_semidefinite(
+            periods in 3_u64..40,
+            names in prop::collection::vec((0.5..1.5_f64, 0.0..0.000_001_f64, 0_usize..3), 2..6),
+            weights in prop::collection::vec(-1_000_i128..1_000, 6),
+        ) {
+            let raws = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"];
+            let rows: Vec<Period> = (0..periods)
+                .map(|index| {
+                    let market = 0.01 * wobble(1, index);
+                    let returns: Vec<(&str, f64)> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(position, (beta, noise, _))| {
+                            (raws[position], beta * market + noise * wobble(position as u64 + 2, index))
+                        })
+                        .collect();
+                    period(index as i64, market, &returns)
+                })
+                .collect();
+            let industries: BTreeMap<Symbol, Industry> = names
+                .iter()
+                .enumerate()
+                .map(|(position, (_, _, industry))| {
+                    (symbol(raws[position]), [Industry::Energy, Industry::Finance, Industry::Other][*industry])
+                })
+                .collect();
+            let model = CovarianceModel::fit(&rows, placed(&industries), at(1_000)).unwrap();
+            let symbols: Vec<Symbol> = industries.keys().cloned().collect();
+            let covariance = model.priced(&symbols).unwrap();
+            let mut variance = 0_i128;
+            for (row, first) in weights.iter().take(symbols.len()).enumerate() {
+                for (column, second) in weights.iter().take(symbols.len()).enumerate() {
+                    variance += first * second * i128::from(covariance.entry(row, column));
+                }
+            }
+            prop_assert!(variance >= 0, "{variance} {covariance:?}");
+        }
+
+        /// Doubling every return quadruples every entry, up to each entry's rounding and the variances' fixed margin.
+        #[test]
+        fn property_a_priced_covariance_scales_with_the_square_of_the_returns(periods in 5_i64..60) {
+            let (rows, industries) = panel(periods);
+            let doubled: Vec<Period> = rows
+                .iter()
+                .map(|period| {
+                    Period::new(
+                        period.known_at,
+                        simple(2.0 * period.market.get()),
+                        period
+                            .returns
+                            .iter()
+                            .map(|(symbol, value)| (symbol.clone(), simple(2.0 * value.get())))
+                            .collect(),
+                    )
+                })
+                .collect();
+            let symbols = [symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD")];
+            let price = |rows: &[Period]| {
+                CovarianceModel::fit(rows, placed(&industries), at(1_000))
+                    .unwrap()
+                    .priced(&symbols)
+                    .unwrap()
+            };
+            let (single, double) = (price(&rows), price(&doubled));
+            for row in 0..4 {
+                for column in 0..4 {
+                    let margin = match row == column {
+                        true => 3,
+                        false => 0,
+                    };
+                    let difference = (double.entry(row, column) - margin)
+                        - 4 * (single.entry(row, column) - margin);
+                    prop_assert!(difference.abs() <= 2, "{row} {column} {difference}");
+                }
+            }
+        }
+
+        /// A rotation keeps the market and each name's returns, and moves every name by a nonzero cyclic offset, every
+        /// offset once over the shifts.
+        #[test]
+        fn property_a_rotation_keeps_each_series_and_moves_it_out_of_step(periods in 3_i64..30) {
+            let (rows, _) = panel(periods);
+            let count = rows.len();
+            let series = |rows: &[Period], raw: &str| -> Vec<Option<f64>> {
+                rows.iter()
+                    .map(|period| period.returns.get(&symbol(raw)).map(|value| value.get()))
+                    .collect()
+            };
+            for raw in ["AAA", "BBB", "CCC", "DDD"] {
+                let original = series(&rows, raw);
+                let mut offsets = Vec::new();
+                for shift in 0..count - 1 {
+                    let rotated = rotate(&rows, shift);
+                    let markets: Vec<f64> = rotated.iter().map(|period| period.market.get()).collect();
+                    let expected: Vec<f64> = rows.iter().map(|period| period.market.get()).collect();
+                    prop_assert_eq!(markets, expected);
+                    let moved = series(&rotated, raw);
+                    let found: Vec<usize> = (0..count)
+                        .filter(|offset| (0..count).all(|index| moved[(index + offset) % count] == original[index]))
+                        .collect();
+                    prop_assert_eq!(found.len(), 1);
+                    prop_assert!(found[0] != 0);
+                    offsets.push(found[0]);
+                }
+                offsets.sort_unstable();
+                prop_assert_eq!(offsets, (1..count).collect::<Vec<_>>());
             }
         }
     }
