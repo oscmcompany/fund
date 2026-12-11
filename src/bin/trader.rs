@@ -15,9 +15,12 @@ use tracing::Instrument;
 
 use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
+use fund::common::cost::lineage::{
+    Chain, CostModelFollowed, CostRule, Followed, Journaled, RootRefusal, follow, sessions,
+};
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use fund::common::cost::refit::{
-    CostModelRefitRefused, CostModelRefitted, RefitRefusal, Step, Walk, costed, folded, folding,
+    CostModelRefitRefused, RefitRefusal, Refitting, Step, Walk, next_version, origin,
 };
 use fund::common::drift::drift;
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
@@ -26,10 +29,10 @@ use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{NamesWatched, Observation, SessionOpened};
+use fund::common::journal::{NamesWatched, Observation, ReadLine, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
 use fund::common::learning::boosting::ensemble::Booster;
-use fund::common::learning::registry::{Model, ModelRefusal};
+use fund::common::learning::registry::{Model, ModelName, ModelRefusal};
 use fund::common::learning::ridge::Ridge;
 use fund::common::market::quote_conditions::{LettersRefusal, QuoteLetters};
 use fund::common::market::record::BarInterval;
@@ -37,15 +40,15 @@ use fund::common::market::state::MarketState;
 use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
-use fund::common::monoid::Tally;
+use fund::common::monoid::{Monoid, Tally};
 use fund::common::order::{MarkoutRead, unfollowed};
 use fund::common::playbook::{
     OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played, ScorerKind,
 };
 use fund::common::standing::{HaltCause, SessionClosed, SessionEnding};
 use fund::common::storage::{
-    ConfigurationKey, Host, Key, ModelFile, ObjectKey, Provider, ReferenceKey, ReferenceTable,
-    SeriesPrefix, Service, TradesKey,
+    ConfigurationKey, Host, JournalKey, Key, ModelFile, ObjectKey, Provider, ReferenceKey,
+    ReferenceTable, SeriesPrefix, Service, TradesKey,
 };
 use fund::common::strategy::Decide;
 use fund::common::time::calendar::TradingCalendar;
@@ -238,6 +241,12 @@ enum StartRefusal {
     CostAbsent { key: ConfigurationKey },
     #[error("the cost model was refused: {0}")]
     Cost(CostOpenRefusal),
+    #[error("the cost model's versions were not read: {0}")]
+    CostVersionsUnread(RefitRefusal),
+    #[error("the journal of {session} was not read: {cause}")]
+    CostJournalUnread { session: SessionDate, cause: String },
+    #[error("the cost lineage's root was refused: {0}")]
+    CostRoot(RootRefusal),
     #[error("the calendar was not read: {0}")]
     Calendar(FetchError),
     #[error("the session closed at {close}")]
@@ -331,12 +340,28 @@ fn ending(traded: &Result<Ran, Stopped>) -> SessionEnding {
     }
 }
 
-/// Reads the profile's uploaded playbook and the cost model it pins, and journals the playbook, so the session's records
-/// name the playbook it traded under.
+/// The cost model version a run prices with, as its playbook's rule reached it, which the run's refit folds into.
+enum CostChosen {
+    Pinned(CostPin),
+    Lineage(Box<Followed>),
+}
+
+impl CostChosen {
+    /// The name the run's refit writes under, which a refused refit's record names.
+    fn name(&self) -> &ModelName {
+        match self {
+            Self::Pinned(pin) => pin.key().name(),
+            Self::Lineage(followed) => followed.record().chosen().key().name(),
+        }
+    }
+}
+
+/// Reads the profile's uploaded playbook and the cost model its rule chooses, and journals both, so the session's
+/// records name the playbook it traded under and a replay opens the same cost model version.
 async fn read_playbook(
     profile: &Bucket,
     journal: &mut Journal,
-) -> Result<(Playbook, CostModel), StartRefusal> {
+) -> Result<(Playbook, CostModel, CostChosen), StartRefusal> {
     let key = ConfigurationKey::Playbook;
     let bytes = match profile.get(&key).await {
         Ok(Some(bytes)) => bytes,
@@ -345,20 +370,109 @@ async fn read_playbook(
     };
     let contents = String::from_utf8(bytes).map_err(StartRefusal::PlaybookNotText)?;
     let playbook = Playbook::parse(&contents).map_err(StartRefusal::Playbook)?;
-    let key = ConfigurationKey::CostModel(playbook.cost().key().clone());
-    let bytes = match profile.get(&key).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Err(StartRefusal::CostAbsent { key }),
-        Err(error) => return Err(StartRefusal::CostUnread(error)),
+    let (followed, cost, chosen) = match playbook.cost() {
+        CostRule::Pinned(pin) => {
+            let key = ConfigurationKey::CostModel(pin.key().clone());
+            let bytes = match profile.get(&key).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(StartRefusal::CostAbsent { key }),
+                Err(error) => return Err(StartRefusal::CostUnread(error)),
+            };
+            let cost = CostModel::open(pin, &bytes).map_err(StartRefusal::Cost)?;
+            (
+                CostModelFollowed::pinned(pin),
+                cost,
+                CostChosen::Pinned(pin.clone()),
+            )
+        }
+        CostRule::Lineage { root } => {
+            let followed = follow_lineage(profile, journal, root).await?;
+            (
+                followed.record().clone(),
+                followed.model().clone(),
+                CostChosen::Lineage(Box::new(followed)),
+            )
+        }
     };
-    let cost = CostModel::open(playbook.cost(), &bytes).map_err(StartRefusal::Cost)?;
+    let version = followed.chosen().key().version().get();
+    let length = followed.length().get();
+    match followed.chain() {
+        Chain::Pinned => tracing::info!(version, length, "Cost model pinned"),
+        Chain::Lineage {
+            refusals,
+            unreached,
+        } => match refusals.as_slice() {
+            [] => tracing::info!(version, length, unreached, "Cost model followed"),
+            [..] => tracing::warn!(
+                version,
+                length,
+                ?refusals,
+                unreached,
+                "Cost model followed past refused versions"
+            ),
+        },
+    }
     journal
         .append(
             Utc::now(),
             Observation::PlaybookRead(PlaybookRead::new(contents)),
         )
         .map_err(StartRefusal::Journal)?;
-    Ok((playbook, cost))
+    journal
+        .append(
+            Utc::now(),
+            Observation::CostModelFollowed(Box::new(followed)),
+        )
+        .map_err(StartRefusal::Journal)?;
+    Ok((playbook, cost, chosen))
+}
+
+/// The newest version a verified chain reaches from `root`, read newest first down to the root, each refit's runs and
+/// journaled bytes checked against the journals of the sessions the versions name.
+async fn follow_lineage(
+    profile: &Bucket,
+    journal: &Journal,
+    root: &CostPin,
+) -> Result<Followed, StartRefusal> {
+    let versions = stored_costs(profile, root.key().name(), |key, _| {
+        Ok(match key.version() <= root.key().version() {
+            true => Step::End,
+            false => Step::Continue,
+        })
+    })
+    .await
+    .map_err(StartRefusal::CostVersionsUnread)?;
+    let mut journaled = Journaled::default();
+    for session in sessions(root, &versions) {
+        let lines = session_journal(profile, journal, session)
+            .await
+            .map_err(|cause| StartRefusal::CostJournalUnread { session, cause })?;
+        journaled = journaled.combine(Journaled::of(session, &lines));
+    }
+    follow(root, &versions, &journaled).map_err(StartRefusal::CostRoot)
+}
+
+/// The lines of `session`'s journal: this host's own file when it holds any, and otherwise the copy shipped to the
+/// profile bucket, none when neither exists.
+async fn session_journal(
+    profile: &Bucket,
+    journal: &Journal,
+    session: SessionDate,
+) -> Result<Vec<ReadLine>, String> {
+    let local = journal
+        .session_lines(session)
+        .map_err(|error| error.to_string())?;
+    if !local.is_empty() {
+        return Ok(local);
+    }
+    let key = JournalKey::new(Host::Trader, session);
+    match profile.get(&Key::from(key)).await {
+        Ok(Some(bytes)) => {
+            fund::storage::journal::decode(&key, bytes).map_err(|refusal| format!("{refusal:?}"))
+        }
+        Ok(None) => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Reads and opens each model the playbook pins and an entry reads, by the family the entry names.
@@ -538,7 +652,7 @@ async fn trade(
     refit_refused: &mut Option<RefitRefusal>,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
-    let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
+    let (playbook, cost, chosen) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
     // The stated account alone picks the trading API, so `ALPACA_IS_PAPER` is never read on this path.
     let stated = parameters.account();
@@ -803,7 +917,7 @@ async fn trade(
     // refits, so no stop leaves a fill of this run out of the loop; a refit refused here is the next run's to fold.
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
     journal_drift(today, journal);
-    *refit_refused = refit_cost(&broker, profile, playbook.cost(), today, journal)
+    *refit_refused = refit_cost(&broker, profile, &chosen, today, journal)
         .await
         .err();
     tracing::info!(
@@ -943,24 +1057,25 @@ fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
     }
 }
 
-/// Refits the cost model from the fills of every run no stored version under `pin`'s name names, in every session
-/// from the last an earlier session's refit ran in through `today`, this run included, into the version after the
-/// newest, written once naming the runs it folded and journaled with each estimate's error and the session of each run.
-/// The playbook keeps `pin` until an operator repins it; a refusal is journaled and logged and fails the run, and the
-/// runs it left are folded by the next refit.
+/// Refits the cost model from the fills of every run no stored version names, in every session from the last an
+/// earlier session's refit ran in through `today`, this run included: under the exact pin into the newest stored
+/// version, and under the lineage into the version the run chose, never one above a refused link, each time into the
+/// version after the newest. The record is journaled before the version is written once, so every stored refit has the
+/// record that vouches for its bytes; a refusal is journaled and logged and fails the run, and the runs it left are
+/// folded by the next refit.
 async fn refit_cost(
     broker: &impl Broker,
     profile: &Bucket,
-    pin: &CostPin,
+    chosen: &CostChosen,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let refused = match refit_and_write(broker, profile, pin, today, journal).await {
+    let refused = match refit_and_write(broker, profile, chosen, today, journal).await {
         Ok(()) => return Ok(()),
         Err(refusal) => refusal,
     };
     tracing::error!(%refused, "Cost model not refit");
-    let record = CostModelRefitRefused::new(pin.key().name().clone(), refused.clone());
+    let record = CostModelRefitRefused::new(chosen.name().clone(), refused.clone());
     if let Err(error) = journal.append(Utc::now(), Observation::CostModelRefitRefused(record)) {
         tracing::error!(%error, "Cost model refit refusal was not journaled");
     }
@@ -972,15 +1087,70 @@ async fn refit_cost(
 async fn refit_and_write(
     broker: &impl Broker,
     profile: &Bucket,
-    pin: &CostPin,
+    chosen: &CostChosen,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let stored = stored_costs(profile, pin, today).await;
-    let since = stored.as_ref().map_or(today, |(_, since)| *since);
-    journal_unfollowed(broker, since, today, journal).await;
-    let (versions, since) = stored?;
-    let folded = folded(&versions)?;
+    let refitting = match chosen {
+        CostChosen::Pinned(pin) => {
+            let mut walk = Walk::new(today);
+            let stored = stored_costs(profile, pin.key().name(), |key, bytes| {
+                Ok(walk.step(&origin(key, bytes)?))
+            })
+            .await;
+            let since = match &stored {
+                Ok(_) => walk.since(),
+                Err(_) => today,
+            };
+            journal_unfollowed(broker, since, today, journal).await;
+            let versions = stored?;
+            next_version(
+                pin,
+                &versions,
+                &session_journals(journal, since, today)?,
+                today,
+            )?
+        }
+        CostChosen::Lineage(followed) => {
+            let since = followed.walk(today).since();
+            journal_unfollowed(broker, since, today, journal).await;
+            followed.next_version(&session_journals(journal, since, today)?, today)?
+        }
+    };
+    let next = match refitting {
+        Refitting::Next(next) => next,
+        Refitting::NothingCosted { uncosted } => {
+            tracing::info!(?uncosted, "Cost model not refit: no fill was costed");
+            return Ok(());
+        }
+    };
+    let version = next.key.version();
+    journal
+        .append(
+            Utc::now(),
+            Observation::CostModelRefitted(Box::new(next.refitted)),
+        )
+        .map_err(|error| RefitRefusal::NotJournaled {
+            version,
+            cause: error.to_string(),
+        })?;
+    profile
+        .create(&ConfigurationKey::CostModel(next.key), next.bytes)
+        .await
+        .map_err(|error| RefitRefusal::NotWritten {
+            version,
+            cause: error.to_string(),
+        })?;
+    tracing::info!(version = version.get(), "Cost model refit");
+    Ok(())
+}
+
+/// The lines of each session's journal from `since` through `today`, each by its session.
+fn session_journals(
+    journal: &Journal,
+    since: SessionDate,
+    today: SessionDate,
+) -> Result<Vec<(SessionDate, Vec<ReadLine>)>, RefitRefusal> {
     let mut sessions = Vec::new();
     let mut session = since;
     while session <= today {
@@ -994,52 +1164,18 @@ async fn refit_and_write(
         sessions.push((session, lines));
         session = session.plus_calendar_days(1);
     }
-    let costed = costed(&sessions, &folded);
-    if costed.fills().is_empty() {
-        tracing::info!(%since, uncosted = ?costed.uncosted(), "Cost model not refit: no fill was costed");
-        return Ok(());
-    }
-    let (prior, model) = newest_cost(&versions, pin)?;
-    let key = prior.key().next().ok_or(RefitRefusal::VersionsSpent {
-        version: prior.key().version(),
-    })?;
-    let refit = model.refit(costed.fills());
-    let bytes = refit.encode_folding(&costed.folding(today));
-    let refit_pin = CostPin::of(key.clone(), &bytes);
-    let version = key.version();
-    profile
-        .create(&ConfigurationKey::CostModel(key), bytes)
-        .await
-        .map_err(|error| RefitRefusal::NotWritten {
-            version,
-            cause: error.to_string(),
-        })?;
-    let refitted = CostModelRefitted::new(prior, refit_pin, &refit, &costed);
-    tracing::info!(
-        %since,
-        fills = costed.fills().len(),
-        sessions = costed.runs().len(),
-        "Cost model refit"
-    );
-    if let Err(error) = journal.append(
-        Utc::now(),
-        Observation::CostModelRefitted(Box::new(refitted)),
-    ) {
-        tracing::error!(%error, "Cost model refit was not journaled");
-    }
-    Ok(())
+    Ok(sessions)
 }
 
-/// The stored versions under `pin`'s name with their bytes, newest first, read as far as a `Walk` for a refit in
-/// `today` goes, so the reads grow with the refits since the last earlier session's rather than with every version
-/// stored, and the first session whose journal the refit reads.
+/// The stored versions under `name` with their bytes, newest first, read down to the first at which `walk` ends, so the
+/// reads grow with the versions the caller needs rather than with every version stored.
 async fn stored_costs(
     profile: &Bucket,
-    pin: &CostPin,
-    today: SessionDate,
-) -> Result<(Vec<(CostKey, Vec<u8>)>, SessionDate), RefitRefusal> {
+    name: &ModelName,
+    mut walk: impl FnMut(&CostKey, &[u8]) -> Result<Step, RefitRefusal>,
+) -> Result<Vec<(CostKey, Vec<u8>)>, RefitRefusal> {
     let listed = profile
-        .list(&SeriesPrefix::cost_versions(pin.key().name()))
+        .list(&SeriesPrefix::cost_versions(name))
         .await
         .map_err(|error| RefitRefusal::VersionsUnlisted {
             cause: error.to_string(),
@@ -1049,7 +1185,6 @@ async fn stored_costs(
         .filter_map(|path| ConfigurationKey::cost_model(path))
         .collect();
     keys.sort_by_key(|key| std::cmp::Reverse(key.version()));
-    let mut walk = Walk::new(today);
     let mut versions = Vec::new();
     for key in keys {
         let version = key.version();
@@ -1061,40 +1196,14 @@ async fn stored_costs(
                 cause: error.to_string(),
             })?
             .ok_or(RefitRefusal::VersionAbsent { version })?;
-        let step = walk.step(folding(&key, &bytes)?.as_ref());
+        let step = walk(&key, &bytes)?;
         versions.push((key, bytes));
         match step {
             Step::Continue => {}
             Step::End => break,
         }
     }
-    Ok((versions, walk.since()))
-}
-
-/// The newest of `versions` from the pinned one on, with the pin of its bytes; the pinned version opens only as the
-/// bytes its pin names.
-fn newest_cost(
-    versions: &[(CostKey, Vec<u8>)],
-    pin: &CostPin,
-) -> Result<(CostPin, CostModel), RefitRefusal> {
-    let newest = versions
-        .iter()
-        .filter(|(key, _)| key.version() >= pin.key().version())
-        .max_by_key(|(key, _)| key.version())
-        .ok_or(RefitRefusal::VersionAbsent {
-            version: pin.key().version(),
-        })?;
-    let read_pin = match newest.0.version() > pin.key().version() {
-        // A later version is the refit's own, so its pin is of the bytes read.
-        true => CostPin::of(newest.0.clone(), &newest.1),
-        false => pin.clone(),
-    };
-    let model =
-        CostModel::open(&read_pin, &newest.1).map_err(|refusal| RefitRefusal::NewestUnopened {
-            version: newest.0.version(),
-            cause: refusal.to_string(),
-        })?;
-    Ok((read_pin, model))
+    Ok(versions)
 }
 
 /// The previous session's one-minute trade bars of `symbols` as the archive derived them, folded into a state beside
@@ -1610,56 +1719,6 @@ mod tests {
                 r#""stopped_trading""#,
             ]
         );
-    }
-
-    fn cost_model(millionths: i64) -> CostModel {
-        use fund::common::cost::PerShare;
-        use fund::common::cost::fees::{FeeRegime, RegulatoryFees};
-        use fund::common::cost::model::{CostBasis, CostEstimate};
-        use fund::common::market::Dollars;
-        let regulatory = RegulatoryFees::new(
-            Dollars::from_millionths(27_800_000),
-            PerShare::from_millionths(166).unwrap(),
-        )
-        .unwrap();
-        CostModel::new(
-            CostBasis::ByName(BTreeMap::from([(
-                symbol("AAA"),
-                CostEstimate::of(PerShare::from_millionths(millionths).unwrap()),
-            )])),
-            FeeRegime::CommissionFree { regulatory },
-        )
-    }
-
-    fn cost_version(number: u32) -> CostKey {
-        CostKey::new(
-            fund::common::learning::registry::ModelName::new("by_name").unwrap(),
-            std::num::NonZeroU32::new(number).unwrap(),
-        )
-    }
-
-    /// The refit builds on the newest version from the pinned one on: a later version opens as the bytes read, the
-    /// pinned one only as the bytes its pin names, and an earlier one never.
-    #[test]
-    fn test_the_refit_builds_on_the_newest_version_from_the_pinned_one_on() {
-        let versions: Vec<(CostKey, Vec<u8>)> = [(1, 1_000), (2, 2_000), (3, 3_000)]
-            .map(|(number, cost)| (cost_version(number), cost_model(cost).encode()))
-            .into();
-        let pin = CostPin::of(cost_version(2), &versions[1].1);
-        assert_eq!(
-            newest_cost(&versions, &pin),
-            Ok((
-                CostPin::of(cost_version(3), &versions[2].1),
-                cost_model(3_000)
-            ))
-        );
-        assert_eq!(
-            newest_cost(&versions[..2], &pin),
-            Ok((pin.clone(), cost_model(2_000)))
-        );
-        let rewritten = [(cost_version(2), cost_model(9_000).encode())];
-        assert!(newest_cost(&rewritten, &pin).is_err());
-        assert!(newest_cost(&versions[..1], &pin).is_err());
     }
 
     /// Every markout handed over is journaled, one record each.

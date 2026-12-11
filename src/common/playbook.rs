@@ -7,7 +7,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use chrono::{NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
-use crate::common::cost::model::{CostModel, CostPin};
+use crate::common::cost::lineage::CostRule;
+use crate::common::cost::model::CostModel;
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
@@ -112,7 +113,7 @@ pub struct Playbook {
     roll_off: TimeDelta,
     entries: Vec<Entry>,
     models: Vec<ModelPin>,
-    cost: CostPin,
+    cost: CostRule,
 }
 
 /// Why a playbook was refused, with the times or values that refused it.
@@ -241,7 +242,7 @@ struct PlaybookFields {
     entries: Vec<EntryFields>,
     #[serde(default)]
     models: Vec<ModelPin>,
-    cost: Option<CostPin>,
+    cost: Option<CostRule>,
 }
 
 #[derive(Deserialize)]
@@ -376,8 +377,8 @@ impl Playbook {
             .collect()
     }
 
-    /// The cost model every decision under this playbook is priced with.
-    pub fn cost(&self) -> &CostPin {
+    /// How the playbook names the cost model every decision under it is priced with.
+    pub fn cost(&self) -> &CostRule {
         &self.cost
     }
 
@@ -701,6 +702,7 @@ mod tests {
 
     use super::*;
     use crate::common::book::Book;
+    use crate::common::cost::model::CostPin;
     use crate::common::decision::fixtures::cost;
     use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
@@ -829,7 +831,7 @@ sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                     },
                 ],
                 models: vec![],
-                cost: cost_pin(),
+                cost: CostRule::Pinned(cost_pin()),
             }
         );
         let reversed = written(&[
@@ -1374,6 +1376,21 @@ note = "Exercise the afternoon on paper"
         assert_eq!(
             refusal.to_string(),
             "the entry from 12:00:00 reads at no delay after an event"
+        );
+    }
+
+    /// A cost table that follows the lineage names its pin as the root, and a playbook pinning exactly reads as before.
+    #[test]
+    fn test_a_playbook_follows_a_cost_lineage_from_its_root() {
+        let lineage = TWO_ENTRIES.replace("[cost]\n", "[cost]\nfollow = \"lineage\"\n");
+        assert_ne!(lineage, TWO_ENTRIES);
+        assert_eq!(
+            Playbook::parse(&lineage).unwrap().cost(),
+            &CostRule::Lineage { root: cost_pin() }
+        );
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().cost(),
+            &CostRule::Pinned(cost_pin())
         );
     }
 

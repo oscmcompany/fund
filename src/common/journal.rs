@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Book, Cash, Position};
+use crate::common::cost::lineage::CostModelFollowed;
 use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
 use crate::common::drift::DriftRead;
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
@@ -261,6 +262,7 @@ pub enum Observation {
     CostModelUploaded(VersionUploaded),
     CostModelRefitted(Box<CostModelRefitted>),
     CostModelRefitRefused(CostModelRefitRefused),
+    CostModelFollowed(Box<CostModelFollowed>),
     SessionHalted(SessionHalted),
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),

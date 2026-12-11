@@ -847,6 +847,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
             | Ok(Observation::CostModelUploaded(_))
             | Ok(Observation::CostModelRefitted(_))
             | Ok(Observation::CostModelRefitRefused(_))
+            | Ok(Observation::CostModelFollowed(_))
             | Ok(Observation::SessionHalted(_))
             | Ok(Observation::BookFlattened(_))
             | Ok(Observation::ViabilityRead(_))
