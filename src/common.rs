@@ -3,6 +3,7 @@
 pub mod book;
 pub mod constraint;
 pub mod cost;
+pub mod covariance;
 pub mod decision;
 pub mod drift;
 pub mod fetch;
