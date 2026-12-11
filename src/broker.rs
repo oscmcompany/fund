@@ -76,33 +76,7 @@ pub struct PaperAccount {
     alpaca: Alpaca,
 }
 
-pub use crate::common::order::BrokerOrderId;
-
-/// One fill as the broker reports it: its id, the order it filled, and the fill the book takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrokerFill {
-    id: FillId,
-    order: BrokerOrderId,
-    fill: Fill,
-}
-
-impl BrokerFill {
-    pub fn new(id: FillId, order: BrokerOrderId, fill: Fill) -> Self {
-        Self { id, order, fill }
-    }
-
-    pub fn id(&self) -> &FillId {
-        &self.id
-    }
-
-    pub fn order(&self) -> &BrokerOrderId {
-        &self.order
-    }
-
-    pub fn fill(&self) -> &Fill {
-        &self.fill
-    }
-}
+pub use crate::common::order::{BrokerFill, BrokerOrderId};
 
 /// An order as Alpaca reports it: its id there and where it stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +376,7 @@ impl PaperAccount {
     /// Every fill the account reports after `after`, oldest first, as the book takes them.
     pub async fn fills(&self, after: DateTime<Utc>) -> Result<Vec<Fill>, BrokerError> {
         let fills = self.fills_after(after).await?;
-        Ok(fills.into_iter().map(|fill| fill.fill).collect())
+        Ok(fills.iter().map(|fill| fill.fill().clone()).collect())
     }
 
     /// Every fill the account reports after `after`, oldest first, read a page at a time.

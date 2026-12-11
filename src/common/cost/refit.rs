@@ -16,7 +16,7 @@ use crate::common::learning::registry::ModelName;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, Tally};
-use crate::common::order::{ClientOrderId, OrderFilled, OrderSubmitted};
+use crate::common::order::{ClientOrderId, OrderFilled, OrderSubmitted, UncostedCause};
 use crate::common::time::SessionDate;
 
 /// One fill's execution cost per share against its decision's mid, with the name and quoted spread it is keyed by.
@@ -91,6 +91,9 @@ pub enum Uncosted {
     NoDecisionQuote,
     /// The cost lies past what an amount per share holds.
     OutOfRange,
+    /// Journaled as `fill_uncosted`: its order is none a run acknowledged, as the backstop's close of every position
+    /// is, so it has no decision to be costed against.
+    Unacknowledged,
     /// A line did not type as this build's observation, so whether it was a fill, or the order one was costed against,
     /// is unknown.
     Unreadable,
@@ -218,6 +221,12 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
                     Ok(costed) => fills.push(costed),
                     Err(cause) => uncosted.add(cause),
                 }
+            }
+            Observation::FillUncosted(fill) => {
+                runs.entry(session).or_default().insert(line.run_id());
+                uncosted.add(match fill.cause() {
+                    UncostedCause::Unacknowledged => Uncosted::Unacknowledged,
+                });
             }
             Observation::ConfigurationResolved(_)
             | Observation::PartitionWritten(_)
@@ -479,6 +488,28 @@ mod tests {
         ))
     }
 
+    /// A fill of the backstop's close of every position, which no run acknowledged.
+    fn closed_by_the_backstop() -> Observation {
+        let fill = crate::common::book::Fill::new(
+            at("15:59:00"),
+            symbol("AAA"),
+            Side::Sell,
+            Shares::whole(1).unwrap(),
+            price(50_000_000),
+            crate::common::market::DollarVolume::default(),
+        )
+        .unwrap();
+        let reported = crate::common::order::BrokerFill::new(
+            FillId::new("closing".to_string()),
+            crate::common::order::BrokerOrderId::new("broker-close".to_string()),
+            fill,
+        );
+        Observation::FillUncosted(crate::common::order::FillUncosted::new(
+            &reported,
+            UncostedCause::Unacknowledged,
+        ))
+    }
+
     fn run(id: u128) -> RunId {
         RunId::new(Uuid::from_u128(id))
     }
@@ -503,6 +534,7 @@ mod tests {
             line(run, 4, filled(run, 0, "second", 50_016_000)),
             line(run, 5, filled(run, 1, "unquoted", 50_000_000)),
             line(run, 6, filled(run, 9, "orphan", 50_000_000)),
+            line(run, 7, closed_by_the_backstop()),
         ]
         .join("\n");
         let costed = costed(&today(&lines), &BTreeSet::new());
@@ -526,7 +558,11 @@ mod tests {
             .collect();
         assert_eq!(
             uncosted,
-            [(Uncosted::NoOrder, 1), (Uncosted::NoDecisionQuote, 1)]
+            [
+                (Uncosted::NoOrder, 1),
+                (Uncosted::NoDecisionQuote, 1),
+                (Uncosted::Unacknowledged, 1)
+            ]
         );
     }
 

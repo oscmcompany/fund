@@ -37,7 +37,7 @@ use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
-use fund::common::order::MarkoutRead;
+use fund::common::order::{MarkoutRead, unfollowed};
 use fund::common::playbook::{
     OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played, ScorerKind,
 };
@@ -784,6 +784,7 @@ async fn trade(
     .await;
     // Every way out of a session that opened, an error's included, ends its markouts and refits, so no stop leaves a
     // fill of this run out of the loop; a refit refused here is the next run's to fold.
+    journal_unfollowed(&broker, today, journal).await;
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
     *refit_refused = refit_cost(profile, playbook.cost(), today, journal)
         .await
@@ -836,6 +837,31 @@ async fn journal_viability<D: Decide>(
             }
         }
         Err(cause) => tracing::warn!(%cause, "Viability not read"),
+    }
+}
+
+/// Journals each fill of the session the account reports that no run journaled, as `unfollowed` sorts it, so the refit
+/// costs a late fill of an acknowledged order and counts any other, the backstop's close among them; a failed read or
+/// refused write is logged, and the next run's end reads the session's fills again.
+async fn journal_unfollowed(broker: &impl Broker, today: SessionDate, journal: &mut Journal) {
+    let fills = match broker.fills_after(today.midnight()).await {
+        Ok(fills) => fills,
+        Err(error) => {
+            tracing::error!(%error, "Unfollowed fills not read");
+            return;
+        }
+    };
+    let lines = match journal.session_lines(today) {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::error!(%error, "Unfollowed fills not read: the journal did not read");
+            return;
+        }
+    };
+    for observation in unfollowed(&lines, &fills) {
+        if let Err(error) = journal.append(Utc::now(), observation) {
+            tracing::error!(%error, "Unfollowed fill was not journaled");
+        }
     }
 }
 

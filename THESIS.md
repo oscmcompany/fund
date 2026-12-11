@@ -37,9 +37,11 @@
 - The viability equation's trading half is read in one place, `src/common/viability.rs`: the floor the cost model's
   error sets, the threshold admissions cleared as an output, the admitted trades and the net per session against the
   iso-line, journaled at each close or halt as `viability_read`
-- The fill loop closes at each close or halt: every fill is costed against its order's decision quote and folded into
-  a new cost model version with its error journaled beside it, which the floor reads only once an operator repins it,
-  by `CostModel::refit` and `costed` in `src/common/cost/refit.rs`
+- The fill loop closes as each trading run stops: every journaled fill of an order a run acknowledged, from each
+  session since the last an earlier refit ran in, is costed against its order's decision quote and folded into a new
+  cost model version with its error journaled beside it, which the floor reads only once an operator repins it; a fill
+  of an order no run acknowledged, the backstop's close among them, is journaled uncosted with its cause, by `costed`
+  in `src/common/cost/refit.rs` and `unfollowed` in `src/common/order.rs`
 - An instrument is admitted when it measures what was planted, not merely detects it: the stated strength must lie
   within the recovered interval, in the arm's direction, at a first attempt's bar, by `Recovery::admits_at` in
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on

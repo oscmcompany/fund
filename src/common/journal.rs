@@ -23,8 +23,8 @@ use crate::common::market::ticks::RefusedCasts;
 use crate::common::market::trade_bars::{BarBuilt, MinuteAbandoned, TradeFoldCounts};
 use crate::common::monoid::Tally;
 use crate::common::order::{
-    MarkoutRead, OrderAcknowledged, OrderClosed, OrderFilled, OrderFillsUnmatched, OrderRefused,
-    OrderSubmitted, OrderUnresolved,
+    FillUncosted, MarkoutRead, OrderAcknowledged, OrderClosed, OrderFilled, OrderFillsUnmatched,
+    OrderRefused, OrderSubmitted, OrderUnresolved,
 };
 use crate::common::parameter::Parameter;
 use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
@@ -240,6 +240,7 @@ pub enum Observation {
     OrderAcknowledged(OrderAcknowledged),
     OrderClosed(OrderClosed),
     OrderFilled(OrderFilled),
+    FillUncosted(FillUncosted),
     OrderFillsUnmatched(OrderFillsUnmatched),
     OrderRefused(OrderRefused),
     OrderUnresolved(OrderUnresolved),
