@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Book, Cash, Position};
+use crate::common::capital::{CapitalFlowsRead, EquityObserved, LedgerFolded, LedgerRefused};
 use crate::common::cost::lineage::CostModelFollowed;
 use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
 use crate::common::drift::DriftRead;
@@ -270,6 +271,10 @@ pub enum Observation {
     MarkoutRead(MarkoutRead),
     DriftRead(DriftRead),
     SessionClosed(SessionClosed),
+    EquityObserved(EquityObserved),
+    CapitalFlowsRead(CapitalFlowsRead),
+    LedgerFolded(Box<LedgerFolded>),
+    LedgerRefused(LedgerRefused),
 }
 
 impl Observation {

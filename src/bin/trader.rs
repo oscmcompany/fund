@@ -15,6 +15,10 @@ use tracing::Instrument;
 
 use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
+use fund::common::capital::{
+    Attribution, BooksRefusal, CapitalFlowsRead, EquityObserved, Ledger, LedgerFolded,
+    LedgerRefused, fold, observed_equity,
+};
 use fund::common::cost::lineage::{
     Chain, CostModelFollowed, CostRule, Followed, Journaled, LineageRead, RootRefusal, Step, Walk,
     follow, sessions,
@@ -110,6 +114,7 @@ async fn main() -> ExitCode {
         let profile = Bucket::profile(&sdk_configuration);
         let archive = Bucket::archive(&sdk_configuration);
         let mut refit_refused = None;
+        let mut books_refused = None;
         let traded = match (&profile, &archive) {
             (Ok(profile), Ok(archive)) => {
                 trade(
@@ -119,6 +124,7 @@ async fn main() -> ExitCode {
                     &mut journal,
                     today,
                     &mut refit_refused,
+                    &mut books_refused,
                 )
                 .await
             }
@@ -154,10 +160,12 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
-        // A refused refit was journaled and logged when it happened, and fails a run that otherwise succeeded.
-        let outcome = match (refit_refused, outcome == ExitCode::SUCCESS) {
-            (Some(_), true) => ExitCode::FAILURE,
-            (Some(_), false) | (None, _) => outcome,
+        // A refused refit or unkept books were journaled and logged when they happened, and fail a run that otherwise
+        // succeeded, which raises the host's alarm.
+        let refused = refit_refused.is_some() || books_refused.is_some();
+        let outcome = match (refused, outcome == ExitCode::SUCCESS) {
+            (true, true) => ExitCode::FAILURE,
+            (true, false) | (false, true | false) => outcome,
         };
         let outcome = match journaled {
             Ok(()) => outcome,
@@ -781,6 +789,7 @@ async fn trade(
     journal: &mut Journal,
     today: SessionDate,
     refit_refused: &mut Option<RefitRefusal>,
+    books_refused: &mut Option<BooksRefusal>,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
     let (playbook, chosen) = read_playbook(profile, journal).await.map_err(refused)?;
@@ -1051,6 +1060,9 @@ async fn trade(
     *refit_refused = refit_cost(&broker, profile, &chosen, &calendar, today, journal)
         .await
         .err();
+    *books_refused = keep_books(broker.inner(), profile, &rest, today, ending(&ran), journal)
+        .await
+        .err();
     tracing::info!(
         late = ?session.live().late(),
         unmatched = ?tape.unmatched(),
@@ -1212,6 +1224,170 @@ async fn refit_cost(
         tracing::error!(%error, "Cost model refit refusal was not journaled");
     }
     Err(refused)
+}
+
+/// Keeps the session's books once its run ends: journals the account's equity, as `ending` left the run, and every flow
+/// it reports, matches the flows to the founders' attribution file and, from the inception it records, folds the unit
+/// ledger through `today` and journals the session's row. A refusal is journaled and logged and fails the run; an absent
+/// attribution file only lists the flows, so an account no founder attributes needs none.
+async fn keep_books(
+    broker: &AlpacaAccount,
+    profile: &Bucket,
+    rest: &Alpaca,
+    today: SessionDate,
+    ending: SessionEnding,
+    journal: &mut Journal,
+) -> Result<(), BooksRefusal> {
+    let refused = match fold_books(broker, profile, rest, today, ending, journal).await {
+        Ok(()) => return Ok(()),
+        Err(refusal) => refusal,
+    };
+    tracing::error!(%refused, "Books not kept");
+    let record = LedgerRefused::new(today, refused.clone());
+    if let Err(error) = journal.append(Utc::now(), Observation::LedgerRefused(record)) {
+        tracing::error!(%error, "Unkept books were not journaled");
+    }
+    Err(refused)
+}
+
+/// The books `keep_books` keeps, or why they were not kept.
+async fn fold_books(
+    broker: &AlpacaAccount,
+    profile: &Bucket,
+    rest: &Alpaca,
+    today: SessionDate,
+    ending: SessionEnding,
+    journal: &mut Journal,
+) -> Result<(), BooksRefusal> {
+    let equity = broker
+        .equity()
+        .await
+        .map_err(|error| BooksRefusal::EquityUnread {
+            cause: error.to_string(),
+        })?;
+    let observed = EquityObserved::new(today, equity, Utc::now(), ending);
+    append_books(journal, Observation::EquityObserved(observed))?;
+    let (flows, unmodelled) = broker
+        .capital_activities()
+        .await
+        .map_err(|error| BooksRefusal::FlowsUnread {
+            cause: error.to_string(),
+        })?
+        .into_parts();
+    append_books(
+        journal,
+        Observation::CapitalFlowsRead(CapitalFlowsRead::new(flows.clone())),
+    )?;
+    if !unmodelled.is_empty() {
+        return Err(BooksRefusal::CapitalUnmodelled { unmodelled });
+    }
+    let Some(attribution) = read_attribution(profile).await? else {
+        tracing::warn!(
+            flows = flows.len(),
+            "No attribution file, so the flows are only listed"
+        );
+        return Ok(());
+    };
+    let attributed = attribution
+        .attribute(&flows)
+        .map_err(BooksRefusal::Unmatched)?;
+    let inception = attribution.inception();
+    tracing::info!(
+        flows = attributed.len(),
+        ?inception,
+        "Capital flows attributed"
+    );
+    let Some(range) = inception.range_through(today) else {
+        return Ok(());
+    };
+    let reader: &Journal = journal;
+    let observed = observed_through(
+        range,
+        shipped_sessions(profile).await,
+        async |shipped, session| session_journal(profile, reader, shipped, session).await,
+    )
+    .await?;
+    let calendar = rest
+        .calendar(range)
+        .await
+        .map_err(|error| BooksRefusal::CalendarUnread {
+            cause: error.to_string(),
+        })?;
+    match fold(&attributed, inception, &observed, &calendar, today).map_err(BooksRefusal::Ledger)? {
+        Ledger::Folded(folded) => {
+            if !folded.priced_before_close().is_empty() {
+                tracing::warn!(
+                    sessions = ?folded.priced_before_close(),
+                    "Flows priced against equity observed before the close"
+                );
+            }
+            append_books(
+                journal,
+                Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded))),
+            )?;
+        }
+        Ledger::Listed { .. } => {}
+    }
+    Ok(())
+}
+
+/// The founders' attribution file, `None` when the profile bucket holds none; listed before it is read, since the
+/// trader's grant answers a read of a missing key refused rather than absent.
+async fn read_attribution(profile: &Bucket) -> Result<Option<Attribution>, BooksRefusal> {
+    let unread = |cause: String| BooksRefusal::AttributionUnread { cause };
+    let key = ConfigurationKey::CapitalFlows;
+    let listed = profile
+        .list(&SeriesPrefix::capital_flows())
+        .await
+        .map_err(|error| unread(error.to_string()))?;
+    if !listed.contains(&ObjectKey::path(&key)) {
+        return Ok(None);
+    }
+    let bytes = profile
+        .get(&key)
+        .await
+        .map_err(|error| unread(error.to_string()))?
+        .ok_or_else(|| unread("the attribution file was listed but is gone".to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|error| unread(error.to_string()))?;
+    Attribution::parse(&text)
+        .map(Some)
+        .map_err(BooksRefusal::Attribution)
+}
+
+/// The last equity each day of `range` observed, its journal read by `read` beside the sessions `shipped` lists, so a
+/// replaced host or a missed boot still finds what another run journaled. A failed listing refuses the books, since
+/// this host's journals alone could hold an earlier run's observation and fold it silently.
+async fn observed_through(
+    range: SessionRange,
+    shipped: Result<BTreeSet<SessionDate>, BucketError>,
+    read: impl AsyncFn(&BTreeSet<SessionDate>, SessionDate) -> Result<SessionLines, String>,
+) -> Result<BTreeMap<SessionDate, EquityObserved>, BooksRefusal> {
+    let shipped = shipped.map_err(|error| BooksRefusal::JournalsUnlisted {
+        cause: error.to_string(),
+    })?;
+    let mut observed = BTreeMap::new();
+    let mut session = range.first();
+    while session <= range.last() {
+        let lines = read(&shipped, session)
+            .await
+            .map_err(|cause| BooksRefusal::JournalUnread { session, cause })?;
+        if let Some(equity) = observed_equity(&lines.lines()) {
+            observed.insert(session, equity);
+        }
+        session = session.plus_calendar_days(1);
+    }
+    Ok(observed)
+}
+
+/// Journals one of the books' records, refused as `JournalUnwritten` so a lost record fails the run like any refusal.
+fn append_books(journal: &mut Journal, observation: Observation) -> Result<(), BooksRefusal> {
+    let event_type = observation.event_type();
+    journal
+        .append(Utc::now(), observation)
+        .map_err(|error| BooksRefusal::JournalUnwritten {
+            event_type: event_type.to_string(),
+            cause: error.to_string(),
+        })
 }
 
 /// The refit `refit_cost` journals, or why it wrote no version, after journaling every unfollowed fill of the sessions
@@ -1527,6 +1703,7 @@ async fn sleep_until(instant: DateTime<Utc>) {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+    use fund::common::book::Cash;
     use fund::execution::{JournalFailure, ReconcileFailure};
 
     /// A broker error for tests that need one, whose display reads `timed out`.
@@ -1955,6 +2132,107 @@ mod tests {
         )
         .await;
         assert_eq!(journaled, Journaled::of(session(6), &[record_line(1, 1)]));
+    }
+
+    /// The equity a run of `day` observed, as its journal line reads back.
+    fn equity_line(day: SessionDate, dollars: i128) -> ReadLine {
+        let record = fund::common::journal::Record::new(
+            fund::common::journal::RunId::new(uuid::Uuid::from_u128(1)),
+            std::num::NonZeroU64::new(1).unwrap(),
+            day.regular_close(),
+            None,
+            Observation::EquityObserved(EquityObserved::new(
+                day,
+                Cash::from_units(dollars * Cash::PER_DOLLAR),
+                day.regular_close(),
+                SessionEnding::ToTheClose,
+            )),
+        );
+        lines(&record.encode()).remove(0)
+    }
+
+    /// A session this host holds no journal of is observed from the copy another host shipped, and a journal that
+    /// does not read refuses the books under its session.
+    #[tokio::test]
+    async fn test_the_books_observe_equity_only_a_shipped_journal_holds() {
+        let listed = BTreeSet::from([session(6)]);
+        let range = SessionRange::new(session(5), session(7)).unwrap();
+        let observed = observed_through(range, Ok(listed), async |listed, day| {
+            let local = match day == session(7) {
+                true => vec![equity_line(day, 1_200)],
+                false => Vec::new(),
+            };
+            session_lines(local, listed, day, async |day| {
+                Ok(vec![equity_line(day, 1_100)])
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        let read: Vec<(SessionDate, i128)> = observed
+            .iter()
+            .map(|(day, observed)| (*day, observed.equity().units() / Cash::PER_DOLLAR))
+            .collect();
+        assert_eq!(read, [(session(6), 1_100), (session(7), 1_200)]);
+        assert_eq!(
+            observed_through(range, Ok(BTreeSet::new()), async |_, day| Err(format!(
+                "the journal of {day} did not read"
+            )))
+            .await,
+            Err(BooksRefusal::JournalUnread {
+                session: session(5),
+                cause: "the journal of 2026-10-05 did not read".to_string()
+            })
+        );
+    }
+
+    /// A shipped listing that failed refuses the books rather than fold this host's journals alone, which could hold
+    /// an earlier run's equity in place of the one another host shipped.
+    #[tokio::test]
+    async fn test_the_books_refuse_when_the_shipped_journals_were_not_listed() {
+        let range = SessionRange::new(session(5), session(7)).unwrap();
+        let refused = observed_through(
+            range,
+            Err(BucketError::List {
+                series: SeriesPrefix::journals(Host::Trader),
+                reason: "listing the journals failed".to_string(),
+            }),
+            async |_, day| Ok(SessionLines::Found(vec![equity_line(day, 1_000)])),
+        )
+        .await;
+        match refused {
+            Err(BooksRefusal::JournalsUnlisted { cause }) => {
+                assert!(cause.contains("listing the journals failed"), "{cause}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A books record the journal refuses refuses the books, so the run fails and the alarm fires.
+    #[test]
+    fn test_an_unwritten_books_record_refuses_the_books() {
+        let directory = std::env::temp_dir().join(format!("fund-books-{}", uuid::Uuid::new_v4()));
+        let mut journal = Journal::open(
+            &directory,
+            fund::common::journal::RunId::new(uuid::Uuid::new_v4()),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let refused = append_books(
+            &mut journal,
+            Observation::EquityObserved(EquityObserved::new(
+                session(5),
+                Cash::default(),
+                session(5).regular_close(),
+                SessionEnding::Halted,
+            )),
+        );
+        match refused {
+            Err(BooksRefusal::JournalUnwritten { event_type, .. }) => {
+                assert_eq!(event_type, "equity_observed");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A host started within a session another host shipped reads both hosts' records, each once, and its own alone

@@ -282,9 +282,9 @@ JSON
 )"
     ;;
   trader)
-    # ListBucket on the profile bucket covers only the cost models, listed for the newest version, and the trader's
-    # journals, listed so the refit reads only a shipped session; a missing playbook still answers 403. A cost model is
-    # written only if absent, as the refit writes it.
+    # ListBucket on the profile bucket covers only the cost models, listed for the newest version, the trader's journals,
+    # listed so the refit reads only a shipped session, and the attribution file, listed so its absence reads as absence;
+    # a missing playbook still answers 403. A cost model is written only if absent, as the refit writes it.
     ROLE_STATEMENTS="$(cat <<JSON
     {"Sid": "ReadArchiveData", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${ARCHIVE_BUCKET}/data/equity/*"},
@@ -293,6 +293,11 @@ JSON
      "Condition": {"StringLike": {"s3:prefix": ["data/equity/*"]}}},
     {"Sid": "ReadPlaybook", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/playbook.toml"},
+    {"Sid": "ReadCapitalFlows", "Effect": "Allow", "Action": ["s3:GetObject"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/capital_flows.toml"},
+    {"Sid": "ListCapitalFlows", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["configuration/capital_flows.toml"]}}},
     {"Sid": "ReadCostModels", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/costs/*"},
     {"Sid": "WriteEachCostModelOnce", "Effect": "Allow", "Action": ["s3:PutObject"],

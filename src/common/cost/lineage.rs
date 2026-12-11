@@ -168,6 +168,10 @@ fn cost_record(observation: Observation) -> Option<CostRecord> {
         | Observation::DriftRead(_)
         | Observation::ReadsTallied(_)
         | Observation::MarkoutRead(_)
+        | Observation::EquityObserved(_)
+        | Observation::CapitalFlowsRead(_)
+        | Observation::LedgerFolded(_)
+        | Observation::LedgerRefused(_)
         | Observation::SessionClosed(_) => None,
     }
 }

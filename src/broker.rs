@@ -4,11 +4,12 @@
 use crate::common::strategy::Paper;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, Position, Side};
+use crate::common::capital::{CapitalFlow, FlowId, FlowKind, UnmodelledCapital, UnmodelledKind};
 use crate::common::guard::{Shortability, Tradability, TradabilityRead};
 use crate::common::market::DollarVolume;
 use crate::common::market::{PRICE_SCALE, Price, SHARE_SCALE, Shares, Symbol, SymbolRefusal};
@@ -17,6 +18,7 @@ use crate::common::order::{
     BrokerFailure, ClientOrderId, FillId, OrderEnding, OrderExecution, OrderReport, OrderRequest,
     OrderStatus, Pricing,
 };
+use crate::common::time::SessionDate;
 use crate::ingest::FetchError;
 use crate::ingest::alpaca::{Account, Alpaca};
 use crate::ingest::retry::{Outcome, send, with_retries};
@@ -461,6 +463,207 @@ fn fill_activities(body: &[u8]) -> Result<(Vec<BrokerFill>, Option<String>), Bro
     Ok((fills, last))
 }
 
+impl AlpacaAccount {
+    /// The account's equity as Alpaca reports it now, cash and positions marked together.
+    pub async fn equity(&self) -> Result<Cash, BrokerError> {
+        account_equity(&self.get("/v2/account").await?)
+    }
+
+    /// Every executed or corrected activity moving capital in or out of the account, oldest first, read a page at a
+    /// time from the account's start, since the ledger opens on every deposit ever made.
+    pub async fn capital_activities(&self) -> Result<CapitalActivities, BrokerError> {
+        let (size, types) = (ACTIVITY_PAGE.to_string(), capital_activity_types());
+        let (mut activities, mut token) = (CapitalActivities::default(), None::<String>);
+        loop {
+            let body = with_retries(|| {
+                let mut query = vec![
+                    ("activity_types", types.as_str()),
+                    ("direction", "asc"),
+                    ("page_size", size.as_str()),
+                ];
+                if let Some(token) = &token {
+                    query.push(("page_token", token.as_str()));
+                }
+                send(
+                    self.alpaca
+                        .trading(Method::GET, "/v2/account/activities")
+                        .query(&query),
+                )
+            })
+            .await?;
+            let (page, read, last) = capital_page(&body)?;
+            activities.flows.extend(page.flows);
+            activities.unmodelled.extend(page.unmodelled);
+            match (read == ACTIVITY_PAGE, last) {
+                (true, Some(last)) => token = Some(last),
+                (true, None) | (false, Some(_) | None) => return Ok(activities),
+            }
+        }
+    }
+}
+
+/// The account's capital activities: the flows the ledger models, and those moving capital it does not.
+#[derive(Debug, Default, PartialEq)]
+pub struct CapitalActivities {
+    flows: Vec<CapitalFlow>,
+    unmodelled: Vec<UnmodelledCapital>,
+}
+
+impl CapitalActivities {
+    pub fn into_parts(self) -> (Vec<CapitalFlow>, Vec<UnmodelledCapital>) {
+        (self.flows, self.unmodelled)
+    }
+}
+
+/// An activity type Alpaca reports capital moving in or out under, as `activity_types` names it; dividends, interest
+/// and fees are return and are not asked for.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "UPPERCASE")]
+#[strum(serialize_all = "UPPERCASE")]
+enum AlpacaCapitalActivity {
+    Csd,
+    Csw,
+    Jnlc,
+    Acatc,
+    Acats,
+    Csr,
+    Jnl,
+    Jnls,
+    Trans,
+}
+
+impl AlpacaCapitalActivity {
+    /// The flow the ledger models this as, or the kind it does not model.
+    fn kind(self) -> Result<FlowKind, UnmodelledKind> {
+        match self {
+            Self::Csd => Ok(FlowKind::Deposit),
+            Self::Csw => Ok(FlowKind::Withdrawal),
+            Self::Jnlc => Ok(FlowKind::Journal),
+            Self::Acatc => Err(UnmodelledKind::AccountTransferCash),
+            Self::Acats => Err(UnmodelledKind::AccountTransferSecurities),
+            Self::Csr => Err(UnmodelledKind::CashReceipt),
+            Self::Jnl => Err(UnmodelledKind::JournalEntry),
+            Self::Jnls => Err(UnmodelledKind::JournalSecurities),
+            Self::Trans => Err(UnmodelledKind::CashTransaction),
+        }
+    }
+}
+
+/// The `activity_types` query naming every type of `AlpacaCapitalActivity`.
+fn capital_activity_types() -> String {
+    use strum::IntoEnumIterator;
+    AlpacaCapitalActivity::iter()
+        .map(<&str>::from)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The account's `equity`, refused when it does not read as a decimal.
+fn account_equity(body: &[u8]) -> Result<Cash, BrokerError> {
+    let payload: AccountEquityPayload = parse(body)?;
+    Ok(Cash::from_units(decimal(
+        &payload.equity,
+        CASH_DIGITS,
+        Rounding::Exact,
+        "equity",
+    )?))
+}
+
+#[derive(Deserialize)]
+struct AccountEquityPayload {
+    equity: String,
+}
+
+/// A non-trade activity's status as Alpaca documents it; any other string fails to parse.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+enum AlpacaActivityStatus {
+    Executed,
+    /// A corrected activity, whose amount is what moved.
+    Correct,
+    Canceled,
+}
+
+/// One capital activity as the account's activities report it, dated, with the instant it was posted when reported.
+#[derive(Deserialize)]
+struct CapitalActivityPayload {
+    id: String,
+    activity_type: AlpacaCapitalActivity,
+    date: NaiveDate,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    net_amount: Option<String>,
+    status: AlpacaActivityStatus,
+}
+
+/// One page of capital activities: those that moved capital, how many activities the page held, and the id of its
+/// last, from which the next page is asked. A canceled activity moved nothing and is left out.
+fn capital_page(body: &[u8]) -> Result<(CapitalActivities, usize, Option<String>), BrokerError> {
+    let payloads: Vec<CapitalActivityPayload> = parse(body)?;
+    let (read, last) = (
+        payloads.len(),
+        payloads.last().map(|payload| payload.id.clone()),
+    );
+    let mut page = CapitalActivities::default();
+    for payload in payloads {
+        match payload.status {
+            AlpacaActivityStatus::Canceled => continue,
+            AlpacaActivityStatus::Executed | AlpacaActivityStatus::Correct => {}
+        }
+        let id = FlowId::new(payload.id.clone()).map_err(|_| BrokerError::Malformed {
+            field: "id",
+            raw: payload.id.clone(),
+        })?;
+        // A date-only activity is the Eastern calendar date it names, never midnight UTC, which is the session before.
+        let date = SessionDate::from_date(payload.date);
+        let kind = match payload.activity_type.kind() {
+            Ok(kind) => kind,
+            Err(unmodelled) => {
+                page.unmodelled
+                    .push(UnmodelledCapital::new(id, unmodelled, date));
+                continue;
+            }
+        };
+        let raw = payload.net_amount.ok_or_else(|| BrokerError::Malformed {
+            field: "net_amount",
+            raw: String::new(),
+        })?;
+        let amount = Cash::from_units(decimal(&raw, CASH_DIGITS, Rounding::Exact, "net_amount")?);
+        let flow = CapitalFlow::new(id, kind, date, payload.created_at, amount).map_err(|_| {
+            BrokerError::Malformed {
+                field: "net_amount",
+                raw,
+            }
+        })?;
+        page.flows.push(flow);
+    }
+    Ok((page, read, last))
+}
+
 impl Broker for AlpacaAccount {
     /// The account's cash and positions as a book.
     async fn book(&self) -> Result<Book, BrokerError> {
@@ -781,6 +984,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::common::capital::ReportedSign;
     use crate::common::journal::RunId;
     use crate::common::market::Shares;
     use crate::common::monoid::Monoid;
@@ -799,6 +1003,126 @@ mod tests {
     /// Two fills as the paper account's activities returned them on 2026-11-06, trimmed to the fields read and one
     /// beside, the second relabeled a short sale.
     const ACTIVITIES: &str = r#"[{"id":"20261106154532057::06947db3-04d5-4ba3-b04a-25d223116a13","activity_type":"FILL","transaction_time":"2026-11-06T20:45:32.057791Z","type":"fill","price":"657.95","qty":"1","side":"buy","symbol":"QQQ","leaves_qty":"0","order_id":"0e5c8a8e-1111-4c1e-9a55-000000000001","cum_qty":"1","order_status":"filled"},{"id":"20261106154538959::aa313a4e-df4f-4b6a-96c4-c9d69d7c5135","activity_type":"FILL","transaction_time":"2026-11-06T20:45:38.959531Z","type":"partial_fill","price":"737.29","qty":"0.5","side":"sell_short","symbol":"SPY","leaves_qty":"0.5","order_id":"0e5c8a8e-1111-4c1e-9a55-000000000002","cum_qty":"0.5","order_status":"partially_filled"}]"#;
+
+    /// A journal of cash in the fields the paper account's one flow carried on 2026-12-11, with a synthetic id and
+    /// amount, beside a deposit, a withdrawal reported each way, a corrected deposit, an account transfer of cash and a
+    /// canceled journal; only the journal's shape was seen live.
+    const FLOWS: &str = r#"[{"id":"20260515000000000::00000000-0000-4000-8000-000000000001","activity_type":"JNLC","date":"2026-05-15","created_at":"2026-05-16T08:23:21Z","net_amount":"1234.56","description":"","status":"executed","currency":"USD"},{"id":"20260601000000000::00000000-0000-4000-8000-000000000002","activity_type":"CSD","date":"2026-06-01","net_amount":"50","status":"executed"},{"id":"20260602000000000::00000000-0000-4000-8000-000000000003","activity_type":"CSW","date":"2026-06-02","net_amount":"-0.01","status":"executed"},{"id":"20260602000000000::00000000-0000-4000-8000-000000000005","activity_type":"CSW","date":"2026-06-02","net_amount":"0.02","status":"executed"},{"id":"20260602000000000::00000000-0000-4000-8000-000000000006","activity_type":"CSD","date":"2026-06-02","net_amount":"3","status":"correct"},{"id":"20260602000000000::00000000-0000-4000-8000-000000000007","activity_type":"ACATC","date":"2026-06-02","net_amount":"100","status":"executed"},{"id":"20260603000000000::00000000-0000-4000-8000-000000000004","activity_type":"JNLC","date":"2026-06-03","net_amount":"7","status":"canceled"}]"#;
+
+    /// One query asks for every type capital moves under, and the ledger models only deposits, withdrawals and cash
+    /// journals.
+    #[test]
+    fn test_the_query_asks_for_every_type_capital_moves_under() {
+        assert_eq!(
+            capital_activity_types(),
+            "CSD,CSW,JNLC,ACATC,ACATS,CSR,JNL,JNLS,TRANS"
+        );
+        use strum::IntoEnumIterator;
+        let modelled: Vec<&str> = AlpacaCapitalActivity::iter()
+            .filter(|activity| activity.kind().is_ok())
+            .map(<&str>::from)
+            .collect();
+        assert_eq!(modelled, ["CSD", "CSW", "JNLC"]);
+    }
+
+    #[test]
+    fn test_capital_activities_read_as_dated_signed_flows_and_unmodelled_capital() {
+        let (page, read, last) = capital_page(FLOWS.as_bytes()).unwrap();
+        assert_eq!(read, 7);
+        assert_eq!(
+            last.as_deref(),
+            Some("20260603000000000::00000000-0000-4000-8000-000000000004")
+        );
+        let (flows, unmodelled) = page.into_parts();
+        let read: Vec<(FlowKind, String, i128, ReportedSign)> = flows
+            .iter()
+            .map(|flow| {
+                (
+                    flow.kind(),
+                    flow.date().to_string(),
+                    flow.amount().units(),
+                    flow.reported_sign(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    FlowKind::Journal,
+                    "2026-05-15".to_string(),
+                    1_234_560_000_000_000,
+                    ReportedSign::Positive
+                ),
+                (
+                    FlowKind::Deposit,
+                    "2026-06-01".to_string(),
+                    50_000_000_000_000,
+                    ReportedSign::Positive
+                ),
+                (
+                    FlowKind::Withdrawal,
+                    "2026-06-02".to_string(),
+                    -10_000_000_000,
+                    ReportedSign::Negative
+                ),
+                (
+                    FlowKind::Withdrawal,
+                    "2026-06-02".to_string(),
+                    -20_000_000_000,
+                    ReportedSign::Positive
+                ),
+                (
+                    FlowKind::Deposit,
+                    "2026-06-02".to_string(),
+                    3_000_000_000_000,
+                    ReportedSign::Positive
+                ),
+            ]
+        );
+        assert_eq!(
+            flows[0].known_at(),
+            Some("2026-05-16T08:23:21Z".parse().unwrap())
+        );
+        assert_eq!(flows[1].known_at(), None);
+        assert_eq!(
+            flows[0].id().as_str(),
+            "20260515000000000::00000000-0000-4000-8000-000000000001"
+        );
+        let unmodelled: Vec<(&str, UnmodelledKind)> = unmodelled
+            .iter()
+            .map(|activity| (activity.id().as_str(), activity.kind()))
+            .collect();
+        assert_eq!(
+            unmodelled,
+            [(
+                "20260602000000000::00000000-0000-4000-8000-000000000007",
+                UnmodelledKind::AccountTransferCash
+            )]
+        );
+        for refused in [
+            FLOWS.replace("\"50\"", "\"-50\""),
+            FLOWS.replace("\"canceled\"", "\"pending\""),
+            FLOWS.replace("\"ACATC\"", "\"DIV\""),
+            FLOWS.replace("\"1234.56\"", "\"1234.5x\""),
+        ] {
+            assert!(capital_page(refused.as_bytes()).is_err(), "{refused}");
+        }
+        assert_eq!(
+            capital_page(b"[]").unwrap(),
+            (CapitalActivities::default(), 0, None)
+        );
+    }
+
+    #[test]
+    fn test_account_equity_reads_to_the_cent_and_past_it() {
+        assert_eq!(
+            account_equity(br#"{"cash":"1","equity":"1234.56","last_equity":"1"}"#).unwrap(),
+            Cash::from_units(1_234_560_000_000_000)
+        );
+        assert!(account_equity(br#"{"equity":"12x"}"#).is_err());
+        assert!(account_equity(br#"{"cash":"1"}"#).is_err());
+    }
 
     /// The activities keep the shape the paper account sent on 2026-12-10, `order_id` and the cumulative fields included.
     #[test]

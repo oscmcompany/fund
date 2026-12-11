@@ -1,6 +1,7 @@
 //! Pure domain code shared by every host.
 
 pub mod book;
+pub mod capital;
 pub mod constraint;
 pub mod cost;
 pub mod covariance;
@@ -17,6 +18,7 @@ pub mod market;
 pub mod monoid;
 pub mod order;
 pub mod parameter;
+pub mod performance;
 pub mod playbook;
 pub mod problem;
 pub mod reconcile;

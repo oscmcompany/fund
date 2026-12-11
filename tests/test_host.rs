@@ -1236,6 +1236,11 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
             ),
             (
                 "s3:GetObject".to_string(),
+                format!("{records}/configuration/capital_flows.toml"),
+                unconditioned.clone()
+            ),
+            (
+                "s3:GetObject".to_string(),
                 format!("{records}/configuration/costs/*"),
                 unconditioned.clone()
             ),
@@ -1263,6 +1268,11 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
                 "s3:ListBucket".to_string(),
                 "arn:aws:s3:::oscm-fund-archive".to_string(),
                 r#"{"StringLike":{"s3:prefix":["data/equity/*"]}}"#.to_string()
+            ),
+            (
+                "s3:ListBucket".to_string(),
+                records.to_string(),
+                r#"{"StringLike":{"s3:prefix":["configuration/capital_flows.toml"]}}"#.to_string()
             ),
             (
                 "s3:ListBucket".to_string(),
