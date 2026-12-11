@@ -1,5 +1,6 @@
 //! Starts a run's log file, journal and lock, and ships a host's local journal and log files to its profile bucket.
-//! Recent sessions ship again on every run, so a file that grew since its last shipment replaces its object whole.
+//! Recent sessions ship again on every run: a journal merges into its session's object, so another host's records of
+//! the session stay, and a log replaces its object whole.
 
 use std::fs::File;
 use std::io::ErrorKind;
@@ -184,25 +185,26 @@ pub enum ShipFailure {
     Unkeyed { path: PathBuf },
 }
 
-/// Each recent journal and log file that exists, encoded under its key, or why it could not be.
+/// One recent file to ship: a journal's text, merged into its session's object, or a log encoded to replace its own.
+enum Shipment {
+    Journal(JournalKey, Result<String, ShipFailure>),
+    Logs(LogsKey, Result<Vec<u8>, ShipFailure>),
+}
+
+/// Each recent journal and log file that exists, read or encoded for its key, or why it could not be.
 fn shipments(
     host: Host,
     service: &Service,
     journal_directory: &Path,
     log_directory: &Path,
     today: SessionDate,
-) -> Vec<(Key, Result<Vec<u8>, ShipFailure>)> {
+) -> Vec<Shipment> {
     let mut shipments = Vec::new();
     for days in 0..RESHIPPED_DAYS {
         let session = today.plus_calendar_days(-days);
-        let journal_key = JournalKey::new(host, session);
         let journal_path = journal_directory.join(crate::journal::file_name(session));
         if let Some(contents) = contents(&journal_path) {
-            let encoded = contents.and_then(|text| {
-                storage::journal::encode(&journal_key, &read(&text))
-                    .map_err(|refusal| ShipFailure::Encode(refusal.into()))
-            });
-            shipments.push((journal_key.into(), encoded));
+            shipments.push(Shipment::Journal(JournalKey::new(host, session), contents));
         }
         let logs_key = LogsKey::new(host, service.clone(), session);
         if let Some(contents) = contents(&log_directory.join(log_file_name(service, session))) {
@@ -210,7 +212,7 @@ fn shipments(
                 logs::encode(&logs::parse(&text))
                     .map_err(|refusal| ShipFailure::Encode(refusal.into()))
             });
-            shipments.push((logs_key.into(), encoded));
+            shipments.push(Shipment::Logs(logs_key, encoded));
         }
     }
     shipments
@@ -238,12 +240,17 @@ async fn ship(
     today: SessionDate,
 ) -> Vec<(Key, Result<(), ShipFailure>)> {
     let mut shipped = Vec::new();
-    for (key, encoded) in shipments(host, service, journal_directory, log_directory, today) {
-        let outcome = match encoded {
-            Ok(body) => profile.put(&key, body).await.map_err(ShipFailure::Bucket),
-            Err(failure) => Err(failure),
-        };
-        shipped.push((key, outcome));
+    for shipment in shipments(host, service, journal_directory, log_directory, today) {
+        shipped.push(match shipment {
+            Shipment::Journal(key, Ok(text)) => (key.into(), merge_into(profile, key, &text).await),
+            Shipment::Journal(key, Err(failure)) => (key.into(), Err(failure)),
+            Shipment::Logs(key, Ok(body)) => {
+                let key = Key::from(key);
+                let outcome = profile.put(&key, body).await.map_err(ShipFailure::Bucket);
+                (key, outcome)
+            }
+            Shipment::Logs(key, Err(failure)) => (key.into(), Err(failure)),
+        });
     }
     shipped
 }
@@ -382,7 +389,7 @@ mod tests {
         for session in ["2026-09-30", "2026-09-24", "2026-09-23"] {
             std::fs::write(
                 directory.join(crate::journal::file_name(date(session))),
-                "torn",
+                format!("torn {session}"),
             )
             .unwrap();
         }
@@ -391,25 +398,34 @@ mod tests {
             "torn",
         )
         .unwrap();
-        let shipped: Vec<(String, bool)> =
+        // A journal ships its text to merge into the session's object, never bytes that would replace it.
+        let shipped: Vec<(String, Option<String>, bool)> =
             shipments(Host::Archiver, &service, &directory, &directory, today)
                 .into_iter()
-                .map(|(key, encoded)| (key.path(), encoded.is_ok()))
+                .map(|shipment| match shipment {
+                    Shipment::Journal(key, text) => {
+                        (Key::from(key).path(), Some(text.unwrap()), true)
+                    }
+                    Shipment::Logs(key, encoded) => (Key::from(key).path(), None, encoded.is_ok()),
+                })
                 .collect();
         assert_eq!(
             shipped,
             [
                 (
                     "records/journal/producer=archiver/year=2026/month=09/day=30/data.parquet".to_string(),
+                    Some("torn 2026-09-30".to_string()),
                     true
                 ),
                 (
                     "records/logs/producer=archiver/service=archive_nightly/year=2026/month=09/day=29/data.parquet"
                         .to_string(),
+                    None,
                     true
                 ),
                 (
                     "records/journal/producer=archiver/year=2026/month=09/day=24/data.parquet".to_string(),
+                    Some("torn 2026-09-24".to_string()),
                     true
                 ),
             ]
@@ -426,7 +442,7 @@ mod tests {
         std::fs::create_dir_all(directory.join(crate::journal::file_name(today))).unwrap();
         let shipped = shipments(Host::Archiver, &service, &directory, &directory, today);
         assert_eq!(shipped.len(), 1);
-        assert!(shipped[0].1.is_err());
+        assert!(matches!(&shipped[0], Shipment::Journal(_, Err(_))));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -442,11 +442,17 @@ fn ancestors(
         Origin::Refitted(folding) => (folding.session, Below::Named(folding.prior.clone())),
         Origin::Unlinked(folding) => (folding.session, Below::Every(root.key().version())),
     };
-    let lowest = versions
+    // The newest version read below the root that was written before its session, the one that ended the read.
+    let before = versions
         .iter()
-        .filter(|(key, _)| key.name() == root.key().name())
+        .filter(|(key, _)| key.name() == root.key().name() && key.version() < root.key().version())
+        .filter(|(_, bytes)| match CostModel::origin(bytes) {
+            Ok(Origin::Refitted(folding)) => folding.session < session,
+            Ok(Origin::Unlinked(folding)) => folding.session < session,
+            Ok(Origin::Uploaded) | Err(_) => false,
+        })
         .map(|(key, _)| key.version())
-        .min();
+        .max();
     let mut runs = BTreeSet::new();
     loop {
         let prior = match below {
@@ -475,8 +481,8 @@ fn ancestors(
         };
         let version = prior.key().version();
         let Some((key, bytes)) = versions.iter().find(|(key, _)| key == prior.key()) else {
-            // A prior below every version read was written before the read's end, and so before the root's session.
-            return match lowest.is_some_and(|lowest| version < lowest) {
+            // A prior below a version written before the root's session was written before it too.
+            return match before.is_some_and(|before| version < before) {
                 true => Ok(runs),
                 false => Err(RootRefusal::AncestorAbsent { version }),
             };
@@ -854,6 +860,13 @@ mod tests {
         };
         assert_eq!(
             follow(&root, &without(2), &written.journaled()).map(|_| ()),
+            Err(RootRefusal::AncestorAbsent {
+                version: version(2)
+            })
+        );
+        // With nothing read below the root, no version shows the missing ancestor was written before its session.
+        assert_eq!(
+            follow(&root, &written.stored[2..], &written.journaled()).map(|_| ()),
             Err(RootRefusal::AncestorAbsent {
                 version: version(2)
             })
