@@ -318,8 +318,9 @@ impl SpreadBins {
             lower_bounds.pop();
         }
         let estimates = vec![CostEstimate::empty(); lower_bounds.len() + 1];
-        let mut bins = Self::new(lower_bounds, estimates)
-            .expect("bounds cut between distinct sorted spreads ascend, at most ten bins of a tenth each");
+        let mut bins = Self::new(lower_bounds, estimates).expect(
+            "bounds cut between distinct sorted spreads ascend, at most ten bins of a tenth each",
+        );
         for (spread, cost) in realized {
             bins.absorb(*spread, CostEstimate::of(*cost));
         }
@@ -529,9 +530,7 @@ pub enum EstimateRead {
         error: PerShare,
     },
     /// No error, which a point without one cannot be read against.
-    Unmeasured {
-        refusal: EstimateRefusal,
-    },
+    Unmeasured { refusal: EstimateRefusal },
 }
 
 /// One estimate of a model as journaled: its key and what it measures.

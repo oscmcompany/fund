@@ -718,9 +718,9 @@ async fn read_fills(
                         ));
                     }
                 }
-                let summed = filled
-                    .iter()
-                    .try_fold(Shares::default(), |sum, fill| sum.checked_plus(fill.shares()));
+                let summed = filled.iter().try_fold(Shares::default(), |sum, fill| {
+                    sum.checked_plus(fill.shares())
+                });
                 match summed {
                     Some(read) if read == executed => return (filled, None),
                     Some(read) => FillsUnmatchedCause::Short { read, reads },
@@ -1337,7 +1337,10 @@ mod tests {
             .iter()
             .map(|record| record.observation().event_type())
             .collect();
-        assert_eq!(events[3..], ["order_closed", "order_filled", "order_filled"]);
+        assert_eq!(
+            events[3..],
+            ["order_closed", "order_filled", "order_filled"]
+        );
     }
 
     /// Fills whose shares sum past what a share count holds are unmatched for it, never a panic.

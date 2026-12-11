@@ -168,47 +168,47 @@ pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
                     Err(cause) => uncosted.add(cause),
                 }
             }
-                Observation::ConfigurationResolved(_)
-                | Observation::PartitionWritten(_)
-                | Observation::PartitionFailed(_)
-                | Observation::ConditionsWritten(_)
-                | Observation::TicksCopied(_)
-                | Observation::TicksFound(_)
-                | Observation::TicksDeleted(_)
-                | Observation::HealFinished(_)
-                | Observation::ArchiveSurveyed(_)
-                | Observation::ViewsChecked(_)
-                | Observation::DatasetRead(_)
-                | Observation::ExperimentRan(_)
-                | Observation::QuestionDeclared(_)
-                | Observation::VerdictReached(_)
-                | Observation::OrderAcknowledged(_)
-                | Observation::OrderClosed(_)
-                | Observation::OrderFillsUnmatched(_)
-                | Observation::OrderRefused(_)
-                | Observation::OrderUnresolved(_)
-                | Observation::OrderGuarded(_)
-                | Observation::TradabilityRead(_)
-                | Observation::TradabilityUnread(_)
-                | Observation::BookReconciled(_)
-                | Observation::TargetDecided(_)
-                | Observation::DecisionSkipped(_)
-                | Observation::SessionOpened(_)
-                | Observation::NamesWatched(_)
-                | Observation::BarBuilt(_)
-                | Observation::MinuteAbandoned(_)
-                | Observation::PlaybookRead(_)
-                | Observation::PlaybookUploaded(_)
-                | Observation::ModelUploaded(_)
-                | Observation::CostModelUploaded(_)
-                | Observation::CostModelRefitted(_)
-                | Observation::CostModelRefitRefused(_)
-                | Observation::SessionHalted(_)
-                | Observation::BookFlattened(_)
-                | Observation::ViabilityRead(_)
-                | Observation::ReadsTallied(_)
-                | Observation::MarkoutRead(_)
-                | Observation::SessionClosed(_) => {}
+            Observation::ConfigurationResolved(_)
+            | Observation::PartitionWritten(_)
+            | Observation::PartitionFailed(_)
+            | Observation::ConditionsWritten(_)
+            | Observation::TicksCopied(_)
+            | Observation::TicksFound(_)
+            | Observation::TicksDeleted(_)
+            | Observation::HealFinished(_)
+            | Observation::ArchiveSurveyed(_)
+            | Observation::ViewsChecked(_)
+            | Observation::DatasetRead(_)
+            | Observation::ExperimentRan(_)
+            | Observation::QuestionDeclared(_)
+            | Observation::VerdictReached(_)
+            | Observation::OrderAcknowledged(_)
+            | Observation::OrderClosed(_)
+            | Observation::OrderFillsUnmatched(_)
+            | Observation::OrderRefused(_)
+            | Observation::OrderUnresolved(_)
+            | Observation::OrderGuarded(_)
+            | Observation::TradabilityRead(_)
+            | Observation::TradabilityUnread(_)
+            | Observation::BookReconciled(_)
+            | Observation::TargetDecided(_)
+            | Observation::DecisionSkipped(_)
+            | Observation::SessionOpened(_)
+            | Observation::NamesWatched(_)
+            | Observation::BarBuilt(_)
+            | Observation::MinuteAbandoned(_)
+            | Observation::PlaybookRead(_)
+            | Observation::PlaybookUploaded(_)
+            | Observation::ModelUploaded(_)
+            | Observation::CostModelUploaded(_)
+            | Observation::CostModelRefitted(_)
+            | Observation::CostModelRefitRefused(_)
+            | Observation::SessionHalted(_)
+            | Observation::BookFlattened(_)
+            | Observation::ViabilityRead(_)
+            | Observation::ReadsTallied(_)
+            | Observation::MarkoutRead(_)
+            | Observation::SessionClosed(_) => {}
         }
     }
     Costed {
@@ -323,7 +323,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use std::num::NonZeroU32;
     use crate::common::book::Book;
     use crate::common::cost::fees::{FeeRegime, Liquidity, RegulatoryFees};
     use crate::common::cost::model::{CostBasis, CostEstimate, SpreadBins};
@@ -333,6 +332,7 @@ mod tests {
     use crate::common::monoid::concatenate;
     use crate::common::order::{DecisionQuote, FillId, OrderRequest, Pricing, QuoteAbsence};
     use crate::common::strategy::{Target, orders};
+    use std::num::NonZeroU32;
 
     fn per_share(millionths: i64) -> PerShare {
         PerShare::from_millionths(millionths).unwrap()
@@ -574,8 +574,8 @@ mod tests {
         let stored = [version(1, &[]), (version(2, &[]).0, b"{}".to_vec())];
         let refused = folded(&stored).unwrap_err();
         let record = CostModelRefitRefused::new(ModelName::new("by_name").unwrap(), refused);
-        let journaled = serde_json::to_value(Observation::CostModelRefitRefused(record.clone()))
-            .unwrap();
+        let journaled =
+            serde_json::to_value(Observation::CostModelRefitRefused(record.clone())).unwrap();
         assert_eq!(journaled["event_type"], "cost_model_refit_refused");
         let payload = &journaled["payload"];
         assert_eq!(
