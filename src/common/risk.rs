@@ -1451,18 +1451,19 @@ mod tests {
     }
 
     /// Inside the flat window every read's cut carries the time left, yet a decision flat a minute later repeats one
-    /// flat a minute earlier; a flat decision does not repeat a capped one, nor a capped one an uncut one.
+    /// flat a minute earlier; a flat decision does not repeat a capped one, nor a capped one an uncut one, nor one
+    /// reaching the same empty target through an unpriced cut.
     #[test]
     fn test_a_decision_repeats_across_its_cuts_readings() {
         let wanted = target(&[("SPY", 3_000_000)]);
-        let decided = |phase: SessionPhase, per_name: i128, price_ticks: i64| {
+        let decided = |phase: SessionPhase, per_name: i128, listed: &[(&str, i64)]| {
             let solution = formulate(
                 &limits(10_000, per_name),
                 phase,
                 dollars(10_000),
                 &funded(10_000),
                 Ok(&NameLosses::default()),
-                prices(&[("SPY", price_ticks)]),
+                prices(listed),
                 wanted.clone(),
             )
             .map(|problem| Solver::Clip.solve(&problem));
@@ -1483,13 +1484,14 @@ mod tests {
                     until_close: TimeDelta::minutes(minutes),
                 },
                 10_000,
-                500_000_000,
+                &[("SPY", 500_000_000)],
             )
         };
         assert!(flat(10).repeats(&flat(11)));
-        let capped = decided(open(), 1_000, 500_000_000);
+        let capped = decided(open(), 1_000, &[("SPY", 500_000_000)]);
         assert!(!flat(10).repeats(&capped));
-        assert!(!capped.repeats(&decided(open(), 10_000, 500_000_000)));
+        assert!(!capped.repeats(&decided(open(), 10_000, &[("SPY", 500_000_000)])));
+        assert!(!flat(10).repeats(&decided(open(), 10_000, &[])));
     }
 
     /// A decision journaled before triggers and latency were reads them as predating the schema and writes them back

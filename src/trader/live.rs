@@ -292,8 +292,8 @@ pub enum Late {
     OutsideSession,
     /// Of a name the fold does not hold.
     NotAMember,
-    /// Folded, but after an event of its own instant that the tape places after it, so its name's state is not the
-    /// tape's.
+    /// Folded, but after an event of its own instant that the tape places after it, so its name's state, or the order
+    /// in which the instant's reads are released, is not the tape's.
     Misplaced,
 }
 
