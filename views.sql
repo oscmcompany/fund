@@ -386,6 +386,85 @@ COMMENT ON COLUMN verdicts.parameters IS 'Free choices fixed at declaration, as 
 COMMENT ON COLUMN verdicts."commit" IS 'Git sha the binary that journaled the verdict was built from.';
 COMMENT ON COLUMN verdicts.run_id IS 'The study run that journaled the verdict.';
 
+-- Every fill the trader journaled, once, under the first record of it: the immutable trade record. A fill of an order
+-- a run submitted carries the commit that decided it; one no run followed, as a backstop's close, carries none.
+CREATE OR REPLACE VIEW trades AS
+WITH records AS (
+    SELECT * FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type IN ('order_submitted', 'order_filled', 'fill_uncosted')
+),
+submitted AS (
+    SELECT
+        payload ->> '$.client_order_id' AS client_order_id,
+        payload ->> '$.symbol' AS symbol,
+        payload ->> '$.side' AS side,
+        "commit" AS decided_commit
+    FROM records
+    WHERE event_type = 'order_submitted'
+),
+fills AS (
+    SELECT
+        payload ->> '$.fill_id' AS fill_id,
+        CAST(payload ->> '$.filled_at' AS TIMESTAMPTZ) AS filled_at,
+        coalesce(payload ->> '$.symbol', submitted.symbol) AS symbol,
+        coalesce(payload ->> '$.side', submitted.side) AS side,
+        millionths(payload ->> '$.shares') AS shares,
+        millionths(payload ->> '$.price') AS price,
+        records.payload ->> '$.client_order_id' AS client_order_id,
+        submitted.decided_commit,
+        records.timestamp AS journaled_at,
+        records."commit" AS journaled_commit,
+        records.run_id
+    FROM records
+    LEFT JOIN submitted ON submitted.client_order_id = (records.payload ->> '$.client_order_id')
+    WHERE records.event_type IN ('order_filled', 'fill_uncosted')
+)
+SELECT * FROM fills
+QUALIFY row_number() OVER (PARTITION BY fill_id ORDER BY journaled_at, run_id) = 1;
+
+-- The account's equity as each trader run observed it when it ended; the session's last observation is the ledger's.
+CREATE OR REPLACE VIEW equity AS
+SELECT
+    timestamp,
+    CAST(payload ->> '$.session' AS DATE) AS session,
+    trillionths(payload ->> '$.equity') AS equity,
+    "commit",
+    run_id
+FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+WHERE event_type = 'equity_observed';
+
+-- Every external flow Alpaca reported for the account, once per id and amount, with the first instant a run read it.
+CREATE OR REPLACE VIEW capital_flows AS
+WITH read AS (
+    SELECT timestamp, unnest(CAST(payload -> '$.flows' AS JSON[])) AS flow
+    FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type = 'capital_flows_read'
+)
+SELECT
+    flow ->> '$.id' AS id,
+    flow ->> '$.kind' AS kind,
+    CAST(flow ->> '$.date' AS DATE) AS date,
+    trillionths(flow ->> '$.amount') AS amount,
+    min(timestamp) AS first_read_at
+FROM read
+GROUP BY ALL;
+
+-- The unit ledger's row each trader run folded through its session, the price per unit derived as equity over units.
+CREATE OR REPLACE VIEW ledger AS
+SELECT
+    timestamp,
+    CAST(payload ->> '$.row.session' AS DATE) AS session,
+    CAST(payload ->> '$.inception' AS DATE) AS inception,
+    trillionths(payload ->> '$.row.equity') AS equity,
+    trillionths(payload ->> '$.row.net_flow') AS net_flow,
+    millionths(payload ->> '$.row.units') AS units,
+    trillionths(payload ->> '$.row.equity') / nullif(millionths(payload ->> '$.row.units'), 0) AS nav_per_unit,
+    payload -> '$.holdings' AS holdings,
+    "commit",
+    run_id
+FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+WHERE event_type = 'ledger_folded';
+
 -- The seam over every session, which reads every partition of both series; `bar_seam_on` reads one.
 CREATE OR REPLACE VIEW bar_seam AS
 SELECT * FROM bar_seam_over('year=*/month=*/day=*');

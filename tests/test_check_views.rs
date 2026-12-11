@@ -127,6 +127,10 @@ fn test_every_view_in_views_sql_is_checked() {
         ("experiments", Answer::Rows(1)),
         ("verdicts", Answer::Rows(0)),
         ("drift", Answer::Rows(0)),
+        ("trades", Answer::Rows(0)),
+        ("equity", Answer::Rows(0)),
+        ("capital_flows", Answer::Rows(0)),
+        ("ledger", Answer::Rows(0)),
         ("bar_seam", Answer::Rows(0)),
     ]);
     let (status, output) = real(&answers, "");
@@ -163,6 +167,10 @@ fn test_every_view_in_views_sql_is_checked() {
             "logs",
             "experiments",
             "verdicts",
+            "trades",
+            "equity",
+            "capital_flows",
+            "ledger",
             "bar_seam"
         ]
     );
@@ -380,7 +388,7 @@ fn test_every_view_ends_on_its_first_line_ending_in_a_semicolon() {
         );
         ended.push(view);
     }
-    assert_eq!(ended.len(), 31, "{ended:?}");
+    assert_eq!(ended.len(), 35, "{ended:?}");
 }
 
 /// Each `(bucket, series)` the views of `views.sql` pass to the `sessions`, `snapshots` and `preferred` macros, in file
@@ -467,8 +475,8 @@ fn test_every_series_views_sql_reads_is_a_key_series() {
     }
     let called = macro_series();
     // 12 bar and 7 reference series views, the six neutral views' two reads each, `journal`, `drift`, `logs`,
-    // `experiments`, `verdicts`, and `bar_seam`'s two reads.
-    assert_eq!(called.len(), 38, "{called:?}");
+    // `experiments`, `verdicts`, `bar_seam`'s two reads, and the four bookkeeping views' one each.
+    assert_eq!(called.len(), 42, "{called:?}");
     for (bucket, series) in &called {
         let expected_bucket = if series.starts_with("records/") {
             "profile_bucket"
