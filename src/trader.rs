@@ -1,7 +1,6 @@
-//! One trading session: the stream folded live into the session's fold, whose reads a forecast decides on; each
-//! minute's streamed trades read once the minute has ended and folded into minute bars, rolled up into decision bars as
-//! each ends; and at each read or decision bar the strategy's target taken through risk, the guard and the broker,
-//! then reconciled, all journaled.
+//! One trading session: the stream folded live, whose reads a forecast decides on; each ended minute's trades built
+//! into bars rolled up into decision bars; and at each read or decision bar the strategy's target taken through risk,
+//! the guard and the broker, then reconciled, all journaled.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;

@@ -1,7 +1,6 @@
-//! The live interpreter: the SIP stream's messages read into the fold's events through the decoding the laboratory's
-//! tape uses, held a reorder window in the tape's order and folded as they leave it, a clock releasing each read due;
-//! and the stream's trades kept for the minute bars, cancels and corrections applied as REST's labels apply them, the
-//! minutes the stream was down across read back from REST.
+//! The live interpreter: SIP messages decoded as the laboratory's tape decodes them, held a reorder window and folded,
+//! a clock releasing each read due; and the streamed trades kept for the minute bars as REST labels them, the minutes
+//! the stream missed read back from REST.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};

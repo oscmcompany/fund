@@ -464,8 +464,9 @@ impl Broker for PaperAccount {
         )
     }
 
-    /// Sends `request` once as a market order for the day. Never retried: a lost response is answered by reading the
-    /// order back by its client order id, and a resend under the same id is refused by Alpaca as a duplicate.
+    /// Sends `request` once for the day at its pricing, at the market or under its limit. Never retried: a lost
+    /// response is answered by reading the order back by its client order id, and a resend under the same id is
+    /// refused by Alpaca as a duplicate.
     async fn submit(&self, request: &OrderRequest) -> Result<BrokerOrder, BrokerError> {
         self.send_order(request, request.pricing()).await
     }

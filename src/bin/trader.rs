@@ -1,8 +1,6 @@
-//! Trades one session on the paper account: warms the state on the previous session's archived bars, opens the session's
-//! fold on the archive's daily bars, streams the SIP into it, decides on its reads when the playbook forecasts, builds
-//! each minute from the streamed trades once it has ended and trades each decision bar until the close. Exits 0 when it
-//! ran to the close or found none and every record shipped; 1 when it halted, stopped or did not ship; 2 when it could
-//! not start.
+//! Trades one session on the paper account: streams the SIP into a fold opened on the archive's bars, decides on its
+//! reads when the playbook forecasts and on each decision bar built from the streamed trades, until the close. Exits 0
+//! at the close, or with no session, with every record shipped; 1 when it halted, stopped or did not ship; 2 unstarted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
