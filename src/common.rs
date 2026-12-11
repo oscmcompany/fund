@@ -5,6 +5,7 @@ pub mod constraint;
 pub mod cost;
 pub mod decision;
 pub mod fetch;
+pub mod drift;
 pub mod fold;
 pub mod guard;
 pub mod heal;

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::common::book::{Book, Cash, Position};
 use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
+use crate::common::drift::DriftRead;
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
     Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
@@ -265,6 +266,7 @@ pub enum Observation {
     ViabilityRead(Box<ViabilityRead>),
     ReadsTallied(ReadsTallied),
     MarkoutRead(MarkoutRead),
+    DriftRead(DriftRead),
     SessionClosed(SessionClosed),
 }
 

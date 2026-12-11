@@ -53,7 +53,7 @@ fn test_the_named_profiles_read_their_literal_buckets() {
     );
 }
 
-const REQUIRED: [&str; 8] = [
+const REQUIRED: [&str; 9] = [
     "FUND_UNIVERSE",
     "FUND_GROSS_LIMIT",
     "FUND_PER_NAME_LIMIT",
@@ -62,6 +62,7 @@ const REQUIRED: [&str; 8] = [
     "FUND_FLAT_BEFORE_CLOSE_MINUTES",
     "FUND_MARKET_UNIVERSE_SIZE",
     "FUND_HALT_RULE",
+    "FUND_TRADING_ACCOUNT",
 ];
 
 /// Each way `manifest` breaks the rule for `required`: a name no profile declares, or a declaring line with a default.

@@ -604,6 +604,7 @@ async fn follow(broker: &impl Broker, request: &OrderRequest, patience: Patience
         // Anything short of a refusal may have landed, so the order is read back by its id rather than resent.
         Err(
             BrokerError::NotPaper
+            | BrokerError::NotLive
             | BrokerError::Unanswered { .. }
             | BrokerError::Fetch(FetchError::Exhausted { .. } | FetchError::Malformed { .. })
             | BrokerError::Malformed { .. }
@@ -821,7 +822,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::broker::{BrokerOrder, BrokerOrderId, PaperAccount};
+    use crate::broker::{AlpacaAccount, BrokerOrder, BrokerOrderId};
     use crate::common::book::{Cash, Position, Side};
     use crate::common::guard::{OrderGuarded, Shortability, Tradability};
     use crate::common::journal::{ReadLine, Record, RunId, read};
@@ -829,7 +830,7 @@ mod tests {
     use crate::common::market::{DollarVolume, Price, Shares, Symbol};
     use crate::common::monoid::{Monoid, concatenate};
     use crate::common::order::{OrderEnding, OrderReport, OrderStatus};
-    use crate::ingest::alpaca::Alpaca;
+    use crate::ingest::alpaca::{Account, Alpaca};
 
     /// One scripted answer from the broker: where the order stands with the whole shares executed, or a failure.
     #[derive(Debug, Clone, Copy)]
@@ -2628,8 +2629,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "trades on the Alpaca paper account; run deliberately under a development secretspec profile"]
     async fn live_an_order_open_past_its_patience_is_canceled_and_journaled() {
-        let account =
-            PaperAccount::new(Alpaca::from_environment(reqwest::Client::new()).unwrap()).unwrap();
+        let account = AlpacaAccount::new(
+            Alpaca::from_environment(reqwest::Client::new()).unwrap(),
+            Account::Paper,
+        )
+        .unwrap();
         let before = account.book().await.unwrap();
         let spy = Symbol::new("SPY").unwrap();
         assert_eq!(
@@ -2720,7 +2724,8 @@ mod tests {
                 | Observation::OrderAcknowledged(_)
                 | Observation::OrderFilled(_)
                 | Observation::OrderFillsUnmatched(_)
-                | Observation::MarkoutRead(_) => None,
+                | Observation::MarkoutRead(_)
+                | Observation::DriftRead(_) => None,
             })
             .unwrap();
         assert_eq!(
@@ -2752,8 +2757,11 @@ mod tests {
         };
         let clock = get("/v2/clock".to_string()).await;
         assert_eq!(clock["is_open"], true, "run while the market is open");
-        let account =
-            PaperAccount::new(Alpaca::from_environment(reqwest::Client::new()).unwrap()).unwrap();
+        let account = AlpacaAccount::new(
+            Alpaca::from_environment(reqwest::Client::new()).unwrap(),
+            Account::Paper,
+        )
+        .unwrap();
         let before = account.book().await.unwrap();
         let spy = Symbol::new("SPY").unwrap();
         assert_eq!(

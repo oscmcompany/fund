@@ -37,7 +37,18 @@ pub struct Alpaca {
 }
 
 /// The account a key pair trades against; paper and live keys each work only against their own trading API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
 pub enum Account {
     Paper,
     Live,

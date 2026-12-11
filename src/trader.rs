@@ -12,6 +12,7 @@ use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::decision::read_trailing_spread;
+use crate::common::drift::{ForecastJournaled, ForecastNoise, ForecastRead};
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::{EntryWindow, Horizon};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
@@ -389,6 +390,8 @@ pub struct Session<D: Decide> {
     stale_warnings: StaleWarnings,
     /// The reads the step under way took from the stream, held here so a step dropped for the backstop tallies them.
     released: Vec<Read>,
+    /// Each read name's forecasts this run, which journal a repeated decision once its forecast moves past its noise.
+    forecasts: BTreeMap<Symbol, ForecastNoise>,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -527,6 +530,7 @@ impl<D: Decide> Session<D> {
             tallied: ReadsTallied::default(),
             stale_warnings: StaleWarnings::default(),
             released: Vec::new(),
+            forecasts: BTreeMap::new(),
         }
     }
 
@@ -1018,6 +1022,7 @@ impl<D: Decide> Session<D> {
             &self.cost,
         );
         self.viability = self.viability.combine(decided.tally());
+        let scored = decided.forecast();
         let wanted = decided.target();
         let live = &self.live;
         let admitted = entry_spreads(&decided, |symbol| {
@@ -1076,19 +1081,42 @@ impl<D: Decide> Session<D> {
             .last_journaled
             .as_ref()
             .is_some_and(|last| decided.repeats(last));
-        // A read repeating the last decision is only tallied, since a liquid name's every quote is a read; it still
-        // trades below, as an unchanged target against a moved book may.
-        match (trigger, repeated) {
-            (Trigger::Read(read), true) => {
-                self.tallied.add_repeated(read.symbol(), read.at(), latency)
+        // A read repeating the last decision is only tallied, since a liquid name's every quote is a read, unless its
+        // forecast moved past its own noise; it still trades below, as an unchanged target against a moved book may.
+        let journaled_forecast = match (trigger, scored) {
+            (Trigger::Read(read), Some(scored)) => {
+                let noise = self.forecasts.entry(read.symbol().clone()).or_default();
+                match (repeated, noise.observe(scored.forecast())) {
+                    (false, _) => Some(ForecastRead::new(scored, ForecastJournaled::Decided)),
+                    (true, Some(journaled)) => Some(ForecastRead::new(scored, journaled)),
+                    (true, None) => None,
+                }
             }
-            (Trigger::Read(_), false) | (Trigger::Bar { .. }, _) => {
+            (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => None,
+        };
+        match (trigger, repeated, journaled_forecast) {
+            (Trigger::Read(read), true, None) => self.tallied.add_repeated(read.symbol(), read.at(), latency),
+            (Trigger::Read(_), true | false, Some(_))
+            | (Trigger::Read(_), false, None)
+            | (Trigger::Bar { .. }, _, _) => {
+                let decided = match journaled_forecast {
+                    Some(forecast) => decided.with_forecast(forecast),
+                    None => decided,
+                };
                 if let Err(error) = journal.append(now, Observation::TargetDecided(decided.clone()))
                 {
                     self.halt(journal, journal_refused(&error));
                     return Err(SessionError::Journal(JournalFailure::before_any_order(
                         error,
                     )));
+                }
+                match (trigger, journaled_forecast) {
+                    (Trigger::Read(read), Some(forecast)) => self
+                        .forecasts
+                        .entry(read.symbol().clone())
+                        .or_default()
+                        .journaled(forecast.forecast().forecast()),
+                    (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => {}
                 }
                 self.last_journaled = Some(decided);
             }

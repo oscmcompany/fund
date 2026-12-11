@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
+use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
@@ -376,6 +377,9 @@ pub struct TargetDecided {
     solver: Solver,
     #[serde(flatten)]
     decision: Decision,
+    /// The deciding read's forecast; `None` at a bar, a read unscored, or a record journaled before forecasts were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forecast: Option<ForecastRead>,
 }
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
@@ -434,7 +438,23 @@ impl TargetDecided {
             barred,
             solver,
             decision,
+            forecast: None,
         }
+    }
+
+    /// The decision journaled with its read's `forecast`.
+    pub fn with_forecast(mut self, forecast: ForecastRead) -> Self {
+        self.forecast = Some(forecast);
+        self
+    }
+
+    /// What woke the decision, `Predated` on a record journaled before triggers were.
+    pub fn trigger(&self) -> &SinceSchema<DecisionTrigger> {
+        &self.trigger
+    }
+
+    pub fn forecast(&self) -> Option<ForecastRead> {
+        self.forecast
     }
 
     /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when; a

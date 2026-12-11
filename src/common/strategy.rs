@@ -14,6 +14,7 @@ use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::Admitted;
 use crate::common::cost::model::CostModel;
+use crate::common::drift::Forecast;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
@@ -73,7 +74,7 @@ pub trait Decide {
 /// ```compile_fail,E0624
 /// let forged = fund::common::strategy::Paper::attested();
 /// ```
-// Built only by `broker::PaperAccount::paper`, which `tests/test_priced_decide.rs` enforces.
+// Built only by `broker::AlpacaAccount::paper`, which `tests/test_priced_decide.rs` enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Paper(());
 
@@ -179,6 +180,8 @@ pub enum EntryRefusal {
 pub struct Decided {
     wants: BTreeMap<Symbol, Want>,
     tally: ViabilityTally,
+    /// The forecast the deciding read was scored to, `None` at a bar or a read the model did not score.
+    forecast: Option<Forecast>,
 }
 
 impl Decided {
@@ -250,6 +253,7 @@ impl Decided {
                 })
                 .collect(),
             tally: ViabilityTally::default(),
+            forecast: None,
         }
     }
 
@@ -265,6 +269,16 @@ impl Decided {
 
     pub fn tally(&self) -> ViabilityTally {
         self.tally
+    }
+
+    /// The decision as read at `forecast`.
+    pub fn forecasting(mut self, forecast: Option<Forecast>) -> Self {
+        self.forecast = forecast;
+        self
+    }
+
+    pub fn forecast(&self) -> Option<Forecast> {
+        self.forecast
     }
 
     /// The holdings wanted, for risk and the orders.
@@ -319,9 +333,11 @@ pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progres
             Some((symbol.clone(), want))
         })
         .collect();
+    // The incoming decision's forecast is the read's when both scored it.
     Decided {
         wants,
         tally: from.tally.combine(to.tally),
+        forecast: to.forecast.or(from.forecast),
     }
 }
 

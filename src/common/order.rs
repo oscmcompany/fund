@@ -795,6 +795,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
             | Ok(Observation::ViabilityRead(_))
             | Ok(Observation::ReadsTallied(_))
             | Ok(Observation::MarkoutRead(_))
+            | Ok(Observation::DriftRead(_))
             | Ok(Observation::SessionClosed(_)) => {}
             Err(event_type) => *unread.entry(event_type).or_default() += 1,
         }
@@ -1066,6 +1067,7 @@ pub enum OrderTrouble {
 #[serde(rename_all = "snake_case")]
 pub enum BrokerFailure {
     NotPaper,
+    NotLive,
     Unanswered {
         cause: String,
     },

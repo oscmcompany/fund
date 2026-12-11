@@ -1,6 +1,6 @@
-//! Trades one session on the paper account: streams the SIP into a fold opened on the archive's bars, decides on its
-//! reads when the playbook forecasts and on each decision bar built from the streamed trades, until the close. Exits 0
-//! at the close, or with no session, with every record shipped; 1 when it halted, stopped or did not ship; 2 unstarted.
+//! Trades one session on the Alpaca account its parameters state: streams the SIP into a fold opened on the archive's
+//! bars and decides on its reads and each built decision bar until the close. Exits 0 at the close or with no session,
+//! every record shipped; 1 when it halted, stopped or did not ship; 2 unstarted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -13,12 +13,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::MissedTickBehavior;
 use tracing::Instrument;
 
-use fund::broker::{Broker, BrokerError, PaperAccount};
+use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use fund::common::cost::refit::{
     CostModelRefitRefused, CostModelRefitted, RefitRefusal, Step, Walk, costed, folded, folding,
 };
+use fund::common::drift::drift;
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
@@ -51,7 +52,7 @@ use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
 use fund::common::viability::{CoverageRead, CoverageSource};
 use fund::execution::CachedTradability;
-use fund::ingest::alpaca::Alpaca;
+use fund::ingest::alpaca::{Account, Alpaca};
 use fund::ingest::{FetchError, VariableRefusal};
 use fund::journal::Journal;
 use fund::records::{RefusedToStart, resolved, ship_logged, start};
@@ -237,8 +238,8 @@ enum StartRefusal {
     CostAbsent { key: ConfigurationKey },
     #[error("the cost model was refused: {0}")]
     Cost(CostOpenRefusal),
-    #[error("the paper account refused: {0}")]
-    NotPaper(BrokerError),
+    #[error("the {stated} account refused: {error}")]
+    Account { stated: Account, error: BrokerError },
     #[error("the calendar was not read: {0}")]
     Calendar(FetchError),
     #[error("the session closed at {close}")]
@@ -534,15 +535,15 @@ async fn trade(
             return Err(refused(StartRefusal::Alpaca(refusal)));
         }
     };
-    let broker =
-        PaperAccount::new(account).map_err(|error| refused(StartRefusal::NotPaper(error)))?;
+    let broker = AlpacaAccount::new(account, parameters.account()).map_err(|error| {
+        refused(StartRefusal::Account {
+            stated: parameters.account(),
+            error,
+        })
+    })?;
     let opened = read_models(profile, &playbook).await.map_err(refused)?;
     let strategy: Played = playbook
-        .play(
-            parameters.universe().symbols(),
-            &opened,
-            Some(broker.paper()),
-        )
+        .play(parameters.universe().symbols(), &opened, broker.paper())
         .map_err(|refusal| refused(StartRefusal::Play(refusal)))?;
     let calendar = rest
         .calendar(
@@ -788,6 +789,7 @@ async fn trade(
     // Every way out of a session that opened, an error's and a terminate signal's included, ends its markouts and
     // refits, so no stop leaves a fill of this run out of the loop; a refit refused here is the next run's to fold.
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
+    journal_drift(today, journal);
     *refit_refused = refit_cost(&broker, profile, playbook.cost(), today, journal)
         .await
         .err();
@@ -838,7 +840,7 @@ fn grace_remaining(now: DateTime<Utc>, close: DateTime<Utc>) -> Option<Duration>
 /// at a halt or the close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
 async fn journal_viability<D: Decide>(
     session: &mut Session<D>,
-    broker: &CachedTradability<PaperAccount>,
+    broker: &CachedTradability<AlpacaAccount>,
     opened: &Book,
     today: SessionDate,
     trade_size: Option<DollarVolume>,
@@ -900,6 +902,22 @@ async fn journal_unfollowed(
         if let Err(error) = journal.append(Utc::now(), observation) {
             tracing::error!(%error, "Unfollowed fill was not journaled");
         }
+    }
+}
+
+/// Journals the session's drift read from its journal once every markout is in; an unread journal or a refused write
+/// is logged, and the next run's end reads the session again.
+fn journal_drift(today: SessionDate, journal: &mut Journal) {
+    let lines = match journal.session_lines(today) {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::error!(%error, "Drift not read: the journal did not read");
+            return;
+        }
+    };
+    let read = drift(today, &lines);
+    if let Err(error) = journal.append(Utc::now(), Observation::DriftRead(read)) {
+        tracing::error!(%error, "Drift read was not journaled");
     }
 }
 
@@ -1269,7 +1287,14 @@ mod tests {
             },
             StartRefusal::PlaybookNotText(String::from_utf8(vec![0xff]).unwrap_err()),
             StartRefusal::Playbook(PlaybookRefusal::Empty),
-            StartRefusal::NotPaper(BrokerError::NotPaper),
+            StartRefusal::Account {
+                stated: Account::Paper,
+                error: BrokerError::NotPaper,
+            },
+            StartRefusal::Account {
+                stated: Account::Live,
+                error: BrokerError::NotLive,
+            },
             StartRefusal::Calendar(FetchError::Refused {
                 status: 503,
                 body: "busy".to_string(),
@@ -1308,6 +1333,7 @@ mod tests {
                 "the playbook is not UTF-8 text: invalid utf-8 sequence of 1 bytes from index 0",
                 "the playbook was refused: the playbook has no entries",
                 "the paper account refused: the Alpaca keys trade live, not on paper",
+                "the live account refused: the Alpaca keys trade on paper, not live",
                 "the calendar was not read: refused with 503: busy",
                 "the session closed at 2026-10-08 20:00:00 UTC",
                 "the conditions were not read: no conditions table in the archive",

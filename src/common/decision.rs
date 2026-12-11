@@ -7,6 +7,7 @@ use crate::common::book::Side;
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, ExpectRefusal, expect};
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::drift::{Forecast, Priced};
 use crate::common::fold::halt::{HaltSignal, HaltState};
 use crate::common::fold::read::{Feature, Read};
 use crate::common::laboratory::entry::{basis_points_millionths, displayed, trailing_spread};
@@ -260,16 +261,24 @@ pub fn assess(
     read: &Read,
     buffer: &mut Vec<f64>,
 ) -> Result<Admitted, Declined> {
-    match read.halted() {
-        HaltState::Halted(signal) => return Err(Declined::Halted { signal }),
-        HaltState::Trading => {}
-    }
-    let touch = read.touch().standing().ok_or(Declined::Untouched)?;
-    let trailing = read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
-    let basis_points = model.score(read, buffer).ok_or(Declined::Unscored)?;
-    let forecast = forecast_per_share(basis_points, &touch)
-        .ok_or(Declined::ForecastOutOfRange { basis_points })?;
-    Ok(expect(cost, read.symbol(), &touch, trailing, forecast)?.admit()?)
+    assessed(model, cost, read, buffer).admitted
+}
+
+/// What assessing a read saw: its forecast when scored, and whether its candidate was admitted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assessed {
+    pub forecast: Option<Forecast>,
+    pub admitted: Result<Admitted, Declined>,
+}
+
+/// `assess` with the forecast it read, kept whether or not the candidate was admitted.
+pub fn assessed(
+    model: &ForecastModel,
+    cost: &CostModel,
+    read: &Read,
+    buffer: &mut Vec<f64>,
+) -> Assessed {
+    todo!()
 }
 
 /// Fixtures for the live decision's tests: a ridge reading quote imbalance, a cost model and a read at a quoted touch.
