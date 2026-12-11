@@ -16,12 +16,12 @@ use tracing::Instrument;
 use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::lineage::{
-    Chain, CostModelFollowed, CostRule, Followed, Journaled, LineageRead, RootRefusal, follow,
-    sessions,
+    Chain, CostModelFollowed, CostRule, Followed, Journaled, LineageRead, RootRefusal, Step, Walk,
+    follow, sessions,
 };
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use fund::common::cost::refit::{
-    CostModelRefitRefused, Reach, RefitRefusal, Refitting, Step, Walk, next_version, origin,
+    CostModelRefitRefused, Reach, RefitRefusal, Refitting, next_version, origin,
 };
 use fund::common::drift::drift;
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
@@ -244,10 +244,6 @@ enum StartRefusal {
     Cost(CostOpenRefusal),
     #[error("the cost model's versions were not read: {0}")]
     CostVersionsUnread(RefitRefusal),
-    #[error("the shipped journals were not listed: {0}")]
-    CostJournalsUnlisted(String),
-    #[error("the journal of {session} was not read: {cause}")]
-    CostJournalUnread { session: SessionDate, cause: String },
     #[error("the cost lineage's root was refused: {0}")]
     CostRoot(RootRefusal),
     #[error("the calendar was not read: {0}")]
@@ -345,15 +341,31 @@ fn ending(traded: &Result<Ran, Stopped>) -> SessionEnding {
 
 /// The cost model version a run prices with, as its playbook's rule reached it, which the run's refit folds into.
 enum CostChosen {
-    Pinned(CostPin),
+    Pinned { pin: CostPin, model: CostModel },
     Lineage(Box<Followed>),
 }
 
 impl CostChosen {
+    /// The model every decision of the run is priced with.
+    fn model(&self) -> &CostModel {
+        match self {
+            Self::Pinned { model, .. } => model,
+            Self::Lineage(followed) => followed.model(),
+        }
+    }
+
+    /// The record journaled at the run's start, naming the version chosen.
+    fn record(&self) -> CostModelFollowed {
+        match self {
+            Self::Pinned { pin, .. } => CostModelFollowed::pinned(pin),
+            Self::Lineage(followed) => followed.record().clone(),
+        }
+    }
+
     /// The name the run's refit writes under, which a refused refit's record names.
     fn name(&self) -> &ModelName {
         match self {
-            Self::Pinned(pin) => pin.key().name(),
+            Self::Pinned { pin, .. } => pin.key().name(),
             Self::Lineage(followed) => followed.record().chosen().key().name(),
         }
     }
@@ -364,7 +376,7 @@ impl CostChosen {
 async fn read_playbook(
     profile: &Bucket,
     journal: &mut Journal,
-) -> Result<(Playbook, CostModel, CostChosen), StartRefusal> {
+) -> Result<(Playbook, CostChosen), StartRefusal> {
     let key = ConfigurationKey::Playbook;
     let bytes = match profile.get(&key).await {
         Ok(Some(bytes)) => bytes,
@@ -373,7 +385,7 @@ async fn read_playbook(
     };
     let contents = String::from_utf8(bytes).map_err(StartRefusal::PlaybookNotText)?;
     let playbook = Playbook::parse(&contents).map_err(StartRefusal::Playbook)?;
-    let (followed, cost, chosen) = match playbook.cost() {
+    let chosen = match playbook.cost() {
         CostRule::Pinned(pin) => {
             let key = ConfigurationKey::CostModel(pin.key().clone());
             let bytes = match profile.get(&key).await {
@@ -381,22 +393,17 @@ async fn read_playbook(
                 Ok(None) => return Err(StartRefusal::CostAbsent { key }),
                 Err(error) => return Err(StartRefusal::CostUnread(error)),
             };
-            let cost = CostModel::open(pin, &bytes).map_err(StartRefusal::Cost)?;
-            (
-                CostModelFollowed::pinned(pin),
-                cost,
-                CostChosen::Pinned(pin.clone()),
-            )
+            let model = CostModel::open(pin, &bytes).map_err(StartRefusal::Cost)?;
+            CostChosen::Pinned {
+                pin: pin.clone(),
+                model,
+            }
         }
         CostRule::Lineage { root } => {
-            let followed = follow_lineage(profile, journal, root).await?;
-            (
-                followed.record().clone(),
-                followed.model().clone(),
-                CostChosen::Lineage(Box::new(followed)),
-            )
+            CostChosen::Lineage(Box::new(follow_lineage(profile, journal, root).await?))
         }
     };
+    let followed = chosen.record();
     let version = followed.chosen().key().version().get();
     let length = followed.length().get();
     match followed.chain() {
@@ -427,7 +434,7 @@ async fn read_playbook(
             Observation::CostModelFollowed(Box::new(followed)),
         )
         .map_err(StartRefusal::Journal)?;
-    Ok((playbook, cost, chosen))
+    Ok((playbook, chosen))
 }
 
 /// The newest version a verified chain reaches from `root`, read newest first through the root and the versions below it
@@ -444,27 +451,47 @@ async fn follow_lineage(
     })
     .await
     .map_err(StartRefusal::CostVersionsUnread)?;
-    let shipped = shipped_sessions(profile)
-        .await
-        .map_err(StartRefusal::CostJournalsUnlisted)?;
+    let shipped = shipped_sessions(profile).await;
+    let journaled = boot_journaled(
+        sessions(root, &versions),
+        shipped,
+        async |shipped, session| session_journal(profile, journal, shipped, session).await,
+    )
+    .await;
+    follow(root, &versions, &journaled).map_err(StartRefusal::CostRoot)
+}
+
+/// What the journals of `sessions` hold for following a lineage at boot, each read by `read` beside the sessions
+/// `shipped` lists. A failed listing leaves this host's own journals, and a journal that does not read holds nothing,
+/// each logged: a link it vouched for is then refused at its own version and the run follows the version below, where
+/// refusing the run would repeat on every boot until an operator re-rooted.
+async fn boot_journaled(
+    sessions: BTreeSet<SessionDate>,
+    shipped: Result<BTreeSet<SessionDate>, BucketError>,
+    read: impl AsyncFn(&BTreeSet<SessionDate>, SessionDate) -> Result<SessionLines, String>,
+) -> Journaled {
+    let shipped = shipped.unwrap_or_else(|error| {
+        tracing::error!(%error, "Cost lineage reads this host's journals alone: the shipped ones were not listed");
+        BTreeSet::new()
+    });
     let mut journaled = Journaled::default();
-    for session in sessions(root, &versions) {
-        let lines = session_journal(profile, journal, &shipped, session)
-            .await
-            .map_err(|cause| StartRefusal::CostJournalUnread { session, cause })?
-            .lines();
+    for session in sessions {
+        let lines = match read(&shipped, session).await {
+            Ok(lines) => lines.lines(),
+            Err(cause) => {
+                tracing::error!(%cause, %session, "Cost lineage reads a journal as holding nothing: it did not read");
+                Vec::new()
+            }
+        };
         journaled = journaled.combine(Journaled::of(session, &lines));
     }
-    follow(root, &versions, &journaled).map_err(StartRefusal::CostRoot)
+    journaled
 }
 
 /// The sessions whose journal this host shipped to the profile bucket, listed rather than probed, since a read of a
 /// session never shipped is refused under the trader's grant rather than answered absent.
-async fn shipped_sessions(profile: &Bucket) -> Result<BTreeSet<SessionDate>, String> {
-    let listed = profile
-        .list(&SeriesPrefix::journals(Host::Trader))
-        .await
-        .map_err(|error| error.to_string())?;
+async fn shipped_sessions(profile: &Bucket) -> Result<BTreeSet<SessionDate>, BucketError> {
+    let listed = profile.list(&SeriesPrefix::journals(Host::Trader)).await?;
     Ok(listed_sessions(&listed))
 }
 
@@ -756,7 +783,7 @@ async fn trade(
     refit_refused: &mut Option<RefitRefusal>,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
-    let (playbook, cost, chosen) = read_playbook(profile, journal).await.map_err(refused)?;
+    let (playbook, chosen) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
     // The stated account alone picks the trading API, so `ALPACA_IS_PAPER` is never read on this path.
     let stated = parameters.account();
@@ -905,7 +932,7 @@ async fn trade(
     let forecasts = playbook.forecasts();
     let mut session = Session::new(
         strategy,
-        cost,
+        chosen.model().clone(),
         parameters.settings(),
         calendar.clone(),
         today,
@@ -1198,7 +1225,7 @@ async fn refit_and_write(
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
     let refitting = match chosen {
-        CostChosen::Pinned(pin) => {
+        CostChosen::Pinned { pin, .. } => {
             let mut walk = Walk::new(today);
             let stored = match stored_costs(profile, pin.key().name(), |key, bytes| {
                 Ok(walk.step(&CostPin::of(key.clone(), bytes), &origin(key, bytes)?))
@@ -1213,7 +1240,7 @@ async fn refit_and_write(
             let (versions, reach) = stored?;
             let (journals, absent) =
                 session_journals(profile, journal, calendar, reach.since(), today).await?;
-            next_version(pin, &versions, reach, absent, &journals, today)?
+            next_version(pin, &versions, reach, absent, &journals, today, Utc::now())?
         }
         CostChosen::Lineage(followed) => {
             let reach = reach(&followed.walk(today), journal, today);
@@ -1222,7 +1249,8 @@ async fn refit_and_write(
             let reach = reach?;
             let (journals, absent) =
                 session_journals(profile, journal, calendar, reach.since(), today).await?;
-            followed.next_version(reach, absent, &journals, today)?
+            let newest = newest_cost(profile, followed.record().chosen().key()).await?;
+            followed.next_version(&newest, reach, absent, &journals, today, Utc::now())?
         }
     };
     let next = match refitting {
@@ -1234,9 +1262,10 @@ async fn refit_and_write(
     };
     let version = next.key.version();
     let reach = next.refitted.reach().cloned();
+    // Journaled at the instant whose session the version names, so the record is filed in a journal the lineage reads.
     journal
         .append(
-            Utc::now(),
+            next.at,
             Observation::CostModelRefitted(Box::new(next.refitted)),
         )
         .map_err(|error| RefitRefusal::NotJournaled {
@@ -1294,9 +1323,12 @@ async fn session_journals(
     since: SessionDate,
     today: SessionDate,
 ) -> Result<(Vec<(SessionDate, Vec<ReadLine>)>, BTreeSet<SessionDate>), RefitRefusal> {
-    let shipped = shipped_sessions(profile)
-        .await
-        .map_err(|cause| RefitRefusal::JournalsUnlisted { cause })?;
+    let shipped =
+        shipped_sessions(profile)
+            .await
+            .map_err(|error| RefitRefusal::JournalsUnlisted {
+                cause: error.to_string(),
+            })?;
     let mut found = Vec::new();
     let mut session = since;
     while session <= today {
@@ -1314,6 +1346,26 @@ async fn session_journals(
         );
     }
     Ok((journals, absent))
+}
+
+/// The newest version stored under `chosen`'s name, `chosen` itself when none newer is listed, listed when the refit
+/// runs so a version another host stored since the run followed its lineage is written after rather than onto.
+async fn newest_cost(profile: &Bucket, chosen: &CostKey) -> Result<CostKey, RefitRefusal> {
+    let listed = profile
+        .list(&SeriesPrefix::cost_versions(chosen.name()))
+        .await
+        .map_err(|error| RefitRefusal::VersionsUnlisted {
+            cause: error.to_string(),
+        })?;
+    Ok(listed
+        .iter()
+        .filter_map(|path| ConfigurationKey::cost_model(path))
+        .fold(chosen.clone(), |newest, key| {
+            match key.version() > newest.version() {
+                true => key,
+                false => newest,
+            }
+        }))
 }
 
 /// The stored versions under `name` with their bytes, newest first, read down to the first at which `walk` ends, so the
@@ -1879,6 +1931,30 @@ mod tests {
             Observation::CostModelFollowed(Box::new(CostModelFollowed::pinned(&pin))),
         );
         lines(&record.encode()).remove(0)
+    }
+
+    /// At boot a shipped listing that failed leaves this host's journals alone to read, and a journal that did not read
+    /// holds nothing, so a link it vouched for is refused at its own version and the run follows the version below
+    /// rather than refusing to start on every boot.
+    #[tokio::test]
+    async fn test_a_journal_unread_at_boot_holds_nothing_rather_than_refusing_the_run() {
+        let journaled = boot_journaled(
+            BTreeSet::from([session(5), session(6)]),
+            Err(BucketError::List {
+                series: SeriesPrefix::journals(Host::Trader),
+                reason: "listing the journals failed".to_string(),
+            }),
+            async |shipped: &BTreeSet<SessionDate>, read: SessionDate| match (
+                shipped.is_empty(),
+                read == session(5),
+            ) {
+                (true, true) => Err("the journal of 2026-10-05 did not read".to_string()),
+                (true, false) => Ok(SessionLines::Found(vec![record_line(1, 1)])),
+                (false, true | false) => panic!("no session was listed"),
+            },
+        )
+        .await;
+        assert_eq!(journaled, Journaled::of(session(6), &[record_line(1, 1)]));
     }
 
     /// A host started within a session another host shipped reads both hosts' records, each once, and its own alone

@@ -159,11 +159,11 @@ impl JournalFailure {
 
 /// Sends the orders that take `book` to `target` that the guard passes at `prices`, journaling held-back ones first, in
 /// waves of reducing legs before increasing ones, sells before buys, each wave's orders followed at once and their
-/// fills read together once all have closed. Execution stops after a wave with an unresolved order, a submission the
-/// journal refuses still follows those of its wave already journaled, ids come from `sequence`, and an open beyond zero
-/// is held unless the close before it filled whole. A failed tradability read holds every order as unread; each
-/// submission carries its top of book from `quotes`, or why it had none, and its entry spread, priced by `Pricing::of`,
-/// which holds an increasing leg that no standing quote prices or whose touch rounds to no limit.
+/// fills read together once all have closed. Execution stops after a wave with an unresolved order or a journal
+/// refusal, every record of the wave attempted first, ids come from `sequence`, and an open beyond zero is held unless
+/// the close before it filled whole. A failed tradability read holds every order as unread; each submission carries its
+/// top of book from `quotes`, or why it had none, and its entry spread, priced by `Pricing::of`, which holds an
+/// increasing leg that no standing quote prices or whose touch rounds to no limit.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -253,11 +253,10 @@ pub async fn execute(
         let acknowledge = |acknowledged: OrderAcknowledged| {
             let mut held = journaling.borrow_mut();
             let (journal, refused) = &mut *held;
-            if refused.is_none()
-                && let Err(error) =
-                    journal.append(Utc::now(), Observation::OrderAcknowledged(acknowledged))
+            if let Err(error) =
+                journal.append(Utc::now(), Observation::OrderAcknowledged(acknowledged))
             {
-                *refused = Some(error);
+                refused.get_or_insert(error);
             }
         };
         let followed = futures_util::future::join_all(
@@ -268,11 +267,7 @@ pub async fn execute(
         .await;
         let (_, unacknowledged) = journaling.into_inner();
         let followed = with_fills(broker, followed, patience).await;
-        // Submissions already journaled are still sent, so no write-ahead record is left without its order.
-        if let Some(error) = refused.or(unacknowledged) {
-            outcomes.extend(followed.into_iter().map(|(_, outcome)| outcome));
-            return Err(JournalFailure::new(outcomes, error));
-        }
+        let mut refused = refused.or(unacknowledged);
         let mut stop = false;
         let mut journaled = Vec::new();
         // Every order of the wave was followed, so each outcome is kept before any is journaled.
@@ -289,10 +284,14 @@ pub async fn execute(
             outcomes.push(outcome);
             journaled.extend(observations);
         }
+        // The journal reopens on the next write, so every record is attempted after a refused one.
         for observation in journaled {
             if let Err(error) = journal.append(Utc::now(), observation) {
-                return Err(JournalFailure::new(outcomes, error));
+                refused.get_or_insert(error);
             }
+        }
+        if let Some(error) = refused {
+            return Err(JournalFailure::new(outcomes, error));
         }
         if stop {
             break;
@@ -2719,6 +2718,46 @@ mod tests {
             ["tradability_read", "order_submitted", "order_acknowledged"]
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A journal refusing one acknowledgement still journals the wave's other acknowledgement and every order's close
+    /// and fill, since the journal reopens on the next write, and hands back the refusal so the run halts.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_refused_acknowledgement_leaves_the_waves_other_records_journaled() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1); 2], &[]);
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        // The tradability read and two submissions are the first three records; the first acknowledgement is refused.
+        journal.refuse_only(4);
+        let halted = execute(
+            &broker,
+            &mut journal,
+            &mut OrderSequence::default(),
+            &Book::default(),
+            &buying(&["AAPL", "SPY"], 1),
+            &BTreeMap::new(),
+            &Quoted,
+            wide(),
+            patient(),
+        )
+        .await
+        .unwrap_err();
+        let events = journaled(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            events,
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed",
+                "order_filled",
+                "order_closed",
+                "order_filled"
+            ]
+        );
+        assert_eq!(halted.outcomes.len(), 2);
     }
 
     /// A journal refusing an acknowledgement still hands back every outcome of the wave before the halt.

@@ -851,10 +851,16 @@ impl CostModel {
 
     /// The bytes of a refit stored with its `folding`.
     pub fn encode_folding(&self, folding: &Folding) -> Vec<u8> {
-        self.encode_with(Some(folding.clone()))
+        self.encode_with(Some(FoldingFields::Linked(folding.clone())))
     }
 
-    fn encode_with(&self, folding: Option<Folding>) -> Vec<u8> {
+    /// The bytes a refit stored with its `folding` before refits named their prior, as #1472's writer wrote them.
+    #[cfg(test)]
+    pub(crate) fn encode_unlinked(&self, folding: &UnlinkedFolding) -> Vec<u8> {
+        self.encode_with(Some(FoldingFields::Unlinked(folding.clone())))
+    }
+
+    fn encode_with(&self, folding: Option<FoldingFields>) -> Vec<u8> {
         let basis = match &self.basis {
             CostBasis::ByName(estimates) => BasisFields::ByName(
                 estimates
@@ -878,7 +884,7 @@ impl CostModel {
         serde_json::to_vec_pretty(&CostModelFields {
             basis,
             fees: self.fees,
-            folding: folding.map(FoldingFields::Linked),
+            folding,
         })
         .expect("a cost model serializes to JSON")
     }

@@ -4,11 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use std::num::NonZeroU32;
 
-use super::lineage::CostModelFollowed;
 use super::model::{CostKey, CostModel, CostPin, Folding, KeyedEstimate, Origin};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
@@ -173,13 +173,6 @@ pub fn origin(key: &CostKey, bytes: &[u8]) -> Result<Origin, RefitRefusal> {
     })
 }
 
-/// Whether a walk goes on past the version it just took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    Continue,
-    End,
-}
-
 /// Where a refit's reading of the journals begins, and why, as its record names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "since", rename_all = "snake_case")]
@@ -204,104 +197,6 @@ impl Reach {
             | Self::Followed { session, .. }
             | Self::Unfollowed { session } => *session,
         }
-    }
-}
-
-/// A newest-first walk of the stored versions under one name for a refit in `today`. It anchors at the newest version
-/// an earlier session's refit wrote, whose session is the first whose journal the refit reads, since every run of a
-/// session before it was in reach of that refit, and ends at the first version written before that session, which no
-/// run since can be named by; the uploads it passes before anchoring are where an unanchored refit's runs begin.
-/// Assumes versions are numbered in the order they were written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Walk {
-    today: SessionDate,
-    anchor: Option<SessionDate>,
-    uploads: Vec<CostPin>,
-}
-
-impl Walk {
-    pub fn new(today: SessionDate) -> Self {
-        Self {
-            today,
-            anchor: None,
-            uploads: Vec::new(),
-        }
-    }
-
-    /// Takes the next older version, stored as `pin`, and its origin; an upload names no run and so never ends the
-    /// walk.
-    pub fn step(&mut self, pin: &CostPin, origin: &Origin) -> Step {
-        let session = match origin {
-            Origin::Uploaded => {
-                if self.anchor.is_none() {
-                    self.uploads.push(pin.clone());
-                }
-                return Step::Continue;
-            }
-            Origin::Refitted(folding) => folding.session,
-            Origin::Unlinked(folding) => folding.session,
-        };
-        match self.anchor {
-            None => {
-                if session < self.today {
-                    self.anchor = Some(session);
-                }
-                Step::Continue
-            }
-            Some(anchor) if session < anchor => Step::End,
-            Some(_) => Step::Continue,
-        }
-    }
-
-    /// Whether `reach` reads the journals before `today`: no earlier session's refit anchored the walk and it passed an
-    /// upload.
-    pub fn searches(&self) -> bool {
-        self.anchor.is_none() && !self.uploads.is_empty()
-    }
-
-    /// Where the refit's reading begins: the anchor's session; with none, the earliest session of `journals` through
-    /// `today` in which a run followed an upload the walk passed, since a refused refit after an upload leaves its
-    /// session's runs to the next; and with no journal naming one, `today`.
-    pub fn reach(&self, journals: &[(SessionDate, Vec<ReadLine>)]) -> Reach {
-        match self.anchor {
-            Some(session) => Reach::Refitted { session },
-            None => self.first_followed(journals),
-        }
-    }
-
-    /// The earliest session of `journals` through `today` in which a run followed an upload the walk passed, or
-    /// `today` when none did.
-    fn first_followed(&self, journals: &[(SessionDate, Vec<ReadLine>)]) -> Reach {
-        journals
-            .iter()
-            .filter(|(session, _)| *session <= self.today)
-            .filter_map(|(session, lines)| Some((*session, self.followed_upload(lines)?)))
-            .min_by_key(|(session, _)| *session)
-            .map_or(
-                Reach::Unfollowed {
-                    session: self.today,
-                },
-                |(session, upload)| Reach::Followed { upload, session },
-            )
-    }
-
-    /// The upload the walk passed that a `cost_model_followed` record of `lines` names, if any does.
-    fn followed_upload(&self, lines: &[ReadLine]) -> Option<CostPin> {
-        lines.iter().find_map(|line| {
-            let line = match line {
-                ReadLine::Read(line) => line,
-                ReadLine::Unreadable { .. } => return None,
-            };
-            if line.event_type() != "cost_model_followed" {
-                return None;
-            }
-            let followed: CostModelFollowed =
-                serde_json::from_value(line.payload().clone()).ok()?;
-            self.uploads
-                .iter()
-                .find(|upload| *upload == followed.chosen())
-                .cloned()
-        })
     }
 }
 
@@ -574,11 +469,13 @@ impl CostModelRefitted {
     }
 }
 
-/// The version a refit writes next: its key and bytes, and the record journaled before they are written.
+/// The version a refit writes next: its key and bytes, and the record journaled at `at`, the instant whose session the
+/// bytes name, before they are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextVersion {
     pub key: CostKey,
     pub bytes: Vec<u8>,
+    pub at: DateTime<Utc>,
     pub refitted: CostModelRefitted,
 }
 
@@ -589,9 +486,9 @@ pub enum Refitting {
     NothingCosted { uncosted: Tally<Uncosted> },
 }
 
-/// Refits `model`, stored as `prior`, with the `costed` fills into version `key`, naming `prior`, `session` and the runs
-/// folded by their sessions, and journaling where `reach` began and the trading days `absent` skipped; the writer both
-/// cost rules share.
+/// Refits `model`, stored as `prior`, with the `costed` fills into version `key`, naming `prior`, the runs folded by
+/// their sessions and the session of `at`, the instant its record is journaled at and so the session whose journal
+/// files it, and journaling where `reach` began and the trading days `absent` skipped; the writer both cost rules share.
 pub fn refit_into(
     prior: CostPin,
     model: &CostModel,
@@ -599,15 +496,16 @@ pub fn refit_into(
     costed: &Costed,
     reach: Reach,
     absent: BTreeSet<SessionDate>,
-    session: SessionDate,
+    at: DateTime<Utc>,
 ) -> NextVersion {
     let refit = model.refit(&costed.fills);
-    let bytes = refit.encode_folding(&costed.folding(prior.clone(), session));
+    let bytes = refit.encode_folding(&costed.folding(prior.clone(), SessionDate::at(at)));
     let pin = CostPin::of(key.clone(), &bytes);
     let refitted = CostModelRefitted::new(prior, pin, reach, absent, &refit, costed);
     NextVersion {
         key,
         bytes,
+        at,
         refitted,
     }
 }
@@ -659,8 +557,8 @@ pub fn reached(
 }
 
 /// Under the exact pin, refits the newest of `versions` from `pin`'s on with the fills `journals` hold from where
-/// `reach` began of every run no version names, into the version after it; `versions` are those a `Walk` for `today`
-/// read, and `absent` the trading days skipped with no journal.
+/// `reach` began through `today` of every run no version names, into the version after it, journaled at `at`;
+/// `versions` are those a `Walk` for `today` read, and `absent` the trading days skipped with no journal.
 pub fn next_version(
     pin: &CostPin,
     versions: &[(CostKey, Vec<u8>)],
@@ -668,6 +566,7 @@ pub fn next_version(
     absent: BTreeSet<SessionDate>,
     journals: &[(SessionDate, Vec<ReadLine>)],
     today: SessionDate,
+    at: DateTime<Utc>,
 ) -> Result<Refitting, RefitRefusal> {
     let costed = costed(&reached(journals, &reach, today), &folded(versions)?);
     if costed.fills.is_empty() {
@@ -678,7 +577,7 @@ pub fn next_version(
     let (prior, model) = newest(versions, pin)?;
     let key = after(prior.key())?;
     Ok(Refitting::Next(Box::new(refit_into(
-        prior, &model, key, &costed, reach, absent, today,
+        prior, &model, key, &costed, reach, absent, at,
     ))))
 }
 
@@ -693,6 +592,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::cost::fees::{FeeRegime, Liquidity, RegulatoryFees};
+    use crate::common::cost::lineage::{Step, Walk};
     use crate::common::cost::model::{CostBasis, CostEstimate, SpreadBins};
     use crate::common::journal::{Record, read};
     use crate::common::market::state::LastQuote;
@@ -1452,7 +1352,17 @@ mod tests {
                      journals: &[(SessionDate, Vec<ReadLine>)],
                      today: SessionDate| {
             let reached = reach(today, stored, journals);
-            match next_version(&pin, stored, reached, BTreeSet::new(), journals, today).unwrap() {
+            match next_version(
+                &pin,
+                stored,
+                reached,
+                BTreeSet::new(),
+                journals,
+                today,
+                today.midnight(),
+            )
+            .unwrap()
+            {
                 Refitting::Next(next) => *next,
                 Refitting::NothingCosted { uncosted } => panic!("{uncosted:?}"),
             }
@@ -1547,6 +1457,7 @@ mod tests {
             BTreeSet::new(),
             &today(&lines),
             day(6),
+            day(6).midnight(),
         )
         .unwrap()
         {
@@ -1587,7 +1498,8 @@ mod tests {
                 reached.clone(),
                 BTreeSet::new(),
                 &today(&unfilled),
-                day(6)
+                day(6),
+                day(6).midnight()
             ),
             Ok(Refitting::NothingCosted {
                 uncosted: Tally::empty()
@@ -1600,7 +1512,8 @@ mod tests {
                 reached.clone(),
                 BTreeSet::new(),
                 &today(&lines),
-                day(6)
+                day(6),
+                day(6).midnight()
             ),
             Err(RefitRefusal::VersionAbsent {
                 version: NonZeroU32::MIN
@@ -1614,7 +1527,8 @@ mod tests {
                 reached,
                 BTreeSet::new(),
                 &today(&lines),
-                day(6)
+                day(6),
+                day(6).midnight()
             ),
             Err(RefitRefusal::NewestUnopened { version, .. }) if version.get() == 1
         ));
@@ -1646,6 +1560,7 @@ mod tests {
                 BTreeSet::new(),
                 &today(&lines),
                 day(6),
+                day(6).midnight(),
             )
             .map(|refitting| match refitting {
                 Refitting::Next(next) => next.refitted.prior().clone(),

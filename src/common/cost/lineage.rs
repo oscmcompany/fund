@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, Origin};
 use super::refit::{
-    CostModelRefitted, Reach, RefitRefusal, Refitting, Step, Walk, after, costed, reached,
-    refit_into,
+    CostModelRefitted, Reach, RefitRefusal, Refitting, after, costed, reached, refit_into,
 };
-use crate::common::journal::{ReadLine, RunId};
+use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::monoid::Monoid;
 use crate::common::time::SessionDate;
@@ -89,7 +89,7 @@ pub struct Journaled {
 }
 
 impl Journaled {
-    /// What `lines`, the journal of `session`, hold, a `cost_model_refitted` payload that does not read naming no
+    /// What `lines`, the journal of `session`, hold, a `cost_model_refitted` line that does not type naming no
     /// version.
     pub fn of(session: SessionDate, lines: &[ReadLine]) -> Self {
         let mut journaled = Self::default();
@@ -103,14 +103,72 @@ impl Journaled {
                 .entry(session)
                 .or_default()
                 .insert(line.run_id());
-            if line.event_type() == "cost_model_refitted" {
-                let refitted = serde_json::from_value::<CostModelRefitted>(line.payload().clone());
-                journaled
-                    .refits
-                    .extend(refitted.ok().map(|refitted| refitted.refit().clone()));
+            match line.typed().ok().and_then(cost_record) {
+                Some(CostRecord::Refitted(refitted)) => {
+                    journaled.refits.push(refitted.refit().clone())
+                }
+                Some(CostRecord::Followed(_)) | None => {}
             }
         }
         journaled
+    }
+}
+
+/// A journal record the lineage reads: a run's choice of version, or a refit's.
+enum CostRecord {
+    Followed(Box<CostModelFollowed>),
+    Refitted(Box<CostModelRefitted>),
+}
+
+/// The cost record `observation` is, if it is one.
+fn cost_record(observation: Observation) -> Option<CostRecord> {
+    match observation {
+        Observation::CostModelFollowed(followed) => Some(CostRecord::Followed(followed)),
+        Observation::CostModelRefitted(refitted) => Some(CostRecord::Refitted(refitted)),
+        Observation::ConfigurationResolved(_)
+        | Observation::PartitionWritten(_)
+        | Observation::PartitionFailed(_)
+        | Observation::ConditionsWritten(_)
+        | Observation::TicksCopied(_)
+        | Observation::TicksFound(_)
+        | Observation::TicksDeleted(_)
+        | Observation::HealFinished(_)
+        | Observation::ArchiveSurveyed(_)
+        | Observation::ViewsChecked(_)
+        | Observation::DatasetRead(_)
+        | Observation::ExperimentRan(_)
+        | Observation::QuestionDeclared(_)
+        | Observation::VerdictReached(_)
+        | Observation::OrderSubmitted(_)
+        | Observation::OrderAcknowledged(_)
+        | Observation::OrderClosed(_)
+        | Observation::OrderFilled(_)
+        | Observation::OrderFillsUnmatched(_)
+        | Observation::FillUncosted(_)
+        | Observation::OrderRefused(_)
+        | Observation::OrderUnresolved(_)
+        | Observation::OrderGuarded(_)
+        | Observation::TradabilityRead(_)
+        | Observation::TradabilityUnread(_)
+        | Observation::BookReconciled(_)
+        | Observation::TargetDecided(_)
+        | Observation::DecisionSkipped(_)
+        | Observation::SessionOpened(_)
+        | Observation::NamesWatched(_)
+        | Observation::BarBuilt(_)
+        | Observation::MinuteAbandoned(_)
+        | Observation::PlaybookRead(_)
+        | Observation::PlaybookUploaded(_)
+        | Observation::ModelUploaded(_)
+        | Observation::CostModelUploaded(_)
+        | Observation::CostModelRefitRefused(_)
+        | Observation::SessionHalted(_)
+        | Observation::BookFlattened(_)
+        | Observation::ViabilityRead(_)
+        | Observation::DriftRead(_)
+        | Observation::ReadsTallied(_)
+        | Observation::MarkoutRead(_)
+        | Observation::SessionClosed(_) => None,
     }
 }
 
@@ -137,12 +195,28 @@ pub enum LinkRefusal {
     /// The version names no prior, as an uploaded version and an unlinked refit do, so it ends the chain.
     #[error("version {version} names no prior")]
     Unlinked { version: NonZeroU32 },
-    /// The version's prior is not the verified version below it.
+    /// The version's prior names another version than the verified one below it, and no verified version a sibling
+    /// linked from.
     #[error("version {version} names version {} as its prior, not version {}", .prior.key().version(), .below.key().version())]
     OffChain {
         version: NonZeroU32,
         prior: CostPin,
         below: CostPin,
+    },
+    /// The version's prior names the verified version below by its key, with other bytes than were verified.
+    #[error("version {version} names version {} with other bytes than were verified as its prior", .below.key().version())]
+    PriorDigest {
+        version: NonZeroU32,
+        prior: CostPin,
+        below: CostPin,
+    },
+    /// The version's prior is a verified version that `sibling`, linked first, already names, so the two fork.
+    #[error(
+        "version {version} forks from version {sibling}, which names the same prior and linked first"
+    )]
+    Forked {
+        version: NonZeroU32,
+        sibling: NonZeroU32,
     },
     /// The version names a run under a session whose journal does not hold it.
     #[error("version {version} names run {run} in {session}, whose journal does not hold it")]
@@ -186,7 +260,19 @@ pub enum RootRefusal {
     #[error("the root's ancestor version {version} is not among the versions read")]
     AncestorAbsent { version: NonZeroU32 },
     #[error("the root's ancestor version {version} was refused: {cause}")]
-    AncestorRefused { version: NonZeroU32, cause: String },
+    AncestorRefused {
+        version: NonZeroU32,
+        cause: AncestorCause,
+    },
+}
+
+/// Why an ancestor the root carries runs from was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AncestorCause {
+    #[error("it is stored as {}, not the {} its descendant names", .stored.as_str(), .named.as_str())]
+    Digest { stored: Digest, named: Digest },
+    #[error("{0}")]
+    Unreadable(CostOpenRefusal),
 }
 
 /// The newest-first read of a lineage's stored versions: on through the root, then below it through every version
@@ -233,6 +319,110 @@ impl LineageRead {
     }
 }
 
+/// Whether a walk goes on past the version it just took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Continue,
+    End,
+}
+
+/// A newest-first walk of the stored versions under one name for a refit in `today`. It anchors at the newest version
+/// an earlier session's refit wrote, whose session is the first whose journal the refit reads, since every run of a
+/// session before it was in reach of that refit, and ends at the first version written before that session, which no
+/// run since can be named by; the uploads it passes before anchoring are where an unanchored refit's runs begin.
+/// Assumes versions are numbered in the order they were written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Walk {
+    today: SessionDate,
+    anchor: Option<SessionDate>,
+    uploads: Vec<CostPin>,
+}
+
+impl Walk {
+    pub fn new(today: SessionDate) -> Self {
+        Self {
+            today,
+            anchor: None,
+            uploads: Vec::new(),
+        }
+    }
+
+    /// Takes the next older version, stored as `pin`, and its origin; an upload names no run and so never ends the
+    /// walk.
+    pub fn step(&mut self, pin: &CostPin, origin: &Origin) -> Step {
+        let session = match origin {
+            Origin::Uploaded => {
+                if self.anchor.is_none() {
+                    self.uploads.push(pin.clone());
+                }
+                return Step::Continue;
+            }
+            Origin::Refitted(folding) => folding.session,
+            Origin::Unlinked(folding) => folding.session,
+        };
+        match self.anchor {
+            None => {
+                if session < self.today {
+                    self.anchor = Some(session);
+                }
+                Step::Continue
+            }
+            Some(anchor) if session < anchor => Step::End,
+            Some(_) => Step::Continue,
+        }
+    }
+
+    /// Whether `reach` reads the journals before `today`: no earlier session's refit anchored the walk and it passed an
+    /// upload.
+    pub fn searches(&self) -> bool {
+        self.anchor.is_none() && !self.uploads.is_empty()
+    }
+
+    /// Where the refit's reading begins: the anchor's session; with none, the earliest session of `journals` through
+    /// `today` in which a run followed an upload the walk passed, since a refused refit after an upload leaves its
+    /// session's runs to the next; and with no journal naming one, `today`.
+    pub fn reach(&self, journals: &[(SessionDate, Vec<ReadLine>)]) -> Reach {
+        match self.anchor {
+            Some(session) => Reach::Refitted { session },
+            None => self.first_followed(journals),
+        }
+    }
+
+    /// The earliest session of `journals` through `today` in which a run followed an upload the walk passed, or
+    /// `today` when none did.
+    fn first_followed(&self, journals: &[(SessionDate, Vec<ReadLine>)]) -> Reach {
+        journals
+            .iter()
+            .filter(|(session, _)| *session <= self.today)
+            .filter_map(|(session, lines)| Some((*session, self.followed_upload(lines)?)))
+            .min_by_key(|(session, _)| *session)
+            .map_or(
+                Reach::Unfollowed {
+                    session: self.today,
+                },
+                |(session, upload)| Reach::Followed { upload, session },
+            )
+    }
+
+    /// The upload the walk passed that a `cost_model_followed` record of `lines` names, if any does.
+    fn followed_upload(&self, lines: &[ReadLine]) -> Option<CostPin> {
+        lines.iter().find_map(|line| {
+            let line = match line {
+                ReadLine::Read(line) => line,
+                ReadLine::Unreadable { .. } => return None,
+            };
+            let followed = match cost_record(line.typed().ok()?)? {
+                CostRecord::Followed(followed) => followed,
+                CostRecord::Refitted(_) => return None,
+            };
+            self.uploads
+                .iter()
+                .find(|upload| *upload == followed.chosen())
+                .cloned()
+        })
+    }
+}
+
 /// The version a run prices with, journaled at its start so a replay opens the same bytes: the rule's root, the version
 /// chosen, how many versions the verified chain holds with the root, and how it was walked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,15 +458,13 @@ impl CostModelFollowed {
 }
 
 /// A lineage followed at a run's start: its record, the chosen version's model, the verified chain's links root first
-/// with where each came from, the runs they folded, and the newest version stored under the root's name, after which
-/// the run's refit writes.
+/// with where each came from, and the runs they folded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Followed {
     record: CostModelFollowed,
     model: CostModel,
     chain: Vec<(CostPin, Origin)>,
     folded: BTreeSet<RunId>,
-    newest: CostKey,
 }
 
 impl Followed {
@@ -302,14 +490,17 @@ impl Followed {
     }
 
     /// Refits the chosen version, never a newer one above a refused link, with the fills `journals` hold from where
-    /// `reach` began of every run the verified chain has not folded, into the version after the newest stored, naming
-    /// the chosen as its prior.
+    /// `reach` began through `today` of every run the verified chain has not folded, into the version after `newest`,
+    /// the newest stored when the refit runs rather than when the lineage was followed, naming the chosen as its prior
+    /// and journaled at `at`.
     pub fn next_version(
         &self,
+        newest: &CostKey,
         reach: Reach,
         absent: BTreeSet<SessionDate>,
         journals: &[(SessionDate, Vec<ReadLine>)],
         today: SessionDate,
+        at: DateTime<Utc>,
     ) -> Result<Refitting, RefitRefusal> {
         let costed = costed(&reached(journals, &reach, today), &self.folded);
         if costed.fills().is_empty() {
@@ -317,7 +508,7 @@ impl Followed {
                 uncosted: costed.uncosted().clone(),
             });
         }
-        let key = after(&self.newest)?;
+        let key = after(newest)?;
         let chosen = self.record.chosen.clone();
         Ok(Refitting::Next(Box::new(refit_into(
             chosen,
@@ -326,7 +517,7 @@ impl Followed {
             &costed,
             reach,
             absent,
-            today,
+            at,
         ))))
     }
 }
@@ -381,27 +572,21 @@ pub fn follow(
     };
     folded.extend(ancestors(root, &root_origin, versions)?);
     let mut chain = vec![(root.clone(), root_origin)];
-    let mut chosen = root.clone();
-    let mut length = NonZeroU32::MIN;
     let mut refusals = Vec::new();
     let mut skipped: BTreeSet<NonZeroU32> = BTreeSet::new();
-    let mut newest = root.key().clone();
     for (key, bytes) in above(root, versions) {
-        newest = key.clone();
         if hangs_from(bytes, &skipped) {
             skipped.insert(key.version());
             continue;
         }
-        match link(&chosen, key, bytes, journaled) {
+        match link(&chain, key, bytes, journaled) {
             Ok((pin, linked, origin)) => {
                 match &origin {
                     Origin::Refitted(folding) => folded.extend(folding.folded()),
                     Origin::Uploaded | Origin::Unlinked(_) => {}
                 }
-                chain.push((pin.clone(), origin));
-                chosen = pin;
+                chain.push((pin, origin));
                 model = linked;
-                length = length.saturating_add(1);
             }
             Err(refusal) => {
                 skipped.insert(key.version());
@@ -410,10 +595,12 @@ pub fn follow(
         }
     }
     let unreached = u32::try_from(skipped.len() - refusals.len()).unwrap_or(u32::MAX);
+    let (chosen, _) = chain.last().expect("the chain holds its root");
     let record = CostModelFollowed {
         root: root.clone(),
-        chosen,
-        length,
+        chosen: chosen.clone(),
+        length: NonZeroU32::new(u32::try_from(chain.len()).unwrap_or(u32::MAX))
+            .expect("the chain holds its root"),
         chain: Chain::Lineage {
             refusals,
             unreached,
@@ -424,7 +611,6 @@ pub fn follow(
         model,
         chain,
         folded,
-        newest,
     })
 }
 
@@ -453,6 +639,8 @@ fn ancestors(
         })
         .map(|(key, _)| key.version())
         .max();
+    // A version below one written before the root's session was written before it too, so it carries none of its runs.
+    let written_before = |version: NonZeroU32| before.is_some_and(|before| version < before);
     let mut runs = BTreeSet::new();
     loop {
         let prior = match below {
@@ -461,12 +649,13 @@ fn ancestors(
                 for (key, bytes) in versions
                     .iter()
                     .filter(|(key, _)| key.name() == root.key().name() && key.version() < version)
+                    .filter(|(key, _)| !written_before(key.version()))
                 {
-                    let refused = |cause: String| RootRefusal::AncestorRefused {
+                    let refused = |refusal| RootRefusal::AncestorRefused {
                         version: key.version(),
-                        cause,
+                        cause: AncestorCause::Unreadable(refusal),
                     };
-                    match CostModel::origin(bytes).map_err(|error| refused(error.to_string()))? {
+                    match CostModel::origin(bytes).map_err(refused)? {
                         Origin::Refitted(folding) if folding.session >= session => {
                             runs.extend(folding.folded())
                         }
@@ -480,22 +669,23 @@ fn ancestors(
             }
         };
         let version = prior.key().version();
-        let Some((key, bytes)) = versions.iter().find(|(key, _)| key == prior.key()) else {
-            // A prior below a version written before the root's session was written before it too.
-            return match before.is_some_and(|before| version < before) {
-                true => Ok(runs),
-                false => Err(RootRefusal::AncestorAbsent { version }),
-            };
-        };
-        let refused = |cause: String| RootRefusal::AncestorRefused { version, cause };
-        if CostPin::of(key.clone(), bytes) != prior {
-            return Err(refused(format!(
-                "stored as {}, not the {} its descendant names",
-                CostPin::of(key.clone(), bytes).digest().as_str(),
-                prior.digest().as_str()
-            )));
+        if written_before(version) {
+            return Ok(runs);
         }
-        below = match CostModel::origin(bytes).map_err(|error| refused(error.to_string()))? {
+        let Some((key, bytes)) = versions.iter().find(|(key, _)| key == prior.key()) else {
+            return Err(RootRefusal::AncestorAbsent { version });
+        };
+        let refused = |cause| RootRefusal::AncestorRefused { version, cause };
+        let stored = CostPin::of(key.clone(), bytes);
+        if stored != prior {
+            return Err(refused(AncestorCause::Digest {
+                stored: stored.digest().clone(),
+                named: prior.digest().clone(),
+            }));
+        }
+        below = match CostModel::origin(bytes)
+            .map_err(|refusal| refused(AncestorCause::Unreadable(refusal)))?
+        {
             Origin::Refitted(folding) if folding.session >= session => {
                 runs.extend(folding.folded());
                 Below::Named(folding.prior)
@@ -524,13 +714,15 @@ fn hangs_from(bytes: &[u8], skipped: &BTreeSet<NonZeroU32>) -> bool {
     }
 }
 
-/// The pin, model and origin of version `key`, stored as `bytes`, as the link above `below`, or why it is not.
+/// The pin, model and origin of version `key`, stored as `bytes`, as the link above the newest of `chain`, the verified
+/// links root first, or why it is not.
 fn link(
-    below: &CostPin,
+    chain: &[(CostPin, Origin)],
     key: &CostKey,
     bytes: &[u8],
     journaled: &Journaled,
 ) -> Result<(CostPin, CostModel, Origin), LinkRefusal> {
+    let (below, _) = chain.last().expect("the chain holds its root");
     let version = key.version();
     let (model, origin) = CostModel::read(bytes).map_err(|refusal| LinkRefusal::Unreadable {
         version,
@@ -541,10 +733,23 @@ fn link(
         Origin::Uploaded | Origin::Unlinked(_) => return Err(LinkRefusal::Unlinked { version }),
     };
     if &folding.prior != below {
-        return Err(LinkRefusal::OffChain {
-            version,
-            prior: folding.prior.clone(),
-            below: below.clone(),
+        // A verified link other than the newest is a prior the newest's own link already names.
+        let sibling = chain
+            .windows(2)
+            .find(|pair| pair[0].0 == folding.prior)
+            .map(|pair| pair[1].0.key().version());
+        return Err(match (folding.prior.key() == below.key(), sibling) {
+            (true, Some(_) | None) => LinkRefusal::PriorDigest {
+                version,
+                prior: folding.prior.clone(),
+                below: below.clone(),
+            },
+            (false, Some(sibling)) => LinkRefusal::Forked { version, sibling },
+            (false, None) => LinkRefusal::OffChain {
+                version,
+                prior: folding.prior.clone(),
+                below: below.clone(),
+            },
         });
     }
     let unknown = folding.runs.iter().find_map(|(session, runs)| {
@@ -766,18 +971,23 @@ mod tests {
             .collect()
     }
 
-    /// A lineage as the trader's refit writes it: the stored versions, root first, and each session's journal lines.
+    /// A lineage as the trader's refit writes it: the stored versions, root first, each session's journal lines as the
+    /// hosts that wrote them together hold them, and each host's own.
     struct Written {
         stored: Vec<(CostKey, Vec<u8>)>,
         sessions: Vec<Vec<String>>,
+        hosts: Vec<[Vec<String>; 2]>,
     }
 
     impl Written {
         fn journaled(&self) -> Journaled {
-            concatenate(self.sessions.iter().enumerate().map(|(day, lines)| {
-                let (session, lines) = journal(day as u32 + 1, lines);
-                Journaled::of(session, &lines)
-            }))
+            journaled_of(&self.sessions)
+        }
+
+        /// What `host`'s own journals hold, as a host that read no other's would follow from.
+        fn journaled_by(&self, host: usize) -> Journaled {
+            let own: Vec<Vec<String>> = self.hosts.iter().map(|by| by[host].clone()).collect();
+            journaled_of(&own)
         }
 
         fn pin(&self, index: usize) -> CostPin {
@@ -786,52 +996,114 @@ mod tests {
         }
     }
 
-    /// Writes `sessions`, each a list of runs' fill prices, as the trader does under the lineage rule: each run follows
-    /// the lineage at its start and at its end refits the version it followed from the journals its walk reaches,
-    /// journals the record and stores the version.
+    /// What the journals of `sessions`, the first on 2026-10-01, hold.
+    fn journaled_of(sessions: &[Vec<String>]) -> Journaled {
+        concatenate(sessions.iter().enumerate().map(|(day, lines)| {
+            let (session, lines) = journal(day as u32 + 1, lines);
+            Journaled::of(session, &lines)
+        }))
+    }
+
+    /// `followed`'s refit on `day` into the version after the newest of `stored`, journaled at that day's midnight.
+    fn refit_on(
+        followed: &Followed,
+        stored: &[(CostKey, Vec<u8>)],
+        reach: Reach,
+        journals: &[(SessionDate, Vec<ReadLine>)],
+        day: u32,
+    ) -> Result<Refitting, RefitRefusal> {
+        let newest = stored
+            .iter()
+            .map(|(key, _)| key)
+            .max_by_key(|key| key.version())
+            .expect("a lineage stores its root");
+        followed.next_version(
+            newest,
+            reach,
+            BTreeSet::new(),
+            journals,
+            session(day),
+            session(day).midnight(),
+        )
+    }
+
+    /// Runs that follow the lineage at once, each its host, 0 or 1, and its fill prices.
+    type Wave = Vec<(usize, Vec<i64>)>;
+
+    /// Writes `sessions`, each a list of runs' fill prices, as one host running them one after another does.
     fn written(sessions: &[Vec<Vec<i64>>]) -> Written {
+        let waves: Vec<Vec<Wave>> = sessions
+            .iter()
+            .map(|runs| {
+                runs.iter()
+                    .map(|prices| vec![(0, prices.clone())])
+                    .collect()
+            })
+            .collect();
+        written_by(&waves)
+    }
+
+    /// Writes `sessions`, each a list of waves of runs, each run its host, 0 or 1, and its fill prices, as the trader
+    /// does under the lineage rule: every run of a wave follows the lineage at its start before any of the wave
+    /// refits, as hosts running at once do, and at its end refits the version it followed from the journals its walk
+    /// reaches into the version after the newest stored, journals the record in its host's journal and stores the
+    /// version unless its key is stored already, as `Bucket::create` refuses.
+    fn written_by(sessions: &[Vec<Wave>]) -> Written {
         let (root_version, root_pin) = root();
         let mut stored = vec![root_version];
         let mut journals: Vec<Vec<String>> = Vec::new();
+        let mut hosts: Vec<[Vec<String>; 2]> = Vec::new();
         let mut next_run = 1;
-        for (day, runs) in sessions.iter().enumerate() {
+        for (day, waves) in sessions.iter().enumerate() {
+            let today = day as u32 + 1;
             let mut lines = Vec::new();
-            for prices in runs {
-                let id = run(next_run);
-                next_run += 1;
-                let today = day as u32 + 1;
-                let journaled = concatenate(journals.iter().chain([&lines]).enumerate().map(
-                    |(day, lines)| {
-                        let (session, lines) = journal(day as u32 + 1, lines);
-                        Journaled::of(session, &lines)
-                    },
-                ));
-                let lineage = follow(&root_pin, &stored, &journaled).unwrap();
-                lines.extend(run_lines(id, prices));
-                let followed = Observation::CostModelFollowed(Box::new(lineage.record().clone()));
-                lines.push(line(id, prices.len() as u64 + 2, followed));
-                let read: Vec<_> = journals
+            let mut by_host: [Vec<String>; 2] = Default::default();
+            for wave in waves {
+                let so_far: Vec<Vec<String>> =
+                    journals.iter().cloned().chain([lines.clone()]).collect();
+                let journaled = journaled_of(&so_far);
+                let lineages: Vec<Followed> = wave
                     .iter()
-                    .chain([&lines])
-                    .enumerate()
-                    .map(|(day, lines)| journal(day as u32 + 1, lines))
+                    .map(|_| follow(&root_pin, &stored, &journaled).unwrap())
                     .collect();
-                let reach = lineage.walk(session(today)).reach(&read);
-                match lineage.next_version(reach, BTreeSet::new(), &read, session(today)) {
-                    Ok(Refitting::Next(next)) => {
-                        let record = Observation::CostModelRefitted(Box::new(next.refitted));
-                        lines.push(line(id, prices.len() as u64 + 3, record));
-                        stored.push((next.key, next.bytes));
+                for ((host, prices), lineage) in wave.iter().zip(lineages) {
+                    let id = run(next_run);
+                    next_run += 1;
+                    let mut ran = run_lines(id, prices);
+                    let followed =
+                        Observation::CostModelFollowed(Box::new(lineage.record().clone()));
+                    ran.push(line(id, prices.len() as u64 + 3, followed));
+                    lines.extend(ran.iter().cloned());
+                    by_host[*host].extend(ran);
+                    let read: Vec<_> = journals
+                        .iter()
+                        .chain([&lines])
+                        .enumerate()
+                        .map(|(day, lines)| journal(day as u32 + 1, lines))
+                        .collect();
+                    let reach = lineage.walk(session(today)).reach(&read);
+                    match refit_on(&lineage, &stored, reach, &read, today) {
+                        Ok(Refitting::Next(next)) => {
+                            let record = Observation::CostModelRefitted(Box::new(next.refitted));
+                            let record = line(id, prices.len() as u64 + 4, record);
+                            lines.push(record.clone());
+                            by_host[*host].push(record);
+                            if stored.iter().all(|(key, _)| *key != next.key) {
+                                stored.push((next.key, next.bytes));
+                            }
+                        }
+                        Ok(Refitting::NothingCosted { .. }) => {}
+                        Err(refusal) => panic!("{refusal}"),
                     }
-                    Ok(Refitting::NothingCosted { .. }) => {}
-                    Err(refusal) => panic!("{refusal}"),
                 }
             }
             journals.push(lines);
+            hosts.push(by_host);
         }
         Written {
             stored,
             sessions: journals,
+            hosts,
         }
     }
 
@@ -847,7 +1119,7 @@ mod tests {
         let read = vec![journal(1, &written.sessions[0]), journal(2, &[])];
         let reach = followed.walk(session(2)).reach(&read);
         assert!(matches!(
-            followed.next_version(reach, BTreeSet::new(), &read, session(2)),
+            refit_on(&followed, &written.stored, reach, &read, 2),
             Ok(Refitting::NothingCosted { .. })
         ));
         let without = |version: u32| -> Vec<(CostKey, Vec<u8>)> {
@@ -1088,11 +1360,7 @@ mod tests {
             .combine(Journaled::of(session(1), &today[0].1));
         let lineage = follow(&root().1, &stored, &journaled).unwrap();
         let reach = lineage.walk(session(1)).reach(&today);
-        let next = wrote(
-            lineage
-                .next_version(reach.clone(), BTreeSet::new(), &today, session(1))
-                .unwrap(),
-        );
+        let next = wrote(refit_on(&lineage, &stored, reach.clone(), &today, 1).unwrap());
         assert_eq!(
             (next.key.version().get(), next.refitted.prior()),
             (3, &root().1)
@@ -1115,6 +1383,7 @@ mod tests {
                 BTreeSet::new(),
                 &today,
                 session(1),
+                session(1).midnight(),
             )
             .unwrap(),
         );
@@ -1216,11 +1485,27 @@ mod tests {
         );
     }
 
-    /// `model` stored as a refit stored it before refits named their prior: the session and the runs, but no prior.
+    /// `model` stored by #1472's writer as a refit stored it before refits named their prior: the session and the runs,
+    /// but no prior.
     fn stored_unlinked(model: &CostModel, session: &str, runs: &[&str]) -> Vec<u8> {
-        let mut fields: serde_json::Value = serde_json::from_slice(&model.encode()).unwrap();
-        fields["folding"] = serde_json::json!({"session": session, "runs": runs});
-        serde_json::to_vec(&fields).unwrap()
+        let folding: UnlinkedFolding =
+            serde_json::from_value(serde_json::json!({"session": session, "runs": runs})).unwrap();
+        model.encode_unlinked(&folding)
+    }
+
+    /// The bytes #1472's writer stored an unlinked refit as, pinned so a change to how a stored version serializes is
+    /// seen rather than carried into the fixtures that stand for #1472's versions.
+    #[test]
+    fn test_an_unlinked_refit_is_stored_as_1472_wrote_it() {
+        let bytes = stored_unlinked(
+            &model(),
+            "2026-10-01",
+            &["00000000-0000-0000-0000-000000000001"],
+        );
+        assert_eq!(
+            Digest::of(&bytes).as_str(),
+            "9c57b84e0b8434e18486d939dfb94b3ff35b04ecaa3bdf4b792a2c4f170b1c3d"
+        );
     }
 
     /// A `cost_model_refitted` line as a refit journaled it before records named their reach.
@@ -1310,11 +1595,7 @@ mod tests {
                 session: session(1)
             }
         );
-        let next = wrote(
-            lineage
-                .next_version(reach, BTreeSet::new(), &journals, session(2))
-                .unwrap(),
-        );
+        let next = wrote(refit_on(&lineage, &stored, reach, &journals, 2).unwrap());
         let (_, origin) = CostModel::read(&next.bytes).unwrap();
         assert_eq!(
             (next.key.version().get(), origin),
@@ -1334,6 +1615,216 @@ mod tests {
             .uncosted()
             .clone();
         assert_eq!(uncosted, Tally::empty());
+    }
+
+    /// Two hosts following at once each refit the version they followed, as a replacement box does while the first
+    /// still runs: each writes after the newest stored, so neither write is refused, and the later is refused as a fork
+    /// of the earlier rather than as an altered prior.
+    #[test]
+    fn test_two_hosts_refitting_at_once_fork_and_the_later_is_refused_as_forked() {
+        let written = written_by(&[vec![vec![(0, vec![50_020_000]), (1, vec![50_016_000])]]]);
+        let versions: Vec<u32> = written
+            .stored
+            .iter()
+            .map(|(key, _)| key.version().get())
+            .collect();
+        assert_eq!(versions, [1, 2, 3]);
+        let (followed, _) = walk_from(&root().1, &written.stored, &written.journaled()).unwrap();
+        assert_eq!(
+            (followed.chosen(), followed.length().get(), followed.chain()),
+            (
+                &written.pin(1),
+                2,
+                &walked(
+                    vec![LinkRefusal::Forked {
+                        version: version(3),
+                        sibling: version(2)
+                    }],
+                    0
+                )
+            )
+        );
+    }
+
+    /// A session two hosts journaled, the second replacing the first, verifies through both hosts' refits when both
+    /// journals are read, and from the second host's alone the first's refit names a run no journal read holds.
+    #[test]
+    fn test_a_session_two_hosts_journaled_verifies_only_through_both_journals() {
+        let written = written_by(&[vec![
+            vec![(0, vec![50_020_000])],
+            vec![(1, vec![50_016_000])],
+        ]]);
+        assert_eq!(written.stored.len(), 3);
+        let (both, _) = walk_from(&root().1, &written.stored, &written.journaled()).unwrap();
+        assert_eq!(
+            (both.chosen(), both.length().get(), both.chain()),
+            (&written.pin(2), 3, &walked(vec![], 0))
+        );
+        let (second, _) = walk_from(&root().1, &written.stored, &written.journaled_by(1)).unwrap();
+        assert_eq!(
+            (second.chosen(), second.length().get(), second.chain()),
+            (
+                &root().1,
+                1,
+                &walked(
+                    vec![LinkRefusal::UnknownRun {
+                        version: version(2),
+                        session: session(1),
+                        run: run(1)
+                    }],
+                    1
+                )
+            )
+        );
+    }
+
+    /// A version another host stored while the run traded is newer than any the run saw at its start, so the refit
+    /// writes after it rather than onto its key, which `Bucket::create` would refuse.
+    #[test]
+    fn test_the_refit_writes_after_the_newest_version_stored_since_the_run_started() {
+        let (root_version, root_pin) = root();
+        let lineage = follow(&root_pin, &[root_version], &Journaled::default()).unwrap();
+        let journals = [journal(1, &run_lines(run(1), &[50_020_000]))];
+        let reach = lineage.walk(session(1)).reach(&journals);
+        let next = wrote(
+            lineage
+                .next_version(
+                    &key(4),
+                    reach,
+                    BTreeSet::new(),
+                    &journals,
+                    session(1),
+                    session(1).midnight(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(next.key.version().get(), 5);
+    }
+
+    /// A refit journaled after midnight Eastern is filed in the next session's journal, so the version it writes names
+    /// that session and a lineage reading the sessions its versions name reads the record that vouches for it.
+    #[test]
+    fn test_a_refit_journaled_after_midnight_is_verified_from_the_journal_it_is_filed_in() {
+        let (root_version, root_pin) = root();
+        let mut stored = vec![root_version];
+        let lineage = follow(&root_pin, &stored, &Journaled::default()).unwrap();
+        let lines = run_lines(run(1), &[50_020_000]);
+        let journals = [journal(1, &lines)];
+        let reach = lineage.walk(session(1)).reach(&journals);
+        let after_midnight: DateTime<Utc> = "2026-10-02T04:10:00Z".parse().unwrap();
+        let next = wrote(
+            lineage
+                .next_version(
+                    &key(1),
+                    reach,
+                    BTreeSet::new(),
+                    &journals,
+                    session(1),
+                    after_midnight,
+                )
+                .unwrap(),
+        );
+        let record = Record::new(
+            run(1),
+            NonZeroU64::new(9).unwrap(),
+            after_midnight,
+            None,
+            Observation::CostModelRefitted(Box::new(next.refitted)),
+        );
+        assert_eq!(record.session(), session(2));
+        let filed = BTreeMap::from([
+            (session(1), journals[0].1.clone()),
+            (session(2), read(&record.encode())),
+        ]);
+        stored.push((next.key.clone(), next.bytes.clone()));
+        let journaled = concatenate(sessions(&root_pin, &stored).into_iter().map(|session| {
+            Journaled::of(session, filed.get(&session).map_or(&[][..], Vec::as_slice))
+        }));
+        let followed = follow(&root_pin, &stored, &journaled).unwrap();
+        assert_eq!(
+            (followed.record().chosen(), followed.record().chain()),
+            (&CostPin::of(key(2), &next.bytes), &walked(vec![], 0))
+        );
+    }
+
+    /// A version below an unlinked root that does not read, numbered below one written before the root's session, was
+    /// written before it too and so carries no run the root does: the root is followed rather than refused.
+    #[test]
+    fn test_an_unreadable_version_written_before_the_roots_session_does_not_refuse_it() {
+        let stored = vec![
+            (key(1), b"not a cost model".to_vec()),
+            (
+                key(2),
+                stored_unlinked(
+                    &model(),
+                    "2026-10-01",
+                    &["00000000-0000-0000-0000-000000000001"],
+                ),
+            ),
+            (
+                key(3),
+                stored_unlinked(
+                    &model(),
+                    "2026-10-02",
+                    &["00000000-0000-0000-0000-000000000002"],
+                ),
+            ),
+        ];
+        let rooted = CostPin::of(key(3), &stored[2].1);
+        assert_eq!(
+            follow(&rooted, &stored, &Journaled::default()).map(|followed| followed.folded),
+            Ok(BTreeSet::from([run(2)]))
+        );
+        let unread = vec![stored[0].clone(), stored[2].clone()];
+        assert!(matches!(
+            follow(&rooted, &unread, &Journaled::default()),
+            Err(RootRefusal::AncestorRefused { version: refused, .. }) if refused == version(1)
+        ));
+    }
+
+    /// A version whose prior names the version below with other bytes is refused as naming other bytes, and one
+    /// naming another version as off the chain.
+    #[test]
+    fn test_a_prior_naming_other_bytes_is_refused_apart_from_one_naming_another_version() {
+        let written = written(&[vec![vec![50_020_000]]]);
+        let (model, origin) = CostModel::read(&written.stored[1].1).unwrap();
+        let folding = match origin {
+            Origin::Refitted(folding) => folding,
+            Origin::Uploaded | Origin::Unlinked(_) => panic!("version 2 is a linked refit"),
+        };
+        let refused = |prior: CostPin| {
+            let bytes = model.encode_folding(&Folding {
+                prior,
+                ..folding.clone()
+            });
+            let stored = vec![written.stored[0].clone(), (key(2), bytes)];
+            let (followed, _) = walk_from(&root().1, &stored, &written.journaled()).unwrap();
+            followed.chain().clone()
+        };
+        let other_bytes = CostPin::of(key(1), b"other");
+        let other_version = CostPin::of(key(8), b"other");
+        assert_eq!(
+            refused(other_bytes.clone()),
+            walked(
+                vec![LinkRefusal::PriorDigest {
+                    version: version(2),
+                    prior: other_bytes,
+                    below: root().1
+                }],
+                0
+            )
+        );
+        assert_eq!(
+            refused(other_version.clone()),
+            walked(
+                vec![LinkRefusal::OffChain {
+                    version: version(2),
+                    prior: other_version,
+                    below: root().1
+                }],
+                0
+            )
+        );
     }
 
     /// One alteration of one stored link.
@@ -1386,10 +1877,20 @@ mod tests {
                     | Alteration::UnknownRun
                     | Alteration::DroppedRun => CostPin::of(key(number + 7), b"other"),
                 };
-                let refusal = LinkRefusal::OffChain {
-                    version: version(number),
-                    prior: prior.clone(),
-                    below: folding.prior.clone(),
+                let refusal = match alteration {
+                    Alteration::PriorDigest => LinkRefusal::PriorDigest {
+                        version: version(number),
+                        prior: prior.clone(),
+                        below: folding.prior.clone(),
+                    },
+                    Alteration::PriorVersion
+                    | Alteration::Bytes
+                    | Alteration::UnknownRun
+                    | Alteration::DroppedRun => LinkRefusal::OffChain {
+                        version: version(number),
+                        prior: prior.clone(),
+                        below: folding.prior.clone(),
+                    },
                 };
                 (relinked(prior, runs), refusal)
             }
@@ -1423,23 +1924,35 @@ mod tests {
         prop::collection::vec(prop::collection::vec(run, 1..4), 1..5)
     }
 
+    /// Sessions of runs one after another, each on either host, a session with none journaling nothing.
+    fn any_hosted_sessions() -> impl Strategy<Value = Vec<Vec<Wave>>> {
+        let run = (
+            0..2usize,
+            prop::collection::vec(49_990_000i64..50_030_000, 0..5),
+        );
+        let wave = run.prop_map(|run| vec![run]);
+        prop::collection::vec(prop::collection::vec(wave, 0..4), 1..5)
+    }
+
     proptest! {
-        /// Whatever sessions and runs the refit wrote, the lineage verifies to its newest version, the versions listed
-        /// in either order.
+        /// Whatever sessions, hosts and runs the refit wrote, sessions with no journal among them, the lineage verifies
+        /// to its newest version from any version on it taken as the root, the versions listed in either order.
         #[test]
         fn property_a_lineage_the_refit_wrote_verifies(
-            sessions in any_sessions(),
+            sessions in any_hosted_sessions(),
+            rooted in any::<prop::sample::Index>(),
             reversed in any::<bool>(),
         ) {
-            let written = written(&sessions);
+            let written = written_by(&sessions);
             let mut stored = written.stored.clone();
             if reversed {
                 stored.reverse();
             }
-            let (followed, _) = walk_from(&root().1, &stored, &written.journaled()).unwrap();
+            let root = rooted.index(written.stored.len());
+            let (followed, _) = walk_from(&written.pin(root), &stored, &written.journaled()).unwrap();
             let newest = written.stored.len() - 1;
             prop_assert_eq!(followed.chosen(), &written.pin(newest));
-            prop_assert_eq!(followed.length().get() as usize, written.stored.len());
+            prop_assert_eq!(followed.length().get() as usize, written.stored.len() - root);
             prop_assert_eq!(followed.chain(), &walked(vec![], 0));
         }
 
@@ -1477,7 +1990,7 @@ mod tests {
             let lineage = follow(&root().1, &stored, &journaled).unwrap();
             let read = [journal(28, &lines)];
             let reach = lineage.walk(session(28)).reach(&read);
-            let next = wrote(lineage.next_version(reach, BTreeSet::new(), &read, session(28)).unwrap());
+            let next = wrote(refit_on(&lineage, &stored, reach, &read, 28).unwrap());
             prop_assert_eq!(next.key.version().get() as usize, written.stored.len() + 1);
             prop_assert_eq!(next.refitted.prior(), &written.pin(index - 1));
             let fill = CostedFill::new(symbol(), Spread::from_ticks(20_000), per_share(2_000));
