@@ -124,7 +124,7 @@ pub enum OrderOutcome {
     },
 }
 
-/// Execution stopped because the journal refused a write; `outcomes` holds every order already followed, the last
+/// Execution stopped because the journal refused a write; `outcomes` holds every order already followed, any of them
 /// possibly closed at the broker with its close unrecorded.
 #[derive(Debug)]
 pub struct JournalFailure {
@@ -236,6 +236,8 @@ pub async fn execute(
         )
         .await;
         let mut stop = false;
+        let mut observations = Vec::new();
+        // Every order of the wave was followed, so each outcome is kept before any is journaled.
         for (request, (observation, outcome)) in requests.iter().zip(followed) {
             let order = request.order();
             let whole = matches!(&outcome, OrderOutcome::Closed(Some(fill)) if fill.shares() == order.shares());
@@ -245,6 +247,9 @@ pub async fn execute(
                 OrderOutcome::Unresolved { .. } => true,
             };
             outcomes.push(outcome);
+            observations.push(observation);
+        }
+        for observation in observations {
             if let Err(error) = journal.append(Utc::now(), observation) {
                 return Err(JournalFailure::new(outcomes, error));
             }
@@ -1842,6 +1847,46 @@ mod tests {
         assert_eq!(
             *cached.broker.tradability_asked.lock().unwrap(),
             [vec![spy], vec![qqq], vec![iwm.clone()], vec![iwm]]
+        );
+    }
+
+    /// A journal refusing the first close of a wave still hands back every order the wave followed, so each fill
+    /// reaches the book before the halt.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_journal_refusing_a_waves_close_keeps_every_outcome_of_the_wave() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1); 2], &[]);
+        let target = buying(&["AAPL", "SPY"], 1);
+        let (_, records) = run_journaled(&broker, &target, patient()).await;
+        let first_close = records
+            .iter()
+            .rposition(|record| record.observation().event_type() == "order_submitted")
+            .unwrap()
+            + 1;
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1); 2], &[]);
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        journal.refuse_from(u64::try_from(first_close).unwrap() + 1);
+        let mut sequence = OrderSequence::default();
+        let halted = execute(
+            &broker,
+            &mut journal,
+            &mut sequence,
+            &Book::default(),
+            &target,
+            &BTreeMap::new(),
+            &MarketState::empty(),
+            wide(),
+            patient(),
+        )
+        .await
+        .unwrap_err();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(halted.outcomes.len(), 2);
+        assert!(
+            halted
+                .outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, OrderOutcome::Closed(Some(_))))
         );
     }
 
