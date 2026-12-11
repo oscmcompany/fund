@@ -25,7 +25,7 @@ use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{NamesWatched, Observation, RunId, SessionOpened};
+use fund::common::journal::{NamesWatched, Observation, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -1416,6 +1416,7 @@ mod tests {
     /// Every markout handed over is journaled, one record each.
     #[test]
     fn test_each_markout_is_journaled() {
+        use fund::common::journal::RunId;
         use fund::common::order::{ClientOrderId, FillId, Marked, MarkoutHorizon, OrderFilled};
         let ended = Marked::Ended {
             ended_at: "2026-10-06T14:05:00Z".parse().unwrap(),
