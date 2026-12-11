@@ -648,7 +648,10 @@ fn capital_page(body: &[u8]) -> Result<(CapitalActivities, usize, Option<String>
                 continue;
             }
         };
-        let raw = payload.net_amount.unwrap_or_default();
+        let raw = payload.net_amount.ok_or_else(|| BrokerError::Malformed {
+            field: "net_amount",
+            raw: String::new(),
+        })?;
         let amount = Cash::from_units(decimal(&raw, CASH_DIGITS, Rounding::Exact, "net_amount")?);
         let flow = CapitalFlow::new(id, kind, date, payload.created_at, amount).map_err(|_| {
             BrokerError::Malformed {

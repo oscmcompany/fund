@@ -1300,14 +1300,12 @@ async fn fold_books(
     let Some(range) = inception.range_through(today) else {
         return Ok(());
     };
-    let shipped = shipped_sessions(profile).await.unwrap_or_else(|error| {
-        tracing::error!(%error, "Books read this host's journals alone: the shipped ones were not listed");
-        BTreeSet::new()
-    });
     let reader: &Journal = journal;
-    let observed = observed_through(range, async |session| {
-        session_journal(profile, reader, &shipped, session).await
-    })
+    let observed = observed_through(
+        range,
+        shipped_sessions(profile).await,
+        async |shipped, session| session_journal(profile, reader, shipped, session).await,
+    )
     .await?;
     let calendar = rest
         .calendar(range)
@@ -1356,16 +1354,21 @@ async fn read_attribution(profile: &Bucket) -> Result<Option<Attribution>, Books
         .map_err(BooksRefusal::Attribution)
 }
 
-/// The last equity each day of `range` observed, its journal read by `read`, this host's and the shipped copy together,
-/// so a replaced host or a missed boot still finds what another run journaled.
+/// The last equity each day of `range` observed, its journal read by `read` beside the sessions `shipped` lists, so a
+/// replaced host or a missed boot still finds what another run journaled. A failed listing refuses the books, since
+/// this host's journals alone could hold an earlier run's observation and fold it silently.
 async fn observed_through(
     range: SessionRange,
-    read: impl AsyncFn(SessionDate) -> Result<SessionLines, String>,
+    shipped: Result<BTreeSet<SessionDate>, BucketError>,
+    read: impl AsyncFn(&BTreeSet<SessionDate>, SessionDate) -> Result<SessionLines, String>,
 ) -> Result<BTreeMap<SessionDate, EquityObserved>, BooksRefusal> {
+    let shipped = shipped.map_err(|error| BooksRefusal::JournalsUnlisted {
+        cause: error.to_string(),
+    })?;
     let mut observed = BTreeMap::new();
     let mut session = range.first();
     while session <= range.last() {
-        let lines = read(session)
+        let lines = read(&shipped, session)
             .await
             .map_err(|cause| BooksRefusal::JournalUnread { session, cause })?;
         if let Some(equity) = observed_equity(&lines.lines()) {
@@ -2154,12 +2157,12 @@ mod tests {
     async fn test_the_books_observe_equity_only_a_shipped_journal_holds() {
         let listed = BTreeSet::from([session(6)]);
         let range = SessionRange::new(session(5), session(7)).unwrap();
-        let observed = observed_through(range, async |day| {
+        let observed = observed_through(range, Ok(listed), async |listed, day| {
             let local = match day == session(7) {
                 true => vec![equity_line(day, 1_200)],
                 false => Vec::new(),
             };
-            session_lines(local, &listed, day, async |day| {
+            session_lines(local, listed, day, async |day| {
                 Ok(vec![equity_line(day, 1_100)])
             })
             .await
@@ -2172,7 +2175,7 @@ mod tests {
             .collect();
         assert_eq!(read, [(session(6), 1_100), (session(7), 1_200)]);
         assert_eq!(
-            observed_through(range, async |day| Err(format!(
+            observed_through(range, Ok(BTreeSet::new()), async |_, day| Err(format!(
                 "the journal of {day} did not read"
             )))
             .await,
@@ -2181,6 +2184,28 @@ mod tests {
                 cause: "the journal of 2026-10-05 did not read".to_string()
             })
         );
+    }
+
+    /// A shipped listing that failed refuses the books rather than fold this host's journals alone, which could hold
+    /// an earlier run's equity in place of the one another host shipped.
+    #[tokio::test]
+    async fn test_the_books_refuse_when_the_shipped_journals_were_not_listed() {
+        let range = SessionRange::new(session(5), session(7)).unwrap();
+        let refused = observed_through(
+            range,
+            Err(BucketError::List {
+                series: SeriesPrefix::journals(Host::Trader),
+                reason: "listing the journals failed".to_string(),
+            }),
+            async |_, day| Ok(SessionLines::Found(vec![equity_line(day, 1_000)])),
+        )
+        .await;
+        match refused {
+            Err(BooksRefusal::JournalsUnlisted { cause }) => {
+                assert!(cause.contains("listing the journals failed"), "{cause}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A books record the journal refuses refuses the books, so the run fails and the alarm fires.

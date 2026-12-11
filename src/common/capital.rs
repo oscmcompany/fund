@@ -85,6 +85,7 @@ pub enum UnmodelledKind {
     AccountTransferCash,
     /// Securities moved in or out by an account transfer.
     AccountTransferSecurities,
+    /// A cash receipt the broker does not say is a deposit.
     CashReceipt,
     /// A journal entry the broker does not say is cash.
     JournalEntry,
@@ -316,6 +317,8 @@ pub enum BooksRefusal {
     Attribution(AttributionRefusal),
     #[error("{0}")]
     Unmatched(Unmatched),
+    #[error("the shipped journals were not listed: {cause}")]
+    JournalsUnlisted { cause: String },
     #[error("the journal of {session} did not read: {cause}")]
     JournalUnread { session: SessionDate, cause: String },
     #[error("the {event_type} record was not journaled: {cause}")]
@@ -464,7 +467,14 @@ impl TryFrom<CapitalFlowFields> for CapitalFlow {
     type Error = FlowRefusal;
 
     fn try_from(fields: CapitalFlowFields) -> Result<Self, Self::Error> {
-        let magnitude = fields.amount.units().abs();
+        let magnitude = fields
+            .amount
+            .units()
+            .checked_abs()
+            .ok_or(FlowRefusal::Sign {
+                kind: fields.kind,
+                amount: fields.amount,
+            })?;
         let reported = Cash::from_units(match fields.reported_sign {
             ReportedSign::Positive => magnitude,
             ReportedSign::Negative => -magnitude,
@@ -1642,6 +1652,11 @@ mod tests {
         assert_eq!(serde_json::from_str::<CapitalFlow>(&written).unwrap(), flow);
         let disagreeing = written.replace("\"-5000000000000\"", "\"5000000000000\"");
         assert!(serde_json::from_str::<CapitalFlow>(&disagreeing).is_err());
+        let unsigned = written.replace(
+            "\"-5000000000000\"",
+            "\"-170141183460469231731687303715884105728\"",
+        );
+        assert!(serde_json::from_str::<CapitalFlow>(&unsigned).is_err());
     }
 
     /// Inception's range runs through the fold's session, and there is none before inception is set or reached.
