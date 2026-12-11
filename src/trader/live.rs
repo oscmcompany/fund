@@ -20,6 +20,7 @@ use crate::common::monoid::Tally;
 use crate::common::order::{
     DecisionQuote, DecisionQuotes, Marked, MarkoutHorizon, MarkoutRead, OrderFilled, QuoteAbsence,
 };
+use crate::common::standing::SessionEnding;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
@@ -383,14 +384,20 @@ impl LiveFold {
         std::mem::take(&mut self.marked)
     }
 
-    /// Every markout read or missed and every one still waiting, which the session's end leaves unread.
-    pub fn end_markouts(&mut self) -> Vec<MarkoutRead> {
+    /// Every markout read or missed and every one still waiting, which the run's stop at `ended_at`, ending its session
+    /// as `ending`, leaves unread.
+    pub fn end_markouts(
+        &mut self,
+        ended_at: DateTime<Utc>,
+        ending: SessionEnding,
+    ) -> Vec<MarkoutRead> {
         let mut marked = self.markouts();
         let pending = std::mem::take(&mut self.pending);
+        let ended = Marked::Ended { ended_at, ending };
         marked.extend(
             pending
                 .into_values()
-                .map(|pending| MarkoutRead::new(&pending.filled, pending.horizon, Marked::Ended)),
+                .map(|pending| MarkoutRead::new(&pending.filled, pending.horizon, ended)),
         );
         marked
     }
@@ -1275,7 +1282,7 @@ mod tests {
             Marked::Read {
                 quote: DecisionQuote::Quoted(quote),
             } => Some(quote.bid().ticks() / 10_000),
-            Marked::Read { .. } | Marked::Missed { .. } | Marked::Ended => None,
+            Marked::Read { .. } | Marked::Missed { .. } | Marked::Ended { .. } => None,
         }
     }
 
@@ -1321,14 +1328,17 @@ mod tests {
             ]
         );
         live.mark(symbol("AAA"), filled("missed", at("14:00:01")), horizon);
-        let ended = live.end_markouts();
+        let ended = live.end_markouts(at("14:00:20"), SessionEnding::Halted);
         assert_eq!(
             ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
             [
                 Marked::Missed {
                     folded_through: at("14:00:04")
                 },
-                Marked::Ended
+                Marked::Ended {
+                    ended_at: at("14:00:20"),
+                    ending: SessionEnding::Halted
+                }
             ]
         );
     }

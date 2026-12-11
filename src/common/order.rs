@@ -10,6 +10,7 @@ use crate::common::journal::RunId;
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
+use crate::common::standing::SessionEnding;
 use crate::common::strategy::{Leg, Order};
 
 /// Alpaca's limit, measured against the paper account on 2026-09-25: 128 characters accepted, 129 refused.
@@ -646,8 +647,11 @@ pub enum Marked {
     Read { quote: DecisionQuote },
     /// The fill was learned after the session's fold had passed the instant, at `folded_through`.
     Missed { folded_through: DateTime<Utc> },
-    /// The session stopped folding before the instant.
-    Ended,
+    /// The run stopped folding at `ended_at`, before the instant, ending its session as `ending`.
+    Ended {
+        ended_at: DateTime<Utc>,
+        ending: SessionEnding,
+    },
 }
 
 /// One fill's markout: the touch `horizon` after it was filled, keyed to its order and fill.
@@ -709,14 +713,9 @@ impl OrderFillsUnmatched {
 #[serde(rename_all = "snake_case")]
 pub enum FillsUnmatchedCause {
     /// The fills read sum to `read` shares, other than those executed, after every read allowed.
-    Short {
-        read: Shares,
-        reads: u32,
-    },
+    Short { read: Shares, reads: u32 },
     /// The `fills` read sum past what a share count holds, so the broker reported more than any order executes.
-    Overflowed {
-        fills: u64,
-    },
+    Overflowed { fills: u64 },
     /// The last read allowed failed; the fills earlier reads found are journaled all the same.
     Unread(BrokerFailure),
 }
@@ -1029,7 +1028,14 @@ mod tests {
                     folded_through: at("14:02:00"),
                 },
             )),
-            Observation::MarkoutRead(MarkoutRead::new(&filled, MARKOUT_HORIZON, Marked::Ended)),
+            Observation::MarkoutRead(MarkoutRead::new(
+                &filled,
+                MARKOUT_HORIZON,
+                Marked::Ended {
+                    ended_at: at("14:00:30"),
+                    ending: SessionEnding::StoppedTrading,
+                },
+            )),
         ];
         let id = r#""client_order_id":"fund:00000000-0000-0000-0000-000000000002:7""#;
         let fill = r#""fill_id":"fill-1","filled_at":"2026-10-06T14:00:01Z""#;
@@ -1053,7 +1059,7 @@ mod tests {
                     r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"missed","folded_through":"2026-10-06T14:02:00Z"}}}}"#
                 ),
                 format!(
-                    r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"ended"}}}}"#
+                    r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"ended","ended_at":"2026-10-06T14:00:30Z","ending":"stopped_trading"}}}}"#
                 ),
             ]
         );

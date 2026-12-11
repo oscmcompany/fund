@@ -732,9 +732,6 @@ async fn trade(
                                 &mut session, &broker, &opened, today, trade_size, coverage, journal,
                             )
                             .await;
-                            journal_markouts(session.end_markouts(), journal);
-                            *refit_refused =
-                                refit_cost(profile, playbook.cost(), today, journal).await.err();
                             return Ok(Ran::Halted(cause));
                         }
                     }
@@ -766,10 +763,6 @@ async fn trade(
             }
             journal_markouts(session.markouts(), journal);
         }
-        journal_markouts(session.end_markouts(), journal);
-        *refit_refused = refit_cost(profile, playbook.cost(), today, journal)
-            .await
-            .err();
         journal_viability(
             &mut session,
             &broker,
@@ -789,6 +782,12 @@ async fn trade(
         }
     }
     .await;
+    // Every way out of a session that opened, an error's included, ends its markouts and refits, so no stop leaves a
+    // fill of this run out of the loop; a refit refused here is the next run's to fold.
+    journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
+    *refit_refused = refit_cost(profile, playbook.cost(), today, journal)
+        .await
+        .err();
     tracing::info!(
         late = ?session.live().late(),
         unmatched = ?tape.unmatched(),
@@ -1380,6 +1379,10 @@ mod tests {
     #[test]
     fn test_each_markout_is_journaled() {
         use fund::common::order::{ClientOrderId, FillId, MARKOUT_HORIZON, Marked, OrderFilled};
+        let ended = Marked::Ended {
+            ended_at: "2026-10-06T14:05:00Z".parse().unwrap(),
+            ending: SessionEnding::StoppedTrading,
+        };
         let directory =
             std::env::temp_dir().join(format!("fund-trader-markouts-{}", uuid::Uuid::new_v4()));
         let run = RunId::new(uuid::Uuid::from_u128(2));
@@ -1395,8 +1398,8 @@ mod tests {
         };
         journal_markouts(
             vec![
-                MarkoutRead::new(&filled("fill-1"), MARKOUT_HORIZON, Marked::Ended),
-                MarkoutRead::new(&filled("fill-2"), MARKOUT_HORIZON, Marked::Ended),
+                MarkoutRead::new(&filled("fill-1"), MARKOUT_HORIZON, ended),
+                MarkoutRead::new(&filled("fill-2"), MARKOUT_HORIZON, ended),
             ],
             &mut journal,
         );

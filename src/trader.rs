@@ -35,7 +35,9 @@ use crate::common::risk::{
 };
 use crate::common::solver::Solver;
 pub use crate::common::standing::Standing;
-use crate::common::standing::{BookFlattened, HaltCause, SessionHalted, backstop_at, backstop_due};
+use crate::common::standing::{
+    BookFlattened, HaltCause, SessionEnding, SessionHalted, backstop_at, backstop_due,
+};
 use crate::common::strategy::{Decide, Decision, Trigger, orders};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
@@ -1195,9 +1197,14 @@ impl<D: Decide> Session<D> {
         self.live.markouts()
     }
 
-    /// Every markout not yet taken, those still waiting read as ended, for when the session stops folding.
-    pub fn end_markouts(&mut self) -> Vec<MarkoutRead> {
-        self.live.end_markouts()
+    /// Every markout not yet taken, those still waiting read as ended at `ended_at` by a run ending its session as
+    /// `ending`, for every way a run stops folding.
+    pub fn end_markouts(
+        &mut self,
+        ended_at: DateTime<Utc>,
+        ending: SessionEnding,
+    ) -> Vec<MarkoutRead> {
+        self.live.end_markouts(ended_at, ending)
     }
 
     /// Halts the session for `cause` unless it has halted already, journaling the halt best effort at the wall clock,
@@ -2558,20 +2565,29 @@ mod tests {
         assert_eq!(markouts.len(), 1);
         assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
         assert_eq!(session.markouts(), []);
-        assert_eq!(session.end_markouts(), []);
+        assert_eq!(
+            session.end_markouts(at("14:10:00"), SessionEnding::ToTheClose),
+            []
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// A fill still waiting when the session stops folding is marked out as ended.
+    /// A fill still waiting when the run stops folding is marked out as ended at the stop, naming how the run ended.
     #[tokio::test(start_paused = true)]
     async fn test_a_fill_still_waiting_at_the_end_is_marked_out_ended() {
         let (mut session, directory) = filled_session().await;
-        let ended = session.end_markouts();
+        let ended = session.end_markouts(at("14:05:10"), SessionEnding::StoppedTrading);
         assert_eq!(
             ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
-            [Marked::Ended]
+            [Marked::Ended {
+                ended_at: at("14:05:10"),
+                ending: SessionEnding::StoppedTrading
+            }]
         );
-        assert_eq!(session.end_markouts(), []);
+        assert_eq!(
+            session.end_markouts(at("14:05:11"), SessionEnding::StoppedTrading),
+            []
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
