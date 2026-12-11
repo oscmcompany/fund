@@ -322,7 +322,7 @@ struct OrderBody<'a> {
 fn order_body(request: &OrderRequest, pricing: Pricing) -> Vec<u8> {
     let order = request.order();
     let (order_type, limit_price) = match pricing {
-        Pricing::Market => ("market", None),
+        Pricing::Market(_) => ("market", None),
         Pricing::Limit(limit) => (
             "limit",
             Some(units_to_decimal(
@@ -769,8 +769,11 @@ mod tests {
     use crate::common::journal::RunId;
     use crate::common::market::Shares;
     use crate::common::monoid::Monoid;
-    use crate::common::order::OrderState;
+    use crate::common::order::{MarketCause, OrderState};
     use crate::common::strategy::{Target, orders};
+
+    /// A buy from an empty book at the market, with no quote to limit it.
+    const MARKET: Pricing = Pricing::Market(MarketCause::Unquoted);
 
     /// A canceled order as the paper account returned it on 2026-10-05, trimmed to the fields read and one beside.
     const CANCELED: &str = r#"{"id":"cfdd3ad8-5f57-44fe-9066-4adbf6bcd221","client_order_id":"c_7885f50f-a68f-4b06-a359-fec24d64b30a","updated_at":"2026-09-25T14:59:42.110148Z","symbol":"SPY","qty":"1","filled_qty":"0","filled_avg_price":null,"side":"buy","status":"canceled"}"#;
@@ -850,12 +853,15 @@ mod tests {
             )])),
         )
         .remove(0);
-        let request =
-            OrderRequest::new(order, ClientOrderId::new(RunId::new(Uuid::from_u128(7)), 3));
+        let request = OrderRequest::priced(
+            order,
+            ClientOrderId::new(RunId::new(Uuid::from_u128(7)), 3),
+            MARKET,
+        );
         let read = |pricing| -> serde_json::Value {
             serde_json::from_slice(&order_body(&request, pricing)).unwrap()
         };
-        let market = read(Pricing::Market);
+        let market = read(MARKET);
         assert_eq!(market["type"], "market");
         assert_eq!(market["qty"], "2");
         assert_eq!(market["side"], "buy");
@@ -1253,7 +1259,7 @@ mod tests {
         .remove(0);
         let id = ClientOrderId::new(RunId::new(Uuid::new_v4()), 0);
         let submitted = account
-            .submit(&OrderRequest::new(order.clone(), id))
+            .submit(&OrderRequest::priced(order.clone(), id, MARKET))
             .await
             .unwrap();
         let read = account.order(id).await.unwrap();
@@ -1320,7 +1326,10 @@ mod tests {
         )
         .remove(0);
         let id = ClientOrderId::new(RunId::new(Uuid::new_v4()), 0);
-        account.submit(&OrderRequest::new(order, id)).await.unwrap();
+        account
+            .submit(&OrderRequest::priced(order, id, MARKET))
+            .await
+            .unwrap();
         assert!(account.any_order_open().await.unwrap());
         account.close_all().await.unwrap();
         let mut open = true;
