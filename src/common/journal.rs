@@ -1340,7 +1340,7 @@ mod tests {
                 crate::common::order::DecisionQuote::Unquoted {
                     cause: crate::common::order::QuoteAbsence::NoneFolded,
                 },
-                None,
+                crate::common::order::EntrySpread::Unpriced,
             )),
             Observation::OrderClosed(OrderClosed::of(id, closed).unwrap()),
             Observation::OrderRefused(OrderRefused::new(
@@ -1503,7 +1503,7 @@ mod tests {
             payloads,
             [
                 format!(
-                    r#"{{"event_type":"order_submitted","payload":{{{id},"symbol":"SPY","side":"buy","shares":5000000,"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}}}}}}"#
+                    r#"{{"event_type":"order_submitted","payload":{{{id},"symbol":"SPY","side":"buy","shares":5000000,"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}}}"#
                 ),
                 format!(
                     r#"{{"event_type":"order_closed","payload":{{{id},"ending":"canceled","executed":{{"shares":3000000,"average_price":12500000}},"closed_at":"2026-10-06T14:00:00Z"}}}}"#

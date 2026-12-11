@@ -16,7 +16,10 @@ use crate::common::learning::registry::ModelName;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, Tally};
-use crate::common::order::{ClientOrderId, OrderFilled, OrderSubmitted, UncostedCause};
+use crate::common::order::{
+    ClientOrderId, EntrySpread, OrderFilled, OrderSubmitted, UncostedCause,
+};
+use crate::common::risk::SinceSchema;
 use crate::common::strategy::Leg;
 use crate::common::time::SessionDate;
 
@@ -98,9 +101,11 @@ pub enum Uncosted {
     NoQuoteRecorded,
     /// The order's decision held no two-sided quote, so it has no mid to be costed against.
     NoDecisionQuote,
-    /// No increasing order of its name before it in its session carried the spread an admission priced its exit at, so
-    /// it has no spread the model is read at.
+    /// No increasing order of its name before it in its session carried a spread its exit is keyed by, so it has no
+    /// spread the model is read at.
     NoAdmittedSpread,
+    /// Its name's latest entry was on the paper account's licence and its decision measured no trailing spread.
+    UnmeasuredSpread,
     /// The cost lies past what an amount per share holds.
     OutOfRange,
     /// Journaled as `fill_uncosted`: its order is none a run acknowledged, as the backstop's close of every position
@@ -222,7 +227,7 @@ impl Walk {
 /// fill of an order a folded run sent.
 pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId>) -> Costed {
     let mut orders: BTreeMap<ClientOrderId, Submitted> = BTreeMap::new();
-    let mut entered: BTreeMap<Symbol, Spread> = BTreeMap::new();
+    let mut entered: BTreeMap<Symbol, Result<Spread, Uncosted>> = BTreeMap::new();
     let mut runs: BTreeMap<SessionDate, BTreeSet<RunId>> = BTreeMap::new();
     let mut fills = Vec::new();
     let mut uncosted = Tally::empty();
@@ -255,14 +260,26 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
             Observation::OrderSubmitted(submitted) => {
                 let exit = match submitted.leg() {
                     Some(Leg::Increasing) => {
-                        match submitted.admitted_spread() {
-                            Some(spread) => entered.insert(submitted.symbol().clone(), spread),
-                            None => entered.remove(submitted.symbol()),
+                        let keyed = match submitted.entry_spread() {
+                            SinceSchema::Recorded(
+                                EntrySpread::Admitted(spread) | EntrySpread::Exercised(spread),
+                            ) => Ok(*spread),
+                            SinceSchema::Recorded(EntrySpread::Unmeasured) => {
+                                Err(Uncosted::UnmeasuredSpread)
+                            }
+                            SinceSchema::Recorded(
+                                EntrySpread::Unpriced | EntrySpread::Reducing,
+                            )
+                            | SinceSchema::Predated => Err(Uncosted::NoAdmittedSpread),
                         };
-                        None
+                        entered.insert(submitted.symbol().clone(), keyed);
+                        Err(Uncosted::Increasing)
                     }
-                    Some(Leg::Reducing) => entered.get(submitted.symbol()).copied(),
-                    None => None,
+                    Some(Leg::Reducing) => entered
+                        .get(submitted.symbol())
+                        .copied()
+                        .unwrap_or(Err(Uncosted::NoAdmittedSpread)),
+                    None => Err(Uncosted::NoLegRecorded),
                 };
                 orders.insert(submitted.client_order_id(), Submitted { submitted, exit });
             }
@@ -330,10 +347,10 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
     }
 }
 
-/// A journaled order, with the spread its exit is keyed by when it reduced a position an admission entered.
+/// A journaled order, with the spread its exit is keyed by when it reduced a position, or why it has none.
 struct Submitted {
     submitted: OrderSubmitted,
-    exit: Option<Spread>,
+    exit: Result<Spread, Uncosted>,
 }
 
 fn cost(
@@ -352,7 +369,7 @@ fn cost(
         .ok_or(Uncosted::NoQuoteRecorded)?
         .standing()
         .ok_or(Uncosted::NoDecisionQuote)?;
-    let spread = exit.ok_or(Uncosted::NoAdmittedSpread)?;
+    let spread = (*exit)?;
     let cost =
         realized(submitted.side(), &decision, filled.price()).map_err(|_| Uncosted::OutOfRange)?;
     Ok(CostedFill::new(submitted.symbol().clone(), spread, cost))
@@ -533,13 +550,13 @@ mod tests {
     /// The spread the fixtures' admissions price an exit at.
     const ADMITTED: u64 = 20_000;
 
-    /// An order buying one share of `raw` from flat, an increasing leg its admission priced the exit of at `spread`.
+    /// An order buying one share of `raw` from flat, an increasing leg whose exit `spread` keys.
     fn entering(
         run: RunId,
         sequence: u32,
         raw: &str,
         decision: DecisionQuote,
-        spread: Option<Spread>,
+        spread: EntrySpread,
     ) -> Observation {
         let target = Target::new(BTreeMap::from([(symbol(raw), Shares::whole(1).unwrap())]));
         let order = orders(&Book::default(), &target).remove(0);
@@ -550,7 +567,13 @@ mod tests {
 
     /// The line of an entry into `raw` at the touch, admitted at `ADMITTED`, journaled by a run of its own.
     fn entry(raw: &str) -> String {
-        let entering = entering(run(99), 0, raw, touch(), Some(Spread::from_ticks(ADMITTED)));
+        let entering = entering(
+            run(99),
+            0,
+            raw,
+            touch(),
+            EntrySpread::Admitted(Spread::from_ticks(ADMITTED)),
+        );
         line(run(99), 1, entering)
     }
 
@@ -572,7 +595,11 @@ mod tests {
         .remove(0);
         let pricing = Pricing::of(&order, decision).unwrap();
         let request = OrderRequest::priced(order, ClientOrderId::new(run, sequence), pricing);
-        Observation::OrderSubmitted(OrderSubmitted::of(&request, decision, None))
+        Observation::OrderSubmitted(OrderSubmitted::of(
+            &request,
+            decision,
+            EntrySpread::Reducing,
+        ))
     }
 
     /// A fill of the exit `sequence` names, sold at the mirror of `ticks` about the fixtures' mid, so it costs what a
@@ -682,16 +709,24 @@ mod tests {
     }
 
     /// An entry's own fill is counted, not folded, since admission reads the model for the exit alone; a torn line, an
-    /// exit journaled before its decision's quote was, and one whose name no admission entered are each counted by why.
+    /// exit journaled before its decision's quote was, one whose name no decision priced, and one whose paper entry
+    /// measured no spread are each counted by why.
     #[test]
     fn test_only_an_admitted_positions_exit_is_costed() {
         let (run, other) = (run(1), run(2));
-        let unadmitted = entering(other, 0, "BBB", touch(), None);
+        let unadmitted = entering(other, 0, "BBB", touch(), EntrySpread::Unpriced);
+        let unmeasured = entering(other, 2, "CCC", touch(), EntrySpread::Unmeasured);
         let lines = [
             line(
                 run,
                 1,
-                entering(run, 0, "AAA", touch(), Some(Spread::from_ticks(ADMITTED))),
+                entering(
+                    run,
+                    0,
+                    "AAA",
+                    touch(),
+                    EntrySpread::Admitted(Spread::from_ticks(ADMITTED)),
+                ),
             ),
             line(run, 2, filled(run, 0, "entered", 50_000_000)),
             "{torn".to_string(),
@@ -702,6 +737,9 @@ mod tests {
             line(other, 1, unadmitted),
             line(other, 2, submitted(other, 1, "BBB", touch())),
             line(other, 3, filled(other, 1, "unadmitted", 50_020_000)),
+            line(other, 4, unmeasured),
+            line(other, 5, submitted(other, 3, "CCC", touch())),
+            line(other, 6, filled(other, 3, "unmeasured", 50_020_000)),
         ]
         .join("\n");
         let costed = costed(&today(&lines), &BTreeSet::new());
@@ -725,6 +763,7 @@ mod tests {
                 (Uncosted::Increasing, 1),
                 (Uncosted::NoQuoteRecorded, 1),
                 (Uncosted::NoAdmittedSpread, 1),
+                (Uncosted::UnmeasuredSpread, 1),
                 (Uncosted::Torn, 1),
             ]
         );
@@ -776,7 +815,13 @@ mod tests {
             line(
                 run(1),
                 1,
-                entering(run(1), 0, "AAA", touch(), Some(Spread::from_ticks(25_000))),
+                entering(
+                    run(1),
+                    0,
+                    "AAA",
+                    touch(),
+                    EntrySpread::Admitted(Spread::from_ticks(25_000)),
+                ),
             ),
             line(run(1), 2, submitted(run(1), 1, "AAA", narrow)),
         ]

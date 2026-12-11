@@ -243,7 +243,7 @@ pub async fn execute(
             let request =
                 OrderRequest::priced(order.clone(), sequence.draw(journal.run_id()), pricing);
             let submitted =
-                OrderSubmitted::of(&request, quote, quotes.admitted_spread(order.symbol()));
+                OrderSubmitted::of(&request, quote, quotes.entry_spread(order.symbol()));
             if let Err(error) = journal.append(Utc::now(), Observation::OrderSubmitted(submitted)) {
                 refused = Some(error);
                 break;

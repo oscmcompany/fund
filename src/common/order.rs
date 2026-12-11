@@ -12,6 +12,7 @@ use crate::common::journal::{Observation, ReadLine, RunId, UnreadableCause};
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
+use crate::common::risk::SinceSchema;
 use crate::common::standing::SessionEnding;
 use crate::common::strategy::{Leg, Order};
 
@@ -383,24 +384,34 @@ pub struct OrderSubmitted {
     /// The order's limit, or why it went at the market; absent on a record journaled before orders were priced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pricing: Option<Pricing>,
-    /// The trailing spread the admission licensing an increasing leg priced its exit at, or on the paper account's
-    /// licence the one read at its decision; absent on a reducing leg, where the spread was unmeasured, and on a record
-    /// journaled before it was.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    admitted_spread: Option<Spread>,
+    /// The spread the order's exit is keyed by, or why it has none.
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    entry_spread: SinceSchema<EntrySpread>,
+}
+
+/// The trailing spread an increasing leg's exit is keyed by when the cost model is refit, or why it has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrySpread {
+    /// The spread the admission licensing the entry priced its exit at.
+    Admitted(Spread),
+    /// The spread measured at the decision of an entry on the paper account's licence, which no admission priced.
+    Exercised(Spread),
+    /// An entry on the paper account's licence whose decision measured no trailing spread.
+    Unmeasured,
+    /// An entry no decision's want named, as an execution outside a live decision sends.
+    Unpriced,
+    /// A reducing leg, keyed by the entry of its position rather than a spread of its own.
+    Reducing,
 }
 
 impl OrderSubmitted {
-    /// `quote` is the decision's top of book for the order's symbol, or why it held none, and `admitted_spread` the
-    /// spread its admission priced the exit at, journaled only for an increasing leg.
-    pub fn of(
-        request: &OrderRequest,
-        quote: DecisionQuote,
-        admitted_spread: Option<Spread>,
-    ) -> Self {
-        let admitted_spread = match request.order.leg() {
-            Leg::Increasing => admitted_spread,
-            Leg::Reducing => None,
+    /// `quote` is the decision's top of book for the order's symbol, or why it held none, and `entry_spread` the spread
+    /// its exit is keyed by, journaled as `Reducing` for a reducing leg whatever is passed.
+    pub fn of(request: &OrderRequest, quote: DecisionQuote, entry_spread: EntrySpread) -> Self {
+        let entry_spread = match request.order.leg() {
+            Leg::Increasing => entry_spread,
+            Leg::Reducing => EntrySpread::Reducing,
         };
         Self {
             client_order_id: request.client_order_id,
@@ -409,7 +420,7 @@ impl OrderSubmitted {
             shares: request.order.shares(),
             quote: Some(quote),
             pricing: Some(request.pricing),
-            admitted_spread,
+            entry_spread: SinceSchema::Recorded(entry_spread),
         }
     }
 
@@ -439,8 +450,9 @@ impl OrderSubmitted {
         })
     }
 
-    pub fn admitted_spread(&self) -> Option<Spread> {
-        self.admitted_spread
+    /// The spread the order's exit is keyed by, or why it has none; `Predated` on a record journaled before it was.
+    pub fn entry_spread(&self) -> &SinceSchema<EntrySpread> {
+        &self.entry_spread
     }
 }
 
@@ -475,12 +487,12 @@ impl DecisionQuote {
     }
 }
 
-/// Where a decision's orders read the quote they decided on, and the spread an admission priced an entry's exit at.
+/// Where a decision's orders read the quote they decided on, and the spread an entry's exit is keyed by.
 pub trait DecisionQuotes {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote;
 
-    /// The trailing spread the admission licensing exposure in `symbol` priced its exit at, none when no admission did.
-    fn admitted_spread(&self, symbol: &Symbol) -> Option<Spread>;
+    /// The spread an entry into `symbol` keys its exit by, or why it has none.
+    fn entry_spread(&self, symbol: &Symbol) -> EntrySpread;
 }
 
 impl DecisionQuotes for MarketState {
@@ -488,9 +500,9 @@ impl DecisionQuotes for MarketState {
         MarketState::decision_quote(self, symbol)
     }
 
-    /// A state holds quotes alone, so it licenses nothing.
-    fn admitted_spread(&self, _: &Symbol) -> Option<Spread> {
-        None
+    /// A state holds quotes alone, so no decision priced an entry.
+    fn entry_spread(&self, _: &Symbol) -> EntrySpread {
+        EntrySpread::Unpriced
     }
 }
 
@@ -520,8 +532,8 @@ impl<Q: DecisionQuotes> DecisionQuotes for ReadQuotes<'_, Q> {
         }
     }
 
-    fn admitted_spread(&self, symbol: &Symbol) -> Option<Spread> {
-        self.others.admitted_spread(symbol)
+    fn entry_spread(&self, symbol: &Symbol) -> EntrySpread {
+        self.others.entry_spread(symbol)
     }
 }
 
@@ -1742,7 +1754,7 @@ mod tests {
                 shares: whole(5),
                 quote: None,
                 pricing: None,
-                admitted_spread: None,
+                entry_spread: SinceSchema::Predated,
             }
         );
     }
@@ -1776,7 +1788,7 @@ mod tests {
             (
                 DecisionQuote::Quoted(LastQuote::of(&quote)),
                 format!(
-                    r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}},"pricing":{{"market":"unquoted"}}}}"#
+                    r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}"#
                 ),
             ),
             (
@@ -1784,7 +1796,7 @@ mod tests {
                     quoted_at: instant(0),
                 },
                 format!(
-                    r#"{prefix},"quote":{{"one_sided":{{"quoted_at":"2026-10-05T14:00:00Z"}}}},"pricing":{{"market":"unquoted"}}}}"#
+                    r#"{prefix},"quote":{{"one_sided":{{"quoted_at":"2026-10-05T14:00:00Z"}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}"#
                 ),
             ),
             (
@@ -1794,7 +1806,7 @@ mod tests {
                     ask: Price::from_ticks(670_010_000).unwrap(),
                 },
                 format!(
-                    r#"{prefix},"quote":{{"crossed":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000}}}},"pricing":{{"market":"unquoted"}}}}"#
+                    r#"{prefix},"quote":{{"crossed":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}"#
                 ),
             ),
             (
@@ -1802,7 +1814,7 @@ mod tests {
                     cause: QuoteAbsence::NoneFolded,
                 },
                 format!(
-                    r#"{prefix},"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}}}}"#
+                    r#"{prefix},"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}"#
                 ),
             ),
             (
@@ -1810,30 +1822,42 @@ mod tests {
                     cause: QuoteAbsence::StreamLost { since: instant(0) },
                 },
                 format!(
-                    r#"{prefix},"quote":{{"unquoted":{{"cause":{{"stream_lost":{{"since":"2026-10-05T14:00:00Z"}}}}}}}},"pricing":{{"market":"unquoted"}}}}"#
+                    r#"{prefix},"quote":{{"unquoted":{{"cause":{{"stream_lost":{{"since":"2026-10-05T14:00:00Z"}}}}}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}"#
                 ),
             ),
         ] {
-            let submitted = OrderSubmitted::of(&request, quote, None);
+            let submitted = OrderSubmitted::of(&request, quote, EntrySpread::Unpriced);
             assert_eq!(serde_json::to_string(&submitted).unwrap(), written);
             assert_eq!(
                 serde_json::from_str::<OrderSubmitted>(&written).unwrap(),
                 submitted
             );
         }
-        let admitted = OrderSubmitted::of(
-            &request,
-            DecisionQuote::Quoted(LastQuote::of(&quote)),
-            Some(Spread::from_ticks(20_000)),
-        );
-        let written = format!(
-            r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}},"pricing":{{"market":"unquoted"}},"admitted_spread":20000}}"#
-        );
-        assert_eq!(serde_json::to_string(&admitted).unwrap(), written);
-        assert_eq!(
-            serde_json::from_str::<OrderSubmitted>(&written).unwrap(),
-            admitted
-        );
+        for (entry_spread, journaled) in [
+            (
+                EntrySpread::Admitted(Spread::from_ticks(20_000)),
+                r#"{"admitted":20000}"#,
+            ),
+            (
+                EntrySpread::Exercised(Spread::from_ticks(30_000)),
+                r#"{"exercised":30000}"#,
+            ),
+            (EntrySpread::Unmeasured, r#""unmeasured""#),
+        ] {
+            let submitted = OrderSubmitted::of(
+                &request,
+                DecisionQuote::Quoted(LastQuote::of(&quote)),
+                entry_spread,
+            );
+            let written = format!(
+                r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}},"pricing":{{"market":"unquoted"}},"entry_spread":{journaled}}}"#
+            );
+            assert_eq!(serde_json::to_string(&submitted).unwrap(), written);
+            assert_eq!(
+                serde_json::from_str::<OrderSubmitted>(&written).unwrap(),
+                submitted
+            );
+        }
         let crossed = format!(
             r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}}}}"#
         );
@@ -1876,9 +1900,9 @@ mod tests {
             let submitted = OrderSubmitted::of(
                 &OrderRequest::priced(order.clone(), id, pricing),
                 quote,
-                None,
+                EntrySpread::Unpriced,
             );
-            let written = format!("{prefix}{written}}}");
+            let written = format!(r#"{prefix}{written},"entry_spread":"unpriced"}}"#);
             assert_eq!(serde_json::to_string(&submitted).unwrap(), written);
             assert_eq!(
                 serde_json::from_str::<OrderSubmitted>(&written).unwrap(),

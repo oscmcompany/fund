@@ -25,8 +25,8 @@ use crate::common::market::trade_bars::{
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::order::{
-    BrokerFailure, DecisionQuote, DecisionQuotes, MarkoutHorizon, MarkoutRead, OrderSequence,
-    ReadQuotes,
+    BrokerFailure, DecisionQuote, DecisionQuotes, EntrySpread, MarkoutHorizon, MarkoutRead,
+    OrderSequence, ReadQuotes,
 };
 use crate::common::playbook::Played;
 use crate::common::problem::formulate;
@@ -1019,12 +1019,11 @@ impl<D: Decide> Session<D> {
         );
         self.viability = self.viability.combine(decided.tally());
         let wanted = decided.target();
-        let fold = self.live.fold();
-        let at = fold
-            .folded_through()
-            .map_or(trigger.at(), |folded| folded.max(trigger.at()));
-        let admitted = admitted_spreads(&decided, |symbol| {
-            decision_trailing(trigger, symbol, || fold.read(symbol, at).ok())
+        let live = &self.live;
+        let admitted = entry_spreads(&decided, |symbol| {
+            decision_trailing(trigger, symbol, || {
+                live.trailing_spread(symbol, trigger.at())
+            })
         });
         let phase = self.calendar.phase_at(now);
         let mut losses = std::mem::take(&mut self.losses);
@@ -1272,46 +1271,50 @@ impl<D: Decide> Session<D> {
     }
 }
 
-/// The trailing spread each entry `decided` admitted priced its exit at, by name, and for an entry on the paper
-/// account's licence the one `measured` reads at the decision, absent when unmeasured.
-fn admitted_spreads(
+/// The spread each entry `decided` wants keys its exit by: the one its admission priced, or for an entry on the paper
+/// account's licence the one `measured` reads at the decision, or that it measured none.
+fn entry_spreads(
     decided: &Decided,
     measured: impl Fn(&Symbol) -> Option<Spread>,
-) -> BTreeMap<Symbol, Spread> {
+) -> BTreeMap<Symbol, EntrySpread> {
     decided
         .wants()
         .iter()
-        .filter_map(|(symbol, want)| match want {
-            Want::Enter { admitted, .. } => Some((symbol.clone(), admitted.expected().trailing())),
-            Want::Exercise { .. } => measured(symbol).map(|spread| (symbol.clone(), spread)),
-            Want::Keep(_) => None,
+        .filter_map(|(symbol, want)| {
+            let spread = match want {
+                Want::Enter { admitted, .. } => {
+                    EntrySpread::Admitted(admitted.expected().trailing())
+                }
+                Want::Exercise { .. } => {
+                    measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
+                }
+                Want::Keep(_) => return None,
+            };
+            Some((symbol.clone(), spread))
         })
         .collect()
 }
 
 /// The trailing spread a decision at `trigger` measures for `symbol`, the value `assess` would price an exit at: the
-/// triggering read's for its own name, and otherwise that of the read `off_trigger` takes; none when unmeasured.
+/// triggering read's for its own name, and otherwise the one `off_trigger` reads; none when unmeasured.
 fn decision_trailing(
     trigger: Trigger<'_>,
     symbol: &Symbol,
-    off_trigger: impl FnOnce() -> Option<Read>,
+    off_trigger: impl FnOnce() -> Option<Spread>,
 ) -> Option<Spread> {
-    let taken;
-    let read = match trigger {
-        Trigger::Read(read) if read.symbol() == symbol => read,
-        Trigger::Read(_) | Trigger::Bar { .. } => {
-            taken = off_trigger()?;
-            &taken
+    match trigger {
+        Trigger::Read(read) if read.symbol() == symbol => {
+            read_trailing_spread(read, &read.touch().standing()?)
         }
-    };
-    read_trailing_spread(read, &read.touch().standing()?)
+        Trigger::Read(_) | Trigger::Bar { .. } => off_trigger(),
+    }
 }
 
 /// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it,
-/// and the spread each admission the decision entered under priced its exit at.
+/// and the spread each entry the decision wants keys its exit by.
 struct Quotes<'a> {
     touches: Touches<'a>,
-    admitted: BTreeMap<Symbol, Spread>,
+    entries: BTreeMap<Symbol, EntrySpread>,
 }
 
 /// Where a decision's touches are read.
@@ -1321,7 +1324,11 @@ enum Touches<'a> {
 }
 
 impl<'a> Quotes<'a> {
-    fn of(fold: FoldQuotes<'a>, trigger: Trigger<'a>, admitted: BTreeMap<Symbol, Spread>) -> Self {
+    fn of(
+        fold: FoldQuotes<'a>,
+        trigger: Trigger<'a>,
+        entries: BTreeMap<Symbol, EntrySpread>,
+    ) -> Self {
         let touches = match trigger {
             Trigger::Bar { .. } => Touches::Fold(fold),
             Trigger::Read(read) => Touches::Read(ReadQuotes::new(
@@ -1330,7 +1337,7 @@ impl<'a> Quotes<'a> {
                 fold.after_loss(read.touch()),
             )),
         };
-        Self { touches, admitted }
+        Self { touches, entries }
     }
 }
 
@@ -1342,8 +1349,11 @@ impl DecisionQuotes for Quotes<'_> {
         }
     }
 
-    fn admitted_spread(&self, symbol: &Symbol) -> Option<Spread> {
-        self.admitted.get(symbol).copied()
+    fn entry_spread(&self, symbol: &Symbol) -> EntrySpread {
+        self.entries
+            .get(symbol)
+            .copied()
+            .unwrap_or(EntrySpread::Unpriced)
     }
 }
 
@@ -2845,10 +2855,13 @@ mod tests {
                 admitted,
             )
             .unwrap();
-        let admitted = admitted_spreads(&decided, |_| None);
+        let admitted = entry_spreads(&decided, |_| None);
         assert_eq!(
             admitted,
-            BTreeMap::from([(name.clone(), Spread::from_ticks(30_000))])
+            BTreeMap::from([(
+                name.clone(),
+                EntrySpread::Admitted(Spread::from_ticks(30_000))
+            )])
         );
         let order = orders(&Book::default(), &decided.target()).remove(0);
         let request = OrderRequest::priced(
@@ -2856,15 +2869,17 @@ mod tests {
             ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
             Pricing::of(&order, quote).unwrap(),
         );
-        let submitted = OrderSubmitted::of(&request, quote, admitted.get(&name).copied());
+        let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
         assert_eq!(
-            submitted.admitted_spread(),
-            Some(Spread::from_ticks(30_000))
+            submitted.entry_spread(),
+            &crate::common::risk::SinceSchema::Recorded(EntrySpread::Admitted(Spread::from_ticks(
+                30_000
+            )))
         );
     }
 
     /// A paper entry journals the trailing spread read at its decision, 30 basis points here, so the refit folds its exit
-    /// at that spread, while a name whose spread is unmeasured journals none and its exit stays uncosted.
+    /// at that spread, while a name whose spread is unmeasured journals that it was, and its exit is counted so.
     #[test]
     fn test_a_paper_exit_is_folded_at_its_entrys_trailing_spread() {
         use crate::common::cost::refit::{Uncosted, costed};
@@ -2891,12 +2906,18 @@ mod tests {
             (unmeasured.clone(), Shares::whole(1).unwrap()),
         ]));
         let decided = Decided::exercised(&target, Paper::attested());
-        let admitted = admitted_spreads(&decided, |symbol| {
+        let admitted = entry_spreads(&decided, |symbol| {
             decision_trailing(Trigger::Read(&decision), symbol, || None)
         });
         assert_eq!(
             admitted,
-            BTreeMap::from([(name.clone(), Spread::from_ticks(30_000))])
+            BTreeMap::from([
+                (
+                    name.clone(),
+                    EntrySpread::Exercised(Spread::from_ticks(30_000))
+                ),
+                (unmeasured.clone(), EntrySpread::Unmeasured),
+            ])
         );
         let run = RunId::new(Uuid::from_u128(1));
         let submitted = |sequence: u32, order: &crate::common::strategy::Order| {
@@ -2908,7 +2929,7 @@ mod tests {
             Observation::OrderSubmitted(OrderSubmitted::of(
                 &request,
                 quote,
-                admitted.get(order.symbol()).copied(),
+                admitted[order.symbol()],
             ))
         };
         let filled = |sequence: u32, fill: &str| {
@@ -2975,7 +2996,7 @@ mod tests {
                 .iter()
                 .map(|(cause, count)| (*cause, count.get()))
                 .collect::<Vec<_>>(),
-            [(Uncosted::NoAdmittedSpread, 1)]
+            [(Uncosted::UnmeasuredSpread, 1)]
         );
     }
 
