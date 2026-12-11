@@ -21,6 +21,7 @@ use super::security_details::{CentralIndexKey, IndustryCode, SecurityDetails};
     strum::EnumString,
     strum::IntoStaticStr,
     strum::EnumIter,
+    strum::EnumCount,
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum Industry {
