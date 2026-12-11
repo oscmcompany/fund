@@ -1005,6 +1005,8 @@ impl<D: Decide> Session<D> {
         journal: &mut Journal,
     ) -> Result<(), SessionError> {
         let started = Instant::now();
+        // Read before deciding, so its fills mark out at the horizon this decision forecast over.
+        let forecast = self.strategy.horizon(&self.state);
         let decided = self.strategy.decide(
             Decision {
                 state: &self.state,
@@ -1117,13 +1119,13 @@ impl<D: Decide> Session<D> {
             Err(failed) => {
                 // The orders already followed are real, so their fills reach the book before the session halts.
                 self.take(failed.outcomes(), journal);
-                self.mark(failed.outcomes());
+                self.mark(failed.outcomes(), forecast);
                 self.halt(journal, journal_refused(failed.error()));
                 return Err(SessionError::Journal(failed));
             }
         };
         self.take(&outcomes, journal);
-        self.mark(&outcomes);
+        self.mark(&outcomes, forecast);
         let reconciliation = match reconcile_and_close(
             broker,
             journal,
@@ -1153,7 +1155,7 @@ impl<D: Decide> Session<D> {
         match reconciliation {
             Reconciliation::Agreed { book } => self.book = book,
             Reconciliation::Diverged { book, closing, .. } => {
-                self.mark(&closing);
+                self.mark(&closing, forecast);
                 self.book = book;
                 self.halt(journal, HaltCause::Diverged);
             }
@@ -1188,9 +1190,9 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Waits for each fill of the closed orders to be marked out at the horizon of the decision that sent it.
-    fn mark(&mut self, outcomes: &[OrderOutcome]) {
-        let forecast = self.strategy.horizon(&self.state);
+    /// Waits for each fill of the closed orders to be marked out at `forecast`, the horizon of the decision that sent
+    /// them.
+    fn mark(&mut self, outcomes: &[OrderOutcome], forecast: Option<Horizon>) {
         for outcome in outcomes {
             match outcome {
                 OrderOutcome::Closed {
@@ -2601,6 +2603,87 @@ mod tests {
             ],
             [120, 90, 60].map(MarkoutHorizon::from_seconds)
         );
+    }
+
+    /// A strategy wanting one SPY share whose horizon moves from two minutes to ten once it has decided, as a playbook
+    /// rolling to its next stretch between a decision and its order's close would move it.
+    struct Rolling {
+        seconds: u32,
+    }
+
+    impl Decide for Rolling {
+        fn decide(
+            &mut self,
+            decision: Decision<'_>,
+            _: &CostModel,
+        ) -> crate::common::strategy::Decided {
+            self.seconds = 600;
+            crate::common::strategy::Decided::exercised(
+                &OneShare.decide(decision.state, decision.book),
+                Paper::attested(),
+            )
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            Some(Horizon::After(
+                std::num::NonZeroU32::new(self.seconds).unwrap(),
+            ))
+        }
+    }
+
+    /// A fill is marked out at the horizon its decision forecast over, not one the strategy moved to after deciding.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_is_marked_out_at_the_horizon_it_was_decided_at() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let settings = SessionSettings::new(
+            DecisionInterval::FiveMinute,
+            limits,
+            Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+            Staleness::new(TimeDelta::minutes(5)).unwrap(),
+            MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            OpeningSettle::new(TimeDelta::zero()).unwrap(),
+        );
+        let mut session = session_deciding(
+            Rolling { seconds: 120 },
+            settings,
+            vec![spy()],
+            funded,
+            dollars(10_000),
+            losses,
+            (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:01:10", 700_000_000));
+        tape.file(print("14:04:30", 701_000_000));
+        for now in ["14:03:00", "14:05:02"] {
+            session
+                .advance_unstreamed(&|| at(now), &tape, &broker, &mut journal)
+                .await
+                .unwrap();
+        }
+        assert_eq!(session.book.position(&spy()).units(), 1_000_000);
+        session.tick(at("14:07:10"));
+        assert_eq!(
+            session
+                .markouts()
+                .iter()
+                .map(MarkoutRead::horizon)
+                .collect::<Vec<_>>(),
+            [MarkoutHorizon::from_seconds(120)]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// A bar strategy's fill waits for its markout until the fold passes its decision interval after it, five minutes
