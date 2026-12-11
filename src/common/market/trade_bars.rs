@@ -677,21 +677,35 @@ impl BarBuilt {
 }
 
 /// A minute whose trades the trader could not hold whole, journaled as `minute_abandoned` in place of its bars, which
-/// are never built, nor any decision bar spanning it: the stream was down from `since` and reading the minute back
-/// failed.
+/// are never built, nor any decision bar spanning it: the stream lost some of its trades and reading it back failed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MinuteAbandoned {
     start: DateTime<Utc>,
-    since: DateTime<Utc>,
+    lost: MinuteLost,
     cause: Incomplete,
 }
 
 impl MinuteAbandoned {
-    pub fn new(start: DateTime<Utc>, since: DateTime<Utc>, cause: Incomplete) -> Self {
-        Self {
-            start,
-            since,
-            cause,
+    pub fn new(start: DateTime<Utc>, lost: MinuteLost, cause: Incomplete) -> Self {
+        Self { start, lost, cause }
+    }
+}
+
+/// How the stream lost a minute's trades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinuteLost {
+    /// The stream was down across the minute from `since`.
+    StreamDown { since: DateTime<Utc> },
+    /// The tape let the minute's trades go for age on a trade stamped `at` arriving.
+    Discarded { at: DateTime<Utc> },
+}
+
+impl std::fmt::Display for MinuteLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StreamDown { since } => write!(formatter, "the stream was down from {since}"),
+            Self::Discarded { at } => write!(formatter, "the tape let it go at {at}"),
         }
     }
 }

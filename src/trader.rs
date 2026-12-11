@@ -17,7 +17,7 @@ use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{
-    BarBuilt, Incomplete, MinuteAbandoned, TradeBar, TradeConditions, TradeFold,
+    BarBuilt, Incomplete, MinuteAbandoned, MinuteLost, TradeBar, TradeConditions, TradeFold,
 };
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
@@ -217,12 +217,9 @@ pub enum MinuteUnread {
         delivered: Option<DateTime<Utc>>,
         end: DateTime<Utc>,
     },
-    /// The stream was down across the range from `since`, and reading it back from REST failed.
-    #[error("the stream was down from {since} and the read back failed: {error}")]
-    Unfilled {
-        since: DateTime<Utc>,
-        error: FetchError,
-    },
+    /// The stream lost some of the range's trades, and reading it back from REST failed.
+    #[error("{lost} and the read back failed: {error}")]
+    Unfilled { lost: MinuteLost, error: FetchError },
 }
 
 /// Where a session reads each ended minute's trades.
@@ -695,11 +692,11 @@ impl<D: Decide> Session<D> {
             let (start, end) = (self.built_through, self.built_through + MINUTE);
             let trades = match tape.trades_between(&self.symbols, start, end).await {
                 Ok(trades) => Some(trades),
-                Err(MinuteUnread::Unfilled { since, error })
+                Err(MinuteUnread::Unfilled { lost, error })
                     if end + self.wait(start) + READ_BACK_PATIENCE <= now =>
                 {
-                    tracing::warn!(minute = %start, %since, %error, "Minute abandoned");
-                    let abandoned = MinuteAbandoned::new(start, since, incomplete(error));
+                    tracing::warn!(minute = %start, %lost, %error, "Minute abandoned");
+                    let abandoned = MinuteAbandoned::new(start, lost, incomplete(error));
                     if let Err(error) = journal.append(now, Observation::MinuteAbandoned(abandoned))
                     {
                         self.halt(journal, journal_refused(&error));
@@ -3639,6 +3636,37 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// A minute whose trades the tape let go for age, read back unsuccessfully, is unfilled for the instant the tape let
+    /// it go, not for a down span the stream never had.
+    #[tokio::test]
+    async fn test_a_discarded_minute_unfilled_names_when_the_tape_let_it_go() {
+        let streamed = live::StreamedTape::new(TimeDelta::minutes(1), at("13:58:00"));
+        streamed.subscribed(at("13:58:00"));
+        streamed.push(None, print("14:01:05", 700_000_000));
+        streamed.push(None, print("14:02:30", 700_000_000));
+        streamed.delivered(at("14:03:00"));
+        let rest = Scripted::default();
+        rest.failing.lock().unwrap().insert(at("14:01:00"));
+        let unread = live::GapFilled::new(&streamed, &rest)
+            .trades_between(
+                &[Symbol::new("SPY").unwrap()],
+                at("14:01:00"),
+                at("14:02:00"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unread,
+            MinuteUnread::Unfilled {
+                lost: MinuteLost::Discarded { at: at("14:02:30") },
+                error: FetchError::Exhausted {
+                    attempts: 3,
+                    last: "timed out".to_string(),
+                },
+            }
+        );
+    }
+
     /// A minute the stream was down across whose read back keeps failing is held until two minutes past its first
     /// read, then journaled abandoned and built no bar, nor the decision bar spanning it, though the stream kept one of
     /// its prints; the minutes after it build, and the decision bar holding it decides nothing and journals why.
@@ -3680,7 +3708,7 @@ mod tests {
             incomplete,
             [serde_json::json!({
                 "start": "2026-10-07T14:01:00Z",
-                "since": "2026-10-07T14:01:00Z",
+                "lost": {"stream_down": {"since": "2026-10-07T14:01:00Z"}},
                 "cause": {"read_back_exhausted": {
                     "attempts": 3,
                     "last": "timed out"

@@ -898,7 +898,9 @@ mod tests {
     use super::*;
     use crate::common::market::aggregate::TradeTotals;
     use crate::common::market::record::BarInterval;
-    use crate::common::market::trade_bars::{HighLow, Incomplete, OpenClose, TradeBar, TradeSums};
+    use crate::common::market::trade_bars::{
+        HighLow, Incomplete, MinuteLost, OpenClose, TradeBar, TradeSums,
+    };
     use crate::common::market::{DollarVolume, Price, Shares, StampedPrice, TradeCount};
     use crate::common::monoid::concatenate;
 
@@ -1406,7 +1408,9 @@ mod tests {
             )),
             Observation::MinuteAbandoned(MinuteAbandoned::new(
                 "2026-10-07T14:03:00Z".parse().unwrap(),
-                "2026-10-07T14:02:31Z".parse().unwrap(),
+                MinuteLost::Discarded {
+                    at: "2026-10-07T14:04:31Z".parse().unwrap(),
+                },
                 Incomplete::ReadBackExhausted {
                     attempts: 3,
                     last: "timed out".to_string(),
@@ -1463,7 +1467,7 @@ mod tests {
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
                 r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}}}}"#.to_string(),
                 r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
-                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","since":"2026-10-07T14:02:31Z","cause":{"read_back_exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
+                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back_exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":null}}"#.to_string(),
