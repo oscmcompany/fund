@@ -278,6 +278,24 @@ SELECT * FROM snapshots('data/equity/stage=parsed/reference/provider=alpaca/tabl
 CREATE OR REPLACE VIEW journal AS
 SELECT * FROM sessions('profile_bucket', 'records/journal/producer=*/');
 
+-- Each trading session's last drift read: its entries' forecast and priced exit against their markouts, and its net per
+-- admitted decision, in dollars; edge decay is read down the sessions and gates nothing.
+CREATE OR REPLACE VIEW drift AS
+SELECT
+    session,
+    CAST(payload ->> '$.tally.marked' AS UBIGINT) AS marked,
+    CAST(payload ->> '$.tally.unmarked' AS UBIGINT) AS unmarked,
+    trillionths(payload ->> '$.tally.forecast') AS forecast,
+    trillionths(payload ->> '$.tally.priced') AS priced,
+    trillionths(payload ->> '$.tally.markout') AS markout,
+    markout / nullif(forecast, 0) AS realized,
+    trillionths(payload ->> '$.net') AS net,
+    CAST(payload ->> '$.admitted' AS UBIGINT) AS admitted,
+    net / nullif(admitted, 0) AS net_per_decision
+FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+WHERE event_type = 'drift_read'
+QUALIFY row_number() OVER (PARTITION BY session ORDER BY timestamp DESC) = 1;
+
 -- Every service's logs, one row per line; a file holds the runs that started in its session.
 CREATE OR REPLACE VIEW logs AS
 SELECT * FROM sessions('profile_bucket', 'records/logs/producer=*/service=*/');
