@@ -17,7 +17,7 @@ use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use fund::common::cost::refit::{
-    CostModelRefitRefused, CostModelRefitted, RefitRefusal, costed, ends_walk, folded, session_runs,
+    CostModelRefitRefused, CostModelRefitted, RefitRefusal, Step, Walk, costed, folded, folding,
 };
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
@@ -848,10 +848,11 @@ fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
     }
 }
 
-/// Refits the cost model from the fills of every session run no stored version under `pin`'s name names, this one
-/// included, into the version after the newest, written once naming the runs it folded and journaled with each
-/// estimate's error. The playbook keeps `pin` until an operator repins it; a refusal is journaled and logged and fails
-/// the run, and a run whose refit was refused is folded by the next refit.
+/// Refits the cost model from the fills of every run no stored version under `pin`'s name names, in every session
+/// from the last an earlier session's refit ran in through `today`, this run included, into the version after the
+/// newest, written once naming the runs it folded and journaled with each estimate's error and the session of each run.
+/// The playbook keeps `pin` until an operator repins it; a refusal is journaled and logged and fails the run, and the
+/// runs it left are folded by the next refit.
 async fn refit_cost(
     profile: &Bucket,
     pin: &CostPin,
@@ -877,17 +878,24 @@ async fn refit_and_write(
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let lines = journal
-        .session_lines(today)
-        .map_err(|error| RefitRefusal::JournalUnread {
-            session: today,
-            cause: error.to_string(),
-        })?;
-    let versions = stored_costs(profile, pin, &session_runs(&lines)).await?;
+    let (versions, since) = stored_costs(profile, pin, today).await?;
     let folded = folded(&versions)?;
-    let costed = costed(&lines, &folded);
+    let mut sessions = Vec::new();
+    let mut session = since;
+    while session <= today {
+        let lines =
+            journal
+                .session_lines(session)
+                .map_err(|error| RefitRefusal::JournalUnread {
+                    session,
+                    cause: error.to_string(),
+                })?;
+        sessions.push((session, lines));
+        session = session.plus_calendar_days(1);
+    }
+    let costed = costed(&sessions, &folded);
     if costed.fills.is_empty() {
-        tracing::info!(uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
+        tracing::info!(%since, uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
         return Ok(());
     }
     let (prior, model) = newest_cost(&versions, pin)?;
@@ -895,7 +903,7 @@ async fn refit_and_write(
         version: prior.key().version(),
     })?;
     let refit = model.refit(&costed.fills);
-    let bytes = refit.encode_folding(&costed.runs);
+    let bytes = refit.encode_folding(&costed.folding(today));
     let refit_pin = CostPin::of(key.clone(), &bytes);
     let version = key.version();
     profile
@@ -907,8 +915,9 @@ async fn refit_and_write(
         })?;
     let refitted = CostModelRefitted::new(prior, refit_pin, &refit, &costed);
     tracing::info!(
+        %since,
         fills = costed.fills.len(),
-        runs = costed.runs.len(),
+        sessions = costed.runs.len(),
         "Cost model refit"
     );
     if let Err(error) = journal.append(
@@ -920,13 +929,14 @@ async fn refit_and_write(
     Ok(())
 }
 
-/// The stored versions under `pin`'s name with their bytes, newest first, read down to the first that `ends_walk` for
-/// the runs of `session`, so the reads grow with the session's refits rather than with every version stored.
+/// The stored versions under `pin`'s name with their bytes, newest first, read as far as a `Walk` for a refit in
+/// `today` goes, so the reads grow with the refits since the last earlier session's rather than with every version
+/// stored, and the first session whose journal the refit reads.
 async fn stored_costs(
     profile: &Bucket,
     pin: &CostPin,
-    session: &BTreeSet<RunId>,
-) -> Result<Vec<(CostKey, Vec<u8>)>, RefitRefusal> {
+    today: SessionDate,
+) -> Result<(Vec<(CostKey, Vec<u8>)>, SessionDate), RefitRefusal> {
     let listed = profile
         .list(&SeriesPrefix::cost_versions(pin.key().name()))
         .await
@@ -938,6 +948,7 @@ async fn stored_costs(
         .filter_map(|path| ConfigurationKey::cost_model(path))
         .collect();
     keys.sort_by_key(|key| std::cmp::Reverse(key.version()));
+    let mut walk = Walk::new(today);
     let mut versions = Vec::new();
     for key in keys {
         let version = key.version();
@@ -949,13 +960,14 @@ async fn stored_costs(
                 cause: error.to_string(),
             })?
             .ok_or(RefitRefusal::VersionAbsent { version })?;
-        let ended = ends_walk(&bytes, session);
+        let step = walk.step(folding(&key, &bytes)?.as_ref());
         versions.push((key, bytes));
-        if ended {
-            break;
+        match step {
+            Step::Continue => {}
+            Step::End => break,
         }
     }
-    Ok(versions)
+    Ok((versions, walk.since()))
 }
 
 /// The newest of `versions` from the pinned one on, with the pin of its bytes; the pinned version opens only as the

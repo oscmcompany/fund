@@ -1,5 +1,6 @@
-//! The cost model refit from journaled fills: each fill of a run no stored version names costed against its order's
-//! decision quote, folded by `CostModel::refit` into the prior's sums, and stored naming the runs it folded.
+//! The cost model refit from journaled fills: each fill of a run no stored version names, in any session since the last
+//! an earlier refit ran in, costed against its order's decision quote, folded into the prior's sums, and stored naming
+//! the runs it folded.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use std::num::NonZeroU32;
 
-use super::model::{CostKey, CostModel, CostPin, KeyedEstimate};
+use super::model::{CostKey, CostModel, CostPin, Folding, KeyedEstimate};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
 use crate::common::journal::{Observation, ReadLine, RunId};
@@ -95,61 +96,111 @@ pub enum Uncosted {
     Unreadable,
 }
 
-/// The journaled fills of every run no refit has folded, each costed or counted by why it was not, with those runs.
+/// The journaled fills of every run no refit has folded, each costed or counted by why it was not, with those runs by
+/// the session whose journal held them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Costed {
-    pub runs: BTreeSet<RunId>,
+    pub runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
     pub fills: Vec<CostedFill>,
     pub uncosted: Tally<Uncosted>,
+}
+
+impl Costed {
+    /// What the version a refit in `session` writes from these fills stores: every run folded, whichever session it
+    /// ran in.
+    pub fn folding(&self, session: SessionDate) -> Folding {
+        Folding {
+            session,
+            runs: self.runs.values().flatten().copied().collect(),
+        }
+    }
 }
 
 /// Every run that a stored version of `versions` names as folded, refused at the first version that does not read.
 pub fn folded(versions: &[(CostKey, Vec<u8>)]) -> Result<BTreeSet<RunId>, RefitRefusal> {
     let mut runs = BTreeSet::new();
     for (key, bytes) in versions {
-        let named =
-            CostModel::folded(bytes).map_err(|refusal| RefitRefusal::VersionUnreadable {
-                version: key.version(),
-                cause: refusal.to_string(),
-            })?;
-        runs.extend(named);
+        runs.extend(
+            folding(key, bytes)?
+                .map(|folding| folding.runs)
+                .unwrap_or_default(),
+        );
     }
     Ok(runs)
 }
 
-/// Every run that journaled a readable line of `lines`.
-pub fn session_runs(lines: &[ReadLine]) -> BTreeSet<RunId> {
-    lines
-        .iter()
-        .filter_map(|line| match line {
-            ReadLine::Read(line) => Some(line.run_id()),
-            ReadLine::Unreadable { .. } => None,
-        })
-        .collect()
+/// The folding stored version `key` holds in `bytes`, none for an upload, refused when it does not read.
+pub fn folding(key: &CostKey, bytes: &[u8]) -> Result<Option<Folding>, RefitRefusal> {
+    CostModel::folding(bytes).map_err(|refusal| RefitRefusal::VersionUnreadable {
+        version: key.version(),
+        cause: refusal.to_string(),
+    })
 }
 
-/// Whether the stored version `bytes` ends a newest-first walk for the runs of `session`: it names a run outside it,
-/// so a refit of an earlier session wrote it, or it does not read, so `folded` refuses it. Assumes versions are
-/// numbered in the order they were written, so every version before it names none of `session`.
-pub fn ends_walk(bytes: &[u8], session: &BTreeSet<RunId>) -> bool {
-    match CostModel::folded(bytes) {
-        Ok(named) => !named.is_subset(session),
-        Err(_) => true,
+/// Whether a walk goes on past the version it just took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Continue,
+    End,
+}
+
+/// A newest-first walk of the stored versions under one name for a refit in `today`. It anchors at the newest version
+/// an earlier session's refit wrote, whose session is the first whose journal the refit reads, since every run of a
+/// session before it was in reach of that refit, and ends at the first version written before that session, which no
+/// run since can be named by. Assumes versions are numbered in the order they were written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Walk {
+    today: SessionDate,
+    anchor: Option<SessionDate>,
+}
+
+impl Walk {
+    pub fn new(today: SessionDate) -> Self {
+        Self {
+            today,
+            anchor: None,
+        }
+    }
+
+    /// Takes the next older version's folding, none for an upload, which names no run and so never ends the walk.
+    pub fn step(&mut self, folding: Option<&Folding>) -> Step {
+        let Some(folding) = folding else {
+            return Step::Continue;
+        };
+        match self.anchor {
+            None => {
+                if folding.session < self.today {
+                    self.anchor = Some(folding.session);
+                }
+                Step::Continue
+            }
+            Some(anchor) if folding.session < anchor => Step::End,
+            Some(_) => Step::Continue,
+        }
+    }
+
+    /// The first session whose journal the refit reads: the anchor's, or `today` when no earlier session's refit wrote
+    /// a version, since an uploaded version's fit is where its name's fills begin.
+    pub fn since(&self) -> SessionDate {
+        self.anchor.unwrap_or(self.today)
     }
 }
 
-/// Costs every fill in `lines` of a run not in `folded` against its order's decision quote, in the order the fills
-/// were journaled, naming each run that journaled a fill so the version the refit writes names it.
-pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
+/// Costs every fill in `sessions`, each session's journal lines, of a run not in `folded` against its order's decision
+/// quote, in the order the fills were journaled, naming each run that journaled a fill under its session so the
+/// version the refit writes names it.
+pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId>) -> Costed {
     let mut orders: BTreeMap<ClientOrderId, OrderSubmitted> = BTreeMap::new();
-    let mut runs = BTreeSet::new();
+    let mut runs: BTreeMap<SessionDate, BTreeSet<RunId>> = BTreeMap::new();
     let mut fills = Vec::new();
     let mut uncosted = Tally::empty();
-    let unfolded = lines.iter().filter_map(|line| match line {
-        ReadLine::Read(line) if !folded.contains(&line.run_id()) => Some(line),
-        ReadLine::Read(_) | ReadLine::Unreadable { .. } => None,
+    let unfolded = sessions.iter().flat_map(|(session, lines)| {
+        lines.iter().filter_map(move |line| match line {
+            ReadLine::Read(line) if !folded.contains(&line.run_id()) => Some((*session, line)),
+            ReadLine::Read(_) | ReadLine::Unreadable { .. } => None,
+        })
     });
-    for line in unfolded {
+    for (session, line) in unfolded {
         let observation = match line.typed() {
             Ok(observation) => observation,
             Err(_) => {
@@ -162,7 +213,7 @@ pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
                 orders.insert(submitted.client_order_id(), submitted);
             }
             Observation::OrderFilled(filled) => {
-                runs.insert(line.run_id());
+                runs.entry(session).or_default().insert(line.run_id());
                 match cost(&orders, &filled) {
                     Ok(costed) => fills.push(costed),
                     Err(cause) => uncosted.add(cause),
@@ -279,14 +330,14 @@ impl CostModelRefitRefused {
     }
 }
 
-/// A cost model refit at a close or a halt: the stored version it folded into and the new version it wrote, the runs
-/// whose fills it folded, the fills folded and those that could not be, and every estimate of the refit with its
-/// error, the floor it would set once pinned.
+/// A cost model refit as a run stops: the stored version it folded into and the new version it wrote, the runs whose
+/// fills it folded by the session they ran in, the fills folded and those that could not be, and every estimate of the
+/// refit with its error, the floor it would set once pinned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostModelRefitted {
     prior: CostPin,
     refit: CostPin,
-    runs: BTreeSet<RunId>,
+    runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
     costed: u64,
     uncosted: Tally<Uncosted>,
     estimates: Vec<KeyedEstimate>,
@@ -454,8 +505,11 @@ mod tests {
             line(run, 6, filled(run, 9, "orphan", 50_000_000)),
         ]
         .join("\n");
-        let costed = costed(&read(&lines), &BTreeSet::new());
-        assert_eq!(costed.runs, BTreeSet::from([run]));
+        let costed = costed(&today(&lines), &BTreeSet::new());
+        assert_eq!(
+            costed.runs,
+            BTreeMap::from([(day(6), BTreeSet::from([run]))])
+        );
         let spread = Spread::from_ticks(20_000);
         assert_eq!(
             costed.fills,
@@ -491,16 +545,34 @@ mod tests {
         )
     }
 
-    /// Version `number` of `by_name` as stored by a refit that folded `runs`.
-    fn version(number: u32, runs: &[RunId]) -> (CostKey, Vec<u8>) {
-        let key = CostKey::new(
+    fn day(number: u32) -> SessionDate {
+        SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 10, number).unwrap())
+    }
+
+    fn cost_key(number: u32) -> CostKey {
+        CostKey::new(
             ModelName::new("by_name").unwrap(),
             NonZeroU32::new(number).unwrap(),
-        );
-        (
-            key,
-            by_name().encode_folding(&runs.iter().copied().collect()),
         )
+    }
+
+    /// Version `number` of `by_name` as an operator uploaded it.
+    fn upload(number: u32) -> (CostKey, Vec<u8>) {
+        (cost_key(number), by_name().encode())
+    }
+
+    /// Version `number` of `by_name` as stored by a refit in `session` that folded `runs`.
+    fn version(number: u32, session: SessionDate, runs: &[RunId]) -> (CostKey, Vec<u8>) {
+        let folding = Folding {
+            session,
+            runs: runs.iter().copied().collect(),
+        };
+        (cost_key(number), by_name().encode_folding(&folding))
+    }
+
+    /// The journal of the session `at` stamps, holding `lines`.
+    fn today(lines: &str) -> Vec<(SessionDate, Vec<ReadLine>)> {
+        vec![(day(6), read(lines))]
     }
 
     /// A run that crashed before its close journaled fills and no refit, so the closing run's refit folds both runs'
@@ -515,8 +587,11 @@ mod tests {
             line(closing, 2, filled(closing, 0, "closing", 50_016_000)),
         ]
         .join("\n");
-        let first = costed(&read(&lines), &folded(&[version(1, &[])]).unwrap());
-        assert_eq!(first.runs, BTreeSet::from([crashed, closing]));
+        let first = costed(&today(&lines), &folded(&[upload(1)]).unwrap());
+        assert_eq!(
+            first.runs,
+            BTreeMap::from([(day(6), BTreeSet::from([crashed, closing]))])
+        );
         let spread = Spread::from_ticks(20_000);
         assert_eq!(
             first.fills,
@@ -525,11 +600,11 @@ mod tests {
                 CostedFill::new(symbol("AAA"), spread, per_share(6_000)),
             ]
         );
-        let stored = [version(1, &[]), version(2, &[crashed, closing])];
-        let again = costed(&read(&lines), &folded(&stored).unwrap());
+        let stored = [upload(1), version(2, day(6), &[crashed, closing])];
+        let again = costed(&today(&lines), &folded(&stored).unwrap());
         assert_eq!(
             (again.runs, again.fills, again.uncosted),
-            (BTreeSet::new(), Vec::new(), Tally::empty())
+            (BTreeMap::new(), Vec::new(), Tally::empty())
         );
     }
 
@@ -545,9 +620,12 @@ mod tests {
             line(later, 2, filled(later, 0, "later", 50_016_000)),
         ]
         .join("\n");
-        let mut stored = vec![version(1, &[]), version(2, &[halted])];
-        let later_only = costed(&read(&lines), &folded(&stored).unwrap());
-        assert_eq!(later_only.runs, BTreeSet::from([later]));
+        let mut stored = vec![upload(1), version(2, day(6), &[halted])];
+        let later_only = costed(&today(&lines), &folded(&stored).unwrap());
+        assert_eq!(
+            later_only.runs,
+            BTreeMap::from([(day(6), BTreeSet::from([later]))])
+        );
         assert_eq!(
             later_only.fills,
             [CostedFill::new(
@@ -558,7 +636,7 @@ mod tests {
         );
         let renamed = String::from_utf8(stored[1].1.clone())
             .unwrap()
-            .replace("\"runs\"", "\"folded\"");
+            .replace("\"folding\"", "\"folded\"");
         stored[1].1 = renamed.into_bytes();
         let refused = folded(&stored).unwrap_err();
         assert!(matches!(
@@ -571,7 +649,7 @@ mod tests {
     /// model's name, rather than being skipped, which could fold a run it named a second time.
     #[test]
     fn test_an_unreadable_version_is_journaled_as_a_typed_refusal() {
-        let stored = [version(1, &[]), (version(2, &[]).0, b"{}".to_vec())];
+        let stored = [upload(1), (cost_key(2), b"{}".to_vec())];
         let refused = folded(&stored).unwrap_err();
         let record = CostModelRefitRefused::new(ModelName::new("by_name").unwrap(), refused);
         let journaled =
@@ -592,46 +670,107 @@ mod tests {
         );
     }
 
-    /// A version stored before versions named their runs reads as naming none, and a version no refit wrote is
-    /// stored without the field, so its bytes, and its pin, are as they were.
+    /// An uploaded version reads as no refit's and is stored without the field, so its bytes, and its pin, are as
+    /// they were.
     #[test]
-    fn test_a_version_without_runs_names_none() {
+    fn test_an_uploaded_version_names_no_run() {
         let fees = serde_json::to_string(&free()).unwrap();
         let older = format!(r#"{{"basis": {{"by_name": {{}}}}, "fees": {fees}}}"#);
-        assert_eq!(CostModel::folded(older.as_bytes()), Ok(BTreeSet::new()));
+        assert_eq!(CostModel::folding(older.as_bytes()), Ok(None));
         let unfolded = String::from_utf8(by_name().encode()).unwrap();
-        assert!(!unfolded.contains("runs"));
-        assert_eq!(folded(&[version(1, &[])]), Ok(BTreeSet::new()));
+        assert!(!unfolded.contains("folding"));
+        assert_eq!(folded(&[upload(1)]), Ok(BTreeSet::new()));
         assert_eq!(
-            folded(&[version(1, &[run(1)]), version(2, &[run(2)])]),
+            folded(&[version(1, day(5), &[run(1)]), version(2, day(6), &[run(2)])]),
             Ok(BTreeSet::from([run(1), run(2)]))
         );
     }
 
-    /// A newest-first walk passes this session's refits and versions naming no run, and ends at the first version an
-    /// earlier session's refit wrote, or at one that does not read.
+    /// The sessions a walk over `versions`, newest first, reads from in `today`, and how many versions it took.
+    fn walked(today: SessionDate, versions: &[(CostKey, Vec<u8>)]) -> (SessionDate, usize) {
+        let mut walk = Walk::new(today);
+        let mut taken = 0;
+        for (key, bytes) in versions {
+            taken += 1;
+            match walk.step(folding(key, bytes).unwrap().as_ref()) {
+                Step::Continue => {}
+                Step::End => break,
+            }
+        }
+        (walk.since(), taken)
+    }
+
+    /// A newest-first walk passes this session's refits and every upload, anchors at the newest version an earlier
+    /// session's refit wrote, takes the rest of that session's, and ends at the first written before it; with no
+    /// earlier session's version it reads only today.
     #[test]
-    fn test_a_walk_ends_at_an_earlier_sessions_version() {
-        let (yesterday, crashed, closing) = (run(1), run(2), run(3));
-        let lines = [
-            line(crashed, 1, submitted(crashed, 0, "AAA", touch())),
-            line(closing, 1, submitted(closing, 0, "AAA", touch())),
-        ]
-        .join("\n");
-        let session = session_runs(&read(&lines));
-        assert_eq!(session, BTreeSet::from([crashed, closing]));
-        let ends = |runs: &[RunId]| ends_walk(&version(1, runs).1, &session);
-        assert_eq!(
+    fn test_a_walk_reads_back_to_the_last_session_an_earlier_refit_ran_in() {
+        let versions = [
+            version(6, day(8), &[run(6)]),
+            version(5, day(7), &[run(5)]),
+            upload(4),
+            version(3, day(7), &[run(4)]),
+            version(2, day(6), &[run(3)]),
+            version(1, day(5), &[run(1)]),
+        ];
+        assert_eq!(walked(day(8), &versions), (day(7), 5));
+        assert_eq!(walked(day(9), &versions), (day(8), 2));
+        assert_eq!(walked(day(8), &[upload(2), upload(1)]), (day(8), 2));
+        assert_eq!(walked(day(8), &versions[..1]), (day(8), 1));
+    }
+
+    /// A session's last run that crashed after its session's refit leaves fills no version names; the next session's
+    /// refit reads back to that session and folds them under it, once, and the refit after folds only its own.
+    #[test]
+    fn test_a_prior_sessions_unfolded_run_is_folded_by_the_next_session_once() {
+        let (refitted, crashed, next, after) = (run(1), run(2), run(3), run(4));
+        let journal = |id: RunId, fill: &str, ticks: i64| {
+            [
+                line(id, 1, submitted(id, 0, "AAA", touch())),
+                line(id, 2, filled(id, 0, fill, ticks)),
+            ]
+            .join("\n")
+        };
+        let mut sessions = vec![
             (
-                ends(&[closing]),
-                ends(&[crashed, closing]),
-                ends(&[]),
-                ends(&[yesterday]),
-                ends(&[yesterday, closing]),
+                day(5),
+                read(
+                    &[
+                        journal(refitted, "refitted", 50_020_000),
+                        journal(crashed, "crashed", 50_016_000),
+                    ]
+                    .join("\n"),
+                ),
             ),
-            (false, false, false, true, true)
+            (day(6), read(&journal(next, "next", 50_012_000))),
+        ];
+        let mut stored = vec![version(2, day(5), &[refitted]), upload(1)];
+        let (since, taken) = walked(day(6), &stored);
+        assert_eq!(since, day(5));
+        let first = costed(&sessions, &folded(&stored[..taken]).unwrap());
+        assert_eq!(
+            first.runs,
+            BTreeMap::from([
+                (day(5), BTreeSet::from([crashed])),
+                (day(6), BTreeSet::from([next])),
+            ])
         );
-        assert!(ends_walk(b"{}", &session));
+        assert_eq!(first.fills.len(), 2);
+        let written = by_name().encode_folding(&first.folding(day(6)));
+        stored.insert(0, (cost_key(3), written));
+        sessions.push((day(7), read(&journal(after, "after", 50_008_000))));
+        let (since, taken) = walked(day(7), &stored);
+        assert_eq!((since, taken), (day(6), 2));
+        let reach: Vec<_> = sessions
+            .iter()
+            .filter(|(session, _)| *session >= since)
+            .cloned()
+            .collect();
+        let second = costed(&reach, &folded(&stored[..taken]).unwrap());
+        assert_eq!(
+            second.runs,
+            BTreeMap::from([(day(7), BTreeSet::from([after]))])
+        );
     }
 
     fn by_bin() -> CostModel {
@@ -708,21 +847,21 @@ mod tests {
             let model = by_name();
             let mut lines = Vec::new();
             let mut stepped = model.clone();
-            let mut stored = vec![version(1, &[])];
+            let mut stored = vec![upload(1)];
             for (index, prices) in runs.iter().enumerate() {
                 let id = run(index as u128 + 1);
                 lines.extend(run_lines(id, prices));
-                let costed = costed(&read(&lines.join("\n")), &folded(&stored).unwrap());
+                let costed = costed(&today(&lines.join("\n")), &folded(&stored).unwrap());
                 stepped = stepped.refit(&costed.fills);
-                let named: Vec<RunId> = costed.runs.into_iter().collect();
-                stored.push(version(index as u32 + 2, &named));
+                let named: Vec<RunId> = costed.runs.into_values().flatten().collect();
+                stored.push(version(index as u32 + 2, day(6), &named));
             }
             let whole: Vec<String> = runs
                 .iter()
                 .enumerate()
                 .flat_map(|(index, prices)| run_lines(run(index as u128 + 1), prices))
                 .collect();
-            let at_once = costed(&read(&whole.join("\n")), &BTreeSet::new());
+            let at_once = costed(&today(&whole.join("\n")), &BTreeSet::new());
             prop_assert_eq!(at_once.fills.len(), runs.iter().map(Vec::len).sum::<usize>());
             prop_assert_eq!(stepped, model.refit(&at_once.fills));
         }
@@ -780,7 +919,10 @@ mod tests {
         let session = drawn(&[1_000, 3_000], 20);
         let refit = prior.refit(&session);
         let name = ModelName::new("by_name").unwrap();
-        let bytes = refit.encode_folding(&BTreeSet::from([run(1)]));
+        let bytes = refit.encode_folding(&Folding {
+            session: day(6),
+            runs: BTreeSet::from([run(1)]),
+        });
         let pin = CostPin::of(
             CostKey::new(name.clone(), NonZeroU32::new(2).unwrap()),
             &bytes,
@@ -793,7 +935,7 @@ mod tests {
             (230, 131)
         );
         let costed = Costed {
-            runs: BTreeSet::from([run(1)]),
+            runs: BTreeMap::from([(day(5), BTreeSet::from([run(1)]))]),
             fills: session,
             uncosted: Tally::of(Uncosted::NoOrder),
         };
@@ -804,7 +946,7 @@ mod tests {
         assert_eq!(journaled["costed"], 40);
         assert_eq!(
             journaled["runs"],
-            serde_json::json!(["00000000-0000-0000-0000-000000000001"])
+            serde_json::json!({"2026-10-05": ["00000000-0000-0000-0000-000000000001"]})
         );
         assert_eq!(journaled["uncosted"], serde_json::json!({"no_order": 1}));
         assert_eq!(

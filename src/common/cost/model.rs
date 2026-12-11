@@ -15,6 +15,7 @@ use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::market::quote_bars::Spread;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::Monoid;
+use crate::common::time::SessionDate;
 
 /// The fewest fills whose error is read as a floor, since fewer leave the error itself noisy.
 pub const MINIMUM_FILLS: u64 = 20;
@@ -753,26 +754,38 @@ enum BasisFields {
     },
 }
 
-/// A cost model as stored: its basis, the fee regime it prices under, and the runs whose fills a refit folded into
-/// it, absent from a version no refit wrote and read as none.
+/// What a refit stored with the version it wrote: the session the refit ran in and the runs whose fills it folded,
+/// which no later refit folds again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Folding {
+    pub session: SessionDate,
+    pub runs: BTreeSet<RunId>,
+}
+
+/// A cost model as stored: its basis, the fee regime it prices under, and the folding of the refit that wrote it,
+/// absent from a version an operator uploaded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CostModelFields {
     basis: BasisFields,
     fees: FeeRegime,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    runs: BTreeSet<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folding: Option<Folding>,
 }
 
 impl CostModel {
     /// The bytes a cost model is stored as, exact sums included, so a refit from later fills combines with them.
     pub fn encode(&self) -> Vec<u8> {
-        self.encode_folding(&BTreeSet::new())
+        self.encode_with(None)
     }
 
-    /// The bytes of a refit that folded the fills of `runs`, which the stored version names so no later refit folds
-    /// them again.
-    pub fn encode_folding(&self, runs: &BTreeSet<RunId>) -> Vec<u8> {
+    /// The bytes of a refit stored with its `folding`.
+    pub fn encode_folding(&self, folding: &Folding) -> Vec<u8> {
+        self.encode_with(Some(folding.clone()))
+    }
+
+    fn encode_with(&self, folding: Option<Folding>) -> Vec<u8> {
         let basis = match &self.basis {
             CostBasis::ByName(estimates) => BasisFields::ByName(
                 estimates
@@ -796,7 +809,7 @@ impl CostModel {
         serde_json::to_vec_pretty(&CostModelFields {
             basis,
             fees: self.fees,
-            runs: runs.clone(),
+            folding,
         })
         .expect("a cost model serializes to JSON")
     }
@@ -821,12 +834,12 @@ impl CostModel {
         Self::decode(bytes).map(|(model, _)| model)
     }
 
-    /// The runs a stored version names as folded, none for a version no refit wrote, refused unless it decodes whole.
-    pub fn folded(bytes: &[u8]) -> Result<BTreeSet<RunId>, CostOpenRefusal> {
-        Self::decode(bytes).map(|(_, runs)| runs)
+    /// The folding a stored version holds, none for an uploaded version, refused unless it decodes whole.
+    pub fn folding(bytes: &[u8]) -> Result<Option<Folding>, CostOpenRefusal> {
+        Self::decode(bytes).map(|(_, folding)| folding)
     }
 
-    fn decode(bytes: &[u8]) -> Result<(Self, BTreeSet<RunId>), CostOpenRefusal> {
+    fn decode(bytes: &[u8]) -> Result<(Self, Option<Folding>), CostOpenRefusal> {
         let unreadable = |cause: String| CostOpenRefusal::Unreadable { cause };
         let fields: CostModelFields =
             serde_json::from_slice(bytes).map_err(|error| unreadable(error.to_string()))?;
@@ -877,7 +890,7 @@ impl CostModel {
                 ))
             }
         };
-        Ok((Self::new(basis, fields.fees), fields.runs))
+        Ok((Self::new(basis, fields.fees), fields.folding))
     }
 }
 
