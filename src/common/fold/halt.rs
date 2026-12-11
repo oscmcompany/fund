@@ -56,13 +56,34 @@ impl QuoteGap {
     }
 }
 
-/// The spelling of a conditions-only rule, its unresumed pause in milliseconds after the `=`.
-const CONDITIONS: &str = "conditions_unresumed_pause_milliseconds";
-
-/// The spelling of the quote-gap rule, its gap in milliseconds after the `=`.
-const QUOTE_GAP: &str = "conditions_and_quote_gap_milliseconds";
+/// The name a rule is spelled under, its span in milliseconds after the `=`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+enum HaltRuleName {
+    #[strum(serialize = "conditions_unresumed_pause_milliseconds")]
+    Conditions,
+    #[strum(serialize = "conditions_and_quote_gap_milliseconds")]
+    QuoteGap,
+}
 
 impl HaltRule {
+    /// The name the rule is spelled under.
+    fn name(self) -> HaltRuleName {
+        match self {
+            Self::Conditions { .. } => HaltRuleName::Conditions,
+            Self::QuoteGap(_) => HaltRuleName::QuoteGap,
+        }
+    }
+
     /// The setting a study or the trader journals the rule under, which `from_str` reads back.
     pub fn setting(self) -> String {
         self.to_string()
@@ -87,23 +108,22 @@ impl HaltRule {
 
 impl std::fmt::Display for HaltRule {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Conditions { unresumed_pause } => write!(
-                formatter,
-                "{CONDITIONS}={}",
-                unresumed_pause.num_milliseconds()
-            ),
-            Self::QuoteGap(gap) => {
-                write!(formatter, "{QUOTE_GAP}={}", gap.span().num_milliseconds())
-            }
-        }
+        let span = match self {
+            Self::Conditions { unresumed_pause } => *unresumed_pause,
+            Self::QuoteGap(gap) => gap.span(),
+        };
+        write!(formatter, "{}={}", self.name(), span.num_milliseconds())
     }
 }
 
 /// Why a spelled halt rule was not read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HaltRuleRefusal {
-    #[error("`{spelled}` is not `{CONDITIONS}=<ms>` or `{QUOTE_GAP}=<ms>`")]
+    #[error(
+        "`{spelled}` is not `{}=<ms>` or `{}=<ms>`",
+        HaltRuleName::Conditions,
+        HaltRuleName::QuoteGap
+    )]
     Unspelled { spelled: String },
     #[error(transparent)]
     Gap(#[from] QuoteGapRefusal),
@@ -119,12 +139,11 @@ impl FromStr for HaltRule {
         let (name, milliseconds) = spelled.split_once('=').ok_or_else(unspelled)?;
         let milliseconds: u32 = milliseconds.parse().map_err(|_| unspelled())?;
         let span = TimeDelta::milliseconds(i64::from(milliseconds));
-        match name {
-            CONDITIONS => Ok(Self::Conditions {
+        match name.parse().map_err(|_| unspelled())? {
+            HaltRuleName::Conditions => Ok(Self::Conditions {
                 unresumed_pause: span,
             }),
-            QUOTE_GAP => Ok(Self::QuoteGap(QuoteGap::new(span)?)),
-            _ => Err(unspelled()),
+            HaltRuleName::QuoteGap => Ok(Self::QuoteGap(QuoteGap::new(span)?)),
         }
     }
 }
@@ -399,6 +418,24 @@ mod tests {
                 spelled: "gap=5".to_string()
             })
         );
+    }
+
+    /// Each rule's name reads back from the spelling it is written under, and no other spelling reads as one.
+    #[test]
+    fn test_each_rule_name_round_trips_through_its_spelling() {
+        use strum::IntoEnumIterator;
+        let spelled: Vec<&'static str> = HaltRuleName::iter().map(|name| name.into()).collect();
+        assert_eq!(
+            spelled,
+            [
+                "conditions_unresumed_pause_milliseconds",
+                "conditions_and_quote_gap_milliseconds",
+            ]
+        );
+        for name in HaltRuleName::iter() {
+            assert_eq!(name.to_string().parse::<HaltRuleName>(), Ok(name));
+        }
+        assert!("conditions".parse::<HaltRuleName>().is_err());
     }
 
     proptest! {
