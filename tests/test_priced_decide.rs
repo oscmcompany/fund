@@ -414,8 +414,8 @@ fn test_the_decide_and_the_session_take_the_cost_model() {
     );
 }
 
-/// The checks see what they look for: a literal outside the admission and a call of the attestation are counted, and
-/// either inside a test module is not.
+/// The checks see what they look for: a literal outside the admission, a `Deserialize` derived on a licence and a
+/// call of the attestation are counted, and a literal or call inside a test module is not.
 #[test]
 fn test_the_checks_see_a_builder() {
     let outside = builders(
@@ -430,6 +430,14 @@ fn test_the_checks_see_a_builder() {
             outside.attested
         ),
         (1, 1, 1, 1)
+    );
+    let derived = builders(
+        "#[derive(Debug, serde::Deserialize)] struct AdmittedDelta { legs: u8 } \
+         #[derive(Deserialize)] struct Admitted { net: u8 } #[derive(Clone)] struct Expected { symbol: u8 }",
+    );
+    assert_eq!(
+        (derived.admitted, derived.admitted_delta, derived.expected),
+        (1, 1, 0)
     );
     assert_eq!(
         builders("fn f() { strategy::Paper(()); Paper(()); Licence::Paper(paper); }").attested,

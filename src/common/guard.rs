@@ -477,13 +477,21 @@ mod tests {
                 price,
                 notional: DollarVolume::default(),
             },
+            GuardCause::RoundsToNothing { touch: price },
+            GuardCause::Unquoted {
+                quote: DecisionQuote::Unquoted {
+                    cause: crate::common::order::QuoteAbsence::NoneFolded,
+                },
+            },
         ]
         .into_iter()
         .map(GuardCause::read_bars)
         .collect();
         assert_eq!(
             barring,
-            [true, true, true, true, true, true, false, false, false]
+            [
+                true, true, true, true, true, true, false, false, false, false, false
+            ]
         );
     }
 
