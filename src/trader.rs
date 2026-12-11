@@ -12,7 +12,7 @@ use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::fold::read::Read;
-use crate::common::fold::timing::EntryWindow;
+use crate::common::fold::timing::{EntryWindow, Horizon};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
@@ -23,7 +23,7 @@ use crate::common::market::trade_bars::{
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::order::{
-    BrokerFailure, DecisionQuote, DecisionQuotes, MARKOUT_HORIZON, MarkoutRead, OrderSequence,
+    BrokerFailure, DecisionQuote, DecisionQuotes, MarkoutHorizon, MarkoutRead, OrderSequence,
     ReadQuotes,
 };
 use crate::common::playbook::Played;
@@ -447,6 +447,23 @@ pub fn resumed(
         losses.take(fill);
     }
     Ok((opened, opening, losses))
+}
+
+/// The horizon a fill at `filled_at` is marked out at: its decision's `forecast` horizon, the time left to `close` for
+/// one forecasting to the close, and, for a strategy that forecasts nothing, its `decision` interval, since a bar's
+/// decision stands until the next bar.
+fn markout_horizon(
+    forecast: Option<Horizon>,
+    decision: DecisionInterval,
+    close: DateTime<Utc>,
+    filled_at: DateTime<Utc>,
+) -> MarkoutHorizon {
+    let seconds = |delta: TimeDelta| u32::try_from(delta.num_seconds().max(0)).unwrap_or(u32::MAX);
+    match forecast {
+        Some(Horizon::After(seconds)) => MarkoutHorizon::from_seconds(seconds.get()),
+        Some(Horizon::Close) => MarkoutHorizon::from_seconds(seconds(close - filled_at)),
+        None => MarkoutHorizon::from_seconds(seconds(decision.length())),
+    }
 }
 
 impl<D: Decide> Session<D> {
@@ -1171,8 +1188,9 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Waits for each fill of the closed orders to be marked out `MARKOUT_HORIZON` after it.
+    /// Waits for each fill of the closed orders to be marked out at the horizon of the decision that sent it.
     fn mark(&mut self, outcomes: &[OrderOutcome]) {
+        let forecast = self.strategy.horizon(&self.state);
         for outcome in outcomes {
             match outcome {
                 OrderOutcome::Closed {
@@ -1180,8 +1198,14 @@ impl<D: Decide> Session<D> {
                     executions,
                 } => {
                     for filled in executions {
+                        let horizon = markout_horizon(
+                            forecast,
+                            self.settings.decision,
+                            self.close,
+                            filled.filled_at(),
+                        );
                         self.live
-                            .mark(fill.symbol().clone(), filled.clone(), MARKOUT_HORIZON);
+                            .mark(fill.symbol().clone(), filled.clone(), horizon);
                     }
                 }
                 OrderOutcome::Closed { fill: None, .. }
@@ -1354,7 +1378,8 @@ mod tests {
     };
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::order::{
-        ClientOrderId, Marked, OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
+        ClientOrderId, Marked, MarkoutHorizon, OrderEnding, OrderExecution, OrderReport,
+        OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
     use crate::common::strategy::{Exercised, Paper, Strategy, Target};
@@ -2555,14 +2580,41 @@ mod tests {
         (session, directory)
     }
 
-    /// A fill waits for its markout until the fold passes a minute after it, and is then read once.
+    /// A forecast's fill is marked out at the forecast's horizon, one forecasting to the close at the close, and a
+    /// bar strategy's at its decision interval.
+    #[test]
+    fn test_a_fill_is_marked_out_at_its_decisions_horizon() {
+        let horizon = |forecast| {
+            markout_horizon(
+                forecast,
+                DecisionInterval::OneMinute,
+                at("20:00:00"),
+                at("19:58:30"),
+            )
+        };
+        let after = Horizon::After(std::num::NonZeroU32::new(120).unwrap());
+        assert_eq!(
+            [
+                horizon(Some(after)),
+                horizon(Some(Horizon::Close)),
+                horizon(None)
+            ],
+            [120, 90, 60].map(MarkoutHorizon::from_seconds)
+        );
+    }
+
+    /// A bar strategy's fill waits for its markout until the fold passes its decision interval after it, five minutes
+    /// here, since a bar's decision stands until the next bar, and is then read once.
     #[tokio::test(start_paused = true)]
     async fn test_a_fill_is_marked_out_once_the_fold_passes_its_horizon() {
         let (mut session, directory) = filled_session().await;
         assert_eq!(session.markouts(), []);
         session.tick(at("14:10:00"));
+        assert_eq!(session.markouts(), []);
+        session.tick(at("14:10:30"));
         let markouts = session.markouts();
         assert_eq!(markouts.len(), 1);
+        assert_eq!(markouts[0].horizon(), MarkoutHorizon::from_seconds(300));
         assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
         assert_eq!(session.markouts(), []);
         assert_eq!(

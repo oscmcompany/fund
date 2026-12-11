@@ -15,6 +15,7 @@ use crate::common::cost::PerShare;
 use crate::common::cost::admission::Admitted;
 use crate::common::cost::model::CostModel;
 use crate::common::fold::read::Read;
+use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Monoid;
@@ -62,6 +63,9 @@ impl Trigger<'_> {
 /// Decides live holdings; the cost model is an argument, so no live decision is made without a priced cost.
 pub trait Decide {
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided;
+
+    /// The horizon the strategy deciding at `state`'s clock forecasts over, none for one that forecasts nothing.
+    fn horizon(&self, state: &MarketState) -> Option<Horizon>;
 }
 
 /// That the broker is the paper account, the only licence for holdings no cost priced.
@@ -98,6 +102,10 @@ impl<S: Strategy> Decide for Exercised<S> {
             &self.strategy.decide(decision.state, decision.book),
             self.paper,
         )
+    }
+
+    fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+        None
     }
 }
 

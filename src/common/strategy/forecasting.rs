@@ -10,6 +10,7 @@ use crate::common::cost::admission::Admitted;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::decision::{Declined, ForecastModel, Sizing, assess};
 use crate::common::fold::timing::Horizon;
+use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger};
@@ -247,6 +248,10 @@ impl Decide for Forecasting {
                 || decision.book.position(symbol).units() != 0
         });
         decided
+    }
+
+    fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+        Some(self.horizon)
     }
 }
 

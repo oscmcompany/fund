@@ -1390,7 +1390,7 @@ mod tests {
     /// Every markout handed over is journaled, one record each.
     #[test]
     fn test_each_markout_is_journaled() {
-        use fund::common::order::{ClientOrderId, FillId, MARKOUT_HORIZON, Marked, OrderFilled};
+        use fund::common::order::{ClientOrderId, FillId, Marked, MarkoutHorizon, OrderFilled};
         let ended = Marked::Ended {
             ended_at: "2026-10-06T14:05:00Z".parse().unwrap(),
             ending: SessionEnding::StoppedTrading,
@@ -1410,8 +1410,8 @@ mod tests {
         };
         journal_markouts(
             vec![
-                MarkoutRead::new(&filled("fill-1"), MARKOUT_HORIZON, ended),
-                MarkoutRead::new(&filled("fill-2"), MARKOUT_HORIZON, ended),
+                MarkoutRead::new(&filled("fill-1"), MarkoutHorizon::from_seconds(60), ended),
+                MarkoutRead::new(&filled("fill-2"), MarkoutHorizon::from_seconds(60), ended),
             ],
             &mut journal,
         );

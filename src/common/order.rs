@@ -625,9 +625,6 @@ impl OrderFilled {
 #[serde(transparent)]
 pub struct MarkoutHorizon(u32);
 
-/// The horizon every live fill is marked out at, declared here and journaled on each markout so no reader infers it.
-pub const MARKOUT_HORIZON: MarkoutHorizon = MarkoutHorizon::from_seconds(60);
-
 impl MarkoutHorizon {
     pub const fn from_seconds(seconds: u32) -> Self {
         Self(seconds)
@@ -678,6 +675,10 @@ impl MarkoutRead {
 
     pub fn marked(&self) -> Marked {
         self.marked
+    }
+
+    pub fn horizon(&self) -> MarkoutHorizon {
+        self.horizon
     }
 
     pub fn fill_id(&self) -> &FillId {
@@ -1023,14 +1024,14 @@ mod tests {
             )),
             Observation::MarkoutRead(MarkoutRead::new(
                 &filled,
-                MARKOUT_HORIZON,
+                MarkoutHorizon::from_seconds(60),
                 Marked::Missed {
                     folded_through: at("14:02:00"),
                 },
             )),
             Observation::MarkoutRead(MarkoutRead::new(
                 &filled,
-                MARKOUT_HORIZON,
+                MarkoutHorizon::from_seconds(60),
                 Marked::Ended {
                     ended_at: at("14:00:30"),
                     ending: SessionEnding::StoppedTrading,

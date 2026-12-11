@@ -560,6 +560,14 @@ impl Decide for Chosen {
             Self::Forecast(forecasting) => forecasting.decide(decision, cost),
         }
     }
+
+    fn horizon(&self, state: &MarketState) -> Option<Horizon> {
+        match self {
+            Self::Flat => None,
+            Self::Exercise(exercised) => exercised.horizon(state),
+            Self::Forecast(forecasting) => forecasting.horizon(state),
+        }
+    }
 }
 
 /// A playbook's strategies by the Eastern time each starts trading.
@@ -630,6 +638,12 @@ impl<D: Decide> Decide for Played<D> {
                 stretch.progress,
             ),
         }
+    }
+
+    /// The horizon of the stretch at the state's clock, the one a roll moves toward, and none before any clock.
+    fn horizon(&self, state: &MarketState) -> Option<Horizon> {
+        let (index, _) = self.indexed_stretch_at(state)?;
+        self.stretches[index].1.horizon(state)
     }
 }
 
@@ -1118,6 +1132,10 @@ note = "Exercise the afternoon on paper"
         fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
             self.0 += 1;
             Decided::flat()
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
         }
     }
 
