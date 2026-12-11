@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::common::guard::OrderGuarded;
 use crate::common::order::{BrokerFailure, ClientOrderId};
 use crate::common::time::SessionDate;
 
@@ -20,6 +21,8 @@ pub enum HaltCause {
     Diverged,
     /// An order was left unresolved and may still be open at the broker.
     Unresolved { client_order_id: ClientOrderId },
+    /// The licensed target needed an order the session's tradability read bars, which the solve should have cut.
+    Misguided { order: OrderGuarded },
 }
 
 /// The first halt of a session, journaled once with its cause.

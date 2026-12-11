@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 
 use self::context::SessionContext;
 use self::event::{DepthUpdate, EventNumber, HaltUpdate, PrintUpdate, QuoteUpdate};
-use self::halt::{HaltRule, halt_window_opens, within_halt_window};
+use self::halt::{HaltRule, HaltSignal, HaltState, halt_window_opens, within_halt_window};
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
@@ -569,6 +569,17 @@ impl EventFold {
             },
             NameState::touch,
         )
+    }
+
+    /// Each folded name its conditions or silence hold halted at `at`, with what holds it.
+    pub fn halted(&self, at: DateTime<Utc>) -> BTreeMap<Symbol, HaltSignal> {
+        self.names
+            .iter()
+            .filter_map(|(symbol, name)| match name.halt().at(at, self.halts) {
+                HaltState::Halted(signal) => Some((symbol.clone(), signal)),
+                HaltState::Trading => None,
+            })
+            .collect()
     }
 
     /// A traded name's state read at `at`, keyed by its latest valid update, for a read off the schedule.

@@ -65,6 +65,53 @@ pub trait Broker {
     ) -> impl Future<Output = Result<Vec<BrokerFill>, BrokerError>> + Send;
 }
 
+/// A borrowed broker asks the broker it borrows, so a wrapper such as a cache may hold either.
+impl<B: Broker + Sync> Broker for &B {
+    fn submit(
+        &self,
+        request: &OrderRequest,
+    ) -> impl Future<Output = Result<BrokerOrder, BrokerError>> + Send {
+        (**self).submit(request)
+    }
+
+    fn order(
+        &self,
+        id: ClientOrderId,
+    ) -> impl Future<Output = Result<BrokerOrder, BrokerError>> + Send {
+        (**self).order(id)
+    }
+
+    fn cancel(&self, id: &BrokerOrderId) -> impl Future<Output = Result<(), BrokerError>> + Send {
+        (**self).cancel(id)
+    }
+
+    fn tradability(
+        &self,
+        symbols: &[Symbol],
+    ) -> impl Future<Output = Result<TradabilityRead, BrokerError>> + Send {
+        (**self).tradability(symbols)
+    }
+
+    fn book(&self) -> impl Future<Output = Result<Book, BrokerError>> + Send {
+        (**self).book()
+    }
+
+    fn close_all(&self) -> impl Future<Output = Result<(), BrokerError>> + Send {
+        (**self).close_all()
+    }
+
+    fn any_order_open(&self) -> impl Future<Output = Result<bool, BrokerError>> + Send {
+        (**self).any_order_open()
+    }
+
+    fn fills_after(
+        &self,
+        after: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Vec<BrokerFill>, BrokerError>> + Send {
+        (**self).fills_after(after)
+    }
+}
+
 /// Digits after the point in a `Cash` unit: ticks times millionths of a share.
 const CASH_DIGITS: u32 = 12;
 const SHARE_DIGITS: u32 = 6;

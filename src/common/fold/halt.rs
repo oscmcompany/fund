@@ -146,8 +146,21 @@ impl FromStr for HaltRule {
 
 /// What marked a name halted.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::Display, strum::IntoStaticStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    strum::Display,
+    strum::IntoStaticStr,
+    strum::EnumIter,
 )]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum HaltSignal {
     /// A quote condition paused the name and no firm quote has followed its resumption.
@@ -507,6 +520,22 @@ mod tests {
             assert_eq!(name.to_string().parse::<HaltRuleName>(), Ok(name));
         }
         assert!("conditions".parse::<HaltRuleName>().is_err());
+    }
+
+    /// Each halt signal's journaled name, pinned, and serde agreeing with strum on it.
+    #[test]
+    fn test_halt_signal_names_agree_between_strum_and_serde() {
+        use strum::IntoEnumIterator;
+        let names: Vec<&'static str> = HaltSignal::iter().map(Into::into).collect();
+        assert_eq!(names, ["condition", "quote_gap"]);
+        for signal in HaltSignal::iter() {
+            let journaled = serde_json::to_value(signal).unwrap();
+            assert_eq!(journaled, serde_json::json!(signal.to_string()));
+            assert_eq!(
+                serde_json::from_value::<HaltSignal>(journaled).unwrap(),
+                signal
+            );
+        }
     }
 
     proptest! {

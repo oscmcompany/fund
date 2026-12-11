@@ -13,8 +13,10 @@ use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
 use crate::common::decision::read_trailing_spread;
 use crate::common::drift::{ForecastJournaled, ForecastNoise, ForecastRead};
+use crate::common::energy::Energy;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::{EntryWindow, Horizon};
+use crate::common::guard::{OrderGuarded, TradabilityRead, guard};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::quote_bars::Spread;
@@ -23,14 +25,14 @@ use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{
     BarBuilt, Incomplete, MinuteAbandoned, MinuteLost, TradeBar, TradeConditions, TradeFold,
 };
-use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
+use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Shares, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::order::{
     BrokerFailure, DecisionQuote, DecisionQuotes, EntrySpread, MarkoutHorizon, MarkoutRead,
     OrderSequence, ReadQuotes,
 };
 use crate::common::playbook::Played;
-use crate::common::problem::formulate;
+use crate::common::problem::{Objective, Venue, formulate};
 use crate::common::reconcile::rounding_allowance;
 use crate::common::risk::{
     DecideLatency, DecisionSkip, DecisionSkipped, DecisionTrigger, Limits, NameLosses,
@@ -41,7 +43,7 @@ pub use crate::common::standing::Standing;
 use crate::common::standing::{
     BookFlattened, HaltCause, SessionEnding, SessionHalted, backstop_at, backstop_due,
 };
-use crate::common::strategy::{Decide, Decided, Decision, Trigger, Want, orders};
+use crate::common::strategy::{Decide, Decided, Decision, Trigger, Want, orders, solve_licensed};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
@@ -49,8 +51,8 @@ use crate::common::viability::{
     ViabilityTally,
 };
 use crate::execution::{
-    JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation, execute, flatten,
-    reconcile_and_close,
+    CachedTradability, JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation,
+    execute, flatten, reconcile_and_close,
 };
 use crate::ingest::FetchError;
 use crate::ingest::alpaca::{Alpaca, AlpacaTradeOutcome};
@@ -631,7 +633,7 @@ impl<D: Decide> Session<D> {
         &mut self,
         clock: &impl Fn() -> DateTime<Utc>,
         tape: &impl MinuteTape,
-        broker: &impl Broker,
+        broker: &CachedTradability<impl Broker + Sync>,
         journal: &mut Journal,
         intake: impl FnOnce() -> I,
     ) -> Result<Vec<Read>, SessionError> {
@@ -949,7 +951,7 @@ impl<D: Decide> Session<D> {
         &mut self,
         clock: &impl Fn() -> DateTime<Utc>,
         read: &Read,
-        broker: &impl Broker,
+        broker: &CachedTradability<impl Broker + Sync>,
         journal: &mut Journal,
     ) -> Result<(), SessionError> {
         let started = clock();
@@ -1001,8 +1003,9 @@ impl<D: Decide> Session<D> {
         self.act(now, Trigger::Read(read), broker, journal).await
     }
 
-    /// Takes the strategy's decision at `trigger` through risk, the guard and the broker, then reconciles, journaling
-    /// the decision with its trigger and the decide step's latency unless a read repeats the last one journaled.
+    /// Takes the strategy's decision at `trigger` through the joint solve, the whole-delta licence, the guard's check
+    /// and the broker, then reconciles, journaling the decision with its ground state, its licence, its trigger and
+    /// the decide step's latency unless a read repeats the last one journaled.
     async fn act(
         &mut self,
         now: DateTime<Utc>,
@@ -1039,17 +1042,44 @@ impl<D: Decide> Session<D> {
         for name in &barred {
             tracing::warn!(?name, "Name barred for its loss");
         }
-        let solver = Solver::Clip;
-        let solution = formulate(
+        // Each name's tradability and borrow, read once a session and cached, and its halt now are hard cuts in the
+        // solve; an unread name is held where the book holds it.
+        let named: Vec<Symbol> = wanted
+            .holdings()
+            .keys()
+            .chain(self.book.positions().keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let tradability = match broker.tradability(&named).await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "Tradability unread, every name held where the book holds it");
+                TradabilityRead::default()
+            }
+        };
+        let halted = self.live.fold().halted(now);
+        let solver = Solver::Quadratic;
+        let solved = formulate(
             &self.settings.limits,
             phase,
             self.opening,
             &self.book,
             Ok(&self.losses),
             |symbol| self.fresh_price(symbol, now),
-            wanted.clone(),
+            Objective::Joint(Energy::of(&decided)),
+            &Venue::Read {
+                tradability: &tradability,
+                halted: &halted,
+            },
         )
-        .map(|problem| solver.solve(&problem));
+        .map(|problem| solve_licensed(solver, &problem, &self.book, &decided));
+        let solution = solved
+            .as_ref()
+            .map(|(solution, _)| solution.clone())
+            .map_err(Clone::clone);
+        let licensed = solved.ok().map(|(_, licensed)| licensed);
         let stretch = self.strategy.stretch_at(&self.state);
         let step = started.elapsed();
         if step > DECISION_LATENCY_BUDGET.ninety_ninth {
@@ -1067,7 +1097,7 @@ impl<D: Decide> Session<D> {
             ),
         };
         let latency = DecideLatency::new(u64::try_from(step.as_micros()).unwrap_or(u64::MAX), lag);
-        let decided = TargetDecided::new(
+        let record = TargetDecided::new(
             trigger.at(),
             journaled,
             latency,
@@ -1077,10 +1107,14 @@ impl<D: Decide> Session<D> {
             solver,
             solution.clone(),
         );
+        let record = match &licensed {
+            Some(licensed) => record.licensed(licensed.record()),
+            None => record,
+        };
         let repeated = self
             .last_journaled
             .as_ref()
-            .is_some_and(|last| decided.repeats(last));
+            .is_some_and(|last| record.repeats(last));
         // A read repeating the last decision is only tallied, since a liquid name's every quote is a read, unless its
         // forecast moved past its own noise; it still trades below, as an unchanged target against a moved book may.
         let journaled_forecast = match (trigger, scored) {
@@ -1101,11 +1135,11 @@ impl<D: Decide> Session<D> {
             (Trigger::Read(_), true | false, Some(_))
             | (Trigger::Read(_), false, None)
             | (Trigger::Bar { .. }, _, _) => {
-                let decided = match journaled_forecast {
-                    Some(forecast) => decided.with_forecast(forecast),
-                    None => decided,
+                let record = match journaled_forecast {
+                    Some(forecast) => record.with_forecast(forecast),
+                    None => record,
                 };
-                if let Err(error) = journal.append(now, Observation::TargetDecided(decided.clone()))
+                if let Err(error) = journal.append(now, Observation::TargetDecided(record.clone()))
                 {
                     self.halt(journal, journal_refused(&error));
                     return Err(SessionError::Journal(JournalFailure::before_any_order(
@@ -1120,16 +1154,16 @@ impl<D: Decide> Session<D> {
                         .journaled(forecast.forecast().forecast()),
                     (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => {}
                 }
-                self.last_journaled = Some(decided);
+                self.last_journaled = Some(record);
             }
         }
-        let solution = match solution {
-            Ok(solution) => solution,
+        let licensed = match licensed {
+            Some(licensed) => licensed,
             // An unpriced holding leaves the loss unread, so the book is left as it stands; the refusal is journaled above.
-            Err(_) => return Ok(()),
+            None => return Ok(()),
         };
         // A read that changes nothing sends nothing and reconciles nothing; bars and waves reconcile the book.
-        match (trigger, orders(&self.book, solution.target()).is_empty()) {
+        match (trigger, orders(&self.book, licensed.target()).is_empty()) {
             (Trigger::Read(_), true) => return Ok(()),
             (Trigger::Read(_), false) | (Trigger::Bar { .. }, true | false) => {}
         }
@@ -1137,15 +1171,47 @@ impl<D: Decide> Session<D> {
             .book
             .positions()
             .keys()
-            .chain(solution.target().holdings().keys())
+            .chain(licensed.target().holdings().keys())
             .filter_map(|symbol| Some((symbol.clone(), self.fresh_price(symbol, now)?)))
             .collect();
+        // The solve cut everything the read bars, so the guard only checks; an order it would hold for the read is the
+        // solve's failure, and the session halts rather than trade a book no one chose.
+        let price = |symbol: &Symbol| prices.get(symbol).copied();
+        let checked = guard(
+            &self.book,
+            licensed.target(),
+            &tradability,
+            self.settings.limits.per_name(),
+            price,
+        );
+        // A target holds a short in whole shares, so a name the book holds at a fractional short and the solve held is
+        // targeted at the whole shares toward flat; the order for the fraction left is the book's, not the solve's.
+        let frozen_fraction = |held: &OrderGuarded| {
+            let position = self.book.position(held.symbol()).units();
+            position < 0
+                && position % i128::from(SHARE_SCALE) != 0
+                && held.shares() < Shares::whole(1).expect("one share is a count")
+        };
+        if let Some(order) = checked
+            .held()
+            .iter()
+            .find(|held| held.cause().read_bars() && !frozen_fraction(held))
+        {
+            tracing::error!(?order, "Licensed target names a barred order");
+            self.halt(
+                journal,
+                HaltCause::Misguided {
+                    order: order.clone(),
+                },
+            );
+            return Ok(());
+        }
         let executed = execute(
             broker,
             journal,
             &mut self.sequence,
             &self.book,
-            solution.target(),
+            licensed.target(),
             &prices,
             &Quotes::of(self.live.quotes(), trigger, admitted),
             self.settings.limits.per_name(),
@@ -1513,12 +1579,18 @@ mod tests {
             &mut self,
             clock: &impl Fn() -> DateTime<Utc>,
             tape: &impl MinuteTape,
-            broker: &impl Broker,
+            broker: &(impl Broker + Sync),
             journal: &mut Journal,
         ) -> Result<(), SessionError> {
-            self.advance(clock, tape, broker, journal, std::iter::empty)
-                .await
-                .map(|_| ())
+            self.advance(
+                clock,
+                tape,
+                &CachedTradability::new(broker),
+                journal,
+                std::iter::empty,
+            )
+            .await
+            .map(|_| ())
         }
 
         /// Streams `quote` into the session's fold and folds it, as a frame received a second after it would.
@@ -1627,6 +1699,8 @@ mod tests {
         closes: Mutex<u32>,
         /// How long each submission takes to answer.
         submit_takes: Duration,
+        /// The names the account reports listed but not open to orders.
+        untradable: BTreeSet<Symbol>,
     }
 
     impl Filling {
@@ -1641,6 +1715,7 @@ mod tests {
                 last: Mutex::new(None),
                 closes: Mutex::new(0),
                 submit_takes: Duration::ZERO,
+                untradable: BTreeSet::new(),
             }
         }
     }
@@ -1708,7 +1783,10 @@ mod tests {
             Ok(TradabilityRead::new(
                 symbols
                     .iter()
-                    .map(|symbol| (symbol.clone(), Tradability::Fractionable))
+                    .map(|symbol| match self.untradable.contains(symbol) {
+                        true => (symbol.clone(), Tradability::Untradable),
+                        false => (symbol.clone(), Tradability::Fractionable),
+                    })
                     .collect(),
                 symbols
                     .iter()
@@ -2240,7 +2318,12 @@ mod tests {
         let read = fixtures::read_when("AAA", at("14:10:00"), 1.0, touch);
         let (mut journal, directory) = journal();
         session
-            .on_read(&|| at("14:10:01"), &read, &broker, &mut journal)
+            .on_read(
+                &|| at("14:10:01"),
+                &read,
+                &CachedTradability::new(&broker),
+                &mut journal,
+            )
             .await
             .unwrap();
         let records = payloads(&directory);
@@ -2287,7 +2370,12 @@ mod tests {
         let read = fixtures::read_when("AAA", at("14:10:00"), 1.0, touch);
         let (mut journal, directory) = journal();
         session
-            .on_read(&|| at("14:10:01"), &read, &broker, &mut journal)
+            .on_read(
+                &|| at("14:10:01"),
+                &read,
+                &CachedTradability::new(&broker),
+                &mut journal,
+            )
             .await
             .unwrap();
         let events = journaled(&directory);
@@ -2321,7 +2409,12 @@ mod tests {
         let started = tokio::time::Instant::now();
         let clock = || at("19:55:01") + TimeDelta::from_std(started.elapsed()).unwrap();
         session
-            .on_read(&clock, &read, &broker, &mut journal)
+            .on_read(
+                &clock,
+                &read,
+                &CachedTradability::new(&broker),
+                &mut journal,
+            )
             .await
             .unwrap();
         assert_eq!(*broker.closes.lock().unwrap(), 1);
@@ -2359,7 +2452,11 @@ mod tests {
 
     /// A funded session of SPY opened at 14:00 deciding with `decider`, SPY's last close $700 at 14:09.
     fn session_reading_with<D: Decide>(decider: D) -> Session<D> {
-        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        session_holding(decider, Book::funded(Cash::from_units(10_000 * DOLLAR)))
+    }
+
+    /// A session of SPY opened at 14:00 on `funded` deciding with `decider`, SPY's last close $700 at 14:09.
+    fn session_holding<D: Decide>(decider: D, funded: Book) -> Session<D> {
         let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
         let dollars = |count: i128| Cash::from_units(count * DOLLAR);
         let limits = Limits::new(
@@ -2408,11 +2505,58 @@ mod tests {
             .on_read(
                 &|| at(instant) + TimeDelta::seconds(1),
                 &read,
-                broker,
+                &CachedTradability::new(broker),
                 journal,
             )
             .await
             .unwrap();
+    }
+
+    /// A name the broker reports untradable is cut in the solve, held where the book holds it with the cut journaled,
+    /// so no order for it reaches the guard to be trimmed there, and the read, changing nothing, reconciles nothing.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_untradable_name_is_cut_in_the_solve_not_trimmed_by_the_guard() {
+        let mut session = session_reading(CloseShares);
+        let mut broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        broker.untradable.insert(spy());
+        let (mut journal, directory) = journal();
+        read_spy(&mut session, "14:10:00", &broker, &mut journal).await;
+        assert_eq!(journaled(&directory), ["target_decided"]);
+        let decided =
+            serde_json::to_value(records(&directory)[0].observation()).unwrap()["payload"].clone();
+        assert_eq!(decided["solver"], "quadratic");
+        assert_eq!(
+            decided["solution"]["cuts"],
+            serde_json::json!([{"untraded": {
+                "symbol": "SPY",
+                "wanted": 1_000_000,
+                "held": "0",
+                "cause": "untradable"
+            }}]),
+            "{decided}"
+        );
+        assert_eq!(decided["licensed"]["licensing"], "reducing");
+        assert_eq!(session.standing(), &Standing::Trading);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A book holding SPY at a fractional short it cannot trade is targeted at the whole shares toward flat; the guard
+    /// holds the half share left as untradable, and the session trades on rather than halting as misguided.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_frozen_fractional_short_does_not_halt_the_session() {
+        let book = Book::reported(
+            Cash::from_units(10_000 * DOLLAR),
+            [(spy(), Position::from_units(-2_500_000))],
+        );
+        let mut session =
+            session_holding(Exercised::new(CloseShares, Paper::attested()), book.clone());
+        let mut broker = Filling::new(700_000_000, book);
+        broker.untradable.insert(spy());
+        let (mut journal, directory) = journal();
+        read_spy(&mut session, "14:10:00", &broker, &mut journal).await;
+        assert_eq!(session.standing(), &Standing::Trading);
+        assert!(broker.filled.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// An event the stream hands the session inside its window is held, and the session wakes as the window passes.
@@ -2612,14 +2756,24 @@ mod tests {
         let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
         let stalled = fixtures::read_when("SPY", at("14:10:00"), 1.0, touch);
         session
-            .on_read(&|| at("14:10:01.501"), &stalled, &broker, &mut journal)
+            .on_read(
+                &|| at("14:10:01.501"),
+                &stalled,
+                &CachedTradability::new(&broker),
+                &mut journal,
+            )
             .await
             .unwrap();
         assert!(journaled(&directory).is_empty());
         assert_eq!(session.book.position(&spy()), Position::default());
         let inside = fixtures::read_when("SPY", at("14:10:02"), 1.0, touch);
         session
-            .on_read(&|| at("14:10:03.500"), &inside, &broker, &mut journal)
+            .on_read(
+                &|| at("14:10:03.500"),
+                &inside,
+                &CachedTradability::new(&broker),
+                &mut journal,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -3221,9 +3375,13 @@ mod tests {
         let tape = Scripted::default();
         tape.file(print("14:04:30", 701_000_000));
         session
-            .advance(&|| at("14:05:02"), &tape, &broker, &mut journal, || {
-                [Streamed::Lost { at: at("14:05:00") }]
-            })
+            .advance(
+                &|| at("14:05:02"),
+                &tape,
+                &CachedTradability::new(&broker),
+                &mut journal,
+                || [Streamed::Lost { at: at("14:05:00") }],
+            )
             .await
             .unwrap();
         let kinds = journaled(&directory);
@@ -3772,9 +3930,13 @@ mod tests {
         let started = tokio::time::Instant::now();
         let clock = || at("19:55:02") + TimeDelta::from_std(started.elapsed()).unwrap();
         let reads = session
-            .advance(&clock, &tape, &broker, &mut journal, || {
-                [Streamed::Events(vec![event])]
-            })
+            .advance(
+                &clock,
+                &tape,
+                &CachedTradability::new(&broker),
+                &mut journal,
+                || [Streamed::Events(vec![event])],
+            )
             .await
             .unwrap();
         assert!(reads.is_empty());

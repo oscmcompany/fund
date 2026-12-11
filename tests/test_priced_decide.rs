@@ -1,6 +1,6 @@
-//! Fails when the trader could decide without a priced cost: an `Admitted` built outside its admission or unbound to
-//! the name it priced, a want that adds exposure without a licence, a decide or session without the cost model, or a
-//! paper licence the broker did not attest.
+//! Fails when the trader could decide without a priced cost: an `Admitted` or `AdmittedDelta` built outside its
+//! admission or unbound to the name it priced, a want that adds exposure without a licence, a decide or session
+//! without the cost model, or a paper licence the broker did not attest.
 #![expect(
     clippy::wildcard_enum_match_arm,
     reason = "`syn`'s enums are non-exhaustive, so a catch-all arm is required"
@@ -52,11 +52,12 @@ fn quote_like(expression: &syn::Expr) -> String {
     }
 }
 
-/// Every struct literal of `Admitted` and every call of `Paper::attested` or `Paper`'s constructor outside test-only
-/// items.
+/// Every struct literal of `Admitted`, `AdmittedDelta` or `Expected`, and every `Deserialize` derived on one, which
+/// builds it from any bytes, and every call of `Paper::attested` or `Paper`'s constructor outside test-only items.
 #[derive(Default)]
 struct Builders {
     admitted: usize,
+    admitted_delta: usize,
     expected: usize,
     attested: usize,
 }
@@ -80,6 +81,32 @@ impl<'ast> Visit<'ast> for Builders {
         }
     }
 
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let deserialized = item.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("derive")
+                && attribute
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|derived| {
+                        derived.iter().any(|path| {
+                            path.segments
+                                .last()
+                                .is_some_and(|segment| segment.ident == "Deserialize")
+                        })
+                    })
+        });
+        if deserialized {
+            match item.ident.to_string().as_str() {
+                "Admitted" => self.admitted += 1,
+                "AdmittedDelta" => self.admitted_delta += 1,
+                "Expected" => self.expected += 1,
+                _ => {}
+            }
+        }
+        visit::visit_item_struct(self, item);
+    }
+
     fn visit_expr_struct(&mut self, expression: &'ast syn::ExprStruct) {
         if expression
             .path
@@ -88,6 +115,14 @@ impl<'ast> Visit<'ast> for Builders {
             .is_some_and(|segment| segment.ident == "Admitted")
         {
             self.admitted += 1;
+        }
+        if expression
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "AdmittedDelta")
+        {
+            self.admitted_delta += 1;
         }
         if expression
             .path
@@ -166,6 +201,7 @@ fn argument_types(signature: &syn::Signature) -> Vec<String> {
 fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut admitted = Vec::new();
+    let mut admitted_delta = Vec::new();
     let mut expected = Vec::new();
     let mut attested = Vec::new();
     let files = rust_files(&root);
@@ -180,6 +216,9 @@ fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper(
         if found.admitted > 0 {
             admitted.push((relative.clone(), found.admitted));
         }
+        if found.admitted_delta > 0 {
+            admitted_delta.push((relative.clone(), found.admitted_delta));
+        }
         if found.expected > 0 {
             expected.push((relative.clone(), found.expected));
         }
@@ -190,6 +229,7 @@ fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper(
     println!("checked {} files", files.len());
     assert!(files.len() > 50, "only {} files found", files.len());
     assert_eq!(admitted, [(ADMISSION.to_string(), 1)]);
+    assert_eq!(admitted_delta, [(ADMISSION.to_string(), 1)]);
     assert_eq!(expected, [(ADMISSION.to_string(), 1)]);
     assert_eq!(attested, [(BROKER.to_string(), 1)]);
 }
@@ -280,6 +320,7 @@ fn test_admitted_and_paper_hold_only_private_fields() {
         })
     };
     assert!(private(&source(ADMISSION), "Admitted"));
+    assert!(private(&source(ADMISSION), "AdmittedDelta"));
     assert!(private(&source("common/strategy.rs"), "Paper"));
 }
 
@@ -373,16 +414,30 @@ fn test_the_decide_and_the_session_take_the_cost_model() {
     );
 }
 
-/// The checks see what they look for: a literal outside the admission and a call of the attestation are counted, and
-/// either inside a test module is not.
+/// The checks see what they look for: a literal outside the admission, a `Deserialize` derived on a licence and a
+/// call of the attestation are counted, and a literal or call inside a test module is not.
 #[test]
 fn test_the_checks_see_a_builder() {
     let outside = builders(
-        "fn f() { let a = Admitted { expected, net }; let e = Expected { symbol }; let p = Paper::attested(); }",
+        "fn f() { let a = Admitted { expected, net }; let d = AdmittedDelta { legs, net, floor }; \
+         let e = Expected { symbol }; let p = Paper::attested(); }",
     );
     assert_eq!(
-        (outside.admitted, outside.expected, outside.attested),
-        (1, 1, 1)
+        (
+            outside.admitted,
+            outside.admitted_delta,
+            outside.expected,
+            outside.attested
+        ),
+        (1, 1, 1, 1)
+    );
+    let derived = builders(
+        "#[derive(Debug, serde::Deserialize)] struct AdmittedDelta { legs: u8 } \
+         #[derive(Deserialize)] struct Admitted { net: u8 } #[derive(Clone)] struct Expected { symbol: u8 }",
+    );
+    assert_eq!(
+        (derived.admitted, derived.admitted_delta, derived.expected),
+        (1, 1, 0)
     );
     assert_eq!(
         builders("fn f() { strategy::Paper(()); Paper(()); Licence::Paper(paper); }").attested,

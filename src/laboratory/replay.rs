@@ -331,7 +331,8 @@ pub(crate) mod tests {
         ))
     }
 
-    /// Flat all session, risk cuts each of the six decisions; with AAPL untradable, the guard holds each buy instead.
+    /// Flat all session, risk cuts each of the six decisions; with AAPL untradable the solve cuts each buy too, as the
+    /// trader's does, and the guard holds none.
     #[test]
     fn test_the_restraint_metrics_count_what_risk_and_the_guard_did() {
         let dataset = minute_dataset(RunId::new(uuid::Uuid::new_v4()));
@@ -365,9 +366,9 @@ pub(crate) mod tests {
         assert_eq!(
             measured(restrained(15, untradable)),
             [
-                ("risk_cuts", 0.0),
+                ("risk_cuts", 6.0),
                 ("risk_refusals", 0.0),
-                ("orders_held", 6.0)
+                ("orders_held", 0.0)
             ]
         );
     }

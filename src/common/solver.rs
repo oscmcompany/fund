@@ -1,9 +1,20 @@
-//! The ways a problem becomes a target: a closed set, each journaled by name beside the decision it made.
+//! The ways a problem becomes a target: a closed set, each journaled by name beside the decision it made, all reading
+//! the problem's constraints through the same cuts, so a hard cut is written once whichever solver runs.
 
-use crate::common::book::Cash;
-use crate::common::problem::{Objective, Problem};
-use crate::common::risk::{Cut, Risk, SCALE_GRID};
-use crate::common::strategy::Target;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::common::book::{Cash, Position};
+use crate::common::constraint::Constraints;
+use crate::common::covariance::Covariance;
+use crate::common::energy::{Couplings, Energy, Pull, Temperature};
+use crate::common::guard::Shortability;
+use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Symbol};
+use crate::common::problem::{Problem, Trading};
+use crate::common::risk::{Cut, Risk, SCALE_GRID, Uncoupled};
+use crate::common::strategy::{Holding, Target, capped_to};
+
+/// The proximal-gradient steps a priced solve takes, fixed so a replay takes the same ones.
+const ITERATIONS: u32 = 256;
 
 /// One way to solve a problem.
 #[derive(
@@ -22,9 +33,12 @@ use crate::common::strategy::Target;
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum Solver {
-    /// Each barred name held at zero, each holding cut to what its per-name limit buys, then the whole target scaled
-    /// down to the gross limit.
+    /// Each name at its own energy's least within the room its hard cuts leave, then the whole target cut to the net
+    /// and gross limits.
     Clip,
+    /// The book of least energy within each name's room, its couplings relaxed by fixed proximal-gradient steps in
+    /// integer worth, then cut as `Clip` cuts.
+    Quadratic,
 }
 
 /// A solver's target, with every cut that lowered it from the objective in the order they applied, and the risk it was
@@ -54,71 +68,759 @@ impl Solver {
     pub fn solve(self, problem: &Problem) -> Solution {
         match self {
             Self::Clip => clip(problem),
+            Self::Quadratic => quadratic(problem),
         }
     }
 }
 
-fn clip(problem: &Problem) -> Solution {
-    let risk = problem.risk();
-    let (per_name, gross) = match risk {
-        Risk::Flat(flat) => return Solution::new(Target::default(), vec![Cut::from(flat)], risk),
-        Risk::Capped { per_name, gross } => (per_name.units(), gross.units()),
-    };
-    let Objective::Nearest(wanted) = problem.objective();
-    let mut cuts = Vec::new();
-    let mut holdings = Vec::new();
-    let mut worth = 0_u128;
-    for (symbol, wanted) in wanted.holdings() {
-        if let Some(loss) = problem.barred(symbol) {
-            cuts.push(Cut::PerNameLoss {
-                symbol: symbol.clone(),
-                wanted: *wanted,
-                loss,
-            });
+/// Where one name may be after its per-name cuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// Where the book holds it, as it cannot trade.
+    Held(Position),
+    /// Anywhere from flat to this holding, on its side.
+    UpTo(Holding),
+}
+
+/// The holding `position` is, a fractional short truncated toward flat, which no broker lends anyway.
+fn holding(position: Position) -> Holding {
+    Holding::try_from(position).unwrap_or_else(|_| Holding::truncated(position))
+}
+
+fn flat_holding() -> Holding {
+    Holding::Long(Default::default())
+}
+
+/// Each wanted or held name's room after the per-name cuts in the order they apply, each that lowers a wanted holding
+/// journaled; a held name no one wants, an excluded name and an unpriced one have room only for flat, so each is still
+/// traded whole where it must be.
+fn rooms(
+    problem: &Problem,
+    constraints: &Constraints,
+    wanted: &Target,
+    cuts: &mut Vec<Cut>,
+) -> BTreeMap<Symbol, Room> {
+    let symbols: BTreeSet<&Symbol> = wanted.holdings().keys().chain(problem.holdings()).collect();
+    let mut rooms = BTreeMap::new();
+    for symbol in symbols {
+        let want = wanted
+            .holdings()
+            .get(symbol)
+            .copied()
+            .unwrap_or_else(flat_holding);
+        let (whole, borrow) = match problem.trading(symbol) {
+            Trading::Untraded(cause) => {
+                let held = problem.held(symbol);
+                if held != want.position() {
+                    cuts.push(Cut::Untraded {
+                        symbol: symbol.clone(),
+                        wanted: want,
+                        held,
+                        cause,
+                    });
+                }
+                rooms.insert(symbol.clone(), Room::Held(held));
+                continue;
+            }
+            Trading::Traded { whole, borrow } => (whole, borrow),
+        };
+        if constraints.excludes(symbol) {
+            if !want.shares().is_zero() {
+                cuts.push(match problem.barred(symbol) {
+                    Some(loss) => Cut::PerNameLoss {
+                        symbol: symbol.clone(),
+                        wanted: want,
+                        loss,
+                    },
+                    None => Cut::Unpriced {
+                        symbol: symbol.clone(),
+                        wanted: want,
+                    },
+                });
+            }
+            rooms.insert(symbol.clone(), Room::UpTo(flat_holding()));
             continue;
         }
         let Some(price) = problem.price(symbol) else {
             cuts.push(Cut::Unpriced {
                 symbol: symbol.clone(),
-                wanted: *wanted,
+                wanted: want,
             });
+            rooms.insert(symbol.clone(), Room::UpTo(flat_holding()));
             continue;
         };
-        let ticks = u128::from(price.ticks_unsigned());
-        let kept = wanted.capped(per_name / ticks);
-        if kept != *wanted {
+        let mut kept = want;
+        match (want, borrow) {
+            (
+                Holding::Short(_),
+                None | Some(Shortability::HardToBorrow | Shortability::Unshortable),
+            ) => {
+                let shorted = problem.held(symbol).units().min(0).unsigned_abs();
+                kept = want.capped(shorted);
+                if kept != want {
+                    cuts.push(Cut::Unborrowable {
+                        symbol: symbol.clone(),
+                        wanted: want,
+                        kept,
+                        borrow,
+                    });
+                }
+            }
+            (Holding::Short(_), Some(Shortability::EasyToBorrow)) | (Holding::Long(_), _) => {}
+        }
+        let capped = kept.capped(constraints.most(price).unwrap_or(u128::MAX));
+        if capped != kept {
             cuts.push(Cut::PerName {
                 symbol: symbol.clone(),
-                wanted: *wanted,
-                kept,
+                wanted: kept,
+                kept: capped,
             });
         }
-        worth = worth
-            .checked_add(ticks * u128::from(kept.shares().units()))
-            .expect("a target's worth fits u128");
-        holdings.push((symbol.clone(), kept));
+        // A whole-shares name held at a fraction reaches no short by whole trades, so its room ends at flat.
+        let fraction = problem.held(symbol).units() % i128::from(SHARE_SCALE) != 0;
+        let room = match (capped, whole && fraction) {
+            (Holding::Short(_), true) => {
+                cuts.push(Cut::WholeShares {
+                    symbol: symbol.clone(),
+                    wanted: capped,
+                    kept: flat_holding(),
+                });
+                flat_holding()
+            }
+            (Holding::Short(_), false) | (Holding::Long(_), true | false) => capped,
+        };
+        rooms.insert(symbol.clone(), Room::UpTo(room));
     }
-    if worth <= gross {
-        return Solution::new(Target::new(holdings.into_iter().collect()), cuts, risk);
+    rooms
+}
+
+/// A holding placed for one name, and whether a later cut may move it.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    holding: Holding,
+    movable: bool,
+}
+
+/// The solution when risk allows nothing: every name flat but those that cannot trade, held, and a whole-shares name's
+/// trade cut to whole shares.
+fn flat(problem: &Problem, risk: Risk, cause: Cut) -> Solution {
+    let wanted = problem.objective().wanted();
+    let mut cuts = vec![cause];
+    let mut placed = problem
+        .holdings()
+        .map(|symbol| {
+            let placed = match problem.trading(symbol) {
+                Trading::Untraded(cause) => {
+                    let held = problem.held(symbol);
+                    let want = wanted
+                        .holdings()
+                        .get(symbol)
+                        .copied()
+                        .unwrap_or_else(flat_holding);
+                    cuts.push(Cut::Untraded {
+                        symbol: symbol.clone(),
+                        wanted: want,
+                        held,
+                        cause,
+                    });
+                    placed_at(Room::Held(held))
+                }
+                Trading::Traded { .. } => placed_at(Room::UpTo(flat_holding())),
+            };
+            (symbol.clone(), placed)
+        })
+        .collect::<BTreeMap<_, _>>();
+    whole_shares(problem, &mut placed, &mut cuts);
+    Solution::new(target_of(placed), cuts, risk)
+}
+
+fn placed_at(room: Room) -> Placed {
+    match room {
+        Room::Held(position) => Placed {
+            holding: holding(position),
+            movable: false,
+        },
+        Room::UpTo(most) => Placed {
+            holding: most,
+            movable: true,
+        },
     }
-    // Flooring the scale and each holding keeps the cut target's worth at or under the limit.
-    let scale = gross
+}
+
+/// Each name at its own energy's least within its room: at the room's end when its field clears what adding to the
+/// book costs, else where the book holds it within the room.
+fn uncoupled(
+    problem: &Problem,
+    energy: &Energy,
+    rooms: &BTreeMap<Symbol, Room>,
+) -> BTreeMap<Symbol, Placed> {
+    rooms
+        .iter()
+        .map(|(symbol, room)| {
+            let placed = match room {
+                Room::Held(_) => placed_at(*room),
+                Room::UpTo(most) => {
+                    let holding = match energy.clears(symbol) {
+                        true => *most,
+                        false => capped_to(problem.held(symbol), *most),
+                    };
+                    Placed {
+                        holding,
+                        movable: true,
+                    }
+                }
+            };
+            (symbol.clone(), placed)
+        })
+        .collect()
+}
+
+fn clip(problem: &Problem) -> Solution {
+    let risk = problem.risk();
+    match risk {
+        Risk::Flat(cause) => flat(problem, risk, Cut::from(cause)),
+        Risk::Capped { .. } => {
+            let constraints = problem.constraints();
+            let energy = problem.objective().energy();
+            let mut cuts = Vec::new();
+            let rooms = rooms(problem, &constraints, &energy.wanted(), &mut cuts);
+            let placed = uncoupled(problem, &energy, &rooms);
+            finish(problem, &constraints, placed, cuts, risk)
+        }
+    }
+}
+
+fn quadratic(problem: &Problem) -> Solution {
+    let risk = problem.risk();
+    match risk {
+        Risk::Flat(cause) => flat(problem, risk, Cut::from(cause)),
+        Risk::Capped { .. } => {
+            let constraints = problem.constraints();
+            let energy = problem.objective().energy();
+            let mut cuts = Vec::new();
+            let rooms = rooms(problem, &constraints, &energy.wanted(), &mut cuts);
+            let mut placed = uncoupled(problem, &energy, &rooms);
+            match energy.couplings() {
+                Couplings::Declared => {}
+                Couplings::Priced {
+                    covariance,
+                    temperature,
+                    ..
+                } => {
+                    let coupled = Coupled {
+                        problem,
+                        energy: &energy,
+                        covariance,
+                        temperature: *temperature,
+                    };
+                    match coupled.relax(&rooms, &placed) {
+                        Ok(relaxed) => {
+                            for (symbol, wanted, kept) in relaxed {
+                                cuts.push(Cut::Coupled {
+                                    symbol: symbol.clone(),
+                                    wanted,
+                                    kept,
+                                });
+                                placed.insert(
+                                    symbol,
+                                    Placed {
+                                        holding: kept,
+                                        movable: true,
+                                    },
+                                );
+                            }
+                        }
+                        // A book whose risk is unpriced takes on none: every name is held to what the book holds.
+                        Err(cause) => {
+                            cuts.push(Cut::Uncoupled { cause });
+                            for (symbol, placed) in &mut placed {
+                                placed.holding = capped_to(problem.held(symbol), placed.holding);
+                            }
+                        }
+                    }
+                }
+            }
+            finish(problem, &constraints, placed, cuts, risk)
+        }
+    }
+}
+
+/// The worth of `holding` at `price` in millionths of a dollar, signed by its side.
+fn worth(holding: Holding, price: Price) -> i128 {
+    i128::from(price.ticks()) * holding.position().units() / i128::from(SHARE_SCALE)
+}
+
+/// One coupled name's terms, each in millionths of a dollar of worth along its side.
+struct Variable {
+    symbol: Symbol,
+    row: usize,
+    price: Price,
+    side: i128,
+    most: Holding,
+    start: Holding,
+    /// Worth at the room's end, and at the book's holding on the same side within it.
+    extreme: i128,
+    booked: i128,
+    /// The field's pull and the transition's threshold per step.
+    field: i128,
+    threshold: i128,
+}
+
+/// What a priced solve relaxes over.
+struct Coupled<'a> {
+    problem: &'a Problem,
+    energy: &'a Energy,
+    covariance: &'a Covariance,
+    temperature: Temperature,
+}
+
+/// Each name a relax moved: its symbol, where it stood alone and where it was kept.
+type Relaxed = Vec<(Symbol, Holding, Holding)>;
+
+impl Coupled<'_> {
+    /// Lowers each name a priced field pulls by its priced risk: proximal-gradient steps on worth along each name's
+    /// side, the step the inverse of a Gershgorin bound on the couplings, the transition's kink taken exactly by its
+    /// proximal map and the room by clamping, every other placed name fixed exposure; refused when a fixed name has
+    /// no row in the covariance or a step passes the integer range.
+    fn relax(
+        &self,
+        rooms: &BTreeMap<Symbol, Room>,
+        placed: &BTreeMap<Symbol, Placed>,
+    ) -> Result<Relaxed, Uncoupled> {
+        let mut variables = Vec::new();
+        let mut fixed: Vec<(usize, i128)> = Vec::new();
+        for (symbol, room) in rooms {
+            let placed = placed[symbol];
+            let variable = match (
+                room,
+                self.energy.fields().get(symbol).map(|field| field.pull()),
+            ) {
+                (Room::UpTo(most), Some(Pull::Priced(value))) => {
+                    self.variable(symbol, *most, placed.holding, value.millionths().into())
+                }
+                (Room::UpTo(_), Some(Pull::Held) | None) | (Room::Held(_), _) => None,
+            };
+            match (variable, self.problem.price(symbol)) {
+                (Some(variable), _) => variables.push(variable),
+                (None, Some(price)) if !placed.holding.shares().is_zero() => {
+                    let row =
+                        self.covariance
+                            .index(symbol)
+                            .ok_or_else(|| Uncoupled::Uncovered {
+                                symbol: symbol.clone(),
+                            })?;
+                    fixed.push((row, worth(placed.holding, price)));
+                }
+                (None, Some(_) | None) => {}
+            }
+        }
+        let mut bound = 0_i128;
+        for variable in &variables {
+            let mut sum = 0_i128;
+            for column in variables
+                .iter()
+                .map(|other| other.row)
+                .chain(fixed.iter().map(|(row, _)| *row))
+            {
+                sum = sum
+                    .checked_add(i128::from(self.covariance.entry(variable.row, column)).abs())
+                    .ok_or(Uncoupled::BeyondRange)?;
+            }
+            bound = bound.max(sum);
+        }
+        if bound == 0 {
+            return Ok(Vec::new());
+        }
+        let numerator =
+            i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
+        let denominator =
+            i128::try_from(self.temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
+        // A step of 1 / L, L = 2 x temperature x bound / 1e12 per millionth of a dollar, moves a field of `a` per share
+        // at `p` by `a x 1e12 x denominator / (2 x numerator x bound x p)`, floored once so a field below its threshold
+        // stays at or below it.
+        let step = |per_share: i128, price: Price| -> Result<i128, Uncoupled> {
+            let scaled = per_share
+                .checked_mul(1_000_000_000_000)
+                .and_then(|scaled| scaled.checked_mul(denominator));
+            let divisor = numerator
+                .checked_mul(2)
+                .and_then(|divisor| divisor.checked_mul(bound))
+                .and_then(|divisor| divisor.checked_mul(i128::from(price.ticks())));
+            scaled
+                .zip(divisor)
+                .and_then(|(scaled, divisor)| scaled.checked_div(divisor))
+                .ok_or(Uncoupled::BeyondRange)
+        };
+        for variable in &mut variables {
+            variable.field = step(variable.field, variable.price)?;
+            variable.threshold = step(variable.threshold, variable.price)?;
+        }
+        let mut along: Vec<i128> = variables
+            .iter()
+            .map(|variable| worth(variable.start, variable.price).abs())
+            .collect();
+        for _ in 0..ITERATIONS {
+            let signed: Vec<(usize, i128)> = variables
+                .iter()
+                .zip(&along)
+                .map(|(variable, along)| (variable.row, variable.side * along))
+                .chain(fixed.iter().copied())
+                .collect();
+            let mut next = Vec::with_capacity(variables.len());
+            for (variable, along) in variables.iter().zip(&along) {
+                let mut coupled = 0_i128;
+                for (column, worth) in &signed {
+                    coupled = i128::from(self.covariance.entry(variable.row, *column))
+                        .checked_mul(*worth)
+                        .and_then(|term| coupled.checked_add(term))
+                        .ok_or(Uncoupled::BeyondRange)?;
+                }
+                let stepped = along
+                    .checked_add(variable.field)
+                    .and_then(|pulled| {
+                        pulled.checked_sub(variable.side.checked_mul(coupled)? / bound)
+                    })
+                    .ok_or(Uncoupled::BeyondRange)?;
+                let threshold = variable
+                    .booked
+                    .checked_add(variable.threshold)
+                    .ok_or(Uncoupled::BeyondRange)?;
+                let proximal = match (stepped > threshold, stepped > variable.booked) {
+                    (true, true | false) => stepped - variable.threshold,
+                    (false, true) => variable.booked,
+                    (false, false) => stepped,
+                };
+                next.push(proximal.clamp(0, variable.extreme));
+            }
+            along = next;
+        }
+        let mut relaxed = Vec::new();
+        for (variable, along) in variables.iter().zip(along) {
+            let kept = match (along == variable.extreme, along == variable.booked) {
+                (true, true | false) => variable.most,
+                (false, true) => capped_to(self.problem.held(&variable.symbol), variable.most),
+                (false, false) => {
+                    // A clamped worth lies within the room's end, whose units fit a holding.
+                    let units =
+                        along * i128::from(SHARE_SCALE) / i128::from(variable.price.ticks());
+                    variable.most.capped(u128::try_from(units).unwrap_or(0))
+                }
+            };
+            if kept != variable.start {
+                relaxed.push((variable.symbol.clone(), variable.start, kept));
+            }
+        }
+        Ok(relaxed)
+    }
+
+    /// `symbol`'s terms, its room ending at `most` and starting at `start` with a field worth `value` per share; none
+    /// without a price or a row.
+    fn variable(
+        &self,
+        symbol: &Symbol,
+        most: Holding,
+        start: Holding,
+        value: i128,
+    ) -> Option<Variable> {
+        let price = self.problem.price(symbol)?;
+        let side = match most.position().units() < 0 {
+            true => -1,
+            false => 1,
+        };
+        Some(Variable {
+            symbol: symbol.clone(),
+            row: self.covariance.index(symbol)?,
+            price,
+            side,
+            most,
+            start,
+            extreme: worth(most, price).abs(),
+            booked: worth(capped_to(self.problem.held(symbol), most), price).abs(),
+            field: value,
+            threshold: self.energy.transition(symbol).millionths().into(),
+        })
+    }
+}
+
+/// Scales the movable holdings on the sides `on_side` takes of `placed` by `budget` over their worth, on the grid that
+/// keeps a scaled target inside its limit; a short is truncated to whole shares, so it may land under its budget by a
+/// share of each short name.
+fn scale_movable(
+    placed: &mut BTreeMap<Symbol, Placed>,
+    problem: &Problem,
+    budget: u128,
+    on_side: impl Fn(BookSide) -> bool,
+) {
+    let movable: u128 = placed
+        .iter()
+        .filter(|(_, placed)| placed.movable && on_side(BookSide::of(placed.holding)))
+        .map(|(symbol, placed)| dollar_worth(problem, symbol, placed.holding))
+        .sum();
+    if movable <= budget {
+        return;
+    }
+    let scale = budget
         .checked_mul(SCALE_GRID)
-        .expect("a gross limit within MAXIMUM_LIMIT fits u128 on the grid")
-        / worth;
-    cuts.push(Cut::Gross {
-        wanted: Cash::from_units(i128::try_from(worth).expect("a target's worth fits i128")),
-    });
-    let target = Target::new(
-        holdings
+        .expect("a limit within MAXIMUM_LIMIT fits u128 on the grid")
+        / movable;
+    for placed in placed.values_mut() {
+        if placed.movable && on_side(BookSide::of(placed.holding)) {
+            let scaled = u128::from(placed.holding.shares().units()) * scale / SCALE_GRID;
+            placed.holding = placed.holding.capped(scaled);
+        }
+    }
+}
+
+/// `holding`'s worth in `DollarVolume` units at `symbol`'s price, as the gross limit counts it; nothing unpriced.
+fn dollar_worth(problem: &Problem, symbol: &Symbol, holding: Holding) -> u128 {
+    problem
+        .price(symbol)
+        .map_or(0, |price| DollarVolume::of(price, holding.shares()).units())
+}
+
+/// The side of the book a holding is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BookSide {
+    Long,
+    Short,
+}
+
+impl BookSide {
+    fn of(holding: Holding) -> Self {
+        match holding {
+            Holding::Long(_) => Self::Long,
+            Holding::Short(_) => Self::Short,
+        }
+    }
+}
+
+/// A target's worth in `DollarVolume` units on each side, split into what a cut may move and what it may not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Worths {
+    long_fixed: u128,
+    long_movable: u128,
+    short_fixed: u128,
+    short_movable: u128,
+}
+
+impl Worths {
+    fn of(problem: &Problem, placed: &BTreeMap<Symbol, Placed>) -> Self {
+        let mut worths = Self::default();
+        for (symbol, placed) in placed {
+            let worth = dollar_worth(problem, symbol, placed.holding);
+            let summed = match (BookSide::of(placed.holding), placed.movable) {
+                (BookSide::Long, false) => &mut worths.long_fixed,
+                (BookSide::Long, true) => &mut worths.long_movable,
+                (BookSide::Short, false) => &mut worths.short_fixed,
+                (BookSide::Short, true) => &mut worths.short_movable,
+            };
+            *summed += worth;
+        }
+        worths
+    }
+
+    fn long(self) -> u128 {
+        self.long_fixed + self.long_movable
+    }
+
+    fn short(self) -> u128 {
+        self.short_fixed + self.short_movable
+    }
+
+    fn fixed(self) -> u128 {
+        self.long_fixed + self.short_fixed
+    }
+
+    fn total(self) -> u128 {
+        self.long() + self.short()
+    }
+}
+
+/// The movable worth each side keeps, long then short, under the net `band` and the `gross` limit together: the side
+/// that leads cut to the band, then, past the gross limit, both sides scaled down together and moved along the limit
+/// into the band; the gross limit holds whenever the fixed worth does, and the band too whenever the fixed worth lies
+/// inside both.
+fn budgets(worths: Worths, band: u128, gross: Option<u128>) -> (u128, u128) {
+    let Worths {
+        long_fixed,
+        short_fixed,
+        ..
+    } = worths;
+    let (mut long, mut short) = (worths.long_movable, worths.short_movable);
+    match (
+        long_fixed + long > short_fixed + short + band,
+        short_fixed + short > long_fixed + long + band,
+    ) {
+        (true, true | false) => long = (short_fixed + short + band).saturating_sub(long_fixed),
+        (false, true) => short = (long_fixed + long + band).saturating_sub(short_fixed),
+        (false, false) => {}
+    }
+    let room = gross.map_or(u128::MAX, |gross| gross.saturating_sub(worths.fixed()));
+    if long + short <= room {
+        return (long, short);
+    }
+    let scale = room
+        .checked_mul(SCALE_GRID)
+        .expect("a limit within MAXIMUM_LIMIT fits u128 on the grid")
+        / (long + short);
+    let proportional = long * scale / SCALE_GRID;
+    // Along `long + short = room`, the long worth the movable holdings allow and the long worth the band allows.
+    let (box_low, box_high) = (room.saturating_sub(short), long.min(room));
+    let doubled = room + short_fixed;
+    let band_low = doubled.saturating_sub(band + long_fixed).div_ceil(2);
+    let band_high = (doubled + band).saturating_sub(long_fixed) / 2;
+    let (low, high) = (box_low.max(band_low), box_high.min(band_high));
+    match (low <= high, band_low > box_high) {
+        (true, true | false) => {
+            let kept = proportional.clamp(low, high);
+            (kept, room - kept)
+        }
+        // The shorts lead past the band even with every long kept, so they go lower still.
+        (false, true) => (
+            box_high,
+            (room - box_high).min((long_fixed + box_high + band).saturating_sub(short_fixed)),
+        ),
+        // The longs lead past the band even with every short kept, so they go lower still.
+        (false, false) => {
+            let kept = short.min(room);
+            (
+                (room - kept).min((short_fixed + kept + band).saturating_sub(long_fixed)),
+                kept,
+            )
+        }
+    }
+}
+
+/// The book-wide cuts every solver applies last, in order: the net band and the gross limit, chosen together, then each
+/// whole-shares name's trade cut toward flat. Whenever the fixed holdings lie inside the bounds, every dollar bound
+/// holds within a share of each whole-shares name, and the net band within a share of each short name besides.
+fn finish(
+    problem: &Problem,
+    constraints: &Constraints,
+    mut placed: BTreeMap<Symbol, Placed>,
+    mut cuts: Vec<Cut>,
+    risk: Risk,
+) -> Solution {
+    let worths = Worths::of(problem, &placed);
+    match constraints.net() {
+        None => {
+            if let Some(gross) = constraints.gross().filter(|gross| worths.total() > *gross) {
+                cuts.push(Cut::Gross {
+                    wanted: Cash::from_units(
+                        i128::try_from(worths.total()).expect("a target's worth fits i128"),
+                    ),
+                });
+                scale_movable(
+                    &mut placed,
+                    problem,
+                    gross.saturating_sub(worths.fixed()),
+                    |_| true,
+                );
+            }
+        }
+        Some(band) => {
+            let (long, short) = (worths.long(), worths.short());
+            if long.abs_diff(short) > band {
+                let net = i128::try_from(long).expect("a worth fits i128")
+                    - i128::try_from(short).expect("a worth fits i128");
+                cuts.push(Cut::Net {
+                    wanted: Cash::from_units(net),
+                });
+            }
+            let (long, short) = budgets(worths, band, None);
+            let banded = worths.fixed() + long + short;
+            if constraints.gross().is_some_and(|gross| banded > gross) {
+                cuts.push(Cut::Gross {
+                    wanted: Cash::from_units(
+                        i128::try_from(banded).expect("a target's worth fits i128"),
+                    ),
+                });
+            }
+            // Scaled alike, as without a band, when that keeps the band; else each side to its own budget.
+            let mut alike = placed.clone();
+            if let Some(gross) = constraints.gross() {
+                scale_movable(
+                    &mut alike,
+                    problem,
+                    gross.saturating_sub(worths.fixed()),
+                    |_| true,
+                );
+            }
+            let reached = Worths::of(problem, &alike);
+            if reached.long().abs_diff(reached.short()) <= band {
+                whole_shares(problem, &mut alike, &mut cuts);
+                return Solution::new(target_of(alike), cuts, risk);
+            }
+            let (long, short) = budgets(worths, band, constraints.gross());
+            // Shorts first, as they truncate to whole shares, then the longs against the shorts they reached.
+            let is_short = |side| side == BookSide::Short;
+            scale_movable(&mut placed, problem, short, is_short);
+            let reached = Worths::of(problem, &placed);
+            let long = long.min((reached.short() + band).saturating_sub(reached.long_fixed));
+            scale_movable(&mut placed, problem, long, |side| side == BookSide::Long);
+            let reached = Worths::of(problem, &placed);
+            if reached.short() > reached.long() + band {
+                let short = (reached.long() + band).saturating_sub(reached.short_fixed);
+                scale_movable(&mut placed, problem, short, is_short);
+            }
+        }
+    }
+    whole_shares(problem, &mut placed, &mut cuts);
+    Solution::new(target_of(placed), cuts, risk)
+}
+
+/// Each movable whole-shares name's trade cut toward flat to whole shares, each cut journaled.
+fn whole_shares(problem: &Problem, placed: &mut BTreeMap<Symbol, Placed>, cuts: &mut Vec<Cut>) {
+    for (symbol, placed) in placed {
+        match (problem.trading(symbol), placed.movable) {
+            (Trading::Traded { whole: true, .. }, true) => {
+                let kept = whole_trade(problem.held(symbol), placed.holding);
+                if kept != placed.holding {
+                    cuts.push(Cut::WholeShares {
+                        symbol: symbol.clone(),
+                        wanted: placed.holding,
+                        kept,
+                    });
+                    placed.holding = kept;
+                }
+            }
+            (Trading::Traded { whole: true, .. }, false)
+            | (Trading::Traded { whole: false, .. } | Trading::Untraded(_), true | false) => {}
+        }
+    }
+}
+
+fn target_of(placed: BTreeMap<Symbol, Placed>) -> Target {
+    Target::new(
+        placed
             .into_iter()
-            .map(|(symbol, kept)| {
-                let scaled = u128::from(kept.shares().units()) * scale / SCALE_GRID;
-                (symbol, kept.capped(scaled))
-            })
-            .collect(),
-    );
-    Solution::new(target, cuts, risk)
+            .map(|(symbol, placed)| (symbol, placed.holding))
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
+/// The holding nearest `wanted` toward flat whose trade from `held` is whole shares, so exposure never rises past what
+/// was wanted; when none lies between flat and `wanted`, the one nearest flat on `held`'s side, which passes `wanted`
+/// by under a share.
+fn whole_trade(held: Position, wanted: Holding) -> Holding {
+    let scale = i128::from(SHARE_SCALE);
+    let (held, target) = (held.units(), wanted.position().units());
+    let offset = held.rem_euclid(scale);
+    let nearest = match target >= 0 {
+        true => target - (target - offset).rem_euclid(scale),
+        false => target + (offset - target).rem_euclid(scale),
+    };
+    let toward_flat = match target >= 0 {
+        true => nearest >= 0,
+        false => nearest <= 0,
+    };
+    match toward_flat
+        .then(|| Holding::try_from(Position::from_units(nearest)).ok())
+        .flatten()
+    {
+        Some(holding) => holding,
+        None => self::holding(Position::from_units(held % scale)),
+    }
 }
 
 #[cfg(test)]
@@ -127,12 +829,954 @@ mod tests {
 
     use super::*;
 
+    use std::collections::BTreeMap;
+
+    use chrono::TimeDelta;
+    use proptest::prelude::*;
+
+    use crate::common::book::Book;
+    use crate::common::cost::PerShare;
+    use crate::common::energy::fixtures::{field, held};
+    use crate::common::energy::{Couplings, Energy, Temperature, Term};
+    use crate::common::fold::halt::HaltSignal;
+    use crate::common::guard::{Tradability, TradabilityRead};
+    use crate::common::market::Shares;
+    use crate::common::problem::{Objective, Untraded, Venue, formulate};
+    use crate::common::risk::{DollarLimit, Limits, NameLosses, Uncoupled};
+    use crate::common::time::calendar::SessionPhase;
+
+    const DOLLAR: i128 = 1_000_000_000_000;
+    const NAMES: [&str; 4] = ["AAA", "BBB", "CCC", "DDD"];
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    fn whole(count: u64) -> Holding {
+        Holding::from(Shares::whole(count).unwrap())
+    }
+
+    fn limits(gross: i128, per_name: i128) -> Limits {
+        Limits::new(
+            Cash::from_units(gross * DOLLAR),
+            Cash::from_units(per_name * DOLLAR),
+            Cash::from_units(1_000_000 * DOLLAR),
+            Cash::from_units(1_000_000 * DOLLAR),
+            TimeDelta::minutes(15),
+        )
+        .unwrap()
+    }
+
+    fn open() -> SessionPhase {
+        SessionPhase::Open {
+            until_close: TimeDelta::hours(2),
+        }
+    }
+
+    /// Every name at $10.
+    fn ten_dollars(_: &Symbol) -> Option<Price> {
+        Some(Price::from_ticks(10_000_000).unwrap())
+    }
+
+    fn problem(
+        limits: &Limits,
+        phase: SessionPhase,
+        book: &Book,
+        objective: impl Into<Objective>,
+        venue: &Venue<'_>,
+    ) -> Problem {
+        let opening = book.value(ten_dollars).unwrap();
+        formulate(
+            limits,
+            phase,
+            opening,
+            book,
+            Ok(&NameLosses::default()),
+            ten_dollars,
+            objective,
+            venue,
+        )
+        .unwrap()
+    }
+
+    fn energy(fields: &[(&str, Holding, i64, i64)], couplings: Couplings) -> Energy {
+        let mut terms = vec![Term::Couplings(couplings)];
+        for (raw, wanted, value, cost) in fields {
+            terms.push(Term::Field {
+                symbol: symbol(raw),
+                field: field(*wanted, *value),
+            });
+            terms.push(Term::Transition {
+                symbol: symbol(raw),
+                cost: PerShare::from_millionths(*cost).unwrap(),
+            });
+        }
+        Energy::assemble(terms).unwrap()
+    }
+
+    /// Each name's return deviating 5% over the horizon, `correlation` hundredths alike with every other.
+    fn covariance(correlation: i64) -> Covariance {
+        let variance = 2_500_000_000_i64;
+        let entries = (0..NAMES.len())
+            .flat_map(|row| {
+                (0..NAMES.len()).map(move |column| match row == column {
+                    true => variance,
+                    false => variance / 100 * correlation,
+                })
+            })
+            .collect();
+        Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), entries).unwrap()
+    }
+
+    /// Priced at an index Sharpe of 0.5 on $20,000, under a net band of `net` dollars.
+    fn priced(correlation: i64, net: i128) -> Couplings {
+        Couplings::Priced {
+            covariance: covariance(correlation),
+            temperature: Temperature::derived(50, Cash::from_units(20_000 * DOLLAR)).unwrap(),
+            net: DollarLimit::new(Cash::from_units(net * DOLLAR)).unwrap(),
+        }
+    }
+
+    fn funded() -> Book {
+        Book::funded(Cash::from_units(20_000 * DOLLAR))
+    }
+
+    /// A field clears its transition and its name is held at its room's end; one that does not stays where the book is,
+    /// so a leg that cannot clear is never taken, under either solver, as neither needs a coupling to choose it.
+    #[test]
+    fn test_a_field_moves_a_name_only_when_it_clears_the_transition() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("BBB"), Position::from_units(20_000_000))],
+        );
+        let energy = energy(
+            &[
+                ("AAA", whole(100), 10_000, 4_000),
+                ("BBB", whole(100), 3_999, 4_000),
+                ("CCC", whole(100), 3_999, 4_000),
+            ],
+            Couplings::Declared,
+        );
+        let problem = problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        );
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&problem);
+            assert_eq!(
+                solution.target(),
+                &Target::new(BTreeMap::from([
+                    (symbol("AAA"), whole(100)),
+                    (symbol("BBB"), whole(20)),
+                ])),
+                "{solver}"
+            );
+            assert!(solution.cuts().is_empty());
+        }
+    }
+
+    /// A field exactly at its transition is not taken, as admission refuses a net exactly at its floor.
+    #[test]
+    fn test_a_field_at_its_transition_is_not_taken() {
+        let energy = energy(&[("AAA", whole(100), 4_000, 4_000)], Couplings::Declared);
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &funded(),
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(solution.target(), &Target::default());
+        assert!(solution.cuts().is_empty());
+    }
+
+    /// A held name a keep wants enters priced couplings as fixed exposure, so the coupled solve keeps it rather than
+    /// reading a field worth nothing and selling it flat.
+    #[test]
+    fn test_a_keep_survives_priced_couplings() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("AAA"), Position::from_units(100_000_000))],
+        );
+        let energy = Energy::assemble([
+            Term::Couplings(priced(90, 100_000)),
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: held(whole(100)),
+            },
+        ])
+        .unwrap();
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(
+            solution.target(),
+            &Target::new(BTreeMap::from([(symbol("AAA"), whole(100))]))
+        );
+        assert!(solution.cuts().is_empty(), "{solution:?}");
+    }
+
+    /// A holding the solve cannot move and the covariance has no row for leaves the book's risk unpriced, so the priced
+    /// solve adds no exposure and names the holding, rather than price the rest without it.
+    #[test]
+    fn test_a_frozen_holding_the_covariance_misses_adds_no_exposure() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("EEE"), Position::from_units(5_000_000))],
+        );
+        let energy = energy(&[("AAA", whole(10), 10_000, 0)], priced(0, 100_000));
+        let read = TradabilityRead::new(
+            BTreeMap::from([
+                (symbol("AAA"), Tradability::Fractionable),
+                (symbol("EEE"), Tradability::Untradable),
+            ]),
+            BTreeMap::new(),
+        );
+        let halted = BTreeMap::new();
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &venue,
+        ));
+        assert_eq!(
+            solution.target(),
+            &Target::new(BTreeMap::from([(symbol("EEE"), whole(5))]))
+        );
+        assert_eq!(
+            solution.cuts(),
+            [
+                Cut::Untraded {
+                    symbol: symbol("EEE"),
+                    wanted: whole(0),
+                    held: Position::from_units(5_000_000),
+                    cause: Untraded::Untradable,
+                },
+                Cut::Uncoupled {
+                    cause: Uncoupled::Uncovered {
+                        symbol: symbol("EEE")
+                    }
+                },
+            ]
+        );
+    }
+
+    /// A temperature derived from an absurd equity takes a coupled step past the integer range, so the priced solve
+    /// refuses to relax, says so, and adds no exposure, rather than pin a saturated value silently.
+    #[test]
+    fn test_a_relax_past_the_integer_range_adds_no_exposure() {
+        let couplings = Couplings::Priced {
+            covariance: covariance(50),
+            temperature: Temperature::derived(50, Cash::from_units(i128::MAX)).unwrap(),
+            net: DollarLimit::new(Cash::from_units(100_000 * DOLLAR)).unwrap(),
+        };
+        let energy = energy(&[("AAA", whole(10), 10_000, 0)], couplings);
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &funded(),
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(solution.target(), &Target::default());
+        assert_eq!(
+            solution.cuts(),
+            [Cut::Uncoupled {
+                cause: Uncoupled::BeyondRange
+            }]
+        );
+    }
+
+    /// A gross cut beside a frozen long keeps the net band: $60 frozen long, $40 more long and $100 short wanted at a
+    /// $10 band and a $120 gross limit keep $50 short and no added long, where scaling both sides alike left $37 net.
+    #[test]
+    fn test_the_gross_limit_keeps_the_net_band_beside_a_frozen_holding() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("AAA"), Position::from_units(6_000_000))],
+        );
+        let short = |count| Holding::short(Shares::whole(count).unwrap()).unwrap();
+        let energy = energy(
+            &[("BBB", whole(4), 10_000, 0), ("CCC", short(10), 10_000, 0)],
+            priced(0, 10),
+        );
+        let read = TradabilityRead::new(
+            BTreeMap::from([
+                (symbol("AAA"), Tradability::Untradable),
+                (symbol("BBB"), Tradability::Fractionable),
+                (symbol("CCC"), Tradability::Fractionable),
+            ]),
+            BTreeMap::from([(symbol("CCC"), Shortability::EasyToBorrow)]),
+        );
+        let halted = BTreeMap::new();
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        let solution = Solver::Clip.solve(&problem(
+            &limits(120, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &venue,
+        ));
+        assert_eq!(
+            solution.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), whole(6)),
+                (symbol("CCC"), short(5)),
+            ]))
+        );
+        assert_eq!(
+            solution.cuts()[1..],
+            [Cut::Gross {
+                wanted: Cash::from_units(200 * DOLLAR)
+            }]
+        );
+    }
+
+    /// A short truncated to whole shares is met by the longs scaled after it: ten long and ten short at $10 under a
+    /// $150 gross limit and a $1 band keep 7.1 long against 7 short, where 7.5 long left $5 net.
+    #[test]
+    fn test_the_longs_are_scaled_against_the_shorts_truncation() {
+        let short = Holding::short(Shares::whole(10).unwrap()).unwrap();
+        let energy = energy(
+            &[("AAA", whole(10), 10_000, 0), ("BBB", short, 10_000, 0)],
+            priced(0, 1),
+        );
+        let solution = Solver::Clip.solve(&problem(
+            &limits(150, 50_000),
+            open(),
+            &funded(),
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(
+            solution.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), long(7_100_000)),
+                (
+                    symbol("BBB"),
+                    Holding::short(Shares::whole(7).unwrap()).unwrap()
+                ),
+            ]))
+        );
+        assert_eq!(
+            solution.cuts(),
+            [Cut::Gross {
+                wanted: Cash::from_units(200 * DOLLAR)
+            }]
+        );
+    }
+
+    /// A whole-shares name barred for its loss and held at 2.5 shares sells its two whole shares and keeps the half,
+    /// rather than going flat by a fractional sell the guard would hold.
+    #[test]
+    fn test_an_excluded_whole_shares_name_is_sold_whole() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("AAA"), Position::from_units(2_500_000))],
+        );
+        let limits = Limits::new(
+            Cash::from_units(100_000 * DOLLAR),
+            Cash::from_units(50_000 * DOLLAR),
+            Cash::from_units(1_000_000 * DOLLAR),
+            Cash::from_units(DOLLAR),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let mut losses = NameLosses::open(&book, |_| Price::from_ticks(20_000_000).ok()).unwrap();
+        losses.bar(&limits, ten_dollars);
+        let read = TradabilityRead::new(
+            BTreeMap::from([(symbol("AAA"), Tradability::WholeSharesOnly)]),
+            BTreeMap::new(),
+        );
+        let halted = BTreeMap::new();
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        let wanted = Target::new(BTreeMap::from([(symbol("AAA"), long(2_500_000))]));
+        let problem = formulate(
+            &limits,
+            open(),
+            book.value(ten_dollars).unwrap(),
+            &book,
+            Ok(&losses),
+            ten_dollars,
+            wanted,
+            &venue,
+        )
+        .unwrap();
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&problem);
+            assert_eq!(
+                solution.target(),
+                &Target::new(BTreeMap::from([(symbol("AAA"), long(500_000))])),
+                "{solver}"
+            );
+            assert_eq!(
+                solution.cuts(),
+                [
+                    Cut::PerNameLoss {
+                        symbol: symbol("AAA"),
+                        wanted: long(2_500_000),
+                        loss: Cash::from_units(25 * DOLLAR),
+                    },
+                    Cut::WholeShares {
+                        symbol: symbol("AAA"),
+                        wanted: long(0),
+                        kept: long(500_000),
+                    },
+                ]
+            );
+        }
+    }
+
+    /// Two longs whose returns move together carry more risk than one long hedged by a short, so the priced solve
+    /// lowers the pair of longs further, and journals each lowered name as coupled.
+    #[test]
+    fn test_priced_couplings_lower_a_correlated_pair_more_than_a_hedged_one() {
+        let held = |couplings, second: Holding| {
+            let energy = energy(
+                &[("AAA", whole(100), 10_000, 0), ("BBB", second, 10_000, 0)],
+                couplings,
+            );
+            Solver::Quadratic.solve(&problem(
+                &limits(100_000, 50_000),
+                open(),
+                &funded(),
+                Objective::Joint(energy),
+                &Venue::Unrestricted,
+            ))
+        };
+        let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
+        let alike = held(priced(90, 100_000), whole(100));
+        let hedged = held(priced(90, 100_000), short);
+        let units = |solution: &Solution, raw: &str| {
+            solution.target().holdings()[&symbol(raw)].shares().units()
+        };
+        assert!(units(&alike, "AAA") < 100_000_000, "{alike:?}");
+        assert!(
+            units(&hedged, "AAA") > units(&alike, "AAA"),
+            "{alike:?} {hedged:?}"
+        );
+        assert!(
+            alike
+                .cuts()
+                .iter()
+                .all(|cut| matches!(cut, Cut::Coupled { .. }))
+        );
+        assert_eq!(alike.cuts().len(), 2);
+        let declared = held(Couplings::Declared, whole(100));
+        assert_eq!(units(&declared, "AAA"), 100_000_000);
+    }
+
+    /// A name the session cannot trade is held where the book holds it, a short is held to the book's when its borrow
+    /// is not easy, and a whole-shares name's trade is cut to whole shares, each journaled.
+    #[test]
+    fn test_tradability_borrow_and_halts_are_hard_cuts() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [
+                (symbol("AAA"), Position::from_units(5_000_000)),
+                (symbol("BBB"), Position::from_units(-2_000_000)),
+            ],
+        );
+        let short = |count| Holding::short(Shares::whole(count).unwrap()).unwrap();
+        let energy = energy(
+            &[
+                ("AAA", whole(100), 10_000, 0),
+                ("BBB", short(10), 10_000, 0),
+                (
+                    "CCC",
+                    Holding::from(Shares::from_units(7_500_000)),
+                    10_000,
+                    0,
+                ),
+                ("DDD", whole(1), 10_000, 0),
+            ],
+            Couplings::Declared,
+        );
+        let read = TradabilityRead::new(
+            BTreeMap::from([
+                (symbol("AAA"), Tradability::Fractionable),
+                (symbol("BBB"), Tradability::Fractionable),
+                (symbol("CCC"), Tradability::WholeSharesOnly),
+            ]),
+            BTreeMap::from([(symbol("BBB"), Shortability::HardToBorrow)]),
+        );
+        let halted = BTreeMap::from([(symbol("AAA"), HaltSignal::Condition)]);
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &venue,
+        ));
+        assert_eq!(
+            solution.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), whole(5)),
+                (symbol("BBB"), short(2)),
+                (symbol("CCC"), whole(7)),
+            ]))
+        );
+        assert_eq!(
+            solution.cuts(),
+            [
+                Cut::Untraded {
+                    symbol: symbol("AAA"),
+                    wanted: whole(100),
+                    held: Position::from_units(5_000_000),
+                    cause: Untraded::Halted {
+                        signal: HaltSignal::Condition
+                    },
+                },
+                Cut::Unborrowable {
+                    symbol: symbol("BBB"),
+                    wanted: short(10),
+                    kept: short(2),
+                    borrow: Some(Shortability::HardToBorrow),
+                },
+                Cut::Untraded {
+                    symbol: symbol("DDD"),
+                    wanted: whole(1),
+                    held: Position::from_units(0),
+                    cause: Untraded::Unread,
+                },
+                Cut::WholeShares {
+                    symbol: symbol("CCC"),
+                    wanted: Holding::from(Shares::from_units(7_500_000)),
+                    kept: whole(7),
+                },
+            ]
+        );
+    }
+
+    /// Flat risk empties every name the session can trade and holds the rest.
+    #[test]
+    fn test_flat_risk_holds_only_what_cannot_trade() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [
+                (symbol("AAA"), Position::from_units(5_000_000)),
+                (symbol("BBB"), Position::from_units(3_000_000)),
+            ],
+        );
+        let read = TradabilityRead::new(
+            BTreeMap::from([(symbol("BBB"), Tradability::Fractionable)]),
+            BTreeMap::new(),
+        );
+        let halted = BTreeMap::new();
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&problem(
+                &limits(100_000, 50_000),
+                SessionPhase::AfterClose,
+                &book,
+                Target::default(),
+                &venue,
+            ));
+            assert_eq!(
+                solution.target(),
+                &Target::new(BTreeMap::from([(symbol("AAA"), whole(5))]))
+            );
+            assert_eq!(solution.cuts().len(), 2);
+        }
+    }
+
+    /// A whole-shares long cut toward flat on the side that lags widens the net past its band by under a share: $75 of
+    /// longs against $100 of shorts sits inside a $27 band, and the long trading whole leaves a net of $30.
+    #[test]
+    fn test_whole_shares_widen_the_net_by_under_a_share() {
+        let short = Holding::short(Shares::whole(10).unwrap()).unwrap();
+        let energy = energy(
+            &[
+                ("BBB", short, 10_000, 0),
+                (
+                    "CCC",
+                    Holding::from(Shares::from_units(7_500_000)),
+                    10_000,
+                    0,
+                ),
+            ],
+            priced(0, 27),
+        );
+        let read = TradabilityRead::new(
+            BTreeMap::from([
+                (symbol("BBB"), Tradability::Fractionable),
+                (symbol("CCC"), Tradability::WholeSharesOnly),
+            ]),
+            BTreeMap::from([(symbol("BBB"), Shortability::EasyToBorrow)]),
+        );
+        let halted = BTreeMap::new();
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        let problem = problem(
+            &limits(100_000, 50_000),
+            open(),
+            &funded(),
+            Objective::Joint(energy),
+            &venue,
+        );
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&problem);
+            assert_eq!(
+                solution.target(),
+                &Target::new(BTreeMap::from([
+                    (symbol("BBB"), short),
+                    (symbol("CCC"), whole(7)),
+                ]))
+            );
+            assert_eq!(
+                solution.cuts(),
+                [Cut::WholeShares {
+                    symbol: symbol("CCC"),
+                    wanted: Holding::from(Shares::from_units(7_500_000)),
+                    kept: whole(7),
+                }]
+            );
+        }
+    }
+
+    /// Flat risk takes a whole-shares name toward flat in whole shares, keeping the fraction it cannot sell.
+    #[test]
+    fn test_flat_risk_trades_a_whole_shares_name_whole() {
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("AAA"), Position::from_units(2_500_000))],
+        );
+        let read = TradabilityRead::new(
+            BTreeMap::from([(symbol("AAA"), Tradability::WholeSharesOnly)]),
+            BTreeMap::new(),
+        );
+        let halted = BTreeMap::new();
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&problem(
+                &limits(100_000, 50_000),
+                SessionPhase::AfterClose,
+                &book,
+                Target::default(),
+                &venue,
+            ));
+            assert_eq!(
+                solution.target(),
+                &Target::new(BTreeMap::from([(symbol("AAA"), long(500_000))]))
+            );
+            assert!(
+                matches!(solution.cuts().last(), Some(Cut::WholeShares { .. })),
+                "{solution:?}"
+            );
+        }
+    }
+
+    /// The net band scales down the side that leads, leaving the other.
+    #[test]
+    fn test_the_net_band_scales_the_leading_side() {
+        let short = Holding::short(Shares::whole(10).unwrap()).unwrap();
+        let energy = energy(
+            &[("AAA", whole(100), 10_000, 0), ("BBB", short, 10_000, 0)],
+            priced(0, 500),
+        );
+        let solution = Solver::Clip.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &funded(),
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(
+            solution.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), whole(60)),
+                (symbol("BBB"), short),
+            ]))
+        );
+        assert_eq!(
+            solution.cuts(),
+            [Cut::Net {
+                wanted: Cash::from_units(900 * DOLLAR)
+            }]
+        );
+    }
+
+    fn arbitrary_holding() -> impl Strategy<Value = Holding> {
+        prop_oneof![
+            (0_u64..=500_000_000).prop_map(|units| Holding::from(Shares::from_units(units))),
+            (1_u64..=500).prop_map(|count| Holding::short(Shares::whole(count).unwrap()).unwrap()),
+        ]
+    }
+
+    fn arbitrary_wants() -> impl Strategy<Value = BTreeMap<Symbol, (Holding, i64)>> {
+        prop::collection::btree_map(
+            prop::sample::select(NAMES.to_vec()).prop_map(symbol),
+            (arbitrary_holding(), 0_i64..=100_000),
+            0..=4,
+        )
+    }
+
+    /// A book of fractional longs and shorts, whole or not, as fills and corporate actions may leave it.
+    fn arbitrary_book() -> impl Strategy<Value = Book> {
+        prop::collection::btree_map(
+            prop::sample::select(NAMES.to_vec()).prop_map(symbol),
+            prop_oneof![
+                (0_i128..=300_000_000).prop_map(Position::from_units),
+                (1_i128..=300).prop_map(|count| Position::from_units(-count * 1_000_000)),
+                (1_i128..=300_000_000).prop_map(|units| Position::from_units(-units)),
+            ],
+            0..=4,
+        )
+        .prop_map(|positions| Book::reported(Cash::from_units(20_000 * DOLLAR), positions))
+    }
+
+    /// Each name's tradability, borrow and halt drawn from `tradabilities` and `borrows`, one entry a name.
+    fn read_of(
+        tradabilities: &[u8],
+        borrows: &[u8],
+    ) -> (TradabilityRead, BTreeMap<Symbol, HaltSignal>) {
+        let mut readings = BTreeMap::new();
+        let mut shortability = BTreeMap::new();
+        let mut halted = BTreeMap::new();
+        for ((raw, tradability), borrow) in NAMES.iter().zip(tradabilities).zip(borrows) {
+            match tradability {
+                0 => {
+                    readings.insert(symbol(raw), Tradability::Fractionable);
+                }
+                1 => {
+                    readings.insert(symbol(raw), Tradability::WholeSharesOnly);
+                }
+                2 => {
+                    readings.insert(symbol(raw), Tradability::Untradable);
+                }
+                3 => {
+                    halted.insert(symbol(raw), HaltSignal::QuoteGap);
+                    readings.insert(symbol(raw), Tradability::Fractionable);
+                }
+                4.. => {}
+            }
+            match borrow {
+                0 => {
+                    shortability.insert(symbol(raw), Shortability::EasyToBorrow);
+                }
+                1 => {
+                    shortability.insert(symbol(raw), Shortability::HardToBorrow);
+                }
+                2 => {
+                    shortability.insert(symbol(raw), Shortability::Unshortable);
+                }
+                3.. => {}
+            }
+        }
+        (TradabilityRead::new(readings, shortability), halted)
+    }
+
+    /// Wants as a field-only strategy's terms: each field worth `value`, its transition `below` hundredths of that,
+    /// couplings none.
+    fn field_only(wants: &BTreeMap<Symbol, (Holding, i64)>, below: i64) -> Energy {
+        let mut terms = vec![Term::Couplings(Couplings::Declared)];
+        for (symbol, (wanted, value)) in wants {
+            terms.push(Term::Field {
+                symbol: symbol.clone(),
+                field: field(*wanted, *value),
+            });
+            terms.push(Term::Transition {
+                symbol: symbol.clone(),
+                cost: PerShare::from_millionths(value * below / 100).unwrap(),
+            });
+        }
+        Energy::assemble(terms).unwrap()
+    }
+
+    proptest! {
+        /// With couplings declared none the two solvers agree, target and cuts, over books, fields, transitions, limits,
+        /// phases and venues; and where every field clears its transition, both solve as the nearest objective to the
+        /// wants does.
+        #[test]
+        fn property_a_field_only_energy_solves_as_nearest(
+            wants in arbitrary_wants(),
+            book in arbitrary_book(),
+            below in 0_i64..=200,
+            gross in 1_i128..=20_000,
+            per_name in 1_i128..=10_000,
+            trading in prop::bool::ANY,
+            tradabilities in prop::collection::vec(0_u8..=4, 4),
+            borrows in prop::collection::vec(0_u8..=3, 4),
+        ) {
+            let phase = match trading {
+                true => open(),
+                false => SessionPhase::AfterClose,
+            };
+            let limits = limits(gross, per_name);
+            let (read, halted) = read_of(&tradabilities, &borrows);
+            let venue = Venue::Read { tradability: &read, halted: &halted };
+            let energy = field_only(&wants, below);
+            let joint = problem(&limits, phase, &book, Objective::Joint(energy.clone()), &venue);
+            let quadratic = Solver::Quadratic.solve(&joint);
+            prop_assert_eq!(&Solver::Clip.solve(&joint), &quadratic);
+            if below < 100 && wants.values().all(|(_, value)| *value > 0) {
+                let nearest = Solver::Clip.solve(&problem(&limits, phase, &book, energy.wanted(), &venue));
+                prop_assert_eq!(&quadratic, &nearest);
+            }
+        }
+
+        /// A transition that costs nothing under a field worth something, and priced couplings with no covariance under
+        /// a band no book reaches, each leave the solution as it was: a term of zero weight is the identity.
+        #[test]
+        fn property_a_term_of_zero_weight_is_the_identity(
+            wants in arbitrary_wants(),
+            book in arbitrary_book(),
+            gross in 1_i128..=20_000,
+            per_name in 1_i128..=10_000,
+            correlation in 0_i64..=100,
+        ) {
+            let limits = limits(gross, per_name);
+            let solve = |energy: Energy| {
+                let joint = Objective::Joint(energy);
+                Solver::Quadratic.solve(&problem(&limits, open(), &book, joint, &Venue::Unrestricted))
+            };
+            let couplings = priced(correlation, 1_000_000);
+            let fields: Vec<Term> = wants
+                .iter()
+                .map(|(symbol, (wanted, value))| Term::Field {
+                    symbol: symbol.clone(),
+                    field: field(*wanted, (*value).max(1)),
+                })
+                .collect();
+            let assemble = |terms: Vec<Term>| Energy::assemble(terms).unwrap();
+            let with_couplings = |couplings: Couplings| {
+                fields.iter().cloned().chain([Term::Couplings(couplings)]).collect::<Vec<_>>()
+            };
+            let without = solve(assemble(with_couplings(couplings.clone())));
+            let free = wants.keys().map(|symbol| Term::Transition { symbol: symbol.clone(), cost: PerShare::ZERO });
+            let with = solve(assemble(with_couplings(couplings).into_iter().chain(free).collect()));
+            prop_assert_eq!(&with, &without);
+            let zero = Couplings::Priced {
+                covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), vec![0; 16]).unwrap(),
+                temperature: Temperature::derived(50, Cash::from_units(20_000 * DOLLAR)).unwrap(),
+                net: DollarLimit::new(Cash::from_units(1_000_000 * DOLLAR)).unwrap(),
+            };
+            let declared = solve(assemble(with_couplings(Couplings::Declared)));
+            let unweighted = solve(assemble(with_couplings(zero)));
+            prop_assert_eq!(&unweighted, &declared);
+        }
+
+        /// Whatever the fields, couplings, book and session, the priced solve breaks no hard cut: a name that cannot
+        /// trade, or a whole-shares name held at a fractional short, is held where the book holds it to whole shares
+        /// toward flat, a short grows only on an easy borrow, a whole-shares name trades whole shares, no name passes
+        /// its want but by a whole-shares name's fraction, and whenever the book's frozen part lies inside the
+        /// constraints so does the rest within a share of each whole-shares name on every dollar bound, the net band
+        /// within a share of each short name besides.
+        #[test]
+        fn property_the_quadratic_solver_never_breaks_a_hard_cut(
+            wants in arbitrary_wants(),
+            book in arbitrary_book(),
+            gross in 1_i128..=20_000,
+            per_name in 1_i128..=10_000,
+            net in 1_i128..=20_000,
+            correlation in 0_i64..=100,
+            tradabilities in prop::collection::vec(0_u8..=4, 4),
+            borrows in prop::collection::vec(0_u8..=3, 4),
+        ) {
+            let (read, halted) = read_of(&tradabilities, &borrows);
+            let venue = Venue::Read { tradability: &read, halted: &halted };
+            let mut terms = vec![Term::Couplings(priced(correlation, net))];
+            for (symbol, (wanted, value)) in &wants {
+                terms.push(Term::Field { symbol: symbol.clone(), field: field(*wanted, *value) });
+            }
+            let energy = Energy::assemble(terms).unwrap();
+            let problem = problem(&limits(gross, per_name), open(), &book, Objective::Joint(energy), &venue);
+            let solution = Solver::Quadratic.solve(&problem);
+            let target = solution.target();
+            let share = 1_000_000_i128;
+            let truncated = |held: i128| match held < 0 {
+                true => held + (-held).rem_euclid(share),
+                false => held,
+            };
+            let mut frozen = BTreeMap::new();
+            let (mut whole_names, mut short_names) = (0_u128, 0_u128);
+            for raw in NAMES {
+                let name = symbol(raw);
+                let held = book.position(&name).units();
+                let got = target.holdings().get(&name).map_or(0, |holding| holding.position().units());
+                short_names += u128::from(got < 0);
+                match problem.trading(&name) {
+                    Trading::Untraded(_) => {
+                        prop_assert_eq!(got, truncated(held));
+                        if let Some(holding) = target.holdings().get(&name) {
+                            frozen.insert(name.clone(), *holding);
+                        }
+                    }
+                    Trading::Traded { whole, borrow } => {
+                        let wanted = wants.get(&name).map_or(0, |(holding, _)| holding.position().units());
+                        if got < 0 && borrow != Some(Shortability::EasyToBorrow) {
+                            prop_assert!(got >= truncated(held).min(0));
+                        }
+                        match whole {
+                            true => {
+                                whole_names += 1;
+                                prop_assert_eq!((got - held).rem_euclid(share), 0);
+                                let within = got.signum() * wanted.signum() >= 0 && got.abs() <= wanted.abs();
+                                let fraction = got.abs() < share && got.signum() * held.signum() >= 0;
+                                prop_assert!(within || fraction, "{got} {wanted} {held}");
+                            }
+                            false => {
+                                prop_assert!(got.signum() * wanted.signum() >= 0 && got.abs() <= wanted.abs());
+                            }
+                        }
+                    }
+                }
+            }
+            let frozen = Target::new(frozen);
+            let constraints = problem.constraints();
+            if constraints.admits(&frozen, ten_dollars) == Ok(true) {
+                let ten = Price::from_ticks(10_000_000).unwrap();
+                let dollar_share = 10_000_000 * 1_000_000_u128;
+                let worth = |holding: &Holding| u128::from(holding.shares().units()) * 10_000_000;
+                for holding in target.holdings().values() {
+                    prop_assert!(constraints.most(ten).is_none_or(|most| u128::from(holding.shares().units()) <= most + 1_000_000));
+                }
+                let gross: u128 = target.holdings().values().map(worth).sum();
+                prop_assert!(constraints.gross().is_none_or(|limit| gross <= limit + dollar_share * whole_names));
+                let net: i128 = target.holdings().values().map(|holding| holding.position().units() * 10_000_000).sum();
+                let band = constraints.net().expect("priced couplings set a net band");
+                let slack = dollar_share * (whole_names + short_names);
+                prop_assert!(net.unsigned_abs() <= band + slack, "{net} {band}");
+            }
+        }
+    }
+
     /// Every solver's journaled name, pinned so a rename shows up as a changed literal, and serde agreeing with strum.
     #[test]
     fn test_solver_names_round_trip() {
         assert_eq!(
             Solver::iter().map(<&str>::from).collect::<Vec<_>>(),
-            ["clip"]
+            ["clip", "quadratic"]
         );
         for solver in Solver::iter() {
             assert_eq!(solver.to_string().parse(), Ok(solver));
@@ -145,5 +1789,33 @@ mod tests {
                 solver
             );
         }
+    }
+
+    fn long(units: u64) -> Holding {
+        Holding::Long(crate::common::market::Shares::from_units(units))
+    }
+
+    fn short(count: u64) -> Holding {
+        Holding::short(crate::common::market::Shares::whole(count).unwrap()).unwrap()
+    }
+
+    /// A whole-shares name's trade is cut toward flat: from 2 held, 3.5 wanted keeps 3 and 0.5 wanted keeps 0; from
+    /// 2.5 held, 0.3 wanted or a short have no whole trade between flat and the want and keep the half share nearest
+    /// flat; a short from flat keeps whole shares.
+    #[test]
+    fn test_a_whole_shares_trade_is_cut_toward_flat() {
+        let held = |units| Position::from_units(units);
+        assert_eq!(
+            whole_trade(held(2_000_000), long(3_500_000)),
+            long(3_000_000)
+        );
+        assert_eq!(whole_trade(held(2_000_000), long(500_000)), long(0));
+        assert_eq!(whole_trade(held(2_500_000), long(300_000)), long(500_000));
+        assert_eq!(
+            whole_trade(held(2_500_000), long(1_700_000)),
+            long(1_500_000)
+        );
+        assert_eq!(whole_trade(held(0), short(3)), short(3));
+        assert_eq!(whole_trade(held(2_500_000), short(3)), long(500_000));
     }
 }

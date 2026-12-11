@@ -6,16 +6,18 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
+use crate::common::book::{Book, Cash, Fill, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
+use crate::common::guard::Shortability;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::DecisionQuote;
 use crate::common::playbook::Stretch;
+use crate::common::problem::Untraded;
 use crate::common::solver::{Solution, Solver};
-use crate::common::strategy::{Holding, Target};
+use crate::common::strategy::{Holding, LicensedRecord, Target};
 use crate::common::time::calendar::SessionPhase;
 
 /// The grid a gross cut's scale is taken on; flooring onto it keeps a cut target inside the limit.
@@ -380,6 +382,10 @@ pub struct TargetDecided {
     /// The deciding read's forecast; `None` at a bar, a read unscored, or a record journaled before forecasts were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forecast: Option<ForecastRead>,
+    /// The target the solution's delta licensed and what licensed it, `None` on a record journaled before licences
+    /// were, or when risk could not price the book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    licensed: Option<Box<LicensedRecord>>,
 }
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
@@ -439,7 +445,14 @@ impl TargetDecided {
             solver,
             decision,
             forecast: None,
+            licensed: None,
         }
+    }
+
+    /// This decision with the target its solution's delta licensed.
+    pub fn licensed(mut self, licensed: LicensedRecord) -> Self {
+        self.licensed = Some(Box::new(licensed));
+        self
     }
 
     /// The decision journaled with its read's `forecast`.
@@ -458,7 +471,8 @@ impl TargetDecided {
     }
 
     /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when; a
-    /// solution repeats on its target and the kinds of its cuts, not the readings each cut carries.
+    /// solution repeats on its target and the kinds of its cuts, not the readings each cut carries, and its licence is
+    /// left out, since the same solution licenses differently once the book has moved toward it.
     pub fn repeats(&self, earlier: &TargetDecided) -> bool {
         let decision = match (&self.decision, &earlier.decision) {
             (Decision::Solution(solution), Decision::Solution(earlier)) => {
@@ -667,6 +681,46 @@ pub enum Cut {
     },
     /// Every holding scaled down together, as the target's worth `wanted` exceeded the gross limit.
     Gross { wanted: Cash },
+    /// `symbol` held where the book holds it, as it cannot trade this session.
+    Untraded {
+        symbol: Symbol,
+        wanted: Holding,
+        held: Position,
+        cause: Untraded,
+    },
+    /// `symbol`'s short held to what the book already shorts, as `borrow` is not an easy borrow or was not read.
+    Unborrowable {
+        symbol: Symbol,
+        wanted: Holding,
+        kept: Holding,
+        borrow: Option<Shortability>,
+    },
+    /// Every name held to no more than the book holds, as the priced couplings could not price the book's risk.
+    Uncoupled { cause: Uncoupled },
+    /// `symbol` moved from where it would stand alone by the priced risk of holding it beside the rest of the book.
+    Coupled {
+        symbol: Symbol,
+        wanted: Holding,
+        kept: Holding,
+    },
+    /// The side that set the net worth `wanted` past the net band scaled down.
+    Net { wanted: Cash },
+    /// `symbol`'s trade cut toward flat to whole shares, as it trades no fraction.
+    WholeShares {
+        symbol: Symbol,
+        wanted: Holding,
+        kept: Holding,
+    },
+}
+
+/// Why priced couplings could not price a book's risk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Uncoupled {
+    /// `symbol` is held where it cannot move and the covariance has no row for it.
+    Uncovered { symbol: Symbol },
+    /// A coupled step's arithmetic passed the integer range.
+    BeyondRange,
 }
 
 /// A cut without the reading that forced it: its kind, and the name it cut where it cut one.
@@ -678,6 +732,12 @@ pub enum CutKind<'a> {
     PerNameLoss(&'a Symbol),
     PerName(&'a Symbol),
     Gross,
+    Untraded(&'a Symbol),
+    Unborrowable(&'a Symbol),
+    Uncoupled,
+    Coupled(&'a Symbol),
+    Net,
+    WholeShares(&'a Symbol),
 }
 
 impl Cut {
@@ -689,6 +749,12 @@ impl Cut {
             Self::PerNameLoss { symbol, .. } => CutKind::PerNameLoss(symbol),
             Self::PerName { symbol, .. } => CutKind::PerName(symbol),
             Self::Gross { .. } => CutKind::Gross,
+            Self::Untraded { symbol, .. } => CutKind::Untraded(symbol),
+            Self::Unborrowable { symbol, .. } => CutKind::Unborrowable(symbol),
+            Self::Uncoupled { .. } => CutKind::Uncoupled,
+            Self::Coupled { symbol, .. } => CutKind::Coupled(symbol),
+            Self::Net { .. } => CutKind::Net,
+            Self::WholeShares { symbol, .. } => CutKind::WholeShares(symbol),
         }
     }
 }
@@ -711,7 +777,7 @@ mod tests {
     use super::*;
     use crate::common::book::{Position, Side};
     use crate::common::market::{DollarVolume, Shares};
-    use crate::common::problem::formulate;
+    use crate::common::problem::{Objective, Venue, formulate};
 
     const DOLLAR: i128 = 1_000_000_000_000;
 
@@ -778,6 +844,7 @@ mod tests {
             Ok(&NameLosses::default()),
             price,
             target,
+            &Venue::Unrestricted,
         )
         .map(|problem| {
             let solution = Solver::Clip.solve(&problem);
@@ -1267,6 +1334,7 @@ mod tests {
             Ok(&NameLosses::default()),
             &price,
             target(&[("AAPL", 2), ("SPY", 1)]),
+            &Venue::Unrestricted,
         )
         .unwrap();
         assert_eq!(
@@ -1371,6 +1439,7 @@ mod tests {
             Ok(&losses),
             &recovered,
             target(&[("AAPL", 10_000_000)]),
+            &Venue::Unrestricted,
         )
         .unwrap();
         let solution = Solver::Clip.solve(&problem);
@@ -1484,7 +1553,8 @@ mod tests {
                 &funded(10_000),
                 Ok(&NameLosses::default()),
                 prices(listed),
-                wanted.clone(),
+                Objective::Nearest(wanted.clone()),
+                &Venue::Unrestricted,
             )
             .map(|problem| Solver::Clip.solve(&problem));
             TargetDecided::new(
@@ -1670,7 +1740,8 @@ mod tests {
                     prop_assert!(ever_barred.insert(name.symbol, name.loss).is_none());
                 }
                 prop_assert_eq!(losses.barred(), &ever_barred);
-                let problem = formulate(&limits, open(), opening, &book, Ok(&losses), price, wanted.clone())
+                let venue = Venue::Unrestricted;
+                let problem = formulate(&limits, open(), opening, &book, Ok(&losses), price, wanted.clone(), &venue)
                     .unwrap();
                 let solution = Solver::Clip.solve(&problem);
                 for symbol in &names {
@@ -1798,6 +1869,7 @@ mod tests {
                 Ok(&NameLosses::default()),
                 price,
                 wanted,
+                &Venue::Unrestricted,
             )
                 .unwrap();
             let solved = Solver::Clip.solve(&problem);

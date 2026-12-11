@@ -1302,7 +1302,7 @@ mod tests {
             BrokerFailure, ClientOrderId, OrderClosed, OrderEnding, OrderExecution, OrderRefused,
             OrderReport, OrderRequest, OrderState, OrderStatus, OrderUnresolved, UnresolvedCause,
         };
-        use crate::common::problem::formulate;
+        use crate::common::problem::{Venue, formulate};
         use crate::common::reconcile::{reconcile, rounding_allowance};
         use crate::common::risk::{
             DecideLatency, DecisionTrigger, Limits, NameLosses, TargetDecided,
@@ -1447,6 +1447,7 @@ mod tests {
                     Ok(&NameLosses::default()),
                     |_| None,
                     target.clone(),
+                    &Venue::Unrestricted,
                 )
                 .map(|problem| Solver::Clip.solve(&problem)),
             )),

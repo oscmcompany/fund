@@ -115,6 +115,26 @@ impl From<Unpriced> for GuardCause {
     }
 }
 
+impl GuardCause {
+    /// Whether the cause is one the session's tradability read sets, which a solve cuts before any order is made, so
+    /// an order held for it is the solve's failure rather than the market's.
+    pub fn read_bars(self) -> bool {
+        match self {
+            Self::Untradable
+            | Self::Unlisted
+            | Self::Fractional
+            | Self::Unread
+            | Self::Unshortable
+            | Self::HardToBorrow => true,
+            Self::BelowMinimum { .. }
+            | Self::Unclosed
+            | Self::BeyondPerName { .. }
+            | Self::RoundsToNothing { .. }
+            | Self::Unquoted { .. } => false,
+        }
+    }
+}
+
 /// An order the guard held back, journaled so the gap between a target and the book it reached is explained.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderGuarded {
@@ -132,6 +152,14 @@ impl OrderGuarded {
             shares: order.shares(),
             cause,
         }
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn shares(&self) -> Shares {
+        self.shares
     }
 
     pub fn cause(&self) -> GuardCause {
@@ -175,6 +203,16 @@ impl TradabilityRead {
 
     pub fn is_empty(&self) -> bool {
         self.readings.is_empty()
+    }
+
+    /// What the broker reported of `symbol`'s trading, none when it was not read.
+    pub fn tradability(&self, symbol: &Symbol) -> Option<Tradability> {
+        self.readings.get(symbol).copied()
+    }
+
+    /// What the broker reported of `symbol`'s short sale, none when it was not read or is not listed.
+    pub fn shortability(&self, symbol: &Symbol) -> Option<Shortability> {
+        self.shortability.get(symbol).copied()
     }
 
     /// What this read holds of `symbols`, and those of them it never read.
@@ -402,7 +440,7 @@ mod tests {
     use super::*;
     use crate::common::book::{Book, Cash, Fill, Position};
     use crate::common::monoid::{Monoid, concatenate};
-    use crate::common::problem::formulate;
+    use crate::common::problem::{Venue, formulate};
     use crate::common::risk::{Limits, NameLosses};
     use crate::common::solver::Solver;
     use crate::common::strategy::Holding;
@@ -420,6 +458,41 @@ mod tests {
     /// A read of `readings` with no shortability, so any order that borrows is held as unread.
     fn unshorted(readings: &BTreeMap<Symbol, Tradability>) -> TradabilityRead {
         TradabilityRead::new(readings.clone(), BTreeMap::new())
+    }
+
+    /// Only the causes a tradability read sets bar an order, pinned so a new cause must be placed on one side.
+    #[test]
+    fn test_only_the_read_s_causes_bar_an_order() {
+        let price = Price::from_ticks(1_000_000).unwrap();
+        let barring: Vec<bool> = [
+            GuardCause::Untradable,
+            GuardCause::Unlisted,
+            GuardCause::Fractional,
+            GuardCause::Unread,
+            GuardCause::Unshortable,
+            GuardCause::HardToBorrow,
+            GuardCause::BelowMinimum { price },
+            GuardCause::Unclosed,
+            GuardCause::BeyondPerName {
+                price,
+                notional: DollarVolume::default(),
+            },
+            GuardCause::RoundsToNothing { touch: price },
+            GuardCause::Unquoted {
+                quote: DecisionQuote::Unquoted {
+                    cause: crate::common::order::QuoteAbsence::NoneFolded,
+                },
+            },
+        ]
+        .into_iter()
+        .map(GuardCause::read_bars)
+        .collect();
+        assert_eq!(
+            barring,
+            [
+                true, true, true, true, true, true, false, false, false, false, false
+            ]
+        );
     }
 
     #[test]
@@ -955,6 +1028,7 @@ mod tests {
                 Ok(&NameLosses::default()),
                 price,
                 decision.wanted.clone(),
+                &Venue::Unrestricted,
             )
             .unwrap(),
         );
