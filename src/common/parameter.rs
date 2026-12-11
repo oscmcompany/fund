@@ -62,10 +62,8 @@ pub enum Parameter {
     OpeningSettleMinutes,
     /// How many names, ranked by prior-month dollar volume, market flow sums the prints of.
     MarketUniverseSize,
-    /// Milliseconds after a quote update before its read is taken.
-    ReadDelayMilliseconds,
-    /// Longest horizon in seconds a study or trader holds a position for, or `close`.
-    LongestHorizonSeconds,
+    /// How a name reads as halted: its quote conditions alone, or those and a silence of a gap, in milliseconds.
+    HaltRule,
 }
 
 impl Parameter {
@@ -211,8 +209,7 @@ mod tests {
                 "FUND_ORDER_OPEN_SECONDS",
                 "FUND_OPENING_SETTLE_MINUTES",
                 "FUND_MARKET_UNIVERSE_SIZE",
-                "FUND_READ_DELAY_MILLISECONDS",
-                "FUND_LONGEST_HORIZON_SECONDS",
+                "FUND_HALT_RULE",
             ]
         );
     }

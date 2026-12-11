@@ -34,8 +34,9 @@ struct TradesPage {
     trades: Option<BTreeMap<String, Vec<WireTrade>>>,
 }
 
+/// One quote as a page or the stream spells it, every field optional so an absence is kept rather than refused.
 #[derive(Deserialize)]
-struct WireQuote {
+pub(crate) struct WireQuote {
     t: Option<String>,
     bp: Option<f64>,
     bs: Option<f64>,
@@ -48,16 +49,17 @@ struct WireQuote {
     z: Option<String>,
 }
 
+/// One trade as a page or the stream spells it, every field optional so an absence is kept rather than refused.
 #[derive(Deserialize)]
-struct WireTrade {
-    t: Option<String>,
-    p: Option<f64>,
-    s: Option<f64>,
-    c: Option<Vec<String>>,
-    x: Option<String>,
-    z: Option<String>,
-    i: Option<u64>,
-    u: Option<String>,
+pub(crate) struct WireTrade {
+    pub(crate) t: Option<String>,
+    pub(crate) p: Option<f64>,
+    pub(crate) s: Option<f64>,
+    pub(crate) c: Option<Vec<String>>,
+    pub(crate) x: Option<String>,
+    pub(crate) z: Option<String>,
+    pub(crate) i: Option<u64>,
+    pub(crate) u: Option<String>,
 }
 
 fn json(error: serde_json::Error) -> CleanRefusal {
@@ -92,24 +94,53 @@ fn millionths(
     value.and_then(|value| refused.kept(column, Millionths::from_float(column, value)))
 }
 
+/// One quote filed under `ticker` cast, the casts that refused counted into `refused`; a page and the stream both
+/// cast through here.
+pub(crate) fn quote_tick(
+    ticker: String,
+    quote: WireQuote,
+    refused: &mut RefusedCasts,
+) -> AlpacaQuoteTick {
+    AlpacaQuoteTick {
+        timestamp: stamp(quote.t, refused),
+        bid_price: millionths("bid_price", quote.bp, refused),
+        bid_size: millionths("bid_size", quote.bs, refused),
+        ask_price: millionths("ask_price", quote.ap, refused),
+        ask_size: millionths("ask_size", quote.ask_size, refused),
+        bid_exchange: quote.bx,
+        ask_exchange: quote.ax,
+        conditions: quote.c,
+        tape: quote.z,
+        ticker,
+    }
+}
+
+/// One trade filed under `ticker` cast, as `quote_tick` casts a quote.
+pub(crate) fn trade_tick(
+    ticker: String,
+    trade: WireTrade,
+    refused: &mut RefusedCasts,
+) -> AlpacaTradeTick {
+    AlpacaTradeTick {
+        timestamp: stamp(trade.t, refused),
+        price: millionths("price", trade.p, refused),
+        size: millionths("size", trade.s, refused),
+        conditions: trade.c,
+        exchange: trade.x,
+        tape: trade.z,
+        id: trade.i,
+        update: trade.u,
+        ticker,
+    }
+}
+
 /// Every quote of a page under the ticker it was filed under, ticker by ticker, each ticker's in the page's order.
 pub fn quote_ticks(body: &[u8]) -> Result<Cleaned<AlpacaQuoteTick>, CleanRefusal> {
     let page: QuotesPage = serde_json::from_slice(body).map_err(json)?;
     let (mut ticks, mut refused) = (Vec::new(), RefusedCasts::default());
     for (ticker, quotes) in page.quotes.unwrap_or_default() {
         for quote in quotes {
-            ticks.push(AlpacaQuoteTick {
-                timestamp: stamp(quote.t, &mut refused),
-                bid_price: millionths("bid_price", quote.bp, &mut refused),
-                bid_size: millionths("bid_size", quote.bs, &mut refused),
-                ask_price: millionths("ask_price", quote.ap, &mut refused),
-                ask_size: millionths("ask_size", quote.ask_size, &mut refused),
-                bid_exchange: quote.bx,
-                ask_exchange: quote.ax,
-                conditions: quote.c,
-                tape: quote.z,
-                ticker: ticker.clone(),
-            });
+            ticks.push(quote_tick(ticker.clone(), quote, &mut refused));
         }
     }
     Ok(Cleaned { ticks, refused })
@@ -121,17 +152,7 @@ pub fn trade_ticks(body: &[u8]) -> Result<Cleaned<AlpacaTradeTick>, CleanRefusal
     let (mut ticks, mut refused) = (Vec::new(), RefusedCasts::default());
     for (ticker, trades) in page.trades.unwrap_or_default() {
         for trade in trades {
-            ticks.push(AlpacaTradeTick {
-                timestamp: stamp(trade.t, &mut refused),
-                price: millionths("price", trade.p, &mut refused),
-                size: millionths("size", trade.s, &mut refused),
-                conditions: trade.c,
-                exchange: trade.x,
-                tape: trade.z,
-                id: trade.i,
-                update: trade.u,
-                ticker: ticker.clone(),
-            });
+            ticks.push(trade_tick(ticker.clone(), trade, &mut refused));
         }
     }
     Ok(Cleaned { ticks, refused })

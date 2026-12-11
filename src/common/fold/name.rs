@@ -7,6 +7,7 @@ use super::context::{SessionContext, industry_number};
 use super::decay::{Decayed, DecayedMean, HalfLife};
 use super::depth::DepthBook;
 use super::event::{CrossedSides, DepthUpdate, EventNumber, PrintUpdate, QuoteSides, QuoteUpdate};
+use super::halt::NameHalt;
 use super::lookback::{
     LargestStep, Mid, PrintWindow, QuoteWindow, SecondsBack, TimeTrail, UpdateTrail, UpdatesBack,
 };
@@ -145,6 +146,7 @@ pub struct NameState {
     outdated: Option<(DateTime<Utc>, InvalidQuote)>,
     prints: Option<PrintHistory>,
     depth: DepthBook,
+    halt: NameHalt,
 }
 
 /// What a read takes from beyond its own name: the session's hours, the index names' states and market flow.
@@ -304,6 +306,15 @@ impl NameState {
         self.depth.apply(update, open);
     }
 
+    /// Whether the name's conditions or silence hold it halted, as its events have moved it.
+    pub fn halt(&self) -> NameHalt {
+        self.halt
+    }
+
+    pub(super) fn halt_mut(&mut self) -> &mut NameHalt {
+        &mut self.halt
+    }
+
     /// The number of the latest valid update, or `None` before the first.
     pub fn latest(&self) -> Option<EventNumber> {
         self.history.as_ref().map(|history| history.latest.number)
@@ -417,7 +428,7 @@ impl NameState {
                 ratio(now.cumulative.squared_return, minutes_since_open)
                     .map(|per_minute| 10_000.0 * per_minute.sqrt())
             }
-            // The event table reads no step in the window as zero while a quote stands.
+            // No step in the window reads as zero while a quote stands.
             Feature::LargestMidStepSecondsFive => Ok(history.steps.at(at).unwrap_or(0.0)),
             Feature::DecayedMeanDistance(half_life) => history.decayed.mean_mid[index(half_life)]
                 .mean()

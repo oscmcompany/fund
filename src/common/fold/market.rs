@@ -151,6 +151,15 @@ impl MarketFlow {
     }
 }
 
+/// A market set of `names` for `session`, taken as given rather than ranked.
+#[cfg(test)]
+pub(crate) fn listed(session: SessionDate, names: &[&str]) -> MarketSet {
+    MarketSet {
+        session,
+        names: names.iter().map(|raw| Symbol::new(raw).unwrap()).collect(),
+    }
+}
+
 /// A market set of `names`, ranked in order through a universe of the session 2026-03-02.
 #[cfg(test)]
 pub(crate) fn market_set(names: &[&str]) -> MarketSet {

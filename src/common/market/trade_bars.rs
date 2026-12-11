@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use super::aggregate::{BarKey, RollsUp, Rollup, TradeTotals};
 use super::record::{BarInterval, Trade};
 use super::{DollarVolume, Price, Shares, StampedPrice, Symbol, TradeCount};
+use crate::common::fetch::FetchError;
 use crate::common::monoid::{Monoid, Semigroup, Tally};
 use crate::common::time::SessionDate;
 
@@ -673,6 +674,53 @@ impl From<BarBuilt> for BarBuiltColumns {
 impl BarBuilt {
     pub fn of(bar: &TradeBar) -> Self {
         Self(bar.clone())
+    }
+}
+
+/// A minute whose trades the trader could not hold whole, journaled as `minute_abandoned` in place of its bars, which
+/// are never built, nor any decision bar spanning it: the stream lost some of its trades and reading it back failed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MinuteAbandoned {
+    start: DateTime<Utc>,
+    lost: MinuteLost,
+    cause: Incomplete,
+}
+
+impl MinuteAbandoned {
+    pub fn new(start: DateTime<Utc>, lost: MinuteLost, cause: Incomplete) -> Self {
+        Self { start, lost, cause }
+    }
+}
+
+/// How the stream lost a minute's trades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinuteLost {
+    /// The stream was down across the minute from `since`.
+    StreamDown { since: DateTime<Utc> },
+    /// The tape let the minute's trades go for age on a trade stamped `at` arriving.
+    Discarded { at: DateTime<Utc> },
+}
+
+impl std::fmt::Display for MinuteLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StreamDown { since } => write!(formatter, "the stream was down from {since}"),
+            Self::Discarded { at } => write!(formatter, "the tape let it go at {at}"),
+        }
+    }
+}
+
+/// Why reading a minute back failed: the read back's own refusal.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Incomplete {
+    ReadBack(FetchError),
+}
+
+impl From<FetchError> for Incomplete {
+    fn from(error: FetchError) -> Self {
+        Self::ReadBack(error)
     }
 }
 

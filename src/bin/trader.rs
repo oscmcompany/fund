@@ -1,11 +1,12 @@
-//! Trades one session on the paper account: warms the state on the previous session's archived bars, then builds each
-//! minute from REST trades once it has ended and trades each decision bar until the close. Exits 0 when it ran to the
-//! close or found none and every record shipped; 1 when it halted, stopped or did not ship; 2 when it could not start.
+//! Trades one session on the paper account: streams the SIP into a fold opened on the archive's bars, decides on its
+//! reads when the playbook forecasts and on each decision bar built from the streamed trades, until the close. Exits 0
+//! at the close, or with no session, with every record shipped; 1 when it halted, stopped or did not ship; 2 unstarted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::num::NonZeroU16;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -15,14 +16,32 @@ use tracing::Instrument;
 use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostModel, CostOpenRefusal};
-use fund::common::journal::{Observation, SessionOpened};
+use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
+use fund::common::fold::halt::halt_window_opens;
+use fund::common::fold::market::{MarketSet, MarketSetRefusal};
+use fund::common::fold::read::IndexName;
+use fund::common::fold::timing::PointInTime;
+use fund::common::fold::{EventFold, Members, OpenRefusal};
+use fund::common::journal::{NamesWatched, Observation, SessionOpened};
+use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, universe};
+use fund::common::learning::boosting::ensemble::Booster;
+use fund::common::learning::registry::{Model, ModelRefusal};
+use fund::common::learning::ridge::Ridge;
+use fund::common::market::quote_conditions::{LettersRefusal, QuoteLetters};
 use fund::common::market::record::BarInterval;
-use fund::common::market::state::{MarketEvent, MarketState};
+use fund::common::market::state::MarketState;
+use fund::common::market::ticks::RefusedCasts;
+use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
-use fund::common::monoid::Monoid;
-use fund::common::playbook::{PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played};
+use fund::common::monoid::Tally;
+use fund::common::playbook::{
+    OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played, ScorerKind,
+};
 use fund::common::standing::{HaltCause, SessionClosed, SessionEnding};
-use fund::common::storage::{ConfigurationKey, Host, Key, ObjectKey, Provider, Service, TradesKey};
+use fund::common::storage::{
+    ConfigurationKey, Host, Key, ModelFile, ObjectKey, Provider, ReferenceKey, ReferenceTable,
+    Service, TradesKey,
+};
 use fund::common::strategy::Decide;
 use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
@@ -32,17 +51,27 @@ use fund::ingest::alpaca::Alpaca;
 use fund::ingest::{FetchError, VariableRefusal};
 use fund::journal::Journal;
 use fund::records::{RefusedToStart, resolved, ship_logged, start};
-use fund::storage::reference::{SnapshotError, latest_conditions};
+use fund::storage::reference::{
+    ReferenceRefusal, SnapshotError, decode_details_snapshot, latest_conditions,
+    latest_quote_conditions, latest_snapshot,
+};
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
-use fund::trader::parameters::Parameters;
+use fund::trader::live::{
+    Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, crosses_warning, mounting,
+    send_events,
+};
+use fund::trader::parameters::{FoldSettings, Parameters};
 use fund::trader::{
     DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
-    quote_outcomes_folded, resumed, streamed_quotes, warm,
+    resumed, warm,
 };
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const SERVICE: &str = "trader";
-/// Calendar days read back for the previous session, past any run of holidays and a weekend.
-const CALENDAR_DAYS_BACK: i64 = 14;
+/// Calendar days read back for the daily lookback's sessions and the previous session, past holidays and weekends.
+const CALENDAR_DAYS_BACK: i64 = 120;
+/// How long the streamed trades are kept for the minute bars, past the latest minute's recheck.
+const TRADES_KEPT: TimeDelta = TimeDelta::minutes(15);
 /// How long past the close a run waits for the last minutes to be built before it reads the book regardless.
 const CLOSE_GRACE: TimeDelta = TimeDelta::minutes(5);
 const TICK: Duration = Duration::from_secs(1);
@@ -173,9 +202,15 @@ enum StartRefusal {
     PlaybookNotText(std::string::FromUtf8Error),
     #[error("the playbook was refused: {0}")]
     Playbook(PlaybookRefusal),
-    /// A forecast reads the live fold, which the trader does not yet run.
-    #[error("the playbook trades a forecast, and the trader runs no live fold")]
-    NoLiveFold,
+    #[error("the model {} was not read: {error}", .key.path())]
+    ModelUnread {
+        key: ConfigurationKey,
+        error: BucketError,
+    },
+    #[error("no model is uploaded at {}", .key.path())]
+    ModelAbsent { key: ConfigurationKey },
+    #[error("the model was refused: {0}")]
+    Model(ModelRefusal),
     #[error("the playbook could not be played: {0}")]
     Play(PlayRefusal),
     #[error("the cost model was not read: {0}")]
@@ -192,6 +227,14 @@ enum StartRefusal {
     AfterClose { close: DateTime<Utc> },
     #[error("the conditions were not read: {0}")]
     Conditions(SnapshotError),
+    #[error("the quote conditions were not read: {0}")]
+    QuoteConditions(SnapshotError),
+    #[error("the quote conditions do not place every letter: {0}")]
+    QuoteLetters(LettersRefusal),
+    #[error("{0}")]
+    Daily(DailyRefusal),
+    #[error("the fold was not opened: {0}")]
+    Fold(OpenRefusal),
     #[error("the book was not read: {0}")]
     Book(BrokerError),
     #[error("the session's fills were not read: {0}")]
@@ -220,6 +263,30 @@ enum PreviousRefusal {
         key: TradesKey,
         refusal: parquet::DecodeRefusal,
     },
+}
+
+/// Why the archive's daily bars did not open the session's fold.
+#[derive(Debug, thiserror::Error)]
+enum DailyRefusal {
+    #[error("a daily file was not read: {0}")]
+    Bucket(BucketError),
+    #[error("{} not decoded: {refusal}", Key::from(*.key).path())]
+    Decode {
+        key: TradesKey,
+        refusal: parquet::DecodeRefusal,
+    },
+    #[error("no security details snapshot before {today}")]
+    NoDetails { today: SessionDate },
+    #[error("{} vanished", Key::from(*.key).path())]
+    DetailsVanished { key: ReferenceKey },
+    #[error("the security details did not read: {0:?}")]
+    Details(ReferenceRefusal),
+    #[error("the universe was refused: {0}")]
+    Universe(UniverseRefusal),
+    #[error("the market set was refused: {0}")]
+    MarketSet(MarketSetRefusal),
+    #[error("a context was refused: {0}")]
+    Context(ContextRefusal),
 }
 
 /// Why a session that had opened stopped trading.
@@ -259,9 +326,6 @@ async fn read_playbook(
     };
     let contents = String::from_utf8(bytes).map_err(StartRefusal::PlaybookNotText)?;
     let playbook = Playbook::parse(&contents).map_err(StartRefusal::Playbook)?;
-    if playbook.forecasts() {
-        return Err(StartRefusal::NoLiveFold);
-    }
     let key = ConfigurationKey::CostModel(playbook.cost().key().clone());
     let bytes = match profile.get(&key).await {
         Ok(Some(bytes)) => bytes,
@@ -278,6 +342,157 @@ async fn read_playbook(
     Ok((playbook, cost))
 }
 
+/// Reads and opens each model the playbook pins and an entry reads, by the family the entry names.
+async fn read_models(
+    profile: &Bucket,
+    playbook: &Playbook,
+) -> Result<BTreeMap<fund::common::learning::registry::ModelName, OpenedModel>, StartRefusal> {
+    let scorers = playbook.scorers();
+    let mut opened = BTreeMap::new();
+    for pin in playbook.models() {
+        let Some(scorer) = scorers.get(pin.key().name()) else {
+            continue;
+        };
+        let read = async |file| {
+            let key = ConfigurationKey::Model {
+                key: pin.key().clone(),
+                file,
+            };
+            match profile.get(&key).await {
+                Ok(Some(bytes)) => Ok(bytes),
+                Ok(None) => Err(StartRefusal::ModelAbsent { key }),
+                Err(error) => Err(StartRefusal::ModelUnread { key, error }),
+            }
+        };
+        let manifest = read(ModelFile::Manifest).await?;
+        let weights = read(ModelFile::Weights).await?;
+        let model = match scorer {
+            ScorerKind::Ridge => {
+                Model::<Ridge>::open_as_stored(pin, &manifest, &weights).map(OpenedModel::Ridge)
+            }
+            ScorerKind::Booster => {
+                Model::<Booster>::open_as_stored(pin, &manifest, &weights).map(OpenedModel::Booster)
+            }
+        }
+        .map_err(StartRefusal::Model)?;
+        opened.insert(pin.key().name().clone(), model);
+    }
+    Ok(opened)
+}
+
+/// The session's fold at `point_in_time` under `settings`: its traded names those
+/// of `symbols` the archive's daily bars rank, each with its context, the market set the same ranking selects, and
+/// every other name of `symbols` watched for its quote.
+async fn open_fold(
+    archive: &Bucket,
+    calendar: &TradingCalendar,
+    today: SessionDate,
+    symbols: &BTreeSet<Symbol>,
+    point_in_time: PointInTime,
+    settings: FoldSettings,
+) -> Result<EventFold, StartRefusal> {
+    let daily = StartRefusal::Daily;
+    let lookback = DailyLookback::before(calendar, today);
+    let mut bars: Vec<TradeBar> = Vec::new();
+    let mut absent = 0_usize;
+    for day in lookback.days() {
+        let key = TradesKey::new(Provider::Alpaca, BarInterval::OneDay, *day);
+        match archive
+            .get(&Key::from(key))
+            .await
+            .map_err(|error| daily(DailyRefusal::Bucket(error)))?
+        {
+            Some(bytes) => match trade_bars::decode(&key, bytes) {
+                Ok((decoded, _)) => bars.extend(decoded.into_rows()),
+                Err(refusal) => return Err(daily(DailyRefusal::Decode { key, refusal })),
+            },
+            None => absent += 1,
+        }
+    }
+    if absent > 0 {
+        tracing::warn!(absent, "Daily bars absent from the lookback");
+    }
+    let details_key = latest_snapshot(
+        archive,
+        Provider::Massive,
+        ReferenceTable::SecurityDetails,
+        Some(today),
+    )
+    .await
+    .map_err(|error| daily(DailyRefusal::Bucket(error)))?
+    .ok_or(daily(DailyRefusal::NoDetails { today }))?;
+    let details_bytes = archive
+        .get(&Key::from(details_key))
+        .await
+        .map_err(|error| daily(DailyRefusal::Bucket(error)))?
+        .ok_or(daily(DailyRefusal::DetailsVanished { key: details_key }))?;
+    let (details, _) = decode_details_snapshot(&details_key, details_bytes)
+        .map_err(|refusal| daily(DailyRefusal::Details(refusal)))?;
+    // Ranked as the laboratory ranks a session's names, so market flow sums the same set live as in a study.
+    let ranked = universe(
+        today,
+        bars.iter(),
+        &details,
+        |_, _| true,
+        UniverseSize::new(NonZeroU16::MAX),
+        Admission::CommonStocks,
+    )
+    .map_err(|refusal| daily(DailyRefusal::Universe(refusal)))?;
+    let market = MarketSet::of(&ranked, settings.market())
+        .map_err(|refusal| daily(DailyRefusal::MarketSet(refusal)))?;
+    let mut closes: BTreeMap<Symbol, BTreeMap<SessionDate, Price>> = BTreeMap::new();
+    for bar in &bars {
+        if let Some(open_close) = bar.sums().open_close() {
+            closes
+                .entry(bar.symbol().clone())
+                .or_default()
+                .insert(SessionDate::at(bar.timestamp()), open_close.close().price());
+        }
+    }
+    let empty = BTreeMap::new();
+    let index = closes.get(&IndexName::Spy.symbol()).unwrap_or(&empty);
+    let contexts = ranked
+        .members()
+        .iter()
+        .filter(|member| symbols.contains(member.symbol()))
+        .map(|member| {
+            SessionContext::new(
+                &lookback,
+                member.symbol(),
+                member.rank(),
+                member.industry(),
+                closes.get(member.symbol()).unwrap_or(&empty),
+                index,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|refusal| daily(DailyRefusal::Context(refusal)))?;
+    let watched = unranked(
+        symbols,
+        contexts.iter().map(SessionContext::symbol).collect(),
+    );
+    if !watched.is_empty() {
+        tracing::warn!(
+            ?watched,
+            "Names unranked, watched for quotes and never read"
+        );
+    }
+    let session = calendar
+        .session(today)
+        .expect("the fold opens only on a published session");
+    let members = Members::new(contexts, market).watching(watched);
+    EventFold::open(session, point_in_time, members, settings.halts()).map_err(StartRefusal::Fold)
+}
+
+/// Those of `symbols` the ranking gave no context, which the fold watches for their quotes alone.
+fn unranked(symbols: &BTreeSet<Symbol>, traded: BTreeSet<&Symbol>) -> BTreeSet<Symbol> {
+    symbols
+        .iter()
+        .filter(|symbol| !traded.contains(symbol))
+        .cloned()
+        .collect()
+}
+
 async fn trade(
     parameters: &Parameters,
     profile: &Bucket,
@@ -288,26 +503,27 @@ async fn trade(
     let refused = Stopped::BeforeTheOpen;
     let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
     let http_client = reqwest::Client::new();
-    let (tape, account, streaming) = match (
+    let (rest, account, streaming) = match (
         Alpaca::from_environment(http_client.clone()),
         Alpaca::from_environment(http_client.clone()),
         Alpaca::from_environment(http_client),
     ) {
-        (Ok(tape), Ok(account), Ok(streaming)) => (tape, account, streaming),
+        (Ok(rest), Ok(account), Ok(streaming)) => (rest, account, streaming),
         (Err(refusal), _, _) | (_, Err(refusal), _) | (_, _, Err(refusal)) => {
             return Err(refused(StartRefusal::Alpaca(refusal)));
         }
     };
     let broker =
         PaperAccount::new(account).map_err(|error| refused(StartRefusal::NotPaper(error)))?;
+    let opened = read_models(profile, &playbook).await.map_err(refused)?;
     let strategy: Played = playbook
         .play(
             parameters.universe().symbols(),
-            &BTreeMap::new(),
+            &opened,
             Some(broker.paper()),
         )
         .map_err(|refusal| refused(StartRefusal::Play(refusal)))?;
-    let calendar = tape
+    let calendar = rest
         .calendar(
             SessionRange::single(today)
                 .reaching_back_to(today.plus_calendar_days(-CALENDAR_DAYS_BACK)),
@@ -323,6 +539,11 @@ async fn trade(
     let (_, conditions) = latest_conditions(archive)
         .await
         .map_err(|error| refused(StartRefusal::Conditions(error)))?;
+    let (_, quote_conditions) = latest_quote_conditions(archive)
+        .await
+        .map_err(|error| refused(StartRefusal::QuoteConditions(error)))?;
+    let letters = QuoteLetters::of(&quote_conditions)
+        .map_err(|refusal| refused(StartRefusal::QuoteLetters(refusal)))?;
     // A run restarted within the session unwinds the fills an earlier run made, so its losses run from the open; read
     // on both sides of the book, so an order left open that fills between them refuses the start.
     let read_fills = || async {
@@ -359,11 +580,35 @@ async fn trade(
         .map_err(|refusal| refused(StartRefusal::PreviousSession(refusal)))?;
     let (opened, opening, losses) = resumed(&book, &fills, |symbol| closes.get(symbol).copied())
         .map_err(|refusal| refused(StartRefusal::Opening(refusal)))?;
+    let fold = open_fold(
+        archive,
+        &calendar,
+        today,
+        &symbols,
+        parameters.point_in_time(playbook.forecast_timing()),
+        parameters.fold(),
+    )
+    .await
+    .map_err(refused)?;
+    let decoder = Decoder::new(
+        fold.names().cloned().collect(),
+        symbols.clone(),
+        letters,
+        conditions.clone(),
+        open,
+    );
     let started = Utc::now();
     journal
         .append(
             started,
             Observation::SessionOpened(SessionOpened::new(today, &opened, opening)),
+        )
+        .map_err(|error| refused(StartRefusal::Journal(error)))?;
+    let watched = fold.members().watched().clone();
+    journal
+        .append(
+            started,
+            Observation::NamesWatched(NamesWatched::new(watched)),
         )
         .map_err(|error| refused(StartRefusal::Journal(error)))?;
     tracing::info!(
@@ -392,14 +637,19 @@ async fn trade(
             )
         }
     };
+    // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
+    // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
+    let tape = Arc::new(StreamedTape::new(TRADES_KEPT, open));
+    let (sender, mut receiver) = unbounded_channel();
+    let streaming = tokio::spawn(stream_ticks(streaming, decoder, Arc::clone(&tape), sender));
     sleep_until(open).await;
     let broker = CachedTradability::new(broker);
-    let streamed = Arc::new(Mutex::new(MarketState::empty()));
-    let streaming = tokio::spawn(stream_quotes(
-        streaming,
-        symbols.iter().cloned().collect(),
-        Arc::clone(&streamed),
-    ));
+    // Each traded name's tradability and borrow are read once, before the first decision needs them.
+    let traded: Vec<Symbol> = parameters.universe().symbols().iter().cloned().collect();
+    if let Err(error) = fund::broker::Broker::tradability(&broker, &traded).await {
+        tracing::warn!(%error, "Tradability not read ahead, read at the first decision");
+    }
+    let forecasts = playbook.forecasts();
     let mut session = Session::new(
         strategy,
         cost,
@@ -409,64 +659,92 @@ async fn trade(
         conditions,
         symbols.into_iter().collect(),
         previous,
+        LiveFold::new(fold),
         book,
         opening,
         losses,
         open,
     );
+    let minutes = GapFilled::new(tape.as_ref(), &rest);
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let deadline = close + CLOSE_GRACE;
-    let drained = || std::mem::take(&mut *streamed.lock().unwrap_or_else(PoisonError::into_inner));
     // The stream is stopped on every way out of the session, so it never outlives the trading it feeds.
     let ran = async {
+        let mut streaming_ended = false;
         loop {
-            ticks.tick().await;
-            let now = Utc::now();
-            let remaining = (deadline - now)
-                .to_std()
-                .ok()
-                .filter(|remaining| !remaining.is_zero());
-            // Nothing is decided once the clock is past the close, so bounding a later advance cuts off only its reads.
-            let advanced = match (remaining, now >= close) {
-                (None, _) => None,
-                (Some(_), false) => Some(
-                    session
-                        .advance(&Utc::now, &tape, &drained, &broker, journal)
-                        .await,
-                ),
-                (Some(remaining), true) => tokio::time::timeout(
-                    remaining,
-                    session.advance(&Utc::now, &tape, &drained, &broker, journal),
-                )
-                .await
-                .ok(),
-            };
-            let Some(advanced) = advanced else {
-                tracing::warn!(%close, "Last minutes not built by the close grace");
-                break;
-            };
-            if let Err(error) = advanced {
-                return Err(Stopped::Trading(TradingStop::Session(error)));
-            }
-            match session.standing() {
-                Standing::Trading => {}
-                Standing::Halted(cause) => {
-                    let cause = cause.clone();
-                    let trade_size = playbook.trade_size();
-                    journal_viability(
-                        &session, &broker, &opened, today, trade_size, coverage, journal,
-                    )
-                    .await;
-                    return Ok(Ran::Halted(cause));
+            let wake = session.next_wake();
+            let reads = tokio::select! {
+                biased;
+                _ = ticks.tick() => {
+                    let now = Utc::now();
+                    let remaining = grace_remaining(now, close);
+                    // What the stream queued while minutes were built is taken before the bar's decision reads quotes.
+                    let intake = || queued(&mut receiver);
+                    // Nothing is decided once the clock is past the close, so bounding a later advance cuts off only
+                    // its reads.
+                    let advanced = match (remaining, now >= close) {
+                        (None, _) => None,
+                        (Some(_), false) => Some(
+                            session
+                                .advance(&Utc::now, &minutes, &broker, journal, intake)
+                                .await,
+                        ),
+                        (Some(remaining), true) => tokio::time::timeout(
+                            remaining,
+                            session.advance(&Utc::now, &minutes, &broker, journal, intake),
+                        )
+                        .await
+                        .ok(),
+                    };
+                    let Some(advanced) = advanced else {
+                        tracing::warn!(%close, "Last minutes not built by the close grace");
+                        break;
+                    };
+                    let reads = match advanced {
+                        Ok(reads) => reads,
+                        Err(error) => return Err(Stopped::Trading(TradingStop::Session(error))),
+                    };
+                    match session.standing() {
+                        Standing::Trading => {}
+                        Standing::Halted(cause) => {
+                            let cause = cause.clone();
+                            let trade_size = playbook.trade_size();
+                            journal_viability(
+                                &mut session, &broker, &opened, today, trade_size, coverage, journal,
+                            )
+                            .await;
+                            return Ok(Ran::Halted(cause));
+                        }
+                    }
+                    if session.built_through_close() {
+                        break;
+                    }
+                    reads
                 }
-            }
-            if session.built_through_close() {
-                break;
+                () = sleep_until_wake(wake) => session.receive(Utc::now(), queued(&mut receiver)),
+                received = receiver.recv(), if !streaming_ended => match received {
+                    Some(streamed) => session.receive(
+                        Utc::now(),
+                        std::iter::once(streamed).chain(queued(&mut receiver)),
+                    ),
+                    None => {
+                        tracing::error!("Stream task ended");
+                        streaming_ended = true;
+                        Vec::new()
+                    }
+                },
+            };
+            // Only a forecast reads the fold's reads; a bar strategy decides at its bars alone.
+            if forecasts {
+                for read in reads {
+                    if let Err(error) = session.on_read(&Utc::now, &read, &broker, journal).await {
+                        return Err(Stopped::Trading(TradingStop::Session(error)));
+                    }
+                }
             }
         }
         journal_viability(
-            &session,
+            &mut session,
             &broker,
             &opened,
             today,
@@ -484,14 +762,28 @@ async fn trade(
         }
     }
     .await;
+    tracing::info!(
+        late = ?session.live().late(),
+        unmatched = ?tape.unmatched(),
+        refused = tape.refused(),
+        "Stream folded"
+    );
     streaming.abort();
     ran
 }
 
-/// Journals the session's viability reading from the `opened` book and every fill since the open, at a halt or the
-/// close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
+/// How long `now` leaves of the `CLOSE_GRACE` after `close`, and none once it has run out.
+fn grace_remaining(now: DateTime<Utc>, close: DateTime<Utc>) -> Option<Duration> {
+    (close + CLOSE_GRACE - now)
+        .to_std()
+        .ok()
+        .filter(|remaining| !remaining.is_zero())
+}
+
+/// Journals the session's tallied reads and its viability reading from the `opened` book and every fill since the open,
+/// at a halt or the close; a failed read or a refused write is logged, which the alarms read, and the run's ending stands.
 async fn journal_viability<D: Decide>(
-    session: &Session<D>,
+    session: &mut Session<D>,
     broker: &CachedTradability<PaperAccount>,
     opened: &Book,
     today: SessionDate,
@@ -499,6 +791,9 @@ async fn journal_viability<D: Decide>(
     coverage: CoverageRead,
     journal: &mut Journal,
 ) {
+    if let Err(error) = session.journal_reads_tallied(Utc::now(), journal) {
+        tracing::error!(%error, "Tallied reads were not journaled");
+    }
     let fills = match broker.inner().fills(today.midnight()).await {
         Ok(fills) => fills,
         Err(error) => {
@@ -552,48 +847,78 @@ async fn previous_bars(
     Ok((warm(bars, symbols, decision), closes))
 }
 
-/// Folds each quote the SIP stream sends for `symbols` into `streamed`, connecting again `RECONNECT_WAIT` after the
-/// stream stops or refuses, for as long as the run lasts. A stop folds in the stream's loss, stamped with the latest
-/// quote folded so far, or the host's clock before any, and each subscription the latest quotes REST serves, which
-/// restore each symbol whose quote is newer than the loss.
-async fn stream_quotes(alpaca: Alpaca, symbols: Vec<Symbol>, streamed: Arc<Mutex<MarketState>>) {
-    let fold = |folded: MarketState| {
-        let mut held = streamed.lock().unwrap_or_else(PoisonError::into_inner);
-        *held = std::mem::take(&mut *held).combine(folded);
-    };
-    let mut latest_folded: Option<DateTime<Utc>> = None;
+/// Streams the quotes and trades of the decoder's names, sending each frame's events to the session and keeping its
+/// trades in `tape`, connecting again `RECONNECT_WAIT` after the stream stops or refuses, for as long as the run lasts.
+/// A stop sends the stream's loss, stamped with the latest event sent so far, or the host's clock before any, and opens
+/// the tape's down span, which the next subscription closes. Undecoded messages are warned of as they mount.
+async fn stream_ticks(
+    alpaca: Alpaca,
+    decoder: Decoder,
+    tape: Arc<StreamedTape>,
+    sender: UnboundedSender<Streamed>,
+) {
+    let symbols = decoder.subscribed();
+    let window_opens = halt_window_opens(decoder.open());
+    let mut latest: Option<DateTime<Utc>> = None;
+    let mut undecoded: Tally<Undecoded> = Tally::default();
+    let mut casts = RefusedCasts::default();
+    let mut first = true;
     loop {
-        match alpaca.stream(&symbols, &[]).await {
+        match alpaca.stream(&symbols, &symbols).await {
             Ok(mut stream) => {
-                tracing::info!(symbols = symbols.len(), "Quote stream subscribed");
-                // Read after subscribing, so no quote falls between; the fold keeps the later of it and a streamed one.
-                match alpaca.latest_quotes(&symbols).await {
-                    Ok(outcomes) => {
-                        let served = quote_outcomes_folded(outcomes);
-                        latest_folded = latest_folded.max(served.latest_quoted_at());
-                        fold(served);
-                    }
-                    Err(error) => tracing::warn!(%error, "Latest quotes not read"),
+                let subscribed = Utc::now();
+                tape.subscribed(subscribed);
+                tracing::info!(symbols = symbols.len(), "Stream subscribed");
+                // Replay reads every pause from the window's start, so a later first subscription may open a name
+                // in a halt state replay would not.
+                if std::mem::take(&mut first) && subscribed > window_opens {
+                    tracing::warn!(%subscribed, %window_opens, "Stream subscribed after the halt window opened");
                 }
                 loop {
                     match stream.next().await {
                         Ok(messages) => {
-                            let frame = streamed_quotes(messages);
-                            latest_folded = latest_folded.max(frame.latest_quoted_at());
-                            fold(frame);
+                            let before = mounting(&undecoded);
+                            let uncast = casts.is_empty();
+                            let events = decoder.frame(messages, &tape, &mut undecoded, &mut casts);
+                            if crosses_warning(before, mounting(&undecoded)) {
+                                tracing::warn!(?undecoded, "Undecoded messages mounting");
+                            }
+                            if uncast && !casts.is_empty() {
+                                tracing::warn!(?casts, "Streamed value did not cast");
+                            }
+                            latest = latest.max(events.iter().map(|keyed| keyed.known_at()).max());
+                            if send_events(&sender, events).is_err() {
+                                return;
+                            }
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "Quote stream stopped");
-                            let at = latest_folded.unwrap_or_else(Utc::now);
-                            fold(MarketState::of(MarketEvent::StreamLost { at }));
+                            tracing::warn!(%error, ?undecoded, ?casts, "Stream stopped");
+                            tape.lost(Utc::now());
+                            let at = latest.unwrap_or_else(Utc::now);
+                            if sender.send(Streamed::Lost { at }).is_err() {
+                                return;
+                            }
                             break;
                         }
                     }
                 }
             }
-            Err(error) => tracing::warn!(%error, "Quote stream not opened"),
+            Err(error) => tracing::warn!(%error, "Stream not opened"),
         }
         tokio::time::sleep(RECONNECT_WAIT).await;
+    }
+}
+
+/// Everything the stream has sent and the session not yet taken, so a backlog behind a long decision folds as one.
+fn queued(receiver: &mut UnboundedReceiver<Streamed>) -> Vec<Streamed> {
+    std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+}
+
+/// Waits for `wake`, at once when it has passed, and forever when there is none.
+async fn sleep_until_wake(wake: Option<DateTime<Utc>>) {
+    match wake {
+        Some(wake) => sleep_until(wake).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -624,6 +949,58 @@ mod tests {
 
     const PREVIOUS_PATH: &str = "data/equity/stage=parsed/trades/provider=alpaca/interval=one_minute/year=2026/month=10/day=07/data.parquet";
 
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    #[test]
+    fn test_unranked_names_are_those_without_a_context() {
+        let symbols = BTreeSet::from([symbol("AAPL"), symbol("MSFT"), symbol("SPY")]);
+        let aapl = symbol("AAPL");
+        let spy = symbol("SPY");
+        assert_eq!(
+            unranked(&symbols, BTreeSet::from([&aapl, &spy])),
+            BTreeSet::from([symbol("MSFT")])
+        );
+    }
+
+    #[test]
+    fn test_the_grace_runs_five_minutes_past_the_close() {
+        let close: DateTime<Utc> = "2026-10-08T20:00:00Z".parse().unwrap();
+        let remaining = ["19:59:00", "20:00:00", "20:04:59", "20:05:00", "20:06:00"]
+            .map(|time| grace_remaining(format!("2026-10-08T{time}Z").parse().unwrap(), close));
+        assert_eq!(
+            remaining,
+            [
+                Some(Duration::from_secs(360)),
+                Some(Duration::from_secs(300)),
+                Some(Duration::from_secs(1)),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_queued_takes_everything_sent_in_order() {
+        let (sender, mut receiver) = unbounded_channel();
+        let first: DateTime<Utc> = "2026-10-08T14:00:00Z".parse().unwrap();
+        let second: DateTime<Utc> = "2026-10-08T14:00:01Z".parse().unwrap();
+        sender.send(Streamed::Lost { at: first }).unwrap();
+        sender.send(Streamed::Lost { at: second }).unwrap();
+        assert_eq!(
+            queued(&mut receiver),
+            vec![Streamed::Lost { at: first }, Streamed::Lost { at: second }]
+        );
+        assert_eq!(queued(&mut receiver), Vec::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_no_wake_waits_forever() {
+        let waited = tokio::time::timeout(Duration::from_secs(3_600), sleep_until_wake(None)).await;
+        assert!(waited.is_err());
+    }
+
     #[test]
     fn test_each_start_refusal_displays_its_cause() {
         let close: DateTime<Utc> = "2026-10-08T20:00:00Z".parse().unwrap();
@@ -646,6 +1023,13 @@ mod tests {
             }),
             StartRefusal::AfterClose { close },
             StartRefusal::Conditions(SnapshotError::Absent),
+            StartRefusal::QuoteConditions(SnapshotError::Absent),
+            StartRefusal::Daily(DailyRefusal::NoDetails {
+                today: SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 8).unwrap()),
+            }),
+            StartRefusal::ModelAbsent {
+                key: ConfigurationKey::Playbook,
+            },
             StartRefusal::Book(BrokerError::NotPaper),
             StartRefusal::Fills(BrokerError::NotPaper),
             StartRefusal::FillsMoved {
@@ -674,6 +1058,9 @@ mod tests {
                 "the calendar was not read: refused with 503: busy",
                 "the session closed at 2026-10-08 20:00:00 UTC",
                 "the conditions were not read: no conditions table in the archive",
+                "the quote conditions were not read: no conditions table in the archive",
+                "no security details snapshot before 2026-10-08",
+                "no model is uploaded at configuration/playbook.toml",
                 "the book was not read: the Alpaca keys trade live, not on paper",
                 "the session's fills were not read: the Alpaca keys trade live, not on paper",
                 "the session's fills moved from 3 to 4 while the book was read",
@@ -708,7 +1095,7 @@ mod tests {
         assert_eq!(
             displayed,
             [
-                "no trading day in the 14 days before 2026-10-08",
+                "no trading day in the 120 days before 2026-10-08",
                 "the previous session was not read: reading a/b failed: timed out",
                 &format!("{PREVIOUS_PATH} is not archived"),
                 &format!("{PREVIOUS_PATH} not decoded: the file is written under layout 9"),

@@ -22,6 +22,7 @@ use super::{
     quote_rows, spelled, stamps, tallied, typed,
 };
 use crate::common::fold::event::PrintUpdate;
+use crate::common::fold::halt::halt_window_opens;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::Symbol;
 use crate::common::storage::{EntityTag, ObjectKey, TickKind, TickProvider, TicksKey};
@@ -534,7 +535,9 @@ impl TapeStream {
         conditions: &TapeConditions,
     ) -> Result<Self, TapeRefusal> {
         let hours = session.hours();
-        let quotes = TickCursor::open(quotes, provider, hours, &names).await?;
+        // Quote groups in the pre-open halt window are read for the pauses and resumptions `quote_rows` keeps from them.
+        let quoted = (halt_window_opens(hours.0), hours.1);
+        let quotes = TickCursor::open(quotes, provider, quoted, &names).await?;
         let trades = match trades {
             Some(trades) => Some(TickCursor::open(trades, provider, hours, &names).await?),
             None => None,
@@ -922,6 +925,42 @@ mod tests {
             None,
             [Some(1000), Some(1001), Some(100), Some(100)],
         )
+    }
+
+    /// A pause stamped before the open in a row group of its own reaches the streamed tape as it reaches the whole
+    /// tape, so a name paused into the session reads halted on either path.
+    #[test]
+    fn test_a_pause_before_the_open_streams_as_the_whole_tape_reads_it() {
+        let provider = TickProvider::Massive;
+        let rows = [
+            quote("AAA", Some(-60_000)),
+            quote("BBB", Some(-30_000)),
+            quote("AAA", Some(1_000)),
+        ];
+        let conditions = [Some("43"), Some("1"), Some("1")];
+        let whole = quote_tape(
+            crate::laboratory::tape::tests::conditioned_file(provider, &rows, 1, &conditions),
+            provider,
+            &session(),
+            &members(),
+            &crate::laboratory::tape::tests::quote_letters(),
+        )
+        .unwrap();
+        let (chunks, ..) = streamed(
+            provider,
+            crate::laboratory::tape::tests::conditioned_file(provider, &rows, 1, &conditions),
+            None,
+        )
+        .unwrap();
+        let read: Vec<FoldEvent> = chunks
+            .into_iter()
+            .flat_map(TapeChunk::into_events)
+            .collect();
+        assert_eq!(read.as_slice(), whole.events());
+        assert_eq!(
+            read.iter().map(super::super::instant).collect::<Vec<_>>(),
+            [-60_000, 1_000, 23_400_000].map(instant)
+        );
     }
 
     /// A group's rows are taken in stamp order whatever order the group holds them in, as the family sorts a minute's

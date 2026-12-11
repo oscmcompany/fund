@@ -52,3 +52,67 @@ fn test_the_named_profiles_read_their_literal_buckets() {
         Some("oscm-fund-development-john-forstmeier")
     );
 }
+
+const REQUIRED: [&str; 8] = [
+    "FUND_UNIVERSE",
+    "FUND_GROSS_LIMIT",
+    "FUND_PER_NAME_LIMIT",
+    "FUND_DAILY_LOSS_LIMIT",
+    "FUND_PER_NAME_LOSS_LIMIT",
+    "FUND_FLAT_BEFORE_CLOSE_MINUTES",
+    "FUND_MARKET_UNIVERSE_SIZE",
+    "FUND_HALT_RULE",
+];
+
+/// Each way `manifest` breaks the rule for `required`: a name no profile declares, or a declaring line with a default.
+fn required_breaches(manifest: &str, required: &[&str]) -> Vec<String> {
+    let mut breaches = Vec::new();
+    for name in required {
+        let prefix = format!("{name} ");
+        let declaring: Vec<&str> = manifest
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .collect();
+        if declaring.is_empty() {
+            breaches.push(format!("{name} is declared by no profile"));
+        }
+        for line in declaring {
+            if line.contains("default =") {
+                breaches.push(line.to_string());
+            }
+        }
+    }
+    breaches
+}
+
+/// The trader's required parameters carry no default in any profile, so a profile that forgot one refuses the start
+/// rather than trading a value nobody chose.
+#[test]
+fn test_the_traders_required_parameters_have_no_default() {
+    let manifest = std::fs::read_to_string("secretspec.toml").unwrap();
+    assert_eq!(
+        required_breaches(&manifest, &REQUIRED),
+        Vec::<String>::new()
+    );
+}
+
+/// A parameter declared in two profiles without a default keeps the rule, one declared with a default or by no profile
+/// breaks it.
+#[test]
+fn test_a_required_parameter_is_judged_per_declaring_line() {
+    let both = "[profiles.production]\nFUND_UNIVERSE = { required = true }\n\
+                [profiles.development]\nFUND_UNIVERSE = { required = true }\n";
+    assert_eq!(
+        required_breaches(both, &["FUND_UNIVERSE"]),
+        Vec::<String>::new()
+    );
+    let defaulted = "FUND_UNIVERSE = { required = true, default = \"SPY\" }\n";
+    assert_eq!(
+        required_breaches(defaulted, &["FUND_UNIVERSE"]),
+        ["FUND_UNIVERSE = { required = true, default = \"SPY\" }"]
+    );
+    assert_eq!(
+        required_breaches("", &["FUND_UNIVERSE"]),
+        ["FUND_UNIVERSE is declared by no profile"]
+    );
+}

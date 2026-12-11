@@ -21,7 +21,7 @@ pub(crate) fn fnv_1a(bytes: &[u8]) -> u32 {
     })
 }
 
-/// MurmurHash3's 32-bit finalizer, shared with the event table's draw order.
+/// MurmurHash3's 32-bit finalizer.
 pub(crate) fn mix(mut hash: u32) -> u32 {
     hash ^= hash >> 16;
     hash = hash.wrapping_mul(0x85eb_ca6b);
@@ -281,6 +281,7 @@ mod tests {
                 cause: QuoteAbsence::NoneFolded,
             },
             features,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 

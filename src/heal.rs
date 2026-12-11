@@ -1262,6 +1262,7 @@ fn interrupt_refused(restatements: &mut Restatements<AlpacaQuoteRow>, row: &Refu
         | RowRefusal::SplitRatio(_)
         | RowRefusal::Boundary(_)
         | RowRefusal::Undated
+        | RowRefusal::Missing { .. }
         | RowRefusal::SecurityType { .. }
         | RowRefusal::IndustryCode(_)
         | RowRefusal::Exchange(_)

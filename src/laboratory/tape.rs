@@ -1,6 +1,6 @@
 //! One session's quotes and prints from the archive's ticks family read as the fold's events: the provider's spelling, condition
-//! codes included, decoded here rather than in SQL, the members' rows inside the session kept, and each instant's
-//! events in the order the event table numbers them.
+//! codes included, decoded here, the members' rows inside the session kept, and each instant's events in one fixed
+//! order: quotes by bid, ask and sizes, and prints after a name's quotes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,20 +15,16 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 
 use super::depth::Refusals;
-use crate::common::fold::event::{
-    EventRefusal, HaltUpdate, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate,
-};
+use crate::common::fold::event::{EventRefusal, HaltUpdate, PrintUpdate, PrintVenue, QuoteUpdate};
+use crate::common::fold::halt::halt_window_opens;
+use crate::common::fold::lettered::{self, LetteredQuote, SizeColumn, TickRefusal, Unlettered};
+use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::FeatureSet;
 use crate::common::fold::{FoldEvent, Members};
-use crate::common::laboratory::event_table::{
-    ALPACA_OFF_EXCHANGE, ALPACA_SWEEP, MASSIVE_OFF_EXCHANGE, MASSIVE_SWEEP,
-};
+use crate::common::market::Symbol;
 use crate::common::market::order_book::DepthStateRefusal;
 use crate::common::market::quote_conditions::{QuoteClass, QuoteCondition, QuoteLetters, classify};
-use crate::common::market::trade_bars::{
-    ConditionCode, ConditionLetter, Eligibility, Tape, TradeConditions,
-};
-use crate::common::market::{Price, Shares, Symbol};
+use crate::common::market::trade_bars::{ConditionCode, Eligibility, TradeConditions};
 use crate::common::storage::{ObjectKey, TickKind, TickProvider, TicksKey};
 use crate::common::time::calendar::TradingSession;
 use crate::storage::parquet::LAYOUT_VERSION_KEY;
@@ -37,6 +33,12 @@ use crate::storage::{Bucket, BucketError};
 
 pub mod depth;
 pub mod stream;
+
+/// Massive's code for an intermarket sweep.
+const MASSIVE_SWEEP: ConditionCode = ConditionCode::new(14);
+
+/// The exchange Massive reports an off-exchange print on (the trade reporting facilities), read as Alpaca's is.
+const MASSIVE_OFF_EXCHANGE: &str = "4";
 
 /// The quote columns every provider spells alike, in the order an instant's updates are put in.
 const SIDES: [&str; 4] = ["bid_price", "ask_price", "bid_size", "ask_size"];
@@ -97,7 +99,7 @@ pub enum RowRefusal {
     NoSize {
         symbol: Symbol,
         known_at: DateTime<Utc>,
-        column: &'static str,
+        column: SizeColumn,
     },
     #[error("a print of {symbol} known at {known_at} has no positive price")]
     NoPrice {
@@ -711,7 +713,7 @@ fn stamped_rows<'a>(
 }
 
 /// A member's quote as read, each side's raw millionths kept to order an instant's updates.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct QuoteRow {
     known_at: DateTime<Utc>,
     symbol: Symbol,
@@ -722,39 +724,31 @@ struct QuoteRow {
 }
 
 impl QuoteRow {
-    /// The row as an update, its sides classified as live classifies them, with any repair of its venue stamp.
-    fn update(self) -> Result<(QuoteUpdate, Option<StampRepaired>), RowRefusal> {
-        let [bid, ask, bid_size, ask_size] = self.sides;
-        let sized = |raw, column| {
-            size(raw).ok_or_else(|| RowRefusal::NoSize {
-                symbol: self.symbol.clone(),
-                known_at: self.known_at,
-                column,
-            })
-        };
-        let sides = QuoteSides::of(
-            price(bid),
-            price(ask),
-            sized(bid_size, SIDES[2])?,
-            sized(ask_size, SIDES[3])?,
-        );
-        let (venue_time, repaired) = venue_time(&self.symbol, self.known_at, self.participant);
-        let update = QuoteUpdate::new(self.symbol, self.known_at, venue_time, sides)
-            .expect("a venue stamp after the SIP's is repaired to it");
-        Ok((update, repaired))
+    /// The row's place in the tape's order, as the live stream places the same quote.
+    fn key(&self) -> TapeKey {
+        TapeKey::quote(self.known_at, self.symbol.clone(), self.sides, self.class)
     }
-}
 
-/// A side's price, absent where the row holds none or one no `Price` can be, zero and negative included.
-fn price(raw: Option<i128>) -> Option<Price> {
-    raw.and_then(|raw| i64::try_from(raw).ok())
-        .and_then(|ticks| Price::from_ticks(ticks).ok())
-}
-
-/// A side's size as quoted, zero included, absent where the row holds none or a negative one.
-fn size(raw: Option<i128>) -> Option<Shares> {
-    raw.and_then(|raw| u64::try_from(raw).ok())
-        .map(Shares::from_units)
+    /// The row as the fold takes it, its sides classified as live classifies them, with any repair of its venue stamp.
+    fn event(self) -> Result<(LetteredQuote, Option<StampRepaired>), RowRefusal> {
+        let (venue_time, repaired) = venue_time(&self.symbol, self.known_at, self.participant);
+        let (symbol, known_at) = (self.symbol.clone(), self.known_at);
+        let event = lettered::quote_of(self.symbol, known_at, venue_time, self.sides, self.class)
+            .map_err(|refusal| match refusal {
+            TickRefusal::NoSize { column } => RowRefusal::NoSize {
+                symbol,
+                known_at,
+                column,
+            },
+            TickRefusal::NoSipStamp
+            | TickRefusal::Letters(_)
+            | TickRefusal::NoPrice
+            | TickRefusal::NoShares => {
+                unreachable!("a stamped, classified quote is refused only for a size")
+            }
+        })?;
+        Ok((event, repaired))
+    }
 }
 
 /// The columns a provider's cleaned quotes are read from, Massive's conditions among them.
@@ -807,36 +801,29 @@ fn lettered_class(
     row: usize,
     listing: &QuoteLetters,
 ) -> Result<QuoteClass, UnreadQuote> {
-    let spelled = tapes.is_valid(row).then(|| tapes.value(row));
-    let tape = match spelled {
-        Some("A" | "B") => Tape::ConsolidatedTape,
-        Some("C") => Tape::UnlistedTrading,
-        Some(_) | None => return Err(UnreadQuote::Tape(spelled.map(String::from))),
+    let tape = tapes.is_valid(row).then(|| tapes.value(row));
+    let listed = letters.is_valid(row).then(|| letters.value(row));
+    let listed = match &listed {
+        Some(listed) => Some(
+            listed
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or(UnreadQuote::Absent)?,
+        ),
+        None => None,
     };
-    if !letters.is_valid(row) {
-        return Err(UnreadQuote::Absent);
-    }
-    let listed = letters.value(row);
-    let listed = listed
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or(UnreadQuote::Absent)?;
-    if listed.is_empty() {
-        return Err(UnreadQuote::Absent);
-    }
-    let conditions = (0..listed.len())
-        .map(|index| {
-            let letter = listed.is_valid(index).then(|| listed.value(index));
-            letter
-                .and_then(|letter| ConditionLetter::new(letter).ok())
-                .and_then(|letter| listing.condition(tape, letter))
-                .ok_or_else(|| UnreadQuote::Letter(letter.unwrap_or_default().to_string()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(classify(&conditions))
+    let spelled = listed.map(|listed| {
+        (0..listed.len()).map(|index| listed.is_valid(index).then(|| listed.value(index)))
+    });
+    lettered::quote_class(tape, spelled, listing).map_err(|unread| match unread {
+        Unlettered::Absent => UnreadQuote::Absent,
+        Unlettered::Letter(spelled) => UnreadQuote::Letter(spelled.unwrap_or_default()),
+        Unlettered::Tape(spelled) => UnreadQuote::Tape(spelled),
+    })
 }
 
-/// The members' quotes of one batch stamped inside `hours`, in the batch's order.
+/// The members' quotes of one batch stamped inside `hours`, and their pauses and resumptions stamped within the pre-open
+/// halt window, in the batch's order.
 fn quote_rows(
     batch: &RecordBatch,
     provider: TickProvider,
@@ -851,7 +838,14 @@ fn quote_rows(
         millionths(batch, SIDES[2])?,
         millionths(batch, SIDES[3])?,
     ];
-    let stamped = stamped_rows(batch, provider, hours, names, &mut noted.unstamped)?;
+    let (open, close) = hours;
+    let stamped = stamped_rows(
+        batch,
+        provider,
+        (halt_window_opens(open), close),
+        names,
+        &mut noted.unstamped,
+    )?;
     let conditions = match provider {
         TickProvider::Massive => {
             QuoteConditions::Codes(typed::<StringArray>(batch, "conditions", "a string")?)
@@ -871,9 +865,14 @@ fn quote_rows(
                 lettered_class(letters, tapes, row, listing)
             }
         };
-        let class = match class {
-            Ok(class) => class,
-            Err(unread) => {
+        // Before the open only a pause or resumption is kept, the halt state a name opens in, as the fold keeps it; an
+        // unread condition, which may have been one, is refused there as in session.
+        let class = match (class, stamped.known_at < open) {
+            (Ok(class @ QuoteClass::Halt(_)), true) | (Ok(class), false) => class,
+            (Ok(QuoteClass::Touch | QuoteClass::NotFirm(_) | QuoteClass::Unqualified), true) => {
+                continue;
+            }
+            (Err(unread), true | false) => {
                 let (symbol, known_at) = (stamped.symbol.clone(), stamped.known_at);
                 noted.refuse(match unread {
                     UnreadQuote::Absent => RowRefusal::NoQuoteCondition { symbol, known_at },
@@ -936,42 +935,45 @@ impl QuoteEvent {
     }
 }
 
-/// `rows` as events in the event table's order (bid, ask, bid size, ask size at an instant): a touch as an update,
+/// `rows` as events in the tape's order (bid, ask, bid size, ask size at an instant): a touch as an update,
 /// the unreadable refused, a pause or resumption as a halt, and a withdrawn quote counted against its name.
 fn quote_events(mut rows: Vec<QuoteRow>, noted: &mut Noted) -> Vec<QuoteEvent> {
-    rows.sort_unstable();
+    // Stable, so rows of one place keep the file's order as the stream's keep their arrival's.
+    rows.sort_by_cached_key(QuoteRow::key);
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
-        match row.class {
-            QuoteClass::Touch => match row.update() {
-                Ok((update, repaired)) => {
-                    events.push(QuoteEvent::Touch(update));
-                    if let Some(repaired) = repaired {
-                        noted.repaired.note(repaired);
-                    }
+        let symbol = row.symbol.clone();
+        let withdrawn = match row.event() {
+            Ok((LetteredQuote::Event(FoldEvent::Quote(update)), repaired)) => {
+                events.push(QuoteEvent::Touch(update));
+                if let Some(repaired) = repaired {
+                    noted.repaired.note(repaired);
                 }
-                Err(refusal) => noted.refuse(refusal),
-            },
-            QuoteClass::Halt(halt) => {
-                events.push(QuoteEvent::Halt(HaltUpdate::new(
-                    row.symbol,
-                    row.known_at,
-                    halt,
-                )));
+                continue;
             }
-            QuoteClass::NotFirm(condition) => {
-                *noted
-                    .withdrawn
-                    .entry((row.symbol, Withdrawn::NotFirm(condition)))
-                    .or_insert(0) += 1;
+            Ok((LetteredQuote::Event(FoldEvent::Halt(update)), _)) => {
+                events.push(QuoteEvent::Halt(update));
+                continue;
             }
-            QuoteClass::Unqualified => {
-                *noted
-                    .withdrawn
-                    .entry((row.symbol, Withdrawn::Unqualified))
-                    .or_insert(0) += 1;
+            Ok((
+                LetteredQuote::Event(
+                    FoldEvent::Print(_) | FoldEvent::Depth(_) | FoldEvent::Clock(_),
+                ),
+                _,
+            )) => unreachable!("a quote is read only into a quote or a halt"),
+            Ok((LetteredQuote::Withdrawn(QuoteClass::NotFirm(condition)), _)) => {
+                Withdrawn::NotFirm(condition)
             }
-        }
+            Ok((LetteredQuote::Withdrawn(QuoteClass::Unqualified), _)) => Withdrawn::Unqualified,
+            Ok((LetteredQuote::Withdrawn(QuoteClass::Touch | QuoteClass::Halt(_)), _)) => {
+                unreachable!("a touch or halt is never withdrawn")
+            }
+            Err(refusal) => {
+                noted.refuse(refusal);
+                continue;
+            }
+        };
+        *noted.withdrawn.entry((symbol, withdrawn)).or_insert(0) += 1;
     }
     events
 }
@@ -1012,30 +1014,26 @@ impl Conditions<'_> {
                 Ok((codes.contains(&MASSIVE_SWEEP), table.eligibility(&codes)))
             }
             Self::Letters { letters, tapes } => {
-                let spelled = tapes.is_valid(row).then(|| tapes.value(row));
-                let tape = match spelled {
-                    Some("A" | "B") => Tape::ConsolidatedTape,
-                    Some("C") => Tape::UnlistedTrading,
-                    Some(_) | None => return Err(Unreadable::Tape(spelled.map(String::from))),
+                let tape = tapes.is_valid(row).then(|| tapes.value(row));
+                let listed = letters.is_valid(row).then(|| letters.value(row));
+                let listed = match &listed {
+                    Some(listed) => Some(
+                        listed
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or(Unreadable::Condition(None))?,
+                    ),
+                    None => None,
                 };
-                let listed = match letters.is_valid(row) {
-                    true => letters.value(row),
-                    false => return Ok((false, table.eligibility_of_letters(tape, &[]))),
-                };
-                let listed = listed
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or(Unreadable::Condition(None))?;
-                let letters = (0..listed.len())
-                    .map(|index| {
-                        let letter = listed.is_valid(index).then(|| listed.value(index));
-                        letter
-                            .and_then(|letter| ConditionLetter::new(letter).ok())
-                            .ok_or_else(|| Unreadable::Condition(letter.map(String::from)))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let sweep = letters.contains(&ALPACA_SWEEP);
-                Ok((sweep, table.eligibility_of_letters(tape, &letters)))
+                let spelled = listed.map(|listed| {
+                    (0..listed.len())
+                        .map(|index| listed.is_valid(index).then(|| listed.value(index)))
+                });
+                lettered::print_conditions(tape, spelled, table).map_err(|unread| match unread {
+                    Unlettered::Letter(spelled) => Unreadable::Condition(spelled),
+                    Unlettered::Tape(spelled) => Unreadable::Tape(spelled),
+                    Unlettered::Absent => unreachable!("a print with no letters is a regular sale"),
+                })
             }
         }
     }
@@ -1055,8 +1053,7 @@ fn print_columns(provider: TickProvider) -> impl Iterator<Item = &'static str> {
 }
 
 /// The members' prints of one batch stamped inside `hours`, each classified by `table`, in the batch's order; no
-/// correction or update label is read, so a print later withdrawn (or labelled `incorrect`) is kept as live sees it,
-/// where the event table drops the withdrawn ones.
+/// correction or update label is read, so a print later withdrawn (or labelled `incorrect`) is kept as live sees it.
 fn print_rows(
     batch: &RecordBatch,
     provider: TickProvider,
@@ -1067,7 +1064,7 @@ fn print_rows(
 ) -> Result<Vec<PrintUpdate>, TapeRefusal> {
     let off_exchange = match provider {
         TickProvider::Massive => MASSIVE_OFF_EXCHANGE,
-        TickProvider::Alpaca => ALPACA_OFF_EXCHANGE,
+        TickProvider::Alpaca => lettered::ALPACA_OFF_EXCHANGE,
     };
     let mut prints = Vec::new();
     let (prices, sizes) = (millionths(batch, "price")?, millionths(batch, "size")?);
@@ -1088,8 +1085,8 @@ fn print_rows(
             participant,
         } = stamped;
         let refused = match (
-            price(millionths_at(prices, row)),
-            size(millionths_at(sizes, row)),
+            lettered::price(millionths_at(prices, row)),
+            lettered::size(millionths_at(sizes, row)),
         ) {
             (None, _) => Err(RowRefusal::NoPrice {
                 symbol: symbol.clone(),
@@ -1098,7 +1095,7 @@ fn print_rows(
             (Some(_), None) => Err(RowRefusal::NoSize {
                 symbol: symbol.clone(),
                 known_at,
-                column: "size",
+                column: SizeColumn::Size,
             }),
             (Some(price), Some(shares)) => Ok((price, shares)),
         };
@@ -1155,29 +1152,15 @@ fn print_rows(
     Ok(prints)
 }
 
-/// The event table's order of prints: by instant and name, then price, shares, sweep, off-exchange and whether it may
-/// set the high and low.
-fn print_order(print: &PrintUpdate) -> (DateTime<Utc>, &Symbol, Price, Shares, bool, bool, bool) {
-    (
-        print.known_at(),
-        print.symbol(),
-        print.price(),
-        print.shares(),
-        print.sweep(),
-        print.venue() == PrintVenue::OffExchange,
-        print.sets_high_low(),
-    )
-}
-
 /// The members' names, looked up by a file's spelling.
 fn spelled(members: &Members) -> BTreeSet<Symbol> {
     members.names().cloned().collect()
 }
 
-/// `updates` in the event table's order with `prints` merged in by `print_order`: at one instant names in symbol order,
+/// `updates` in the tape's order with `prints` merged in by their `TapeKey`: at one instant names in symbol order,
 /// and a name's quotes before its prints, which the fold signs alike in either order.
 fn merged(updates: Vec<QuoteEvent>, mut prints: Vec<PrintUpdate>) -> Vec<FoldEvent> {
-    prints.sort_by(|left, right| print_order(left).cmp(&print_order(right)));
+    prints.sort_by_cached_key(TapeKey::print);
     let mut events = Vec::with_capacity(updates.len() + prints.len() + 1);
     let mut prints = prints.into_iter().peekable();
     for update in updates {
@@ -1213,7 +1196,7 @@ impl TapeConditions {
     }
 }
 
-/// The quotes of `file`, as `quote_rows` reads them, in the event table's order.
+/// The quotes of `file`, as `quote_rows` reads them, in the tape's order.
 fn whole_quotes(
     file: Bytes,
     provider: TickProvider,
@@ -1237,10 +1220,10 @@ fn whole_quotes(
     Ok(quote_events(rows, noted))
 }
 
-/// The quotes of `members` stamped inside `session`'s hours, from a cleaned quotes file in `provider`'s spelling, each
-/// known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable (else the
-/// SIP's), an instant's updates in the event table's order (bid, ask, bid size, ask size), closed by a `Clock` at the
-/// close.
+/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions within the pre-open halt
+/// window, from a cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue
+/// at the participant's where one is kept and usable (else the SIP's), an instant's updates in the tape's order (bid,
+/// ask, bid size, ask size), closed by a `Clock` at the close.
 pub fn quote_tape(
     file: Bytes,
     provider: TickProvider,
@@ -1316,6 +1299,10 @@ pub(crate) mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+    use crate::common::fold::event::QuoteSides;
+    use crate::common::market::trade_bars::{ConditionLetter, Tape};
+    use crate::common::market::{Price, Shares};
+
     use parquet::data_type::ByteArray;
     use parquet::file::statistics::ValueStatistics;
 
@@ -1329,6 +1316,14 @@ pub(crate) mod tests {
     use crate::common::order::DecisionQuote;
     use crate::common::time::SessionDate;
     use arrow_array::builder::{ListBuilder, StringBuilder};
+
+    /// Halts read by quote conditions alone, a pause no resumption code closes ending a minute in.
+    fn halts() -> crate::common::fold::halt::HaltRule {
+        crate::common::fold::halt::HaltRule::Conditions {
+            unresumed_pause: crate::common::fold::halt::HaltSpan::new(TimeDelta::seconds(60))
+                .unwrap(),
+        }
+    }
 
     /// 2026-03-02, 09:30 to 16:00 Eastern, which is 14:30 to 21:00 UTC.
     pub(super) fn session() -> TradingSession {
@@ -1651,6 +1646,120 @@ pub(crate) mod tests {
         );
     }
 
+    /// Before the open only a pause or resumption within the pre-open halt window is read, the halt state a name opens
+    /// in: one before the window and a firm quote then are left out, and an unreadable one, which may have been a
+    /// pause, is refused and counted as it is in session.
+    #[test]
+    fn test_only_halts_are_read_before_the_open() {
+        let row = |raw: &'static str, milliseconds: i64| -> Row {
+            (
+                raw,
+                Some(milliseconds),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows = [
+            row("BBB", -3_600_001),
+            row("BBB", -3_600_000),
+            row("AAA", -60_000),
+            row("AAA", -30_000),
+            row("BBB", -20_000),
+            row("BBB", -10_000),
+            row("AAA", 1_000),
+        ];
+        let conditions = [
+            Some("43"),
+            Some("16"),
+            Some("43"),
+            Some("1"),
+            Some("999"),
+            Some("16"),
+            Some("1"),
+        ];
+        let tape = quote_tape(
+            conditioned_file(TickProvider::Massive, &rows, 2, &conditions),
+            TickProvider::Massive,
+            &session(),
+            &members(),
+            &quote_letters(),
+        )
+        .unwrap();
+        let shape: Vec<(&str, &str, i64)> = tape
+            .events()
+            .iter()
+            .map(|event| match event {
+                FoldEvent::Quote(update) => (
+                    "quote",
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Halt(update) => (
+                    <&str>::from(update.halt()),
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Print(_) | FoldEvent::Depth(_) => ("other", "", 0),
+                FoldEvent::Clock(_) => ("clock", "", 0),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("resumed", "BBB", -3_600_000),
+                ("paused", "AAA", -60_000),
+                ("resumed", "BBB", -10_000),
+                ("quote", "AAA", 1_000),
+                ("clock", "", 0),
+            ]
+        );
+        assert_eq!(
+            tape.refused().first(),
+            Some(&RowRefusal::QuoteCondition {
+                symbol: symbol("BBB"),
+                known_at: instant(-20_000),
+                spelled: "999".to_string(),
+            })
+        );
+        assert_eq!(tape.refused().count(), 1);
+    }
+
+    /// Rows of one instant and name with equal sides order by class, as the stream's events do, never by the
+    /// participant's stamp, which the stream does not key on: a touch before a pause whatever their venue stamps.
+    #[test]
+    fn test_an_instants_quotes_order_by_class_not_participant() {
+        let row = |participant: i64, class: QuoteClass| QuoteRow {
+            known_at: instant(0),
+            symbol: symbol("AAA"),
+            sides: [
+                Some(10_000_000),
+                Some(10_010_000),
+                Some(100_000_000),
+                Some(100_000_000),
+            ],
+            participant: ParticipantStamp::Read(Some(instant(participant))),
+            class,
+        };
+        let events = quote_events(
+            vec![
+                row(-1, QuoteClass::Touch),
+                row(
+                    -2,
+                    QuoteClass::Halt(crate::common::market::quote_conditions::Halt::Paused),
+                ),
+            ],
+            &mut Noted::default(),
+        );
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| match event {
+                QuoteEvent::Touch(_) => "touch",
+                QuoteEvent::Halt(_) => "halt",
+            })
+            .collect();
+        assert_eq!(kinds, ["touch", "halt"]);
+    }
+
     /// A Massive quote is a touch only when firm: a withdrawn or unqualified one updates nothing and is counted
     /// against its name, a pause and a resumption become halts, and a code no condition names refuses the row.
     #[test]
@@ -1790,7 +1899,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_massive_quotes_become_the_members_events_in_the_event_tables_order() {
+    fn test_massive_quotes_become_the_members_events_in_the_tapes_order() {
         let rows: [Row; 17] = [
             // At the open, so inside the session.
             (
@@ -1799,7 +1908,7 @@ pub(crate) mod tests {
                 None,
                 [Some(1000), Some(1001), Some(100), Some(100)],
             ),
-            // An instant's three updates, stored out of order: the event table numbers them by bid, then ask.
+            // An instant's three updates, stored out of order: the tape numbers them by bid, then ask.
             (
                 "AAA",
                 Some(1_000),
@@ -2057,7 +2166,7 @@ pub(crate) mod tests {
             Some(&RowRefusal::NoSize {
                 symbol: symbol("AAA"),
                 known_at: instant(2_000),
-                column: "ask_size"
+                column: SizeColumn::AskSize
             })
         );
     }
@@ -2127,11 +2236,10 @@ pub(crate) mod tests {
         assert_eq!(holding(builder.metadata(), &names), vec![0, 2]);
     }
 
-    /// The event table's SQL drops a locked or crossed quote, and the fold holds both, so where one sorts last at its
-    /// instant the fold's read differs from the SQL's `quote_states`, which keeps the update before it: a declared
-    /// parity difference, so a parity check joins on (ticker, instant), never on the quote number.
+    /// The fold holds a locked or crossed quote, so where one sorts last at its instant it is the touch the read takes
+    /// and its number keys the read.
     #[test]
-    fn test_an_instants_last_update_may_be_one_the_sql_drops() {
+    fn test_an_instants_last_update_may_be_locked_or_crossed() {
         let rows: [Row; 5] = [
             (
                 "AAA",
@@ -2139,7 +2247,7 @@ pub(crate) mod tests {
                 None,
                 [Some(1000), Some(1002), Some(100), Some(200)],
             ),
-            // The locked bid is above the kept one, so it sorts last and is the touch; the SQL reads 10.00 by 10.02.
+            // The locked bid is above the other, so it sorts last and is the touch.
             (
                 "AAA",
                 Some(1_000),
@@ -2152,7 +2260,7 @@ pub(crate) mod tests {
                 None,
                 [Some(1000), Some(1002), Some(100), Some(200)],
             ),
-            // The crossed bid sorts last, so the read touches it crossed; the SQL drops it and reads 10.00 by 10.03.
+            // The crossed bid sorts last, so the read touches it crossed.
             (
                 "AAA",
                 Some(2_000),
@@ -2180,7 +2288,7 @@ pub(crate) mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let mut fold = EventFold::open(&session(), point_in_time, members()).unwrap();
+        let mut fold = EventFold::open(&session(), point_in_time, members(), halts()).unwrap();
         let mut reads = Vec::new();
         for event in tape.events() {
             fold.apply(event, |read| reads.push(read)).unwrap();
@@ -2526,7 +2634,7 @@ pub(crate) mod tests {
             ),
         ];
         let prints: [PrintRow; 7] = [
-            // Stored before a cheaper print at its instant, which the event table numbers first.
+            // Stored before a cheaper print at its instant, which the tape orders first.
             (
                 "AAA",
                 Some(1_000),
@@ -2740,7 +2848,7 @@ pub(crate) mod tests {
             Some(&RowRefusal::NoSize {
                 symbol: symbol("AAA"),
                 known_at: instant(5_000),
-                column: "bid_size",
+                column: SizeColumn::BidSize,
             })
         );
     }
@@ -2809,7 +2917,7 @@ pub(crate) mod tests {
                 Some(RowRefusal::NoSize {
                     symbol: aaa.clone(),
                     known_at,
-                    column: "size"
+                    column: SizeColumn::Size
                 })
             )
         );

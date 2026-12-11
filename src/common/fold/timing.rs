@@ -1,5 +1,6 @@
 //! The instants a decision may read: how long after an event its read is taken, and which events open one.
 
+use std::fmt::Display;
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -27,6 +28,34 @@ impl Horizon {
     }
 }
 
+/// The longest horizon anything read under a point in time is held for, or none when nothing forecasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LongestHorizon {
+    Within(Horizon),
+    /// Nothing is held to a horizon, so entries run to the flatten.
+    Unforecast,
+}
+
+impl LongestHorizon {
+    /// Whether a read held for `horizon` ends within it; nothing does when nothing forecasts.
+    pub fn holds(self, horizon: Horizon) -> bool {
+        match self {
+            Self::Within(longest) => horizon <= longest,
+            Self::Unforecast => false,
+        }
+    }
+}
+
+impl Display for LongestHorizon {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Within(Horizon::After(seconds)) => write!(formatter, "{seconds}"),
+            Self::Within(Horizon::Close) => formatter.write_str("close"),
+            Self::Unforecast => formatter.write_str("unforecast"),
+        }
+    }
+}
+
 /// The time from an event to the read of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadDelay(u32);
@@ -45,13 +74,69 @@ impl ReadDelay {
     }
 }
 
+/// The read delay a point in time's models were read under, or none when nothing forecasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelReadDelay {
+    Under(ReadDelay),
+    /// Nothing decides on a read, so nothing waits for one.
+    Unforecast,
+}
+
+impl ModelReadDelay {
+    /// The time from an event to its read, none when nothing forecasts, so the fold reads and orders events on arrival.
+    pub fn duration(self) -> TimeDelta {
+        match self {
+            Self::Under(read_delay) => read_delay.duration(),
+            Self::Unforecast => TimeDelta::zero(),
+        }
+    }
+}
+
+impl Display for ModelReadDelay {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Under(read_delay) => write!(formatter, "{}", read_delay.milliseconds()),
+            Self::Unforecast => formatter.write_str("unforecast"),
+        }
+    }
+}
+
+/// What a point in time's models were read under and held for: the read delay every forecast was read under and the
+/// longest horizon any holds for, or nothing when nothing forecasts, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForecastTiming {
+    Under {
+        read_delay: ReadDelay,
+        longest_horizon: Horizon,
+    },
+    Unforecast,
+}
+
+impl ForecastTiming {
+    pub fn read_delay(self) -> ModelReadDelay {
+        match self {
+            Self::Under { read_delay, .. } => ModelReadDelay::Under(read_delay),
+            Self::Unforecast => ModelReadDelay::Unforecast,
+        }
+    }
+
+    pub fn longest_horizon(self) -> LongestHorizon {
+        match self {
+            Self::Under {
+                longest_horizon, ..
+            } => LongestHorizon::Within(longest_horizon),
+            Self::Unforecast => LongestHorizon::Unforecast,
+        }
+    }
+}
+
 /// The last instant a read may fall at on a session closing at `close`: a second before it.
 pub fn last_read(close: DateTime<Utc>) -> DateTime<Utc> {
     close - TimeDelta::seconds(1)
 }
 
 /// The session's entry window: open from `after_open` minutes after the open until the earlier of
-/// `flatten_before_close` minutes before close and `last_read`, less the arm's longest finite horizon.
+/// `flatten_before_close` minutes before close and `last_read`, less the longest finite horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryWindow {
     after_open: u16,
@@ -82,23 +167,23 @@ impl EntryWindow {
     }
 
     /// The last instant an entry may be made on `session`: the earlier of the flatten and `last_read` less a finite
-    /// horizon, or the flatten itself for `Close`.
-    pub fn entry_end(self, session: &TradingSession, longest: Horizon) -> DateTime<Utc> {
+    /// horizon, or the flatten itself for `Close` or when nothing forecasts.
+    pub fn entry_end(self, session: &TradingSession, longest: LongestHorizon) -> DateTime<Utc> {
         let (_, close) = session.hours();
         let flatten = close - TimeDelta::minutes(i64::from(self.flatten_before_close));
         match longest {
-            Horizon::After(seconds) => {
+            LongestHorizon::Within(Horizon::After(seconds)) => {
                 flatten.min(last_read(close)) - TimeDelta::seconds(i64::from(seconds.get()))
             }
-            Horizon::Close => flatten,
+            LongestHorizon::Within(Horizon::Close) | LongestHorizon::Unforecast => flatten,
         }
     }
 
-    /// The window on `session` for an arm whose longest horizon is `longest`, as `[start, end)`, refused when empty.
+    /// The window on `session` under the longest horizon `longest`, as `[start, end)`, refused when empty.
     pub fn instants(
         self,
         session: &TradingSession,
-        longest: Horizon,
+        longest: LongestHorizon,
     ) -> Result<(DateTime<Utc>, DateTime<Utc>), EmptyWindow> {
         let (open, _) = session.hours();
         let start = open + TimeDelta::minutes(i64::from(self.after_open));
@@ -116,40 +201,61 @@ pub enum KnownAtSource {
     SipStamp,
 }
 
+/// The name a study's declaration spells the read delay under, which the trader derives from its playbook.
+pub const READ_DELAY_SETTING: &str = "read_delay_milliseconds";
+
+/// The name a study's declaration spells the longest horizon under, which the trader derives from its playbook.
+pub const LONGEST_HORIZON_SETTING: &str = "longest_horizon_seconds";
+
 /// The instants a decision may read, declared once and stated identically by a study and by the trader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointInTime {
-    read_delay: ReadDelay,
+    forecasting: ForecastTiming,
     entry_window: EntryWindow,
-    longest_horizon: Horizon,
     known_at: KnownAtSource,
 }
 
 impl PointInTime {
+    /// A point in time read after `read_delay` and held for at most `longest_horizon`, as a study declares it.
     pub fn new(
         read_delay: ReadDelay,
         entry_window: EntryWindow,
         longest_horizon: Horizon,
         known_at: KnownAtSource,
     ) -> Self {
-        Self {
-            read_delay,
+        Self::held_for(
+            ForecastTiming::Under {
+                read_delay,
+                longest_horizon,
+            },
             entry_window,
-            longest_horizon,
+            known_at,
+        )
+    }
+
+    /// A point in time under a derived `forecasting`, as the trader derives it from its playbook.
+    pub fn held_for(
+        forecasting: ForecastTiming,
+        entry_window: EntryWindow,
+        known_at: KnownAtSource,
+    ) -> Self {
+        Self {
+            forecasting,
+            entry_window,
             known_at,
         }
     }
 
-    pub fn read_delay(self) -> ReadDelay {
-        self.read_delay
+    pub fn read_delay(self) -> ModelReadDelay {
+        self.forecasting.read_delay()
     }
 
     pub fn entry_window(self) -> EntryWindow {
         self.entry_window
     }
 
-    pub fn longest_horizon(self) -> Horizon {
-        self.longest_horizon
+    pub fn longest_horizon(self) -> LongestHorizon {
+        self.forecasting.longest_horizon()
     }
 
     pub fn known_at(self) -> KnownAtSource {
@@ -161,32 +267,23 @@ impl PointInTime {
         self,
         session: &TradingSession,
     ) -> Result<(DateTime<Utc>, DateTime<Utc>), EmptyWindow> {
-        self.entry_window.instants(session, self.longest_horizon)
+        self.entry_window.instants(session, self.longest_horizon())
     }
 
-    /// Each value under its `Parameter` variant's name, so the study's declaration and the trader's journal spell
-    /// them alike.
-    pub fn settings(self) -> [(Parameter, String); 4] {
+    /// Each value under its name, a trader parameter's where one sets it, so a study's declaration and the trader's
+    /// configuration spell them alike.
+    pub fn settings(self) -> [(&'static str, String); 4] {
         [
+            (READ_DELAY_SETTING, self.read_delay().to_string()),
             (
-                Parameter::ReadDelayMilliseconds,
-                self.read_delay.milliseconds().to_string(),
-            ),
-            (
-                Parameter::OpeningSettleMinutes,
+                Parameter::OpeningSettleMinutes.into(),
                 self.entry_window.after_open().to_string(),
             ),
             (
-                Parameter::FlatBeforeCloseMinutes,
+                Parameter::FlatBeforeCloseMinutes.into(),
                 self.entry_window.flatten_before_close().to_string(),
             ),
-            (
-                Parameter::LongestHorizonSeconds,
-                match self.longest_horizon {
-                    Horizon::After(seconds) => seconds.get().to_string(),
-                    Horizon::Close => "close".to_string(),
-                },
-            ),
+            (LONGEST_HORIZON_SETTING, self.longest_horizon().to_string()),
         ]
     }
 }
@@ -206,12 +303,25 @@ mod tests {
         TradingSession::new(date, at(9, 30), at(close_hour, 0)).unwrap()
     }
 
+    /// A longest horizon holds every horizon up to itself, `Close` holds all, and nothing forecast holds none.
+    #[test]
+    fn test_the_longest_horizon_holds_only_horizons_within_it() {
+        let after = |seconds| Horizon::After(NonZeroU32::new(seconds).unwrap());
+        let two_minutes = LongestHorizon::Within(after(120));
+        assert!(two_minutes.holds(after(120)));
+        assert!(!two_minutes.holds(after(121)));
+        assert!(!two_minutes.holds(Horizon::Close));
+        assert!(LongestHorizon::Within(Horizon::Close).holds(after(23_400)));
+        assert!(!LongestHorizon::Unforecast.holds(after(1)));
+        assert!(!LongestHorizon::Unforecast.holds(Horizon::Close));
+    }
+
     #[test]
     fn test_entry_window_derives_end_from_flatten_and_longest_horizon() {
         let full = session(16);
         let half = session(13);
         let window = EntryWindow::new(15, 10);
-        let two_minutes = Horizon::After(NonZeroU32::new(120).unwrap());
+        let two_minutes = LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()));
         assert_eq!(
             window.instants(&full, two_minutes),
             Ok((
@@ -227,14 +337,22 @@ mod tests {
             ))
         );
         assert_eq!(
-            window.instants(&full, Horizon::Close),
+            window.instants(&full, LongestHorizon::Within(Horizon::Close)),
+            Ok((
+                Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 3, 2, 20, 50, 0).unwrap(),
+            ))
+        );
+        // With nothing forecast, entries run to the flatten.
+        assert_eq!(
+            window.instants(&full, LongestHorizon::Unforecast),
             Ok((
                 Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
                 Utc.with_ymd_and_hms(2026, 3, 2, 20, 50, 0).unwrap(),
             ))
         );
         // With zero flatten minutes, a finite horizon is still bounded by last_read (20:59:59) less the horizon.
-        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let thirty = LongestHorizon::Within(Horizon::After(NonZeroU32::new(30).unwrap()));
         assert_eq!(
             EntryWindow::new(15, 0).instants(&full, thirty),
             Ok((
@@ -245,7 +363,7 @@ mod tests {
         // On a 210-minute half day, 15 after open and 195 before close leave nothing even at Close.
         let squeezed = EntryWindow::new(15, 195);
         assert_eq!(
-            squeezed.instants(&half, Horizon::Close),
+            squeezed.instants(&half, LongestHorizon::Within(Horizon::Close)),
             Err(EmptyWindow {
                 start: Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
                 end: Utc.with_ymd_and_hms(2026, 3, 2, 14, 45, 0).unwrap(),
@@ -273,10 +391,10 @@ mod tests {
         assert_eq!(
             point_in_time.settings(),
             [
-                (Parameter::ReadDelayMilliseconds, "1000".to_string()),
-                (Parameter::OpeningSettleMinutes, "15".to_string()),
-                (Parameter::FlatBeforeCloseMinutes, "10".to_string()),
-                (Parameter::LongestHorizonSeconds, "120".to_string()),
+                ("read_delay_milliseconds", "1000".to_string()),
+                ("opening_settle_minutes", "15".to_string()),
+                ("flat_before_close_minutes", "10".to_string()),
+                ("longest_horizon_seconds", "120".to_string()),
             ]
         );
         let to_close = PointInTime::new(
@@ -287,15 +405,31 @@ mod tests {
         );
         assert_eq!(
             to_close.settings()[3],
-            (Parameter::LongestHorizonSeconds, "close".to_string())
+            ("longest_horizon_seconds", "close".to_string())
         );
+        let unforecast = PointInTime::held_for(
+            ForecastTiming::Unforecast,
+            EntryWindow::new(15, 0),
+            KnownAtSource::SipStamp,
+        );
+        assert_eq!(
+            [
+                unforecast.settings()[0].clone(),
+                unforecast.settings()[3].clone()
+            ],
+            [
+                ("read_delay_milliseconds", "unforecast".to_string()),
+                ("longest_horizon_seconds", "unforecast".to_string()),
+            ]
+        );
+        assert_eq!(unforecast.read_delay().duration(), TimeDelta::zero());
         assert_eq!(
             point_in_time.read_delay().duration(),
             TimeDelta::milliseconds(1_000)
         );
         assert_eq!(
             point_in_time.longest_horizon(),
-            Horizon::After(NonZeroU32::new(120).unwrap())
+            LongestHorizon::Within(Horizon::After(NonZeroU32::new(120).unwrap()))
         );
         assert_eq!(point_in_time.known_at(), KnownAtSource::SipStamp);
     }

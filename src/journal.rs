@@ -18,6 +18,9 @@ pub struct Journal {
     commit: Option<Commit>,
     next_sequence: NonZeroU64,
     open: Option<(SessionDate, File)>,
+    /// The sequence from which every append is refused, as a failing disk would.
+    #[cfg(test)]
+    refuses_from: Option<u64>,
 }
 
 impl Journal {
@@ -41,6 +44,8 @@ impl Journal {
             commit: built_commit(),
             next_sequence: NonZeroU64::MIN,
             open: None,
+            #[cfg(test)]
+            refuses_from: None,
         })
     }
 
@@ -66,6 +71,12 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Refuses every append from the `sequence`th record on.
+    #[cfg(test)]
+    pub fn refuse_from(&mut self, sequence: u64) {
+        self.refuses_from = Some(sequence);
     }
 
     /// Every record in this journal's directory, from every run, oldest file first, skipping a line that is not JSON
@@ -116,6 +127,10 @@ impl Journal {
             self.commit.clone(),
             observation,
         );
+        #[cfg(test)]
+        if self.refuses_from.is_some_and(|from| sequence.get() >= from) {
+            return Err(io::Error::other("the journal refuses this write"));
+        }
         let written = self.write(&record);
         if written.is_err() {
             self.open = None;

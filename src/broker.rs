@@ -14,8 +14,8 @@ use crate::common::market::DollarVolume;
 use crate::common::market::{PRICE_SCALE, Price, SHARE_SCALE, Shares, Symbol, SymbolRefusal};
 use crate::common::monoid::Monoid;
 use crate::common::order::{
-    BrokerFailure, ClientOrderId, LimitPrice, OrderEnding, OrderExecution, OrderReport,
-    OrderRequest, OrderStatus,
+    BrokerFailure, ClientOrderId, OrderEnding, OrderExecution, OrderReport, OrderRequest,
+    OrderStatus, Pricing,
 };
 use crate::ingest::FetchError;
 use crate::ingest::alpaca::{Account, Alpaca};
@@ -23,7 +23,8 @@ use crate::ingest::retry::{Outcome, send, with_retries};
 
 /// What execution asks of a broker, so the order loop runs alike against the paper account and a scripted one.
 pub trait Broker {
-    /// Sends `request` once, never retried; an answer that may have been lost is `BrokerError::Unanswered`.
+    /// Sends `request` once at its pricing, never retried; an answer that may have been lost is
+    /// `BrokerError::Unanswered`.
     fn submit(
         &self,
         request: &OrderRequest,
@@ -317,18 +318,11 @@ struct OrderBody<'a> {
     client_order_id: String,
 }
 
-/// How an order is priced: at the market, or no worse than a limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pricing {
-    Market,
-    Limit(LimitPrice),
-}
-
 /// The JSON body that sends `request` for the day, priced by `pricing`.
 fn order_body(request: &OrderRequest, pricing: Pricing) -> Vec<u8> {
     let order = request.order();
     let (order_type, limit_price) = match pricing {
-        Pricing::Market => ("market", None),
+        Pricing::Market(_) => ("market", None),
         Pricing::Limit(limit) => (
             "limit",
             Some(units_to_decimal(
@@ -360,15 +354,6 @@ impl PaperAccount {
     /// The attestation that orders go to the paper account, which alone licenses holdings no cost priced.
     pub fn paper(&self) -> Paper {
         Paper::attested()
-    }
-
-    /// Sends `request` once as a limit order for the day at `limit`, never retried, as `Broker::submit` explains.
-    pub async fn submit_limit(
-        &self,
-        request: &OrderRequest,
-        limit: LimitPrice,
-    ) -> Result<BrokerOrder, BrokerError> {
-        self.send_order(request, Pricing::Limit(limit)).await
     }
 
     async fn send_order(
@@ -479,10 +464,11 @@ impl Broker for PaperAccount {
         )
     }
 
-    /// Sends `request` once as a market order for the day. Never retried: a lost response is answered by reading the
-    /// order back by its client order id, and a resend under the same id is refused by Alpaca as a duplicate.
+    /// Sends `request` once for the day at its pricing, at the market or under its limit. Never retried: a lost
+    /// response is answered by reading the order back by its client order id, and a resend under the same id is
+    /// refused by Alpaca as a duplicate.
     async fn submit(&self, request: &OrderRequest) -> Result<BrokerOrder, BrokerError> {
-        self.send_order(request, Pricing::Market).await
+        self.send_order(request, request.pricing()).await
     }
 
     /// The order sent under `id`, read through transient failures.
@@ -783,8 +769,11 @@ mod tests {
     use crate::common::journal::RunId;
     use crate::common::market::Shares;
     use crate::common::monoid::Monoid;
-    use crate::common::order::OrderState;
+    use crate::common::order::{MarketCause, OrderState};
     use crate::common::strategy::{Target, orders};
+
+    /// A buy from an empty book at the market, with no quote to limit it.
+    const MARKET: Pricing = Pricing::Market(MarketCause::Unquoted);
 
     /// A canceled order as the paper account returned it on 2026-10-05, trimmed to the fields read and one beside.
     const CANCELED: &str = r#"{"id":"cfdd3ad8-5f57-44fe-9066-4adbf6bcd221","client_order_id":"c_7885f50f-a68f-4b06-a359-fec24d64b30a","updated_at":"2026-09-25T14:59:42.110148Z","symbol":"SPY","qty":"1","filled_qty":"0","filled_avg_price":null,"side":"buy","status":"canceled"}"#;
@@ -864,19 +853,23 @@ mod tests {
             )])),
         )
         .remove(0);
-        let request =
-            OrderRequest::new(order, ClientOrderId::new(RunId::new(Uuid::from_u128(7)), 3));
+        let request = OrderRequest::priced(
+            order,
+            ClientOrderId::new(RunId::new(Uuid::from_u128(7)), 3),
+            MARKET,
+        );
         let read = |pricing| -> serde_json::Value {
             serde_json::from_slice(&order_body(&request, pricing)).unwrap()
         };
-        let market = read(Pricing::Market);
+        let market = read(MARKET);
         assert_eq!(market["type"], "market");
         assert_eq!(market["qty"], "2");
         assert_eq!(market["side"], "buy");
         assert_eq!(market["time_in_force"], "day");
         assert!(market.get("limit_price").is_none());
         let limit = read(Pricing::Limit(
-            LimitPrice::try_from(Price::from_ticks(45_120_000).unwrap()).unwrap(),
+            crate::common::order::LimitPrice::try_from(Price::from_ticks(45_120_000).unwrap())
+                .unwrap(),
         ));
         assert_eq!(limit["type"], "limit");
         assert_eq!(limit["limit_price"], "45.12");
@@ -1266,7 +1259,7 @@ mod tests {
         .remove(0);
         let id = ClientOrderId::new(RunId::new(Uuid::new_v4()), 0);
         let submitted = account
-            .submit(&OrderRequest::new(order.clone(), id))
+            .submit(&OrderRequest::priced(order.clone(), id, MARKET))
             .await
             .unwrap();
         let read = account.order(id).await.unwrap();
@@ -1333,7 +1326,10 @@ mod tests {
         )
         .remove(0);
         let id = ClientOrderId::new(RunId::new(Uuid::new_v4()), 0);
-        account.submit(&OrderRequest::new(order, id)).await.unwrap();
+        account
+            .submit(&OrderRequest::priced(order, id, MARKET))
+            .await
+            .unwrap();
         assert!(account.any_order_open().await.unwrap());
         account.close_all().await.unwrap();
         let mut open = true;

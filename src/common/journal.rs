@@ -1,7 +1,7 @@
 //! The journal's records: observations only, one record per state change, each line naming the schema version that
 //! wrote it so a reader never infers it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use chrono::{DateTime, Utc};
@@ -19,13 +19,13 @@ use crate::common::market::Symbol;
 use crate::common::market::quote_bars::QuoteFoldCounts;
 use crate::common::market::refusal::RowRefusalKind;
 use crate::common::market::ticks::RefusedCasts;
-use crate::common::market::trade_bars::{BarBuilt, TradeFoldCounts};
+use crate::common::market::trade_bars::{BarBuilt, MinuteAbandoned, TradeFoldCounts};
 use crate::common::monoid::Tally;
 use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnresolved};
 use crate::common::parameter::Parameter;
 use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
-use crate::common::risk::TargetDecided;
+use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
@@ -207,9 +207,16 @@ impl Record {
 
 /// What happened, named `<subject>_<past participle>`. Each variant is one whole state change, so a crash can
 /// lose a record but never leave half of one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[derive(
+    Debug, Clone, PartialEq, Serialize, Deserialize, strum::IntoStaticStr, strum::EnumDiscriminants,
+)]
 #[serde(tag = "event_type", content = "payload", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[strum_discriminants(
+    name(ObservationKind),
+    derive(strum::IntoStaticStr),
+    strum(serialize_all = "snake_case")
+)]
 pub enum Observation {
     ConfigurationResolved(ConfigurationResolved),
     PartitionWritten(PartitionWritten),
@@ -234,8 +241,11 @@ pub enum Observation {
     TradabilityUnread(TradabilityUnread),
     BookReconciled(BookReconciled),
     TargetDecided(TargetDecided),
+    DecisionSkipped(DecisionSkipped),
     SessionOpened(SessionOpened),
+    NamesWatched(NamesWatched),
     BarBuilt(BarBuilt),
+    MinuteAbandoned(MinuteAbandoned),
     PlaybookRead(PlaybookRead),
     PlaybookUploaded(PlaybookUploaded),
     ModelUploaded(VersionUploaded),
@@ -243,6 +253,7 @@ pub enum Observation {
     SessionHalted(SessionHalted),
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),
+    ReadsTallied(ReadsTallied),
     SessionClosed(SessionClosed),
 }
 
@@ -287,6 +298,19 @@ impl SessionOpened {
             positions: book.positions().clone(),
             opening,
         }
+    }
+}
+
+/// The names a trading session's fold watched for their quotes and never read, as the daily ranking left them out of
+/// the traded names; journaled once as the session opens, an empty set included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamesWatched {
+    names: BTreeSet<Symbol>,
+}
+
+impl NamesWatched {
+    pub fn new(names: BTreeSet<Symbol>) -> Self {
+        Self { names }
     }
 }
 
@@ -881,11 +905,31 @@ mod tests {
     use super::*;
     use crate::common::market::aggregate::TradeTotals;
     use crate::common::market::record::BarInterval;
-    use crate::common::market::trade_bars::{HighLow, OpenClose, TradeBar, TradeSums};
+    use crate::common::market::trade_bars::{
+        HighLow, Incomplete, MinuteLost, OpenClose, TradeBar, TradeSums,
+    };
     use crate::common::market::{DollarVolume, Price, Shares, StampedPrice, TradeCount};
     use crate::common::monoid::concatenate;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A kind is named as its observation's `event_type` is, so a reader matching a raw line by kind reads its name.
+    #[test]
+    fn test_an_observation_kind_is_named_as_its_event_type() {
+        let tallied = Observation::ReadsTallied(ReadsTallied::default());
+        assert_eq!(
+            <&str>::from(ObservationKind::from(&tallied)),
+            tallied.event_type()
+        );
+        assert_eq!(
+            [
+                ObservationKind::SessionOpened,
+                ObservationKind::TargetDecided
+            ]
+            .map(<&str>::from),
+            ["session_opened", "target_decided"]
+        );
+    }
 
     fn record(commit: Option<Commit>) -> Record {
         let parameters = BTreeMap::from([
@@ -1267,7 +1311,13 @@ mod tests {
             .clone();
         let observations = [
             Observation::OrderSubmitted(OrderSubmitted::of(
-                &OrderRequest::new(order, id),
+                &OrderRequest::priced(
+                    order,
+                    id,
+                    crate::common::order::Pricing::Market(
+                        crate::common::order::MarketCause::Unquoted,
+                    ),
+                ),
                 crate::common::order::DecisionQuote::Unquoted {
                     cause: crate::common::order::QuoteAbsence::NoneFolded,
                 },
@@ -1363,6 +1413,47 @@ mod tests {
                 ),
                 Cash::from_units(9),
             )),
+            Observation::NamesWatched(NamesWatched::new(BTreeSet::from([
+                Symbol::new("AAPL").unwrap(),
+                Symbol::new("MSFT").unwrap(),
+            ]))),
+            Observation::ReadsTallied({
+                let mut tallied = crate::common::risk::ReadsTallied::default();
+                let symbol = Symbol::new("SPY").unwrap();
+                let at = |text: &str| text.parse().unwrap();
+                tallied.add_repeated(
+                    &symbol,
+                    at("2026-10-07T14:04:01Z"),
+                    DecideLatency::new(1_200, Some(40_000)),
+                );
+                tallied.add_repeated(
+                    &symbol,
+                    at("2026-10-07T14:04:30Z"),
+                    DecideLatency::new(900, Some(30_000)),
+                );
+                tallied.add_stale(
+                    &symbol,
+                    at("2026-10-07T14:04:02Z"),
+                    chrono::TimeDelta::milliseconds(2_500),
+                );
+                tallied
+            }),
+            Observation::DecisionSkipped(DecisionSkipped::new(
+                "2026-10-07T14:05:00Z".parse().unwrap(),
+                crate::common::risk::DecisionSkip::MinuteAbandoned {
+                    minute: "2026-10-07T14:03:00Z".parse().unwrap(),
+                },
+            )),
+            Observation::MinuteAbandoned(MinuteAbandoned::new(
+                "2026-10-07T14:03:00Z".parse().unwrap(),
+                MinuteLost::Discarded {
+                    at: "2026-10-07T14:04:31Z".parse().unwrap(),
+                },
+                Incomplete::from(crate::common::fetch::FetchError::Exhausted {
+                    attempts: 3,
+                    last: "timed out".to_string(),
+                }),
+            )),
             Observation::PlaybookRead(crate::common::playbook::PlaybookRead::new(
                 "roll_off_minutes = 5\n".to_string(),
             )),
@@ -1392,7 +1483,7 @@ mod tests {
             payloads,
             [
                 format!(
-                    r#"{{"event_type":"order_submitted","payload":{{{id},"symbol":"SPY","side":"buy","shares":5000000,"quote":{{"unquoted":{{"cause":"none_folded"}}}}}}}}"#
+                    r#"{{"event_type":"order_submitted","payload":{{{id},"symbol":"SPY","side":"buy","shares":5000000,"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}}}}}}"#
                 ),
                 format!(
                     r#"{{"event_type":"order_closed","payload":{{{id},"ending":"canceled","executed":{{"shares":3000000,"average_price":12500000}},"closed_at":"2026-10-06T14:00:00Z"}}}}"#
@@ -1411,6 +1502,10 @@ mod tests {
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
+                r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
+                r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}},"between":{"first":"2026-10-07T14:04:01Z","last":"2026-10-07T14:04:30Z"}}}"#.to_string(),
+                r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
+                r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back":{"exhausted":{"attempts":3,"last":"timed out"}}}}}"#.to_string(),
                 r#"{"event_type":"playbook_read","payload":{"contents":"roll_off_minutes = 5\n"}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":"\"abc\""}}"#.to_string(),
                 r#"{"event_type":"playbook_uploaded","payload":{"contents":"roll_off_minutes = 5\n","replaced":null}}"#.to_string(),

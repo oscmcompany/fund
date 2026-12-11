@@ -8,11 +8,10 @@ use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use super::{
-    Alpaca, AlpacaQuote, AlpacaQuoteOutcome, AlpacaTrade, AlpacaTradeOutcome, quote_outcome,
-    trade_outcome,
-};
+use super::ticks::{WireQuote, WireTrade, quote_tick, trade_tick};
+use super::{Alpaca, AlpacaTrade, AlpacaTradeOutcome, trade_outcome};
 use crate::common::market::Symbol;
+use crate::common::market::ticks::{AlpacaQuoteTick, AlpacaTradeTick, RefusedCasts};
 use crate::ingest::{RefusedRow, RowRefusal};
 
 const SIP_STREAM_URL: &str = "wss://stream.data.alpaca.markets/v2/sip";
@@ -43,18 +42,137 @@ enum Wire {
         #[serde(rename = "S")]
         ticker: String,
         #[serde(flatten)]
-        row: AlpacaQuote,
+        row: WireQuote,
     },
     #[serde(rename = "t")]
     Trade {
         #[serde(rename = "S")]
         ticker: String,
         #[serde(flatten)]
-        row: AlpacaTrade,
+        row: WireTrade,
     },
-    /// A kind read nowhere here, such as a correction or a cancel, whose payload has not been probed.
+    /// A trade corrected: the original's id and the corrected record's fields, probed live on 2026-12-10.
+    #[serde(rename = "c")]
+    Correction {
+        #[serde(rename = "S")]
+        ticker: String,
+        #[serde(rename = "oi")]
+        original: Option<u64>,
+        #[serde(rename = "ci")]
+        id: Option<u64>,
+        #[serde(rename = "cp")]
+        price: Option<f64>,
+        #[serde(rename = "cs")]
+        size: Option<f64>,
+        #[serde(rename = "cc")]
+        conditions: Option<Vec<String>>,
+        #[serde(rename = "x")]
+        exchange: Option<String>,
+        #[serde(rename = "z")]
+        tape: Option<String>,
+        #[serde(rename = "t")]
+        timestamp: Option<String>,
+    },
+    /// A trade canceled or in error, by its id; the action code was seen as `C` and `1` in the 2026-12-10 probe.
+    #[serde(rename = "x")]
+    Cancel {
+        #[serde(rename = "S")]
+        ticker: String,
+        #[serde(rename = "i")]
+        id: Option<u64>,
+        #[serde(rename = "x")]
+        exchange: Option<String>,
+        #[serde(rename = "a")]
+        action: Option<String>,
+        #[serde(rename = "z")]
+        tape: Option<String>,
+        #[serde(rename = "t")]
+        timestamp: Option<String>,
+    },
+    /// A kind read nowhere here.
     #[serde(other)]
     Unread,
+}
+
+/// A streamed quote cast as the archive casts a REST row, absences kept, with the casts that refused counted as the
+/// page counts them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamedQuote {
+    pub tick: AlpacaQuoteTick,
+    pub refused: RefusedCasts,
+}
+
+/// A streamed trade, cast for the fold as the archive casts a REST row, with the casts that refused counted, and read
+/// for the minute bars into the outcome its REST row would be.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamedTrade {
+    pub tick: AlpacaTradeTick,
+    pub refused: RefusedCasts,
+    pub outcome: AlpacaTradeOutcome,
+}
+
+/// A correction of the trade `original` (by its id) into `corrected`, whose stamp is the correction's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamedCorrection {
+    pub ticker: String,
+    pub original: Option<u64>,
+    pub corrected: StreamedTrade,
+}
+
+/// A cancel or error withdrawing the trade `id` printed on `exchange`, with the stream's action code, tape and stamp as
+/// sent, the stamp absent when it is not an RFC 3339 instant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamedCancel {
+    pub ticker: String,
+    pub id: Option<u64>,
+    pub exchange: Option<String>,
+    pub action: Option<String>,
+    pub tape: Option<String>,
+    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `raw` as a UTC instant, absent when it is not an RFC 3339 one.
+fn instant_of(raw: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    raw.and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|instant| instant.with_timezone(&chrono::Utc))
+}
+
+/// `trade` filed under `ticker`, cast and read as a REST row; a row REST could not have served (a field it requires
+/// absent) reads as refused for the bars and stays cast, its absences kept, for the fold.
+fn streamed_trade(ticker: String, trade: WireTrade) -> StreamedTrade {
+    let refused = |cause| {
+        AlpacaTradeOutcome::Refused(RefusedRow {
+            ticker: ticker.clone(),
+            cause,
+        })
+    };
+    let timestamp = instant_of(trade.t.as_deref());
+    let outcome = match (Symbol::new(&ticker), timestamp, trade.p, trade.s, &trade.z) {
+        (Err(cause), ..) => refused(RowRefusal::Symbol(cause)),
+        (Ok(_), None, ..) => refused(RowRefusal::Undated),
+        (Ok(_), Some(_), None, ..) => refused(RowRefusal::Missing { field: "p" }),
+        (Ok(_), Some(_), Some(_), None, _) => refused(RowRefusal::Missing { field: "s" }),
+        (Ok(_), Some(_), Some(_), Some(_), None) => refused(RowRefusal::Missing { field: "z" }),
+        (Ok(symbol), Some(timestamp), Some(price), Some(size), Some(tape)) => trade_outcome(
+            &symbol,
+            &AlpacaTrade {
+                timestamp,
+                price,
+                size,
+                conditions: trade.c.clone().unwrap_or_default(),
+                tape: tape.clone(),
+                update: trade.u.clone(),
+                exchange: trade.x.clone(),
+                id: trade.i,
+            },
+        ),
+    };
+    let mut refused = RefusedCasts::default();
+    StreamedTrade {
+        tick: trade_tick(ticker, trade, &mut refused),
+        refused,
+        outcome,
+    }
 }
 
 /// What one message of a frame became.
@@ -70,8 +188,10 @@ pub enum StreamMessage {
         message: String,
     },
     Subscription,
-    Quote(AlpacaQuoteOutcome),
-    Trade(AlpacaTradeOutcome),
+    Quote(StreamedQuote),
+    Trade(StreamedTrade),
+    Correction(StreamedCorrection),
+    Cancel(StreamedCancel),
     Unread,
 }
 
@@ -87,19 +207,53 @@ pub fn read_frame(text: &str) -> Result<Vec<StreamMessage>, StreamError> {
             Wire::Success { message } => StreamMessage::Success { message },
             Wire::Error { code, message } => StreamMessage::Error { code, message },
             Wire::Subscription {} => StreamMessage::Subscription,
-            Wire::Quote { ticker, row } => StreamMessage::Quote(match Symbol::new(&ticker) {
-                Ok(symbol) => quote_outcome(&symbol, &row),
-                Err(cause) => AlpacaQuoteOutcome::Refused(RefusedRow {
-                    ticker,
-                    cause: RowRefusal::Symbol(cause),
-                }),
+            Wire::Quote { ticker, row } => {
+                let mut refused = RefusedCasts::default();
+                let tick = quote_tick(ticker, row, &mut refused);
+                StreamMessage::Quote(StreamedQuote { tick, refused })
+            }
+            Wire::Trade { ticker, row } => StreamMessage::Trade(streamed_trade(ticker, row)),
+            Wire::Correction {
+                ticker,
+                original,
+                id,
+                price,
+                size,
+                conditions,
+                exchange,
+                tape,
+                timestamp,
+            } => StreamMessage::Correction(StreamedCorrection {
+                original,
+                corrected: streamed_trade(
+                    ticker.clone(),
+                    WireTrade {
+                        t: timestamp,
+                        p: price,
+                        s: size,
+                        c: conditions,
+                        x: exchange,
+                        z: tape,
+                        i: id,
+                        u: None,
+                    },
+                ),
+                ticker,
             }),
-            Wire::Trade { ticker, row } => StreamMessage::Trade(match Symbol::new(&ticker) {
-                Ok(symbol) => trade_outcome(&symbol, &row),
-                Err(cause) => AlpacaTradeOutcome::Refused(RefusedRow {
-                    ticker,
-                    cause: RowRefusal::Symbol(cause),
-                }),
+            Wire::Cancel {
+                ticker,
+                id,
+                exchange,
+                action,
+                tape,
+                timestamp,
+            } => StreamMessage::Cancel(StreamedCancel {
+                ticker,
+                id,
+                exchange,
+                action,
+                tape,
+                timestamp: instant_of(timestamp.as_deref()),
             }),
             Wire::Unread => StreamMessage::Unread,
         })
@@ -274,10 +428,12 @@ impl SipStream {
                     StreamMessage::Success { .. }
                     | StreamMessage::Subscription
                     | StreamMessage::Quote(_)
-                    | StreamMessage::Trade(_) => {}
+                    | StreamMessage::Trade(_)
+                    | StreamMessage::Correction(_)
+                    | StreamMessage::Cancel(_) => {}
                 }
             }
-            // Logged whole, so the first correction or cancel seen shows the payload a reader would be typed against.
+            // Logged whole, so a kind not read here shows the payload a reader would be typed against.
             if unread {
                 tracing::warn!(frame = text.as_str(), "Stream message unread");
             }
@@ -323,89 +479,180 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::common::market::record::Quote;
+    use crate::common::market::ticks::Millionths;
     use crate::common::market::trade_bars::{ConditionLetter, Correction, Print, Tape};
     use crate::common::market::{Price, Shares};
-    use crate::ingest::{PrintOrigin, QuoteOrigin};
+    use crate::ingest::PrintOrigin;
 
     /// A synthetic frame shaped as the live stream sends one: a quote, a trade, a correction, a quote under a ticker
-    /// that does not read and a crossed quote.
+    /// that does not read, a crossed quote, a cancel and a trade with no tape.
     const FRAME: &str = r#"[
         {"T":"q","S":"ABC","bx":"V","bp":12.29,"bs":280,"ax":"Q","ap":12.33,"as":40,"c":["R"],"z":"C","t":"2026-10-07T16:40:08.837526736Z"},
         {"T":"t","S":"ABC","i":304931,"x":"D","p":12.3,"s":7,"c":["@","I"],"z":"C","t":"2026-10-07T16:40:08.695744094Z"},
         {"T":"c","S":"ABC","x":"D","oi":304931,"op":12.3,"os":7,"oc":["@"],"ci":304932,"cp":12.31,"cs":7,"cc":["@"],"z":"C","t":"2026-10-07T16:40:09Z"},
         {"T":"q","S":"abc","bx":"V","bp":1,"bs":1,"ax":"V","ap":2,"as":1,"c":["R"],"z":"C","t":"2026-10-07T16:40:09Z"},
-        {"T":"q","S":"XYZ","bx":"V","bp":3,"bs":1,"ax":"V","ap":2,"as":1,"c":["R"],"z":"A","t":"2026-10-07T16:40:09Z"}
+        {"T":"q","S":"XYZ","bx":"V","bp":3,"bs":1,"ax":"V","ap":2,"as":1,"c":["R"],"z":"A","t":"2026-10-07T16:40:09Z"},
+        {"T":"x","S":"ABC","i":304931,"x":"D","p":12.3,"s":7,"a":"C","z":"C","t":"2026-10-07T16:40:10Z"},
+        {"T":"t","S":"ABC","i":304933,"x":"D","p":12.3,"s":7,"c":["@"],"t":"2026-10-07T16:40:11Z"}
     ]"#;
 
     fn instant(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
     }
 
-    /// Each message reads in order into the outcome its REST row would, and a kind not read here is kept as unread.
+    fn millionths(column: &'static str, scaled: i128) -> Option<Millionths> {
+        Some(Millionths::from_scaled(column, scaled).unwrap())
+    }
+
+    /// Each message reads in order: a quote cast as the archive casts its REST row, a trade cast and read into the
+    /// outcome its REST row would be, a correction and a cancel by the ids they name, and a trade REST would not have
+    /// served refused for the bars with its cast kept.
     #[test]
     fn test_a_frame_reads_each_message_in_order() {
         let abc = Symbol::new("ABC").unwrap();
-        let quote = Quote::new(
-            abc.clone(),
-            instant("2026-10-07T16:40:08.837526736Z"),
-            Price::from_ticks(12_290_000).unwrap(),
-            Price::from_ticks(12_330_000).unwrap(),
-            Shares::whole(280).unwrap(),
-            Shares::whole(40).unwrap(),
-        )
-        .unwrap();
         let messages = read_frame(FRAME).unwrap();
-        assert_eq!(messages.len(), 5);
+        assert_eq!(messages.len(), 7);
         assert_eq!(
             messages[0],
-            StreamMessage::Quote(AlpacaQuoteOutcome::Quote {
-                quote,
-                origin: QuoteOrigin {
+            StreamMessage::Quote(StreamedQuote {
+                tick: AlpacaQuoteTick {
+                    ticker: "ABC".to_string(),
+                    timestamp: Some(instant("2026-10-07T16:40:08.837526736Z")),
+                    bid_price: millionths("bid_price", 12_290_000),
+                    bid_size: millionths("bid_size", 280_000_000),
+                    ask_price: millionths("ask_price", 12_330_000),
+                    ask_size: millionths("ask_size", 40_000_000),
                     bid_exchange: Some("V".to_string()),
                     ask_exchange: Some("Q".to_string()),
+                    conditions: Some(vec!["R".to_string()]),
                     tape: Some("C".to_string()),
-                    conditions: vec!["R".to_string()],
                 },
+                refused: RefusedCasts::default(),
             })
         );
+        let traded = AlpacaTradeTick {
+            ticker: "ABC".to_string(),
+            timestamp: Some(instant("2026-10-07T16:40:08.695744094Z")),
+            price: millionths("price", 12_300_000),
+            size: millionths("size", 7_000_000),
+            conditions: Some(vec!["@".to_string(), "I".to_string()]),
+            exchange: Some("D".to_string()),
+            tape: Some("C".to_string()),
+            id: Some(304_931),
+            update: None,
+        };
         assert_eq!(
             messages[1],
-            StreamMessage::Trade(AlpacaTradeOutcome::Print {
-                print: Print::new(
-                    abc,
-                    instant("2026-10-07T16:40:08.695744094Z"),
-                    Price::from_ticks(12_300_000).unwrap(),
-                    Shares::whole(7).unwrap()
-                ),
-                tape: Tape::UnlistedTrading,
-                letters: vec![ConditionLetter::of('@'), ConditionLetter::of('I')],
-                correction: Correction::Stands,
-                origin: PrintOrigin {
-                    exchange: Some("D".to_string()),
-                    tape: "C".to_string(),
-                    id: Some("304931".to_string()),
+            StreamMessage::Trade(StreamedTrade {
+                tick: traded,
+                refused: RefusedCasts::default(),
+                outcome: AlpacaTradeOutcome::Print {
+                    print: Print::new(
+                        abc.clone(),
+                        instant("2026-10-07T16:40:08.695744094Z"),
+                        Price::from_ticks(12_300_000).unwrap(),
+                        Shares::whole(7).unwrap()
+                    ),
+                    tape: Tape::UnlistedTrading,
+                    letters: vec![ConditionLetter::of('@'), ConditionLetter::of('I')],
+                    correction: Correction::Stands,
+                    origin: PrintOrigin {
+                        exchange: Some("D".to_string()),
+                        tape: "C".to_string(),
+                        id: Some("304931".to_string()),
+                    },
                 },
             })
         );
-        assert_eq!(messages[2], StreamMessage::Unread);
-        assert!(matches!(
-            &messages[3],
-            StreamMessage::Quote(AlpacaQuoteOutcome::Refused(row))
-                if matches!(row.cause(), RowRefusal::Symbol(_))
-        ));
+        let StreamMessage::Correction(correction) = &messages[2] else {
+            panic!("{:?}", messages[2]);
+        };
+        assert_eq!(correction.ticker, "ABC");
+        assert_eq!(correction.original, Some(304_931));
+        assert_eq!(correction.corrected.tick.id, Some(304_932));
         assert_eq!(
-            messages[4],
-            StreamMessage::Quote(AlpacaQuoteOutcome::Crossed(
-                crate::ingest::CrossedQuote::of(
-                    Symbol::new("XYZ").unwrap(),
-                    instant("2026-10-07T16:40:09Z"),
-                    crate::common::market::record::QuoteRefusal::Crossed {
-                        bid: Price::from_ticks(3_000_000).unwrap(),
-                        ask: Price::from_ticks(2_000_000).unwrap(),
-                    },
-                )
-            ))
+            correction.corrected.tick.price,
+            millionths("price", 12_310_000)
+        );
+        assert!(matches!(
+            &correction.corrected.outcome,
+            AlpacaTradeOutcome::Print { print, correction: Correction::Stands, .. }
+                if print.price() == Price::from_ticks(12_310_000).unwrap()
+        ));
+        assert!(matches!(&messages[3], StreamMessage::Quote(quote) if quote.tick.ticker == "abc"));
+        assert!(matches!(&messages[4], StreamMessage::Quote(quote) if quote.tick.ticker == "XYZ"));
+        assert_eq!(
+            messages[5],
+            StreamMessage::Cancel(StreamedCancel {
+                ticker: "ABC".to_string(),
+                id: Some(304_931),
+                exchange: Some("D".to_string()),
+                action: Some("C".to_string()),
+                tape: Some("C".to_string()),
+                timestamp: Some(instant("2026-10-07T16:40:10Z")),
+            })
+        );
+        let StreamMessage::Trade(untaped) = &messages[6] else {
+            panic!("{:?}", messages[6]);
+        };
+        assert_eq!(untaped.tick.tape, None);
+        assert!(matches!(
+            &untaped.outcome,
+            AlpacaTradeOutcome::Refused(row) if *row.cause() == RowRefusal::Missing { field: "z" }
+        ));
+    }
+
+    /// A trade read from the stream is read into the outcome the same row read from a REST page is, and cast as the
+    /// page's row is cast.
+    #[test]
+    fn test_a_streamed_trade_reads_as_its_rest_row() {
+        let row = r#""t":"2026-10-07T16:40:08.695744094Z","p":12.3,"s":7,"c":["@","I"],"z":"C","x":"D","i":304931,"u":"canceled""#;
+        let page = format!(r#"{{"trades":{{"ABC":[{{{row}}}]}},"next_page_token":null}}"#);
+        let (rest, _) =
+            super::super::trade_page(&Symbol::new("ABC").unwrap(), page.as_bytes()).unwrap();
+        let frame = format!(r#"[{{"T":"t","S":"ABC",{row}}}]"#);
+        let StreamMessage::Trade(streamed) = &read_frame(&frame).unwrap()[0] else {
+            panic!("not a trade");
+        };
+        assert_eq!(rest, std::slice::from_ref(&streamed.outcome));
+        let cast = super::super::ticks::trade_ticks(page.as_bytes())
+            .unwrap()
+            .ticks;
+        assert_eq!(cast, std::slice::from_ref(&streamed.tick));
+    }
+
+    /// A price past what millionths hold is kept absent and counted, on a streamed quote and trade as on a page's row.
+    #[test]
+    fn test_a_streamed_cast_refusal_is_counted() {
+        let messages = read_frame(
+            r#"[{"T":"q","S":"ABC","bp":1e300,"ap":12.33},{"T":"t","S":"ABC","p":1e300,"s":7}]"#,
+        )
+        .unwrap();
+        let counted: Vec<(bool, Vec<(String, u64)>)> = messages
+            .iter()
+            .map(|message| match message {
+                StreamMessage::Quote(quote) => (
+                    quote.tick.bid_price.is_none(),
+                    quote.refused.counts().clone().into_iter().collect(),
+                ),
+                StreamMessage::Trade(trade) => (
+                    trade.tick.price.is_none(),
+                    trade.refused.counts().clone().into_iter().collect(),
+                ),
+                other @ (StreamMessage::Success { .. }
+                | StreamMessage::Error { .. }
+                | StreamMessage::Subscription
+                | StreamMessage::Correction(_)
+                | StreamMessage::Cancel(_)
+                | StreamMessage::Unread) => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            counted,
+            [
+                (true, vec![("bid_price".to_string(), 1)]),
+                (true, vec![("price".to_string(), 1)]),
+            ]
         );
     }
 
@@ -533,15 +780,20 @@ mod tests {
         assert!(read.is_err(), "{read:?}");
     }
 
-    /// A frame that is not an array of whole messages is refused whole rather than read in part.
+    /// A frame that is not an array of whole messages is refused whole rather than read in part, while a quote
+    /// missing its fields is cast with them absent, as a page's row is.
     #[test]
     fn test_a_frame_that_is_not_an_array_is_malformed() {
-        for frame in [r#"{"T":"q"}"#, "[{", r#"[{"T":"q","S":"ABC"}]"#] {
+        for frame in [r#"{"T":"q"}"#, "[{", r#"[{"T":"q"}]"#] {
             assert!(
                 matches!(read_frame(frame), Err(StreamError::Malformed { .. })),
                 "{frame}"
             );
         }
+        assert!(matches!(
+            &read_frame(r#"[{"T":"q","S":"ABC"}]"#).unwrap()[..],
+            [StreamMessage::Quote(quote)] if quote.tick.timestamp.is_none() && quote.tick.bid_price.is_none()
+        ));
     }
 
     /// Opens the SIP stream on the paper keys and reads quotes of a liquid name; places no order.
@@ -562,19 +814,16 @@ mod tests {
                 .unwrap();
             for message in messages {
                 match message {
-                    StreamMessage::Quote(AlpacaQuoteOutcome::Quote { quote, .. }) => {
-                        assert_eq!(quote.symbol(), &spy);
+                    StreamMessage::Quote(quote) => {
+                        assert_eq!(quote.tick.ticker, spy.as_str());
                         quotes += 1;
                     }
-                    other @ (StreamMessage::Quote(
-                        AlpacaQuoteOutcome::OneSided { .. }
-                        | AlpacaQuoteOutcome::Crossed(_)
-                        | AlpacaQuoteOutcome::Refused(_),
-                    )
-                    | StreamMessage::Success { .. }
+                    other @ (StreamMessage::Success { .. }
                     | StreamMessage::Error { .. }
                     | StreamMessage::Subscription
                     | StreamMessage::Trade(_)
+                    | StreamMessage::Correction(_)
+                    | StreamMessage::Cancel(_)
                     | StreamMessage::Unread) => panic!("{other:?}"),
                 }
             }

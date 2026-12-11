@@ -7,6 +7,7 @@ use crate::common::book::Side;
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, ExpectRefusal, expect};
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::fold::halt::{HaltSignal, HaltState};
 use crate::common::fold::read::{Feature, Read};
 use crate::common::laboratory::entry::{basis_points_millionths, displayed, trailing_spread};
 use crate::common::learning::boosting::ensemble::{Booster, WidthError};
@@ -234,6 +235,9 @@ pub fn read_trailing_spread(read: &Read, touch: &StandingQuote) -> Option<Spread
 /// Why a read produced no admitted candidate, with the refusal beneath where one carries numbers.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Declined {
+    /// The name was halted at the read, so nothing enters it, whatever the model would say.
+    #[error("the name was halted at the read ({signal})")]
+    Halted { signal: HaltSignal },
     #[error("the read held no standing touch")]
     Untouched,
     #[error("the read measured no trailing spread")]
@@ -248,14 +252,18 @@ pub enum Declined {
     Admission(#[from] AdmissionRefusal),
 }
 
-/// Scores `read` with `model`, prices it under `cost` at the read's touch and admits it past the cost's floor; the
-/// single path from a read to a priced candidate.
+/// Scores `read` with `model`, prices it under `cost` at the read's touch and admits it past the cost's floor, unless
+/// the name was halted at the read; the single path from a read to a priced candidate.
 pub fn assess(
     model: &ForecastModel,
     cost: &CostModel,
     read: &Read,
     buffer: &mut Vec<f64>,
 ) -> Result<Admitted, Declined> {
+    match read.halted() {
+        HaltState::Halted(signal) => return Err(Declined::Halted { signal }),
+        HaltState::Trading => {}
+    }
     let touch = read.touch().standing().ok_or(Declined::Untouched)?;
     let trailing = read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
     let basis_points = model.score(read, buffer).ok_or(Declined::Unscored)?;
@@ -378,6 +386,7 @@ pub(crate) mod fixtures {
                 .map(|(_, value)| value)
                 .ok_or(Unmeasured::BeforeFirstLookback)
             }),
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 }
@@ -389,6 +398,28 @@ mod tests {
     use crate::common::cost::model::PricingRefusal;
     use crate::common::fold::read::Unmeasured;
     use crate::common::order::{DecisionQuote, QuoteAbsence};
+
+    /// A read that would be admitted is declined when its name was halted at it, by either signal.
+    #[test]
+    fn test_a_halted_read_is_declined_before_it_is_scored() {
+        use crate::common::fold::halt::HaltSignal;
+        let admitted = read("AAA", 1, 1.0);
+        assert!(assess(&model(), &cost(), &admitted, &mut Vec::new()).is_ok());
+        for signal in [HaltSignal::Condition, HaltSignal::QuoteGap] {
+            let halted = Read::new(
+                admitted.symbol().clone(),
+                admitted.quote(),
+                admitted.at(),
+                admitted.touch(),
+                admitted.features().clone(),
+                crate::common::fold::halt::HaltState::Halted(signal),
+            );
+            assert_eq!(
+                assess(&model(), &cost(), &halted, &mut Vec::new()),
+                Err(Declined::Halted { signal })
+            );
+        }
+    }
 
     /// An imbalance of one forecasts 200 basis points of a 10.00 mid, 200,000 millionths a share; less the 10,000 half
     /// spread and the 10,000 exit cost it nets 180,000 on a buy, exactly what pricing the forecast by hand admits.
@@ -445,6 +476,7 @@ mod tests {
             super::fixtures::instant(1),
             read("AAA", 1, 1.0).touch(),
             crate::common::fold::read::Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+            crate::common::fold::halt::HaltState::Trading,
         );
         assert_eq!(declined(&spreadless), Declined::UnmeasuredTrailingSpread);
     }

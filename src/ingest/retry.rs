@@ -10,19 +10,7 @@ use flate2::write::GzEncoder;
 /// Attempts before a transient failure is returned.
 const ATTEMPTS: u32 = 6;
 
-/// Why a request produced no body.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum FetchError {
-    /// A status retrying will not change, with the body the vendor sent.
-    #[error("refused with {status}: {body}")]
-    Refused { status: u16, body: String },
-    /// Still transient after every attempt, with the last cause.
-    #[error("still failing after {attempts} attempts: {last}")]
-    Exhausted { attempts: u32, last: String },
-    /// A body that did not parse as the documented payload.
-    #[error("malformed payload: {reason}")]
-    Malformed { reason: String },
-}
+pub use crate::common::fetch::FetchError;
 
 /// A request that has not answered in this long is abandoned and retried; the largest body, a full grouped daily,
 /// is a few megabytes.

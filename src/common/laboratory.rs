@@ -8,7 +8,6 @@ pub mod calibration;
 pub mod dataset;
 pub mod entry;
 pub mod estimate;
-pub mod event_table;
 pub mod experiment;
 pub mod folds;
 pub mod forward;

@@ -9,6 +9,7 @@ use strum::IntoEnumIterator;
 use super::decay::HalfLife;
 use super::depth::DepthFeature;
 use super::event::EventNumber;
+use super::halt::HaltState;
 use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
 pub use crate::common::market::IndexName;
 use crate::common::market::Symbol;
@@ -231,7 +232,7 @@ impl Feature {
             .find(|feature| feature.column() == column)
     }
 
-    /// The feature's column name, the event table's spelling where it has one.
+    /// The feature's column name, which samples and studies read it under.
     pub fn column(self) -> String {
         let seconds = |back: SecondsBack| back.seconds().get();
         let window = |window: QuoteWindow| match window {
@@ -335,7 +336,7 @@ impl Features {
     }
 }
 
-/// A name's state at one read: the decision's touch and every feature.
+/// A name's state at one read: the decision's touch, every feature, and whether the name was halted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Read {
     symbol: Symbol,
@@ -343,6 +344,7 @@ pub struct Read {
     at: DateTime<Utc>,
     touch: DecisionQuote,
     features: Features,
+    halted: HaltState,
 }
 
 impl Read {
@@ -352,6 +354,7 @@ impl Read {
         at: DateTime<Utc>,
         touch: DecisionQuote,
         features: Features,
+        halted: HaltState,
     ) -> Self {
         Self {
             symbol,
@@ -359,7 +362,13 @@ impl Read {
             at,
             touch,
             features,
+            halted,
         }
+    }
+
+    /// Whether the name traded at the read or what held it halted; no entry is made on a halted read.
+    pub fn halted(&self) -> HaltState {
+        self.halted
     }
 
     pub fn symbol(&self) -> &Symbol {
@@ -424,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn test_every_feature_has_one_column_and_the_event_tables_spelling() {
+    fn test_every_feature_has_one_column_and_its_fixed_spelling() {
         let columns: Vec<String> = FeatureSet::WithDepth
             .features()
             .iter()

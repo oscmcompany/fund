@@ -11,7 +11,7 @@ use crate::common::cost::model::{CostModel, CostPin};
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
-use crate::common::fold::timing::Horizon;
+use crate::common::fold::timing::{ForecastTiming, Horizon, ReadDelay};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::registry::{Digest, Model, ModelName, ModelPin};
@@ -67,8 +67,12 @@ pub struct ForecastChoice {
     scorer: ScorerKind,
     calibration_slope: CalibrationSlope,
     horizon: Horizon,
+    read_delay: ReadDelay,
     sizing: Sizing,
 }
+
+/// The longest read delay a forecast entry may declare, a minute.
+const MOST_READ_DELAY_MILLISECONDS: u32 = 60_000;
 
 /// A `Choice` as written, before its shares are proven to fit a `Shares`.
 #[derive(Deserialize)]
@@ -84,6 +88,7 @@ enum ChoiceFields {
         scorer: ScorerKind,
         calibration_slope: f64,
         horizon_seconds: NonZeroU32,
+        read_delay_milliseconds: u32,
         notional_dollars: NonZeroU64,
         depth_cap: DepthCap,
     },
@@ -156,6 +161,23 @@ pub enum PlaybookRefusal {
         name: ModelName,
         first: ScorerKind,
         second: ScorerKind,
+    },
+    /// A forecast entry read at no delay, which would leave the live fold no window and every read stale on arrival.
+    #[error("the entry from {from} reads at no delay after an event")]
+    ZeroReadDelay { from: NaiveTime },
+    /// A forecast entry read more than a minute after an event, past any delay a model is read under.
+    #[error("the entry from {from} reads {milliseconds} ms after an event, more than a minute")]
+    ReadDelayOverAMinute { from: NaiveTime, milliseconds: u32 },
+    /// Two forecast entries read at different delays, which the one fold the trader runs cannot both honor.
+    #[error(
+        "the entry from {from} reads {} ms after an event, another {} ms",
+        .second.milliseconds(),
+        .first.milliseconds()
+    )]
+    ConflictingReadDelay {
+        from: NaiveTime,
+        first: ReadDelay,
+        second: ReadDelay,
     },
     #[error("the entry from {from} was refused: {refusal}")]
     InvalidSlope {
@@ -257,10 +279,21 @@ impl Playbook {
             }
         }
         let mut scorers: BTreeMap<&ModelName, ScorerKind> = BTreeMap::new();
+        let mut read_delay: Option<ReadDelay> = None;
         for entry in &entries {
             let Choice::Forecast(forecast) = &entry.choice else {
                 continue;
             };
+            match read_delay.replace(forecast.read_delay) {
+                Some(first) if first != forecast.read_delay => {
+                    return Err(PlaybookRefusal::ConflictingReadDelay {
+                        from: entry.from,
+                        first,
+                        second: forecast.read_delay,
+                    });
+                }
+                Some(_) | None => {}
+            }
             if !fields
                 .models
                 .iter()
@@ -356,6 +389,25 @@ impl Playbook {
         })
     }
 
+    /// What every forecast entry was read under and held for: the one read delay parsing holds them to and the
+    /// longest horizon any holds for, from which the entry window's end is derived; `Unforecast` when none forecasts.
+    pub fn forecast_timing(&self) -> ForecastTiming {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.choice {
+                Choice::Forecast(forecast) => Some((forecast.read_delay, forecast.horizon)),
+                Choice::Flat | Choice::Noise { .. } => None,
+            })
+            .reduce(|(read_delay, longest), (_, horizon)| (read_delay, longest.max(horizon)))
+            .map_or(
+                ForecastTiming::Unforecast,
+                |(read_delay, longest_horizon)| ForecastTiming::Under {
+                    read_delay,
+                    longest_horizon,
+                },
+            )
+    }
+
     /// Whether an entry trades a forecast, which reads the live fold.
     pub fn forecasts(&self) -> bool {
         self.entries
@@ -446,9 +498,19 @@ impl TryFrom<EntryFields> for Entry {
                 scorer,
                 calibration_slope,
                 horizon_seconds,
+                read_delay_milliseconds,
                 notional_dollars,
                 depth_cap,
             } => {
+                if read_delay_milliseconds == 0 {
+                    return Err(PlaybookRefusal::ZeroReadDelay { from });
+                }
+                if read_delay_milliseconds > MOST_READ_DELAY_MILLISECONDS {
+                    return Err(PlaybookRefusal::ReadDelayOverAMinute {
+                        from,
+                        milliseconds: read_delay_milliseconds,
+                    });
+                }
                 // A dollar is `PRICE_SCALE` ticks over `SHARE_SCALE` share units.
                 let units = u128::from(notional_dollars.get())
                     * u128::from(PRICE_SCALE.unsigned_abs())
@@ -461,6 +523,7 @@ impl TryFrom<EntryFields> for Entry {
                     calibration_slope: CalibrationSlope::new(calibration_slope)
                         .map_err(|refusal| PlaybookRefusal::InvalidSlope { from, refusal })?,
                     horizon: Horizon::After(horizon_seconds),
+                    read_delay: ReadDelay::from_milliseconds(read_delay_milliseconds),
                     sizing,
                 })
             }
@@ -617,6 +680,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::decision::fixtures::cost;
+    use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
     use crate::common::strategy::{Strategy, Target, Trigger};
 
@@ -1084,7 +1148,7 @@ note = "Exercise the afternoon on paper"
         assert_eq!((played.stretches[0].1.0, played.stretches[1].1.0), (1, 3));
     }
 
-    const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, notional_dollars = 500, depth_cap = "displayed" }"#;
+    const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
 
     fn pin(name: &str) -> String {
         format!(
@@ -1114,6 +1178,145 @@ note = "Exercise the afternoon on paper"
         assert_eq!(
             playbook.play(&universe(), &BTreeMap::new(), Some(Paper::attested())),
             Err(PlayRefusal::Unopened { name })
+        );
+    }
+
+    /// Models read at two horizons hold for the longer, in whichever stretch it falls; a playbook with no forecast
+    /// holds for none.
+    #[test]
+    fn test_the_longest_horizon_is_the_longest_any_forecast_holds_for() {
+        let short = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let text = format!(
+            "{}{}{}",
+            written(&[
+                ("09:30", "11:00", short),
+                ("11:00", "14:00", long),
+                ("14:00", "16:00", short),
+            ]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        assert_eq!(
+            Playbook::parse(&text)
+                .unwrap()
+                .forecast_timing()
+                .longest_horizon(),
+            LongestHorizon::Within(Horizon::After(NonZeroU32::new(900).unwrap()))
+        );
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().forecast_timing(),
+            ForecastTiming::Unforecast
+        );
+    }
+
+    /// Forecast entries reading at one delay yield it, entries reading at two are refused naming both, and a playbook
+    /// with no forecast reads at none.
+    #[test]
+    fn test_the_read_delay_is_the_one_every_forecast_was_read_under() {
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let agreeing = format!(
+            "{}{}{}",
+            written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", long)]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        assert_eq!(
+            Playbook::parse(&agreeing).unwrap().forecast_timing(),
+            ForecastTiming::Under {
+                read_delay: ReadDelay::from_milliseconds(1_000),
+                longest_horizon: Horizon::After(NonZeroU32::new(900).unwrap()),
+            }
+        );
+        let slower = long.replace("= 1000", "= 2500");
+        let disagreeing = format!(
+            "{}{}{}",
+            written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", &slower)]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        let refusal = Playbook::parse(&disagreeing).unwrap_err();
+        assert_eq!(
+            refusal,
+            PlaybookRefusal::ConflictingReadDelay {
+                from: time(12, 0),
+                first: ReadDelay::from_milliseconds(1_000),
+                second: ReadDelay::from_milliseconds(2_500),
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "the entry from 12:00:00 reads 2500 ms after an event, another 1000 ms"
+        );
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().forecast_timing(),
+            ForecastTiming::Unforecast
+        );
+    }
+
+    /// A forecast entry may be read a minute after an event and not a millisecond later.
+    #[test]
+    fn test_a_read_delay_over_a_minute_is_refused() {
+        let read_after = |milliseconds: &str| {
+            Playbook::parse(&format!(
+                "{}{}",
+                written(&[(
+                    "09:30",
+                    "16:00",
+                    &FORECAST.replace("= 1000", &format!("= {milliseconds}"))
+                )]),
+                pin("short_ridge"),
+            ))
+            .map(|playbook| playbook.forecast_timing().read_delay())
+        };
+        assert_eq!(
+            read_after("60000"),
+            Ok(ModelReadDelay::Under(ReadDelay::from_milliseconds(60_000)))
+        );
+        let refusal = read_after("60001").unwrap_err();
+        assert_eq!(
+            refusal,
+            PlaybookRefusal::ReadDelayOverAMinute {
+                from: time(9, 30),
+                milliseconds: 60_001,
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "the entry from 09:30:00 reads 60001 ms after an event, more than a minute"
+        );
+    }
+
+    /// A forecast entry read at no delay is refused naming the entry, and one read a millisecond after an event is not.
+    #[test]
+    fn test_a_zero_read_delay_is_refused() {
+        let read_after = |milliseconds: &str| {
+            Playbook::parse(&format!(
+                "{}{}",
+                written(&[
+                    ("09:30", "12:00", r#"{ kind = "flat" }"#),
+                    (
+                        "12:00",
+                        "16:00",
+                        &FORECAST.replace("= 1000", &format!("= {milliseconds}"))
+                    )
+                ]),
+                pin("short_ridge"),
+            ))
+            .map(|playbook| playbook.forecast_timing().read_delay())
+        };
+        assert_eq!(
+            read_after("1"),
+            Ok(ModelReadDelay::Under(ReadDelay::from_milliseconds(1)))
+        );
+        let refusal = read_after("0").unwrap_err();
+        assert_eq!(
+            refusal,
+            PlaybookRefusal::ZeroReadDelay { from: time(12, 0) }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "the entry from 12:00:00 reads at no delay after an event"
         );
     }
 

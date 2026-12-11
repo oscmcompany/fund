@@ -10,7 +10,7 @@ use crate::common::journal::RunId;
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
-use crate::common::strategy::Order;
+use crate::common::strategy::{Leg, Order};
 
 /// Alpaca's limit, measured against the paper account on 2026-09-25: 128 characters accepted, 129 refused.
 const CLIENT_ORDER_ID_MAXIMUM_LENGTH: usize = 128;
@@ -377,6 +377,9 @@ pub struct OrderSubmitted {
     /// `None` on a record journaled before the decision's quote was.
     #[serde(default)]
     quote: Option<DecisionQuote>,
+    /// The order's limit, or why it went at the market; absent on a record journaled before orders were priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pricing: Option<Pricing>,
 }
 
 impl OrderSubmitted {
@@ -388,6 +391,7 @@ impl OrderSubmitted {
             side: request.order.side(),
             shares: request.order.shares(),
             quote: Some(quote),
+            pricing: Some(request.pricing),
         }
     }
 }
@@ -434,29 +438,29 @@ impl DecisionQuotes for MarketState {
     }
 }
 
-/// The triggering read's touch for its own name, and the market state's quote for every other name.
+/// The triggering read's touch for its own name, and `others`' quote for every other name.
 #[derive(Debug, Clone, Copy)]
-pub struct ReadQuotes<'a> {
-    state: &'a MarketState,
+pub struct ReadQuotes<'a, Q> {
+    others: Q,
     symbol: &'a Symbol,
     touch: DecisionQuote,
 }
 
-impl<'a> ReadQuotes<'a> {
-    pub fn new(state: &'a MarketState, symbol: &'a Symbol, touch: DecisionQuote) -> Self {
+impl<'a, Q: DecisionQuotes> ReadQuotes<'a, Q> {
+    pub fn new(others: Q, symbol: &'a Symbol, touch: DecisionQuote) -> Self {
         Self {
-            state,
+            others,
             symbol,
             touch,
         }
     }
 }
 
-impl DecisionQuotes for ReadQuotes<'_> {
+impl<Q: DecisionQuotes> DecisionQuotes for ReadQuotes<'_, Q> {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
         match symbol == self.symbol {
             true => self.touch,
-            false => MarketState::decision_quote(self.state, symbol),
+            false => self.others.decision_quote(symbol),
         }
     }
 }
@@ -592,13 +596,15 @@ pub enum BrokerFailure {
 pub struct OrderRequest {
     order: Order,
     client_order_id: ClientOrderId,
+    pricing: Pricing,
 }
 
 impl OrderRequest {
-    pub fn new(order: Order, client_order_id: ClientOrderId) -> Self {
+    pub fn priced(order: Order, client_order_id: ClientOrderId, pricing: Pricing) -> Self {
         Self {
             order,
             client_order_id,
+            pricing,
         }
     }
 
@@ -608,6 +614,54 @@ impl OrderRequest {
 
     pub fn client_order_id(&self) -> ClientOrderId {
         self.client_order_id
+    }
+
+    pub fn pricing(&self) -> Pricing {
+        self.pricing
+    }
+}
+
+/// How an order is priced: at the market and why, or no worse than a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pricing {
+    Market(MarketCause),
+    Limit(LimitPrice),
+}
+
+/// Why an order goes at the market rather than under a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketCause {
+    /// A reducing leg, never held for want of a fill at its price.
+    Reducing,
+    /// An increasing leg whose decision held no standing quote; the submission's `quote` says why.
+    Unquoted,
+}
+
+/// An increasing leg whose `touch` rounds to no limit on the broker's increment, so it has no price protection to go
+/// out under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundsToNothing {
+    pub touch: Price,
+}
+
+impl Pricing {
+    /// How `order` goes out given the decision's `quote` for its symbol: a leg adding exposure is limited to the far
+    /// side of a standing quote, rounded onto the broker's increment on the side that keeps it no worse than the touch
+    /// it was decided on, goes at the market when none stands, and is refused when its touch rounds to nothing; a
+    /// reducing leg always goes at the market, so a position is never left held for want of a fill at its price.
+    pub fn of(order: &Order, quote: DecisionQuote) -> Result<Self, RoundsToNothing> {
+        let (touch, limit) = match (order.leg(), quote.standing()) {
+            (Leg::Increasing, Some(standing)) => match order.side() {
+                Side::Buy => (standing.ask(), LimitPrice::at_or_below(standing.ask())),
+                Side::Sell => (standing.bid(), LimitPrice::at_or_above(standing.bid())),
+            },
+            (Leg::Increasing, None) => return Ok(Self::Market(MarketCause::Unquoted)),
+            (Leg::Reducing, Some(_) | None) => return Ok(Self::Market(MarketCause::Reducing)),
+        };
+        // Only an ask under the smallest increment rounds to nothing, and no exchange quotes one.
+        limit.map(Self::Limit).ok_or(RoundsToNothing { touch })
     }
 }
 
@@ -619,8 +673,15 @@ const HUNDREDTH_OF_A_CENT_TICKS: i64 = 100;
 const DOLLAR_TICKS: i64 = 1_000_000;
 
 /// A price an order may be limited to, on the broker's increment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Price", into = "Price")]
 pub struct LimitPrice(Price);
+
+impl From<LimitPrice> for Price {
+    fn from(limit: LimitPrice) -> Self {
+        limit.0
+    }
+}
 
 /// Why a price cannot be a limit, naming it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -633,10 +694,7 @@ impl TryFrom<Price> for LimitPrice {
     type Error = LimitPriceRefusal;
 
     fn try_from(price: Price) -> Result<Self, Self::Error> {
-        let increment_ticks = match price.ticks() >= DOLLAR_TICKS {
-            true => CENT_TICKS,
-            false => HUNDREDTH_OF_A_CENT_TICKS,
-        };
+        let increment_ticks = increment_ticks(price.ticks());
         match price.ticks() % increment_ticks == 0 {
             true => Ok(Self(price)),
             false => Err(LimitPriceRefusal::OffIncrement {
@@ -650,6 +708,29 @@ impl TryFrom<Price> for LimitPrice {
 impl LimitPrice {
     pub fn price(self) -> Price {
         self.0
+    }
+
+    /// The highest limit at or below `price`, none when that is zero.
+    pub fn at_or_below(price: Price) -> Option<Self> {
+        let ticks = price.ticks();
+        let floored = ticks - ticks % increment_ticks(ticks);
+        Price::from_ticks(floored).ok().map(Self)
+    }
+
+    /// The lowest limit at or above `price`; rounding up under a dollar reaches at most the dollar, a whole cent.
+    pub fn at_or_above(price: Price) -> Option<Self> {
+        let ticks = price.ticks();
+        let increment = increment_ticks(ticks);
+        let ceiled = ticks + (increment - ticks % increment) % increment;
+        Price::from_ticks(ceiled).ok().map(Self)
+    }
+}
+
+/// The increment a limit at `ticks` takes.
+fn increment_ticks(ticks: i64) -> i64 {
+    match ticks >= DOLLAR_TICKS {
+        true => CENT_TICKS,
+        false => HUNDREDTH_OF_A_CENT_TICKS,
     }
 }
 
@@ -780,6 +861,90 @@ mod tests {
         );
     }
 
+    /// A leg adding exposure is limited to the far side of the touch it was decided on, rounded inside it when the
+    /// touch is off the broker's increment, and a reducing leg or one with no standing quote goes at the market.
+    #[test]
+    fn test_an_increasing_leg_is_limited_to_its_decision_touch() {
+        use crate::common::market::state::LastQuote;
+        use crate::common::strategy::{Holding, Target, orders};
+
+        let quoted = |bid: i64, ask: i64| {
+            DecisionQuote::Quoted(LastQuote::of_standing(
+                &crate::common::market::quote_bars::StandingQuote::new(
+                    "2026-10-05T14:00:00Z".parse().unwrap(),
+                    Price::from_ticks(bid).unwrap(),
+                    Price::from_ticks(ask).unwrap(),
+                    whole(1),
+                    whole(1),
+                )
+                .unwrap(),
+            ))
+        };
+        let book = crate::common::book::Book::reported(
+            crate::common::book::Cash::from_units(0),
+            [(
+                symbol("AAA"),
+                crate::common::book::Position::from_units(2_000_000),
+            )],
+        );
+        let target = |holding: Holding| Target::new(BTreeMap::from([(symbol("AAA"), holding)]));
+        let buy = orders(&book, &target(Holding::from(whole(3)))).remove(0);
+        let sell_through = orders(&book, &target(Holding::short(whole(1)).unwrap()));
+        let (reduce, short) = (&sell_through[0], &sell_through[1]);
+        let limit = |ticks: i64| {
+            Ok(Pricing::Limit(
+                LimitPrice::try_from(Price::from_ticks(ticks).unwrap()).unwrap(),
+            ))
+        };
+        assert_eq!(
+            Pricing::of(&buy, quoted(10_000_000, 10_010_000)),
+            limit(10_010_000)
+        );
+        assert_eq!(
+            Pricing::of(short, quoted(10_000_000, 10_010_000)),
+            limit(10_000_000)
+        );
+        assert_eq!(
+            Pricing::of(reduce, quoted(10_000_000, 10_010_000)),
+            Ok(Pricing::Market(MarketCause::Reducing))
+        );
+        assert_eq!(
+            Pricing::of(
+                &buy,
+                DecisionQuote::Unquoted {
+                    cause: QuoteAbsence::NoneFolded
+                }
+            ),
+            Ok(Pricing::Market(MarketCause::Unquoted))
+        );
+        assert_eq!(
+            Pricing::of(&buy, quoted(10, 50)),
+            Err(RoundsToNothing {
+                touch: Price::from_ticks(50).unwrap()
+            })
+        );
+        assert_eq!(
+            Pricing::of(&buy, quoted(10_000_000, 10_005_000)),
+            limit(10_000_000)
+        );
+        assert_eq!(
+            Pricing::of(short, quoted(10_005_000, 10_020_000)),
+            limit(10_010_000)
+        );
+        assert_eq!(
+            Pricing::of(&buy, quoted(990_000, 1_000_050)),
+            limit(1_000_000)
+        );
+        assert_eq!(
+            Pricing::of(short, quoted(999_950, 1_010_000)),
+            limit(1_000_000)
+        );
+        assert_eq!(
+            Pricing::of(reduce, quoted(10_005_000, 10_020_000)),
+            Ok(Pricing::Market(MarketCause::Reducing))
+        );
+    }
+
     /// A submission journaled before the decision's quote was reads it back as unmeasured.
     #[test]
     fn test_a_submission_without_its_quote_reads_it_as_unmeasured() {
@@ -796,6 +961,7 @@ mod tests {
                 side: Side::Buy,
                 shares: whole(5),
                 quote: None,
+                pricing: None,
             }
         );
     }
@@ -803,7 +969,7 @@ mod tests {
     /// A submission carries the decision's quote, or the cause of its absence, and reads back; a crossed quote does not.
     #[test]
     fn test_a_submission_journals_the_decision_quote() {
-        let request = OrderRequest::new(
+        let request = OrderRequest::priced(
             orders(
                 &Book::default(),
                 &Target::new(BTreeMap::from([(symbol("SPY"), whole(5))])),
@@ -813,6 +979,7 @@ mod tests {
                 RunId::new(Uuid::parse_str("67e55044-10b1-426f-9247-bb680e5fe0c8").unwrap()),
                 42,
             ),
+            Pricing::Market(MarketCause::Unquoted),
         );
         let quote = crate::common::market::record::Quote::new(
             symbol("SPY"),
@@ -828,7 +995,7 @@ mod tests {
             (
                 DecisionQuote::Quoted(LastQuote::of(&quote)),
                 format!(
-                    r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}}}}"#
+                    r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}},"pricing":{{"market":"unquoted"}}}}"#
                 ),
             ),
             (
@@ -836,7 +1003,7 @@ mod tests {
                     quoted_at: instant(0),
                 },
                 format!(
-                    r#"{prefix},"quote":{{"one_sided":{{"quoted_at":"2026-10-05T14:00:00Z"}}}}}}"#
+                    r#"{prefix},"quote":{{"one_sided":{{"quoted_at":"2026-10-05T14:00:00Z"}}}},"pricing":{{"market":"unquoted"}}}}"#
                 ),
             ),
             (
@@ -846,21 +1013,23 @@ mod tests {
                     ask: Price::from_ticks(670_010_000).unwrap(),
                 },
                 format!(
-                    r#"{prefix},"quote":{{"crossed":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000}}}}}}"#
+                    r#"{prefix},"quote":{{"crossed":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000}}}},"pricing":{{"market":"unquoted"}}}}"#
                 ),
             ),
             (
                 DecisionQuote::Unquoted {
                     cause: QuoteAbsence::NoneFolded,
                 },
-                format!(r#"{prefix},"quote":{{"unquoted":{{"cause":"none_folded"}}}}}}"#),
+                format!(
+                    r#"{prefix},"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}}}}"#
+                ),
             ),
             (
                 DecisionQuote::Unquoted {
                     cause: QuoteAbsence::StreamLost { since: instant(0) },
                 },
                 format!(
-                    r#"{prefix},"quote":{{"unquoted":{{"cause":{{"stream_lost":{{"since":"2026-10-05T14:00:00Z"}}}}}}}}}}"#
+                    r#"{prefix},"quote":{{"unquoted":{{"cause":{{"stream_lost":{{"since":"2026-10-05T14:00:00Z"}}}}}}}},"pricing":{{"market":"unquoted"}}}}"#
                 ),
             ),
         ] {
@@ -875,6 +1044,54 @@ mod tests {
             r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}}}}"#
         );
         assert!(serde_json::from_str::<OrderSubmitted>(&crossed).is_err());
+    }
+
+    /// A submission journals how it went out: its limit, or why it went at the market; a limit off the broker's
+    /// increment does not read back.
+    #[test]
+    fn test_a_submission_journals_its_limit_or_why_it_has_none() {
+        let order = orders(
+            &Book::default(),
+            &Target::new(BTreeMap::from([(symbol("SPY"), whole(5))])),
+        )[0]
+        .clone();
+        let id = ClientOrderId::new(
+            RunId::new(Uuid::parse_str("67e55044-10b1-426f-9247-bb680e5fe0c8").unwrap()),
+            42,
+        );
+        let quote = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::NoneFolded,
+        };
+        let prefix = r#"{"client_order_id":"fund:67e55044-10b1-426f-9247-bb680e5fe0c8:42","symbol":"SPY","side":"buy","shares":5000000,"quote":{"unquoted":{"cause":"none_folded"}},"pricing":"#;
+        for (pricing, written) in [
+            (
+                Pricing::Limit(
+                    LimitPrice::try_from(Price::from_ticks(670_010_000).unwrap()).unwrap(),
+                ),
+                r#"{"limit":670010000}"#,
+            ),
+            (
+                Pricing::Market(MarketCause::Reducing),
+                r#"{"market":"reducing"}"#,
+            ),
+            (
+                Pricing::Market(MarketCause::Unquoted),
+                r#"{"market":"unquoted"}"#,
+            ),
+        ] {
+            let submitted =
+                OrderSubmitted::of(&OrderRequest::priced(order.clone(), id, pricing), quote);
+            let written = format!("{prefix}{written}}}");
+            assert_eq!(serde_json::to_string(&submitted).unwrap(), written);
+            assert_eq!(
+                serde_json::from_str::<OrderSubmitted>(&written).unwrap(),
+                submitted
+            );
+        }
+        assert!(
+            serde_json::from_str::<OrderSubmitted>(&format!(r#"{prefix}{{"limit":670010001}}}}"#))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1167,6 +1384,23 @@ mod tests {
             for (index, latest) in reports.iter().enumerate() {
                 let state = observe_all(&order, &reports[..=index]).unwrap();
                 prop_assert_eq!(state.observe(&order, *latest), Ok(state));
+            }
+        }
+
+        /// A limit rounded from any price is on the increment, on its own side of the price and within one increment
+        /// of it, and a price already on the increment is its own limit either way.
+        #[test]
+        fn property_a_rounded_limit_is_on_the_increment_and_bounds_its_price(ticks in 100_i64..=100_000_000_000) {
+            let price = Price::from_ticks(ticks).unwrap();
+            let below = LimitPrice::at_or_below(price).unwrap().price();
+            let above = LimitPrice::at_or_above(price).unwrap().price();
+            prop_assert!(LimitPrice::try_from(below).is_ok());
+            prop_assert!(LimitPrice::try_from(above).is_ok());
+            prop_assert!(below <= price && ticks - below.ticks() < 10_000);
+            prop_assert!(above >= price && above.ticks() - ticks < 10_000);
+            match LimitPrice::try_from(price) {
+                Ok(exact) => prop_assert!(exact.price() == below && exact.price() == above),
+                Err(_) => prop_assert!(below < price && above > price),
             }
         }
 

@@ -66,8 +66,10 @@ fn parquet(error: impl std::fmt::Display) -> WriteRefusal {
     }
 }
 
+/// A UTC instant as zone-less nanoseconds, which DuckDB reads as `TIMESTAMP_NS` to the nanosecond, where a column
+/// adjusted to UTC reads as a microsecond `TIMESTAMPTZ`.
 fn instant_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+    DataType::Timestamp(TimeUnit::Nanosecond, None)
 }
 
 fn nanoseconds(instant: DateTime<Utc>) -> Result<i64, WriteRefusal> {
@@ -190,10 +192,9 @@ fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|row| row.quote_number),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds))
-                .with_timezone("UTC"),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(|row| row.at_nanoseconds),
+        )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|row| row.stratum),
         )),
@@ -208,10 +209,9 @@ fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter(
             rows.iter().map(|row| row.ask_share_units),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter(rows.iter().map(|row| row.quoted_at_nanoseconds))
-                .with_timezone("UTC"),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter(
+            rows.iter().map(|row| row.quoted_at_nanoseconds),
+        )),
     ];
     columns.extend((0..feature_count).map(|index| {
         Arc::new(Float64Array::from_iter(
@@ -342,10 +342,9 @@ fn horizon_columns(rows: &[HorizonRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|row| row.quote_number),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds))
-                .with_timezone("UTC"),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(|row| row.at_nanoseconds),
+        )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|row| row.horizon.as_str()),
         )),
@@ -389,10 +388,9 @@ fn resting_columns(rows: &[RestingRow]) -> Vec<ArrayRef> {
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|row| row.quote_number),
         )),
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(|row| row.at_nanoseconds))
-                .with_timezone("UTC"),
-        ),
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(|row| row.at_nanoseconds),
+        )),
         Arc::new(Int64Array::from_iter(
             rows.iter().map(|row| row.window_bid_ticks),
         )),
@@ -479,10 +477,9 @@ fn awaiting_schema() -> Arc<Schema> {
 
 fn awaiting_columns(rows: &[AwaitingRow]) -> Vec<ArrayRef> {
     let instants = |instant: fn(&AwaitingRow) -> i64| {
-        Arc::new(
-            TimestampNanosecondArray::from_iter_values(rows.iter().map(instant))
-                .with_timezone("UTC"),
-        ) as ArrayRef
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            rows.iter().map(instant),
+        )) as ArrayRef
     };
     vec![
         Arc::new(StringArray::from_iter_values(
@@ -869,6 +866,7 @@ pub(crate) mod tests {
             instant(seconds),
             touch,
             features,
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 
@@ -1177,7 +1175,10 @@ pub(crate) mod tests {
             resting,
             &trading,
             crate::common::laboratory::forward::HaltRule::Conditions {
-                unresumed_pause: chrono::TimeDelta::seconds(60),
+                unresumed_pause: crate::common::fold::halt::HaltSpan::new(
+                    chrono::TimeDelta::seconds(60),
+                )
+                .unwrap(),
             },
         );
         let mut writer =
@@ -1218,6 +1219,7 @@ pub(crate) mod tests {
                 .unwrap(),
             )),
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+            crate::common::fold::halt::HaltState::Trading,
         );
         emit(Labeled::AwaitingClose(labeler.track(&early_read).unwrap()));
         // A print at the bid 9 s and 500 us after the read preserves submillisecond fill precision.
@@ -1254,6 +1256,7 @@ pub(crate) mod tests {
                 .unwrap(),
             )),
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+            crate::common::fold::halt::HaltState::Trading,
         );
         emit(Labeled::AwaitingClose(labeler.track(&late_read).unwrap()));
         labeler.close(&mut emit);
@@ -1386,6 +1389,7 @@ pub(crate) mod tests {
                 .unwrap(),
             )),
             Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+            crate::common::fold::halt::HaltState::Trading,
         )
     }
 
@@ -1395,7 +1399,10 @@ pub(crate) mod tests {
             RestingWindow::default(),
             &session(),
             crate::common::laboratory::forward::HaltRule::Conditions {
-                unresumed_pause: chrono::TimeDelta::seconds(60),
+                unresumed_pause: crate::common::fold::halt::HaltSpan::new(
+                    chrono::TimeDelta::seconds(60),
+                )
+                .unwrap(),
             },
         )
     }
