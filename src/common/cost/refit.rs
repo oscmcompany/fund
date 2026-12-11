@@ -257,7 +257,7 @@ mod tests {
     use crate::common::market::state::LastQuote;
     use crate::common::market::{Dollars, Shares};
     use crate::common::monoid::concatenate;
-    use crate::common::order::{DecisionQuote, FillId, OrderRequest, QuoteAbsence};
+    use crate::common::order::{DecisionQuote, FillId, OrderRequest, Pricing, QuoteAbsence};
     use crate::common::strategy::{Target, orders};
 
     fn per_share(millionths: i64) -> PerShare {
@@ -339,7 +339,8 @@ mod tests {
     fn submitted(run: RunId, sequence: u32, raw: &str, decision: DecisionQuote) -> Observation {
         let target = Target::new(BTreeMap::from([(symbol(raw), Shares::whole(1).unwrap())]));
         let order = orders(&Book::default(), &target).remove(0);
-        let request = OrderRequest::new(order, ClientOrderId::new(run, sequence));
+        let pricing = Pricing::of(&order, decision).unwrap();
+        let request = OrderRequest::priced(order, ClientOrderId::new(run, sequence), pricing);
         Observation::OrderSubmitted(OrderSubmitted::of(&request, decision))
     }
 

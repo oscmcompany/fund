@@ -2265,7 +2265,7 @@ mod tests {
             halted
                 .outcomes
                 .iter()
-                .all(|outcome| matches!(outcome, OrderOutcome::Closed(Some(_))))
+                .all(|outcome| matches!(outcome, OrderOutcome::Closed { fill: Some(_), .. }))
         );
     }
 
