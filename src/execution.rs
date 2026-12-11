@@ -19,7 +19,7 @@ use crate::common::guard::{
 use crate::common::journal::Observation;
 use crate::common::market::Shares;
 use crate::common::market::{Price, Symbol};
-use crate::common::monoid::{Monoid, concatenate};
+use crate::common::monoid::Monoid;
 use crate::common::order::{
     Acknowledgement, BrokerFailure, ClientOrderId, DecisionQuotes, FillsUnmatchedCause,
     OrderAcknowledged, OrderClosed, OrderExecution, OrderFilled, OrderFillsUnmatched, OrderRefused,
@@ -689,8 +689,8 @@ async fn follow(
     (observations, outcome)
 }
 
-/// The fills the broker reports for `order`, sent at `sent_at` as `id`, read until they sum to `executed` or
-/// `FILL_READS` reads have passed, with why they do not when they never do.
+/// The fills the broker reports for `order`, sent at `sent_at` as `id`, kept by fill id across reads until they sum to
+/// `executed` or `FILL_READS` reads have passed, with why they do not when they never do.
 async fn read_fills(
     broker: &impl Broker,
     id: ClientOrderId,
@@ -701,35 +701,35 @@ async fn read_fills(
 ) -> (Vec<OrderFilled>, Option<OrderFillsUnmatched>) {
     // The broker reads `after` to the whole second, so the read starts a second early and keeps this order's fills.
     let after = sent_at - TimeDelta::seconds(1);
+    let mut filled: Vec<OrderFilled> = Vec::new();
     let mut reads = 0;
     loop {
         reads += 1;
-        let (filled, cause) = match broker.fills_after(after).await {
+        let cause = match broker.fills_after(after).await {
             Ok(fills) => {
-                let filled: Vec<OrderFilled> = fills
-                    .into_iter()
-                    .filter(|fill| fill.order() == order)
-                    .map(|fill| {
-                        OrderFilled::new(
+                for fill in fills.into_iter().filter(|fill| fill.order() == order) {
+                    if filled.iter().all(|kept| kept.fill_id() != fill.id()) {
+                        filled.push(OrderFilled::new(
                             id,
                             fill.id().clone(),
                             fill.fill().filled_against(),
                             fill.fill().shares(),
                             fill.fill().price(),
-                        )
-                    })
-                    .collect();
-                // One order's fills sum to at most its shares, so the sum cannot overflow.
-                let read = concatenate(filled.iter().map(OrderFilled::shares));
-                match read == executed {
-                    true => return (filled, None),
-                    false => (filled, FillsUnmatchedCause::Short { read, reads }),
+                        ));
+                    }
+                }
+                let summed = filled
+                    .iter()
+                    .try_fold(Shares::default(), |sum, fill| sum.checked_plus(fill.shares()));
+                match summed {
+                    Some(read) if read == executed => return (filled, None),
+                    Some(read) => FillsUnmatchedCause::Short { read, reads },
+                    None => FillsUnmatchedCause::Overflowed {
+                        fills: filled.len() as u64,
+                    },
                 }
             }
-            Err(error) => (
-                Vec::new(),
-                FillsUnmatchedCause::Unread(BrokerFailure::from(&error)),
-            ),
+            Err(error) => FillsUnmatchedCause::Unread(BrokerFailure::from(&error)),
         };
         if reads >= FILL_READS {
             return (filled, Some(OrderFillsUnmatched::new(id, executed, cause)));
@@ -796,6 +796,15 @@ mod tests {
         fills_fail: bool,
         /// The instant each read of the account's fills asked for fills after.
         fills_asked: Mutex<Vec<DateTime<Utc>>>,
+        /// Scripted reads of the account's fills, each taken in turn before the execution's one fill is reported.
+        fill_reads: Mutex<VecDeque<FillRead>>,
+    }
+
+    /// One scripted read of the account's fills: it fails, or reports these fills of the order by id and share units.
+    #[derive(Debug, Clone)]
+    enum FillRead {
+        Fails,
+        Fills(Vec<(&'static str, u64)>),
     }
 
     impl Scripted {
@@ -818,6 +827,7 @@ mod tests {
                 fills_short: 0,
                 fills_fail: false,
                 fills_asked: Mutex::new(Vec::new()),
+                fill_reads: Mutex::new(VecDeque::new()),
             }
         }
 
@@ -866,6 +876,38 @@ mod tests {
         async fn fills_after(&self, after: DateTime<Utc>) -> Result<Vec<BrokerFill>, BrokerError> {
             self.calls.lock().unwrap().push("fills");
             self.fills_asked.lock().unwrap().push(after);
+            let fill = |units: u64| {
+                Fill::new(
+                    "2026-10-06T14:00:00Z".parse().unwrap(),
+                    Symbol::new("AAPL").unwrap(),
+                    Side::Buy,
+                    Shares::from_units(units),
+                    Price::from_ticks(100_000_000).unwrap(),
+                    DollarVolume::default(),
+                )
+                .unwrap()
+            };
+            let scripted = self.fill_reads.lock().unwrap().pop_front();
+            match scripted {
+                None => {}
+                Some(FillRead::Fails) => {
+                    return Err(BrokerError::Unanswered {
+                        cause: "timed out".to_string(),
+                    });
+                }
+                Some(FillRead::Fills(fills)) => {
+                    return Ok(fills
+                        .into_iter()
+                        .map(|(id, units)| {
+                            BrokerFill::new(
+                                crate::common::order::FillId::new(id.to_string()),
+                                BrokerOrderId::new("broker-1".to_string()),
+                                fill(units),
+                            )
+                        })
+                        .collect());
+                }
+            }
             if self.fills_fail {
                 return Err(BrokerError::Unanswered {
                     cause: "timed out".to_string(),
@@ -1258,6 +1300,57 @@ mod tests {
         failing.fills_fail = true;
         let (_, records) = run_journaled(&failing, &buying(&["SPY"], 3), patient()).await;
         assert!(last_payload(&records)["cause"]["unread"].is_object());
+    }
+
+    /// A fill read before a later read fails is kept and journaled, with the execution unmatched for the failed read;
+    /// fills are kept across reads by id, so two reads that each see part of the order match it whole.
+    #[tokio::test(start_paused = true)]
+    async fn test_fills_read_before_a_failed_read_are_kept() {
+        let whole = |count: u64| count * 1_000_000;
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 3)], &[]);
+        *broker.fill_reads.lock().unwrap() = VecDeque::from([
+            FillRead::Fills(vec![("fill-1", whole(2))]),
+            FillRead::Fails,
+            FillRead::Fails,
+        ]);
+        let (outcomes, records) = run_journaled(&broker, &buying(&["SPY"], 3), patient()).await;
+        let events: Vec<&str> = records
+            .iter()
+            .map(|record| record.observation().event_type())
+            .collect();
+        assert_eq!(
+            events[3..],
+            ["order_closed", "order_filled", "order_fills_unmatched"]
+        );
+        assert!(last_payload(&records)["cause"]["unread"].is_object());
+        let OrderOutcome::Closed { executions, .. } = &outcomes[0] else {
+            panic!("the order closed");
+        };
+        assert_eq!(executions.len(), 1);
+        let pieced = Scripted::new(&[Answer::Stands(FILLED, 3)], &[]);
+        *pieced.fill_reads.lock().unwrap() = VecDeque::from([
+            FillRead::Fills(vec![("fill-1", whole(2))]),
+            FillRead::Fills(vec![("fill-2", whole(1))]),
+        ]);
+        let (_, records) = run_journaled(&pieced, &buying(&["SPY"], 3), patient()).await;
+        let events: Vec<&str> = records
+            .iter()
+            .map(|record| record.observation().event_type())
+            .collect();
+        assert_eq!(events[3..], ["order_closed", "order_filled", "order_filled"]);
+    }
+
+    /// Fills whose shares sum past what a share count holds are unmatched for it, never a panic.
+    #[tokio::test(start_paused = true)]
+    async fn test_fills_summing_past_a_share_count_are_unmatched() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 3)], &[]);
+        let overflowing = FillRead::Fills(vec![("fill-1", u64::MAX), ("fill-2", 1)]);
+        *broker.fill_reads.lock().unwrap() = VecDeque::from(vec![overflowing; 3]);
+        let (_, records) = run_journaled(&broker, &buying(&["SPY"], 3), patient()).await;
+        assert_eq!(
+            last_payload(&records)["cause"],
+            serde_json::json!({"overflowed": {"fills": 2}})
+        );
     }
 
     /// A target the book already holds reads no tradability, so nothing is journaled.

@@ -713,6 +713,11 @@ pub enum FillsUnmatchedCause {
         read: Shares,
         reads: u32,
     },
+    /// The `fills` read sum past what a share count holds, so the broker reported more than any order executes.
+    Overflowed {
+        fills: u64,
+    },
+    /// The last read allowed failed; the fills earlier reads found are journaled all the same.
     Unread(BrokerFailure),
 }
 
