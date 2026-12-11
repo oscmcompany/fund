@@ -159,6 +159,7 @@ pub fn folded(versions: &[(CostKey, Vec<u8>)]) -> Result<BTreeSet<RunId>, RefitR
         match origin(key, bytes)? {
             Origin::Uploaded => {}
             Origin::Refitted(folding) => runs.extend(folding.folded()),
+            Origin::Unlinked(folding) => runs.extend(folding.runs),
         }
     }
     Ok(runs)
@@ -230,23 +231,24 @@ impl Walk {
     /// Takes the next older version, stored as `pin`, and its origin; an upload names no run and so never ends the
     /// walk.
     pub fn step(&mut self, pin: &CostPin, origin: &Origin) -> Step {
-        let folding = match origin {
+        let session = match origin {
             Origin::Uploaded => {
                 if self.anchor.is_none() {
                     self.uploads.push(pin.clone());
                 }
                 return Step::Continue;
             }
-            Origin::Refitted(folding) => folding,
+            Origin::Refitted(folding) => folding.session,
+            Origin::Unlinked(folding) => folding.session,
         };
         match self.anchor {
             None => {
-                if folding.session < self.today {
-                    self.anchor = Some(folding.session);
+                if session < self.today {
+                    self.anchor = Some(session);
                 }
                 Step::Continue
             }
-            Some(anchor) if folding.session < anchor => Step::End,
+            Some(anchor) if session < anchor => Step::End,
             Some(_) => Step::Continue,
         }
     }
@@ -511,7 +513,9 @@ impl CostModelRefitRefused {
 pub struct CostModelRefitted {
     prior: CostPin,
     refit: CostPin,
-    reach: Reach,
+    /// Absent from a record journaled before records named their reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reach: Option<Reach>,
     runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
     costed: u64,
     uncosted: Tally<Uncosted>,
@@ -530,7 +534,7 @@ impl CostModelRefitted {
         Self {
             prior,
             refit,
-            reach,
+            reach: Some(reach),
             runs: costed.runs.clone(),
             costed: costed.fills.len() as u64,
             uncosted: costed.uncosted.clone(),
@@ -546,8 +550,9 @@ impl CostModelRefitted {
         &self.refit
     }
 
-    pub fn reach(&self) -> &Reach {
-        &self.reach
+    /// Where the refit's reading began, none for a record journaled before records named it.
+    pub fn reach(&self) -> Option<&Reach> {
+        self.reach.as_ref()
     }
 
     pub fn estimates(&self) -> &[KeyedEstimate] {
@@ -1436,7 +1441,7 @@ mod tests {
         let first = refit(&stored, &journals, day(6));
         let folding = match CostModel::origin(&first.bytes).unwrap() {
             Origin::Refitted(folding) => folding,
-            Origin::Uploaded => panic!("a refit is stored as a refit"),
+            Origin::Uploaded | Origin::Unlinked(_) => panic!("a refit is stored as a linked refit"),
         };
         assert_eq!(
             folding.runs,
@@ -1447,10 +1452,10 @@ mod tests {
         );
         assert_eq!(
             first.refitted.reach(),
-            &Reach::Followed {
+            Some(&Reach::Followed {
                 upload: pin.clone(),
                 session: day(5)
-            }
+            })
         );
         stored.insert(0, (first.key.clone(), first.bytes.clone()));
         journals[1].1 = read(&format!(
@@ -1461,14 +1466,14 @@ mod tests {
         let second = refit(&stored, &journals, day(6));
         assert_eq!(
             second.refitted.reach(),
-            &Reach::Followed {
+            Some(&Reach::Followed {
                 upload: pin.clone(),
                 session: day(5)
-            }
+            })
         );
         let folding = match CostModel::origin(&second.bytes).unwrap() {
             Origin::Refitted(folding) => folding,
-            Origin::Uploaded => panic!("a refit is stored as a refit"),
+            Origin::Uploaded | Origin::Unlinked(_) => panic!("a refit is stored as a linked refit"),
         };
         assert_eq!(
             folding.runs,
@@ -1488,7 +1493,7 @@ mod tests {
         let alone = refit(std::slice::from_ref(&root), &unnamed, day(6));
         assert_eq!(
             alone.refitted.reach(),
-            &Reach::Unfollowed { session: day(6) }
+            Some(&Reach::Unfollowed { session: day(6) })
         );
         let journaled = serde_json::to_value(&alone.refitted).unwrap();
         assert_eq!(

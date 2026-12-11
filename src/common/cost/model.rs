@@ -784,11 +784,30 @@ impl Folding {
     }
 }
 
-/// Where a stored version came from: an operator's upload names no prior, and a refit names its folding.
+/// What a refit stored before refits named their prior and each run's session: the session it ran in and the runs it
+/// folded, which no later refit folds again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlinkedFolding {
+    pub session: SessionDate,
+    pub runs: BTreeSet<RunId>,
+}
+
+/// Where a stored version came from: an operator's upload names no prior, a refit names its folding, and an unlinked
+/// refit folded runs but names no prior, so it roots a lineage and never joins one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Uploaded,
     Refitted(Folding),
+    Unlinked(UnlinkedFolding),
+}
+
+/// A stored folding, told apart by its fields: only a linked one names a prior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum FoldingFields {
+    Linked(Folding),
+    Unlinked(UnlinkedFolding),
 }
 
 /// A cost model as stored: its basis, the fee regime it prices under, and the folding of the refit that wrote it,
@@ -799,18 +818,28 @@ struct CostModelFields {
     basis: BasisFields,
     fees: FeeRegime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    folding: Option<Folding>,
+    folding: Option<FoldingFields>,
 }
 
 /// A stored cost model's fields with only its folding decoded.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[expect(dead_code, reason = "the basis and fees are present but never read")]
-struct FoldingFields {
+struct OriginFields {
     basis: serde::de::IgnoredAny,
     fees: serde::de::IgnoredAny,
     #[serde(default)]
-    folding: Option<Folding>,
+    folding: Option<FoldingFields>,
+}
+
+impl From<Option<FoldingFields>> for Origin {
+    fn from(folding: Option<FoldingFields>) -> Self {
+        match folding {
+            Some(FoldingFields::Linked(folding)) => Self::Refitted(folding),
+            Some(FoldingFields::Unlinked(folding)) => Self::Unlinked(folding),
+            None => Self::Uploaded,
+        }
+    }
 }
 
 impl CostModel {
@@ -848,7 +877,7 @@ impl CostModel {
         serde_json::to_vec_pretty(&CostModelFields {
             basis,
             fees: self.fees,
-            folding,
+            folding: folding.map(FoldingFields::Linked),
         })
         .expect("a cost model serializes to JSON")
     }
@@ -876,11 +905,8 @@ impl CostModel {
     /// Where a stored version came from, refused unless its fields are a cost model's and its folding decodes; its
     /// basis and fees are not decoded, so an older version still names what it folded.
     pub fn origin(bytes: &[u8]) -> Result<Origin, CostOpenRefusal> {
-        serde_json::from_slice::<FoldingFields>(bytes)
-            .map(|fields| match fields.folding {
-                Some(folding) => Origin::Refitted(folding),
-                None => Origin::Uploaded,
-            })
+        serde_json::from_slice::<OriginFields>(bytes)
+            .map(|fields| Origin::from(fields.folding))
             .map_err(|error| CostOpenRefusal::Unreadable {
                 cause: error.to_string(),
             })
@@ -938,11 +964,7 @@ impl CostModel {
                 ))
             }
         };
-        let origin = match fields.folding {
-            Some(folding) => Origin::Refitted(folding),
-            None => Origin::Uploaded,
-        };
-        Ok((Self::new(basis, fields.fees), origin))
+        Ok((Self::new(basis, fields.fees), Origin::from(fields.folding)))
     }
 }
 

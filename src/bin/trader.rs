@@ -1125,7 +1125,7 @@ async fn refit_and_write(
         }
     };
     let version = next.key.version();
-    let reach = next.refitted.reach().clone();
+    let reach = next.refitted.reach().cloned();
     journal
         .append(
             Utc::now(),

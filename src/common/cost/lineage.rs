@@ -134,7 +134,7 @@ impl Monoid for Journaled {
 pub enum LinkRefusal {
     #[error("version {version} did not read: {cause}")]
     Unreadable { version: NonZeroU32, cause: String },
-    /// The version names no prior, as an uploaded version does, so it ends the chain.
+    /// The version names no prior, as an uploaded version and an unlinked refit do, so it ends the chain.
     #[error("version {version} names no prior")]
     Unlinked { version: NonZeroU32 },
     /// The version's prior is not the verified version below it.
@@ -280,12 +280,13 @@ impl Followed {
 }
 
 /// The sessions whose journals the refit versions of `versions` above `root` name, the one each was written in and each
-/// folded run's, so a reader knows which to read; a version that does not read names none.
+/// folded run's, so a reader knows which to read; an unlinked refit, which ends the chain, and a version that does not
+/// read name none.
 pub fn sessions(root: &CostPin, versions: &[(CostKey, Vec<u8>)]) -> BTreeSet<SessionDate> {
     above(root, versions)
         .flat_map(|(_, bytes)| match CostModel::origin(bytes) {
             Ok(Origin::Refitted(folding)) => folding.sessions(),
-            Ok(Origin::Uploaded) | Err(_) => BTreeSet::new(),
+            Ok(Origin::Uploaded) | Ok(Origin::Unlinked(_)) | Err(_) => BTreeSet::new(),
         })
         .collect()
 }
@@ -324,6 +325,7 @@ pub fn follow(
     let mut folded: BTreeSet<RunId> = match &root_origin {
         Origin::Uploaded => BTreeSet::new(),
         Origin::Refitted(folding) => folding.folded().collect(),
+        Origin::Unlinked(folding) => folding.runs.clone(),
     };
     let mut chain = vec![(root.clone(), root_origin)];
     let mut chosen = root.clone();
@@ -339,8 +341,9 @@ pub fn follow(
         }
         match link(&chosen, key, bytes, journaled) {
             Ok((pin, linked, origin)) => {
-                if let Origin::Refitted(folding) = &origin {
-                    folded.extend(folding.folded());
+                match &origin {
+                    Origin::Refitted(folding) => folded.extend(folding.folded()),
+                    Origin::Uploaded | Origin::Unlinked(_) => {}
                 }
                 chain.push((pin.clone(), origin));
                 chosen = pin;
@@ -376,7 +379,7 @@ pub fn follow(
 fn hangs_from(bytes: &[u8], skipped: &BTreeSet<NonZeroU32>) -> bool {
     match CostModel::origin(bytes) {
         Ok(Origin::Refitted(folding)) => skipped.contains(&folding.prior.key().version()),
-        Ok(Origin::Uploaded) | Err(_) => false,
+        Ok(Origin::Uploaded) | Ok(Origin::Unlinked(_)) | Err(_) => false,
     }
 }
 
@@ -394,7 +397,7 @@ fn link(
     })?;
     let folding = match &origin {
         Origin::Refitted(folding) => folding,
-        Origin::Uploaded => return Err(LinkRefusal::Unlinked { version }),
+        Origin::Uploaded | Origin::Unlinked(_) => return Err(LinkRefusal::Unlinked { version }),
     };
     if &folding.prior != below {
         return Err(LinkRefusal::OffChain {
@@ -447,12 +450,13 @@ mod tests {
     use crate::common::book::Book;
     use crate::common::cost::PerShare;
     use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
-    use crate::common::cost::model::{CostBasis, CostEstimate, Folding, Origin};
+    use crate::common::cost::model::{CostBasis, CostEstimate, Folding, Origin, UnlinkedFolding};
     use crate::common::cost::refit::{CostedFill, NextVersion, next_version};
     use crate::common::journal::{Observation, Record, read};
     use crate::common::market::quote_bars::{Spread, StandingQuote};
     use crate::common::market::state::LastQuote;
     use crate::common::market::{Dollars, Price, Shares, Symbol};
+    use crate::common::monoid::Tally;
     use crate::common::monoid::concatenate;
     use crate::common::order::{
         ClientOrderId, DecisionQuote, EntrySpread, FillId, OrderFilled, OrderRequest,
@@ -821,7 +825,7 @@ mod tests {
         let (model, origin) = CostModel::read(&stored[1].1).unwrap();
         let folding = match origin {
             Origin::Refitted(folding) => folding,
-            Origin::Uploaded => panic!("version 2 is uploaded"),
+            Origin::Uploaded | Origin::Unlinked(_) => panic!("version 2 is unlinked"),
         };
         let fill = CostedFill::new(symbol(), Spread::from_ticks(20_000), per_share(1));
         stored[1].1 = model.refit(&[fill]).encode_folding(&folding);
@@ -952,6 +956,121 @@ mod tests {
         );
     }
 
+    /// `model` stored as a refit stored it before refits named their prior: the session and the runs, but no prior.
+    fn stored_unlinked(model: &CostModel, session: &str, runs: &[&str]) -> Vec<u8> {
+        let mut fields: serde_json::Value = serde_json::from_slice(&model.encode()).unwrap();
+        fields["folding"] = serde_json::json!({"session": session, "runs": runs});
+        serde_json::to_vec(&fields).unwrap()
+    }
+
+    /// A `cost_model_refitted` line as a refit journaled it before records named their reach.
+    fn journaled_unreached(id: RunId, sequence: u64, prior: CostPin, refit: CostPin) -> String {
+        let costed = costed(
+            &[journal(1, &run_lines(id, &[50_020_000]))],
+            &BTreeSet::new(),
+        );
+        let reach = Reach::Unfollowed {
+            session: session(1),
+        };
+        let record = CostModelRefitted::new(prior, refit, reach, &model(), &costed);
+        let encoded = line(
+            id,
+            sequence,
+            Observation::CostModelRefitted(Box::new(record)),
+        );
+        let mut fields: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        fields["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reach")
+            .unwrap();
+        serde_json::to_string(&fields).unwrap()
+    }
+
+    /// An unlinked refit roots a lineage and records naming no reach read as journal input; an unlinked refit above the
+    /// root ends the chain, so the next refit folds into the root what that version folded and none of what the root did.
+    #[test]
+    fn test_an_unlinked_refit_roots_a_lineage_and_one_above_it_ends_the_chain() {
+        let ((upload_key, upload_bytes), upload) = root();
+        let first = "00000000-0000-0000-0000-000000000001";
+        let third = "00000000-0000-0000-0000-000000000003";
+        let rooted_bytes = stored_unlinked(&model(), "2026-10-01", &[first]);
+        let rooted = CostPin::of(key(2), &rooted_bytes);
+        let above_bytes = stored_unlinked(&model(), "2026-10-01", &[third]);
+        let above = CostPin::of(key(3), &above_bytes);
+        assert_eq!(
+            CostModel::origin(&rooted_bytes),
+            Ok(Origin::Unlinked(UnlinkedFolding {
+                session: session(1),
+                runs: BTreeSet::from([run(1)]),
+            }))
+        );
+        let mut yesterday = run_lines(run(1), &[50_020_000]);
+        yesterday.push(journaled_unreached(run(1), 3, upload, rooted.clone()));
+        yesterday.extend(run_lines(run(3), &[50_016_000]));
+        yesterday.push(journaled_unreached(
+            run(3),
+            3,
+            rooted.clone(),
+            above.clone(),
+        ));
+        let stored = vec![
+            (upload_key, upload_bytes),
+            (key(2), rooted_bytes),
+            (key(3), above_bytes),
+        ];
+        let today = run_lines(run(4), &[50_010_000]);
+        let journals = [journal(1, &yesterday), journal(2, &today)];
+        let journaled = Journaled::of(session(1), &journals[0].1)
+            .combine(Journaled::of(session(2), &journals[1].1));
+        assert_eq!(journaled.refits, [rooted.clone(), above.clone()]);
+        let lineage = follow(&rooted, &stored, &journaled).unwrap();
+        assert_eq!(
+            (
+                lineage.record().chosen(),
+                lineage.record().length().get(),
+                lineage.record().chain()
+            ),
+            (
+                &rooted,
+                1,
+                &walked(
+                    vec![LinkRefusal::Unlinked {
+                        version: version(3)
+                    }],
+                    0
+                )
+            )
+        );
+        let reach = lineage.walk(session(2)).reach(&journals);
+        assert_eq!(
+            reach,
+            Reach::Refitted {
+                session: session(1)
+            }
+        );
+        let next = wrote(lineage.next_version(reach, &journals, session(2)).unwrap());
+        let (_, origin) = CostModel::read(&next.bytes).unwrap();
+        assert_eq!(
+            (next.key.version().get(), origin),
+            (
+                4,
+                Origin::Refitted(Folding {
+                    prior: rooted.clone(),
+                    session: session(2),
+                    runs: BTreeMap::from([
+                        (session(1), BTreeSet::from([run(3)])),
+                        (session(2), BTreeSet::from([run(4)])),
+                    ]),
+                })
+            )
+        );
+        let uncosted = costed(&journals, &BTreeSet::from([run(1)]))
+            .uncosted()
+            .clone();
+        assert_eq!(uncosted, Tally::empty());
+    }
+
     /// One alteration of one stored link.
     #[derive(Debug, Clone, Copy)]
     enum Alteration {
@@ -972,7 +1091,7 @@ mod tests {
         let (model, origin) = CostModel::read(bytes).unwrap();
         let folding = match origin {
             Origin::Refitted(folding) => folding,
-            Origin::Uploaded => panic!("version {number} is the root"),
+            Origin::Uploaded | Origin::Unlinked(_) => panic!("version {number} is the root"),
         };
         let unjournaled = |altered: &[u8]| LinkRefusal::Digest {
             version: version(number),
