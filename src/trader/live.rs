@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::common::fold::event::PrintVenue;
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::read::Read;
-use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, kept_before_open};
+use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, refused_before_open};
 use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
 use crate::common::market::ticks::Millionths;
 use crate::common::market::trade_bars::{Correction, MinuteLost, Print, TradeConditions};
@@ -277,10 +277,7 @@ impl Decoder {
         }
         // Before the open only what the fold keeps is held, so a stream opened early holds no backlog of quotes.
         let decoded = events.len();
-        events.retain(|keyed| {
-            keyed.key.known_at >= self.open
-                || kept_before_open(&keyed.event, keyed.key.known_at, self.open)
-        });
+        events.retain(|keyed| !refused_before_open(&keyed.event, keyed.key.known_at, self.open));
         for _ in events.len()..decoded {
             undecoded.add(Undecoded::BeforeOpen);
         }
@@ -911,6 +908,20 @@ mod tests {
     use chrono::{NaiveDate, NaiveTime};
 
     use super::*;
+    use crate::common::fold::Members;
+    use crate::common::fold::context::{DailyLookback, SessionContext};
+    use crate::common::fold::event::{QuoteSides, QuoteUpdate};
+    use crate::common::fold::halt::{HaltRule, HaltSignal};
+    use crate::common::fold::market::listed;
+    use crate::common::fold::timing::{
+        EntryWindow, Horizon, KnownAtSource, LongestHorizon, ModelReadDelay, PointInTime, ReadDelay,
+    };
+    use crate::common::market::industry::Industry;
+    use crate::common::time::SessionDate;
+    use crate::common::time::SessionRange;
+    use crate::common::time::calendar::{TradingCalendar, TradingSession};
+    use crate::ingest::alpaca::stream::read_frame;
+    use crate::laboratory::tape::tests::quote_letters;
 
     /// Undecoded messages warn on reaching a thousand and on each doubling after, counting every cause but a message
     /// stamped before the open.
@@ -943,20 +954,6 @@ mod tests {
         }
         assert_eq!(mounting(&undecoded), 3);
     }
-    use crate::common::fold::Members;
-    use crate::common::fold::context::{DailyLookback, SessionContext};
-    use crate::common::fold::event::{QuoteSides, QuoteUpdate};
-    use crate::common::fold::halt::{HaltRule, HaltSignal};
-    use crate::common::fold::market::listed;
-    use crate::common::fold::timing::{
-        EntryWindow, Horizon, KnownAtSource, LongestHorizon, ModelReadDelay, PointInTime, ReadDelay,
-    };
-    use crate::common::market::industry::Industry;
-    use crate::common::time::SessionDate;
-    use crate::common::time::SessionRange;
-    use crate::common::time::calendar::{TradingCalendar, TradingSession};
-    use crate::ingest::alpaca::stream::read_frame;
-    use crate::laboratory::tape::tests::quote_letters;
 
     fn at(text: &str) -> DateTime<Utc> {
         format!("2026-10-07T{text}Z").parse().unwrap()

@@ -1276,24 +1276,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-
-    /// A name's first stale read warns at once and the next a minute after it, while one in between does not and
-    /// another name's first warns on its own.
-    #[test]
-    fn test_a_stale_read_warns_at_once_then_once_a_minute_per_name() {
-        let mut warnings = StaleWarnings::default();
-        let (aaa, bbb) = (Symbol::new("AAA").unwrap(), Symbol::new("BBB").unwrap());
-        let due = [
-            warnings.due(&aaa, at("14:00:00")),
-            warnings.due(&aaa, at("14:00:01")),
-            warnings.due(&bbb, at("14:00:30")),
-            warnings.due(&aaa, at("14:00:59")),
-            warnings.due(&aaa, at("14:01:00")),
-            warnings.due(&aaa, at("14:01:30")),
-            warnings.due(&bbb, at("14:01:30")),
-        ];
-        assert_eq!(due, [true, false, true, false, true, false, true]);
-    }
     use crate::broker::{BrokerError, BrokerOrder, BrokerOrderId};
     use crate::common::book::Position;
     use crate::common::cost::{BasisPoints, FillStyle};
@@ -1317,6 +1299,24 @@ mod tests {
     use crate::ingest::{PrintOrigin, RefusedRow, RowRefusal};
 
     const DOLLAR: i128 = 1_000_000_000_000;
+
+    /// A name's first stale read warns at once and the next a minute after it, while one in between does not and
+    /// another name's first warns on its own.
+    #[test]
+    fn test_a_stale_read_warns_at_once_then_once_a_minute_per_name() {
+        let mut warnings = StaleWarnings::default();
+        let (aaa, bbb) = (Symbol::new("AAA").unwrap(), Symbol::new("BBB").unwrap());
+        let due = [
+            warnings.due(&aaa, at("14:00:00")),
+            warnings.due(&aaa, at("14:00:01")),
+            warnings.due(&bbb, at("14:00:30")),
+            warnings.due(&aaa, at("14:00:59")),
+            warnings.due(&aaa, at("14:01:00")),
+            warnings.due(&aaa, at("14:01:30")),
+            warnings.due(&bbb, at("14:01:30")),
+        ];
+        assert_eq!(due, [true, false, true, false, true, false, true]);
+    }
 
     impl<D: Decide> Session<D> {
         /// `advance`, named as the tests that stream nothing call it.

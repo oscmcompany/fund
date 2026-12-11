@@ -112,19 +112,24 @@ impl Opening {
         }
     }
 
-    /// Whether an event of this kind known at `known_at`, before a session opening at `open`, is folded.
-    fn keeps(self, known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
-        match self {
+    /// Whether an event of this kind known at `known_at` is refused as before a session opening at `open`.
+    fn refuses(self, known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
+        let kept = match self {
             Self::Kept => true,
             Self::HaltWindow => within_halt_window(known_at, open),
             Self::Refused => false,
-        }
+        };
+        known_at < open && !kept
     }
 }
 
-/// Whether the fold takes `event`, known at `known_at`, before a session opening at `open`.
-pub fn kept_before_open(event: &FoldEvent, known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
-    Opening::of(event).keeps(known_at, open)
+/// Whether the fold refuses `event`, known at `known_at`, as before a session opening at `open`.
+pub fn refused_before_open(
+    event: &FoldEvent,
+    known_at: DateTime<Utc>,
+    open: DateTime<Utc>,
+) -> bool {
+    Opening::of(event).refuses(known_at, open)
 }
 
 /// A read waiting for its instant.
@@ -402,7 +407,7 @@ impl EventFold {
                 symbol: symbol.clone(),
             });
         }
-        if known_at < open && !opening.keeps(known_at, open) {
+        if opening.refuses(known_at, open) {
             return Err(match opening {
                 Opening::HaltWindow => FoldRefusal::BeforeHaltWindow {
                     known_at,
