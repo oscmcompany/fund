@@ -18,7 +18,7 @@ use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{DollarVolume, Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
-use crate::common::problem::formulate;
+use crate::common::problem::{Venue, formulate};
 use crate::common::risk::{Cut, Limits, NameLosses};
 use crate::common::solver::Solver;
 use crate::common::standing::{BookFlattened, FlatReading, Standing, backstop_at, backstop_due};
@@ -616,6 +616,7 @@ impl<S: Strategy> Replayer<S> {
                             losses.as_ref(),
                             price,
                             wanted,
+                            &Venue::Unrestricted,
                         )
                         .map(|problem| Solver::Clip.solve(&problem))
                     });

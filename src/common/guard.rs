@@ -177,6 +177,16 @@ impl TradabilityRead {
         self.readings.is_empty()
     }
 
+    /// What the broker reported of `symbol`'s trading, none when it was not read.
+    pub fn tradability(&self, symbol: &Symbol) -> Option<Tradability> {
+        self.readings.get(symbol).copied()
+    }
+
+    /// What the broker reported of `symbol`'s short sale, none when it was not read or is not listed.
+    pub fn shortability(&self, symbol: &Symbol) -> Option<Shortability> {
+        self.shortability.get(symbol).copied()
+    }
+
     /// What this read holds of `symbols`, and those of them it never read.
     pub fn split(&self, symbols: &[Symbol]) -> (Self, Vec<Symbol>) {
         let (read, unread): (Vec<Symbol>, Vec<Symbol>) = symbols
@@ -402,7 +412,7 @@ mod tests {
     use super::*;
     use crate::common::book::{Book, Cash, Fill, Position};
     use crate::common::monoid::{Monoid, concatenate};
-    use crate::common::problem::formulate;
+    use crate::common::problem::{Venue, formulate};
     use crate::common::risk::{Limits, NameLosses};
     use crate::common::solver::Solver;
     use crate::common::strategy::Holding;
@@ -955,6 +965,7 @@ mod tests {
                 Ok(&NameLosses::default()),
                 price,
                 decision.wanted.clone(),
+                &Venue::Unrestricted,
             )
             .unwrap(),
         );

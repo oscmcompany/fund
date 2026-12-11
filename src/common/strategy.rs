@@ -12,7 +12,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
 use crate::common::cost::PerShare;
-use crate::common::cost::admission::Admitted;
+use crate::common::cost::admission::{Admitted, AdmittedDelta, DeltaRefusal, admit_delta};
 use crate::common::cost::model::CostModel;
 use crate::common::drift::Forecast;
 use crate::common::fold::read::Read;
@@ -293,7 +293,7 @@ impl Decided {
 }
 
 /// `wanted` held no larger than `held` on the same side, and flat on the other.
-fn capped_to(held: Position, wanted: Holding) -> Holding {
+pub(crate) fn capped_to(held: Position, wanted: Holding) -> Holding {
     match (held.units().cmp(&0), wanted.position().units().cmp(&0)) {
         (Ordering::Greater, Ordering::Greater) | (Ordering::Less, Ordering::Less) => {
             wanted.capped(held.units().unsigned_abs())
@@ -339,6 +339,121 @@ pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progres
         tally: from.tally.combine(to.tally),
         forecast: to.forecast.or(from.forecast),
     }
+}
+
+/// What licenses the exposure a solve's delta adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaLicence {
+    /// The delta adds no exposure, so it needs none.
+    Reducing,
+    /// The whole-delta admission over every leg that adds exposure.
+    Admitted(AdmittedDelta),
+    /// Every leg that adds exposure exercised on the paper account.
+    Paper(Paper),
+}
+
+/// Why a delta's added exposure was not licensed, with the sums or the name that refused it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum Unlicensed {
+    #[error(transparent)]
+    Refused(DeltaRefusal),
+    /// A leg adds exposure no want priced or exercised, on the side it adds.
+    #[error("{symbol} adds exposure no want licenses")]
+    Unwanted { symbol: Symbol },
+    /// Some legs were priced and others exercised on paper, which no one licence covers.
+    #[error("priced and paper legs cannot share a licence")]
+    Mixed,
+}
+
+/// A delta's licence as journaled.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Licensing {
+    Reducing,
+    Admitted(AdmittedDelta),
+    Paper,
+    Unlicensed(Unlicensed),
+}
+
+/// The target a decision may trade to: the solve's ground state when its delta is licensed whole, else the ground state
+/// with every exposure-adding leg returned to the book, since a reduction needs no licence and a forced exit must go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Licensed {
+    target: Target,
+    licence: Result<DeltaLicence, Unlicensed>,
+}
+
+impl Licensed {
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn licence(&self) -> &Result<DeltaLicence, Unlicensed> {
+        &self.licence
+    }
+
+    pub fn licensing(&self) -> Licensing {
+        match &self.licence {
+            Ok(DeltaLicence::Reducing) => Licensing::Reducing,
+            Ok(DeltaLicence::Admitted(admitted)) => Licensing::Admitted(admitted.clone()),
+            Ok(DeltaLicence::Paper(_)) => Licensing::Paper,
+            Err(unlicensed) => Licensing::Unlicensed(unlicensed.clone()),
+        }
+    }
+}
+
+/// Reads the delta from `book` to `ground` as one decision: each leg adding exposure must be wanted on its side by
+/// `decided`, and the priced ones are admitted together by `admit_delta`, all or none; a ground state equal to the
+/// book adds nothing and so trades nothing.
+pub fn license(book: &Book, ground: &Target, decided: &Decided) -> Licensed {
+    let mut priced = Vec::new();
+    let mut paper = None;
+    let mut unwanted = None;
+    for (symbol, holding) in ground.holdings() {
+        let kept = capped_to(book.position(symbol), *holding);
+        let added = holding.shares().units() - kept.shares().units();
+        let side = holding_side(*holding);
+        let (Some(side), true) = (side, added > 0) else {
+            continue;
+        };
+        match decided.wants.get(symbol) {
+            Some(Want::Enter { admitted, .. }) if admitted.side() == side => {
+                priced.push((Shares::from_units(added), admitted.expected()));
+            }
+            Some(Want::Exercise {
+                holding,
+                paper: attested,
+            }) if holding_side(*holding) == Some(side) => {
+                paper = Some(*attested);
+            }
+            Some(Want::Keep(_) | Want::Enter { .. } | Want::Exercise { .. }) | None => {
+                unwanted.get_or_insert_with(|| symbol.clone());
+            }
+        }
+    }
+    let licence = match (unwanted, priced.is_empty(), paper) {
+        (Some(symbol), _, _) => Err(Unlicensed::Unwanted { symbol }),
+        (None, true, None) => Ok(DeltaLicence::Reducing),
+        (None, true, Some(paper)) => Ok(DeltaLicence::Paper(paper)),
+        (None, false, Some(_)) => Err(Unlicensed::Mixed),
+        (None, false, None) => admit_delta(priced)
+            .map(DeltaLicence::Admitted)
+            .map_err(Unlicensed::Refused),
+    };
+    let target = match &licence {
+        Ok(_) => ground.clone(),
+        Err(_) => Target::new(
+            ground
+                .holdings()
+                .iter()
+                .map(|(symbol, holding)| {
+                    (symbol.clone(), capped_to(book.position(symbol), *holding))
+                })
+                .collect::<BTreeMap<_, _>>(),
+        ),
+    };
+    Licensed { target, licence }
 }
 
 /// The holdings a strategy wants; a symbol absent from it is wanted flat.
@@ -471,7 +586,7 @@ impl Holding {
     }
 
     /// The holding at `position`, a short truncated toward zero to whole shares; only for a count between two holdings.
-    fn truncated(position: Position) -> Self {
+    pub(crate) fn truncated(position: Position) -> Self {
         let units = u64::try_from(position.units().unsigned_abs())
             .expect("a count between two holdings fits u64");
         match position.units() >= 0 {
@@ -841,6 +956,104 @@ mod tests {
         use crate::common::decision::assess;
         use crate::common::decision::fixtures::{cost, model, read};
         assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap()
+    }
+
+    /// A delta that only reduces needs no licence; one that adds exposure in a name its decision priced is admitted
+    /// whole over the shares it adds, and its reductions ride along.
+    #[test]
+    fn test_a_delta_adding_priced_exposure_is_licensed_whole() {
+        use super::{DeltaLicence, license};
+        let book = Book::reported(
+            Cash::default(),
+            [
+                (symbol("AAA"), Position::from_units(2_000_000)),
+                (symbol("BBB"), Position::from_units(5_000_000)),
+            ],
+        );
+        let reducing = Target::new(BTreeMap::from([(symbol("BBB"), Shares::whole(1).unwrap())]));
+        let licensed = license(&book, &reducing, &Decided::flat());
+        assert_eq!(licensed.licence(), &Ok(DeltaLicence::Reducing));
+        assert_eq!(licensed.target(), &reducing);
+        let decided = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(9).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        let ground = Target::new(BTreeMap::from([
+            (symbol("AAA"), Shares::whole(9).unwrap()),
+            (symbol("BBB"), Shares::whole(1).unwrap()),
+        ]));
+        let licensed = license(&book, &ground, &decided);
+        let Ok(DeltaLicence::Admitted(delta)) = licensed.licence() else {
+            panic!("{licensed:?}");
+        };
+        assert_eq!(
+            delta.legs(),
+            &BTreeMap::from([(symbol("AAA"), (Side::Buy, Shares::whole(7).unwrap()))])
+        );
+        assert_eq!(licensed.target(), &ground);
+    }
+
+    /// A leg adding exposure no want licenses refuses the whole delta's added exposure, every such leg returned to the
+    /// book, while its reductions still go; priced and paper legs together share no licence.
+    #[test]
+    fn test_an_unlicensed_delta_keeps_only_its_reductions() {
+        use super::{DeltaLicence, Unlicensed, license};
+        let book = Book::reported(
+            Cash::default(),
+            [
+                (symbol("AAA"), Position::from_units(2_000_000)),
+                (symbol("BBB"), Position::from_units(5_000_000)),
+            ],
+        );
+        let decided = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(9).unwrap(),
+                admitted_buy(),
+            )
+            .unwrap();
+        let ground = Target::new(BTreeMap::from([
+            (symbol("AAA"), Shares::whole(9).unwrap()),
+            (symbol("BBB"), Shares::whole(1).unwrap()),
+            (symbol("CCC"), Shares::whole(4).unwrap()),
+        ]));
+        let licensed = license(&book, &ground, &decided);
+        assert_eq!(
+            licensed.licence(),
+            &Err(Unlicensed::Unwanted {
+                symbol: symbol("CCC")
+            })
+        );
+        assert_eq!(
+            licensed.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), Shares::whole(2).unwrap()),
+                (symbol("BBB"), Shares::whole(1).unwrap()),
+            ]))
+        );
+        let paper = Paper::attested();
+        let exercised = Decided::exercised(&ground, paper);
+        assert_eq!(
+            license(&book, &ground, &exercised).licence(),
+            &Ok(DeltaLicence::Paper(paper))
+        );
+        let mut mixed = decided.clone();
+        mixed.wants.insert(
+            symbol("CCC"),
+            Want::Exercise {
+                holding: Holding::from(Shares::whole(4).unwrap()),
+                paper,
+            },
+        );
+        assert_eq!(
+            license(&book, &ground, &mixed).licence(),
+            &Err(Unlicensed::Mixed)
+        );
     }
 
     /// A wanted holding is capped to the book on its own side, short as long, and flat against the other side, against

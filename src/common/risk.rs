@@ -6,14 +6,16 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
+use crate::common::book::{Book, Cash, Fill, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
+use crate::common::guard::Shortability;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::DecisionQuote;
 use crate::common::playbook::Stretch;
+use crate::common::problem::Untraded;
 use crate::common::solver::{Solution, Solver};
 use crate::common::strategy::{Holding, Target};
 use crate::common::time::calendar::SessionPhase;
@@ -667,6 +669,34 @@ pub enum Cut {
     },
     /// Every holding scaled down together, as the target's worth `wanted` exceeded the gross limit.
     Gross { wanted: Cash },
+    /// `symbol` held where the book holds it, as it cannot trade this session.
+    Untraded {
+        symbol: Symbol,
+        wanted: Holding,
+        held: Position,
+        cause: Untraded,
+    },
+    /// `symbol`'s short held to what the book already shorts, as `borrow` is not an easy borrow or was not read.
+    Unborrowable {
+        symbol: Symbol,
+        wanted: Holding,
+        kept: Holding,
+        borrow: Option<Shortability>,
+    },
+    /// `symbol` lowered by the priced risk of holding it beside the rest of the book.
+    Coupled {
+        symbol: Symbol,
+        wanted: Holding,
+        kept: Holding,
+    },
+    /// The side that set the net worth `wanted` past the net band scaled down.
+    Net { wanted: Cash },
+    /// `symbol`'s trade cut toward flat to whole shares, as it trades no fraction.
+    WholeShares {
+        symbol: Symbol,
+        wanted: Holding,
+        kept: Holding,
+    },
 }
 
 /// A cut without the reading that forced it: its kind, and the name it cut where it cut one.
@@ -678,6 +708,11 @@ pub enum CutKind<'a> {
     PerNameLoss(&'a Symbol),
     PerName(&'a Symbol),
     Gross,
+    Untraded(&'a Symbol),
+    Unborrowable(&'a Symbol),
+    Coupled(&'a Symbol),
+    Net,
+    WholeShares(&'a Symbol),
 }
 
 impl Cut {
@@ -689,6 +724,11 @@ impl Cut {
             Self::PerNameLoss { symbol, .. } => CutKind::PerNameLoss(symbol),
             Self::PerName { symbol, .. } => CutKind::PerName(symbol),
             Self::Gross { .. } => CutKind::Gross,
+            Self::Untraded { symbol, .. } => CutKind::Untraded(symbol),
+            Self::Unborrowable { symbol, .. } => CutKind::Unborrowable(symbol),
+            Self::Coupled { symbol, .. } => CutKind::Coupled(symbol),
+            Self::Net { .. } => CutKind::Net,
+            Self::WholeShares { symbol, .. } => CutKind::WholeShares(symbol),
         }
     }
 }
@@ -711,7 +751,7 @@ mod tests {
     use super::*;
     use crate::common::book::{Position, Side};
     use crate::common::market::{DollarVolume, Shares};
-    use crate::common::problem::formulate;
+    use crate::common::problem::{Objective, Venue, formulate};
 
     const DOLLAR: i128 = 1_000_000_000_000;
 
@@ -778,6 +818,7 @@ mod tests {
             Ok(&NameLosses::default()),
             price,
             target,
+            &Venue::Unrestricted,
         )
         .map(|problem| {
             let solution = Solver::Clip.solve(&problem);
@@ -1267,6 +1308,7 @@ mod tests {
             Ok(&NameLosses::default()),
             &price,
             target(&[("AAPL", 2), ("SPY", 1)]),
+            &Venue::Unrestricted,
         )
         .unwrap();
         assert_eq!(
@@ -1371,6 +1413,7 @@ mod tests {
             Ok(&losses),
             &recovered,
             target(&[("AAPL", 10_000_000)]),
+            &Venue::Unrestricted,
         )
         .unwrap();
         let solution = Solver::Clip.solve(&problem);
@@ -1484,7 +1527,8 @@ mod tests {
                 &funded(10_000),
                 Ok(&NameLosses::default()),
                 prices(listed),
-                wanted.clone(),
+                Objective::Nearest(wanted.clone()),
+                &Venue::Unrestricted,
             )
             .map(|problem| Solver::Clip.solve(&problem));
             TargetDecided::new(
@@ -1670,7 +1714,8 @@ mod tests {
                     prop_assert!(ever_barred.insert(name.symbol, name.loss).is_none());
                 }
                 prop_assert_eq!(losses.barred(), &ever_barred);
-                let problem = formulate(&limits, open(), opening, &book, Ok(&losses), price, wanted.clone())
+                let venue = Venue::Unrestricted;
+                let problem = formulate(&limits, open(), opening, &book, Ok(&losses), price, wanted.clone(), &venue)
                     .unwrap();
                 let solution = Solver::Clip.solve(&problem);
                 for symbol in &names {
@@ -1798,6 +1843,7 @@ mod tests {
                 Ok(&NameLosses::default()),
                 price,
                 wanted,
+                &Venue::Unrestricted,
             )
                 .unwrap();
             let solved = Solver::Clip.solve(&problem);

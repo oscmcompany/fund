@@ -7,6 +7,7 @@ pub mod cost;
 pub mod covariance;
 pub mod decision;
 pub mod drift;
+pub mod energy;
 pub mod fetch;
 pub mod fold;
 pub mod guard;

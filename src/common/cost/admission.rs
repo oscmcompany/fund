@@ -1,12 +1,14 @@
 //! A candidate's expected net per share at the touch it was read at, priced under a cost model, and admitted only
 //! past that cost's floor; the one admission both the laboratory and the trader read.
 
-use crate::common::book::Side;
+use std::collections::BTreeMap;
+
+use crate::common::book::{Cash, Side};
 use crate::common::cost::fees::Liquidity;
 use crate::common::cost::model::{AdmissionRefusal, CostModel, PricedCost, PricingRefusal};
 use crate::common::cost::{PerShare, PerShareRefusal};
 use crate::common::market::quote_bars::{Spread, StandingQuote};
-use crate::common::market::{Price, Symbol};
+use crate::common::market::{Price, Shares, Symbol};
 
 /// A bar on the expected net per share, in signed hundredths of a basis point of the mid.
 #[derive(
@@ -32,13 +34,14 @@ impl Threshold {
 }
 
 /// A candidate's trade: the name it prices, its entry side, the mid of the touch it was read at, its edge per share net
-/// of the entry, the trailing spread its exit was priced at, and the priced cost of that exit.
+/// of the entry, what the entry costs, the trailing spread its exit was priced at, and the priced cost of that exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     symbol: Symbol,
     side: Side,
     mid: Price,
     edge: PerShare,
+    entry: PerShare,
     trailing: Spread,
     priced: PricedCost,
 }
@@ -72,6 +75,11 @@ impl Expected {
     /// The forecast's magnitude less the entry's half spread, rounded up, and its fees.
     pub fn edge(&self) -> PerShare {
         self.edge
+    }
+
+    /// The entry's half spread, rounded up, and its fees per share.
+    pub fn entry(&self) -> PerShare {
+        self.entry
     }
 
     pub fn priced(&self) -> PricedCost {
@@ -153,6 +161,74 @@ impl Admitted {
     }
 }
 
+/// The exposure-adding legs of a delta admitted as one decision: the shares each adds on the side its admission
+/// priced, and their summed net strictly above their summed floor; built only by `admit_delta`, so holding one proves
+/// the whole delta was priced.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdmittedDelta {
+    legs: BTreeMap<Symbol, (Side, Shares)>,
+    net: Cash,
+    floor: Cash,
+}
+
+impl AdmittedDelta {
+    pub fn legs(&self) -> &BTreeMap<Symbol, (Side, Shares)> {
+        &self.legs
+    }
+
+    /// Each leg's net per share times its shares, summed.
+    pub fn net(&self) -> Cash {
+        self.net
+    }
+
+    /// Each leg's cost error per share times its shares, summed as though the errors move together.
+    pub fn floor(&self) -> Cash {
+        self.floor
+    }
+}
+
+/// Why a delta's exposure was not admitted, with the sums that refused it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaRefusal {
+    #[error("a summed net of {} units is inside the summed floor of {} units", .net.units(), .floor.units())]
+    InsideFloor { net: Cash, floor: Cash },
+}
+
+/// Admits every leg or none: `legs`, the shares each adds under the candidate that priced its name, are licensed when
+/// the sum of each leg's net times its shares lies strictly above the sum of each leg's floor times its shares, so a
+/// leg inside its own floor rides on the rest; the first version of the whole-delta rule, which takes the errors to
+/// move together and so over-refuses.
+pub fn admit_delta<'a>(
+    legs: impl IntoIterator<Item = (Shares, &'a Expected)>,
+) -> Result<AdmittedDelta, DeltaRefusal> {
+    let mut admitted = AdmittedDelta {
+        legs: BTreeMap::new(),
+        net: Cash::default(),
+        floor: Cash::default(),
+    };
+    for (shares, leg) in legs {
+        let units = i128::from(shares.units());
+        let summed = |total: Cash, per_share: PerShare| {
+            Cash::from_units(total.units() + units * i128::from(per_share.millionths()))
+        };
+        admitted.net = summed(admitted.net, leg.net());
+        admitted.floor = summed(admitted.floor, leg.priced().floor());
+        admitted
+            .legs
+            .insert(leg.symbol().clone(), (leg.side(), shares));
+    }
+    match admitted.net > admitted.floor {
+        true => Ok(admitted),
+        false => Err(DeltaRefusal::InsideFloor {
+            net: admitted.net,
+            floor: admitted.floor,
+        }),
+    }
+}
+
 /// The tightest threshold a positive `net` clears at `mid`, saturating at `i32::MAX` hundredths.
 fn tightest(net: PerShare, mid: Price) -> Threshold {
     // The net clears `h` exactly when `net x 1e6 > h x mid`, so the tightest is the ceiling of the ratio less one.
@@ -189,9 +265,8 @@ pub fn expect(
         .fees()
         .per_share(Liquidity::Removing, side, entry)
         .map_err(PricingRefusal::from)?;
-    let edge = PerShare::from_millionths(forecast.millionths().abs())?
-        .minus(half_spread)?
-        .minus(entry_fees)?;
+    let entry_cost = half_spread.plus(entry_fees)?;
+    let edge = PerShare::from_millionths(forecast.millionths().abs())?.minus(entry_cost)?;
     let priced = model.price(symbol, trailing, exit, exit_side, Liquidity::Removing)?;
     edge.minus(priced.point())?;
     let mid = Price::from_ticks((touch.bid().ticks() + touch.ask().ticks()) / 2)
@@ -201,6 +276,7 @@ pub fn expect(
         side,
         mid,
         edge,
+        entry: entry_cost,
         trailing,
         priced,
     })
@@ -273,6 +349,44 @@ mod tests {
             Err(AdmissionRefusal::InsideFloor {
                 net: per_share(300),
                 floor: per_share(300)
+            })
+        );
+    }
+
+    /// A leg inside its own floor is licensed beside one far above its floor, since the delta is read whole; alone it
+    /// is refused with both sums; a delta of no legs adds nothing worth a licence.
+    #[test]
+    fn test_a_delta_is_admitted_whole_or_not_at_all() {
+        // Each nets its forecast less a half spread of 1,000 and a cost of 1,000, over a floor of 300.
+        let strong = expected(5_000, 49_999_000, 50_001_000, 1_000, 300);
+        let weak = expected(2_200, 49_999_000, 50_001_000, 1_000, 300);
+        assert!(weak.clone().admit().is_err());
+        let shares = Shares::whole(10).unwrap();
+        let both = admit_delta([(shares, &strong), (shares, &weak)]).unwrap();
+        assert_eq!(
+            (both.net(), both.floor()),
+            (
+                Cash::from_units(32_000_000_000),
+                Cash::from_units(6_000_000_000)
+            )
+        );
+        assert_eq!(
+            both.legs().len(),
+            1,
+            "both legs price AAA, so one entry is kept"
+        );
+        assert_eq!(
+            admit_delta([(shares, &weak)]),
+            Err(DeltaRefusal::InsideFloor {
+                net: Cash::from_units(2_000_000_000),
+                floor: Cash::from_units(3_000_000_000)
+            })
+        );
+        assert_eq!(
+            admit_delta(std::iter::empty()),
+            Err(DeltaRefusal::InsideFloor {
+                net: Cash::default(),
+                floor: Cash::default()
             })
         );
     }

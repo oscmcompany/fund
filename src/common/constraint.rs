@@ -21,6 +21,8 @@ pub enum Constraint {
     PerName(DollarLimit),
     /// The holdings' worths, long and short, together at most the limit.
     Gross(DollarLimit),
+    /// The longs' worth less the shorts', either way, at most the limit.
+    Net(DollarLimit),
 }
 
 /// The intersection of constraints, each form kept at its tightest.
@@ -30,6 +32,7 @@ pub struct Constraints {
     excluded: BTreeSet<Symbol>,
     per_name: Bound,
     gross: Bound,
+    net: Bound,
 }
 
 /// A dollar ceiling, or none.
@@ -53,9 +56,13 @@ impl Bound {
     }
 
     fn admits(self, worth: DollarVolume) -> bool {
+        self.units().is_none_or(|limit| worth.units() <= limit)
+    }
+
+    fn units(self) -> Option<u128> {
         match self {
-            Self::Unbounded => true,
-            Self::AtMost(limit) => worth.units() <= limit.units(),
+            Self::Unbounded => None,
+            Self::AtMost(limit) => Some(limit.units()),
         }
     }
 }
@@ -80,6 +87,10 @@ impl From<Constraint> for Constraints {
                 gross: Bound::AtMost(limit),
                 ..anything
             },
+            Constraint::Net(limit) => Self {
+                net: Bound::AtMost(limit),
+                ..anything
+            },
         }
     }
 }
@@ -92,6 +103,7 @@ impl Monoid for Constraints {
             excluded: BTreeSet::new(),
             per_name: Bound::Unbounded,
             gross: Bound::Unbounded,
+            net: Bound::Unbounded,
         }
     }
 
@@ -103,11 +115,40 @@ impl Monoid for Constraints {
             excluded: self.excluded,
             per_name: self.per_name.tighter(other.per_name),
             gross: self.gross.tighter(other.gross),
+            net: self.net.tighter(other.net),
         }
     }
 }
 
 impl Constraints {
+    /// Whether only the empty target is allowed.
+    pub fn flat(&self) -> bool {
+        self.flat
+    }
+
+    /// Whether nothing may be held in `symbol`.
+    pub fn excludes(&self, symbol: &Symbol) -> bool {
+        self.excluded.contains(symbol)
+    }
+
+    /// The most millionths of a share one holding may be at `price`, none when no per-name bound is set; the one
+    /// per-name comparison, which `admits` reads too.
+    pub fn most(&self, price: Price) -> Option<u128> {
+        self.per_name
+            .units()
+            .map(|limit| limit / u128::from(price.ticks_unsigned()))
+    }
+
+    /// The gross bound in `DollarVolume` units, none when unbounded.
+    pub fn gross(&self) -> Option<u128> {
+        self.gross.units()
+    }
+
+    /// The net bound in `DollarVolume` units, none when unbounded.
+    pub fn net(&self) -> Option<u128> {
+        self.net.units()
+    }
+
     /// Whether `target` is allowed, refused when a dollar bound must price a holding that has no price.
     pub fn admits(
         &self,
@@ -124,20 +165,31 @@ impl Constraints {
         {
             return Ok(false);
         }
-        if (self.per_name, self.gross) == (Bound::Unbounded, Bound::Unbounded) {
+        if (self.per_name, self.gross, self.net)
+            == (Bound::Unbounded, Bound::Unbounded, Bound::Unbounded)
+        {
             return Ok(true);
         }
         let mut gross = DollarVolume::default();
+        let mut net = 0_i128;
         let mut each_admitted = true;
         for (symbol, holding) in target.holdings() {
             let price = price(symbol).ok_or_else(|| ValuationRefusal::Unpriced {
                 symbol: symbol.clone(),
             })?;
             let worth = DollarVolume::of(price, holding.shares());
-            each_admitted &= self.per_name.admits(worth);
+            each_admitted &= self
+                .most(price)
+                .is_none_or(|most| u128::from(holding.shares().units()) <= most);
             gross = gross.plus(worth);
+            let signed = i128::try_from(worth.units()).expect("a holding's worth fits i128");
+            net += match holding.position().units() < 0 {
+                true => -signed,
+                false => signed,
+            };
         }
-        Ok(each_admitted && self.gross.admits(gross))
+        let net = DollarVolume::from_units(net.unsigned_abs());
+        Ok(each_admitted && self.gross.admits(gross) && self.net.admits(net))
     }
 }
 
@@ -194,12 +246,14 @@ mod tests {
             ),
             arbitrary_bound(),
             arbitrary_bound(),
+            arbitrary_bound(),
         )
-            .prop_map(|(flat, excluded, per_name, gross)| Constraints {
+            .prop_map(|(flat, excluded, per_name, gross, net)| Constraints {
                 flat,
                 excluded,
                 per_name,
                 gross,
+                net,
             })
     }
 
@@ -256,6 +310,22 @@ mod tests {
         assert_eq!(per_name.admits(&at, ten_dollars), Ok(true));
         assert_eq!(per_name.admits(&over, ten_dollars), Ok(false));
         assert_eq!(gross.admits(&at, ten_dollars), Ok(false));
+    }
+
+    /// A long and a short of $20 net to zero, and two longs to $40.
+    #[test]
+    fn test_net_offsets_shorts_against_longs() {
+        let short = |count| Holding::short(Shares::whole(count).unwrap()).unwrap();
+        let hedged = Target::new(BTreeMap::from([
+            (symbol("A"), short(2)),
+            (symbol("B"), Holding::from(Shares::whole(2).unwrap())),
+        ]));
+        let constraints = Constraints::from(Constraint::Net(limit(39)));
+        assert_eq!(constraints.admits(&hedged, ten_dollars), Ok(true));
+        assert_eq!(
+            constraints.admits(&target(&[("A", 2_000_000), ("B", 2_000_000)]), ten_dollars),
+            Ok(false)
+        );
     }
 
     #[test]

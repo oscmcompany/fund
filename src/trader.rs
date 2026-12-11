@@ -30,7 +30,7 @@ use crate::common::order::{
     OrderSequence, ReadQuotes,
 };
 use crate::common::playbook::Played;
-use crate::common::problem::formulate;
+use crate::common::problem::{Venue, formulate};
 use crate::common::reconcile::rounding_allowance;
 use crate::common::risk::{
     DecideLatency, DecisionSkip, DecisionSkipped, DecisionTrigger, Limits, NameLosses,
@@ -1048,6 +1048,7 @@ impl<D: Decide> Session<D> {
             Ok(&self.losses),
             |symbol| self.fresh_price(symbol, now),
             wanted.clone(),
+            &Venue::Unrestricted,
         )
         .map(|problem| solver.solve(&problem));
         let stretch = self.strategy.stretch_at(&self.state);
