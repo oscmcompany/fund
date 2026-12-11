@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Book, Cash, Position};
+use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
     Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
@@ -21,7 +22,10 @@ use crate::common::market::refusal::RowRefusalKind;
 use crate::common::market::ticks::RefusedCasts;
 use crate::common::market::trade_bars::{BarBuilt, MinuteAbandoned, TradeFoldCounts};
 use crate::common::monoid::Tally;
-use crate::common::order::{OrderClosed, OrderRefused, OrderSubmitted, OrderUnresolved};
+use crate::common::order::{
+    FillUncosted, MarkoutRead, OrderAcknowledged, OrderClosed, OrderFilled, OrderFillsUnmatched,
+    OrderRefused, OrderSubmitted, OrderUnresolved,
+};
 use crate::common::parameter::Parameter;
 use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
@@ -233,7 +237,11 @@ pub enum Observation {
     QuestionDeclared(Box<QuestionDeclared>),
     VerdictReached(Box<VerdictReached>),
     OrderSubmitted(OrderSubmitted),
+    OrderAcknowledged(OrderAcknowledged),
     OrderClosed(OrderClosed),
+    OrderFilled(OrderFilled),
+    FillUncosted(FillUncosted),
+    OrderFillsUnmatched(OrderFillsUnmatched),
     OrderRefused(OrderRefused),
     OrderUnresolved(OrderUnresolved),
     OrderGuarded(OrderGuarded),
@@ -250,10 +258,13 @@ pub enum Observation {
     PlaybookUploaded(PlaybookUploaded),
     ModelUploaded(VersionUploaded),
     CostModelUploaded(VersionUploaded),
+    CostModelRefitted(Box<CostModelRefitted>),
+    CostModelRefitRefused(CostModelRefitRefused),
     SessionHalted(SessionHalted),
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),
     ReadsTallied(ReadsTallied),
+    MarkoutRead(MarkoutRead),
     SessionClosed(SessionClosed),
 }
 
@@ -804,6 +815,14 @@ impl Line {
         &self.payload
     }
 
+    /// The line's observation typed as this build's, refused when its payload does not read as its event type.
+    pub fn typed(&self) -> Result<Observation, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "event_type": self.event_type,
+            "payload": self.payload,
+        }))
+    }
+
     /// The session the line happened in, which files it.
     pub fn session(&self) -> SessionDate {
         SessionDate::at(self.timestamp)
@@ -1321,6 +1340,7 @@ mod tests {
                 crate::common::order::DecisionQuote::Unquoted {
                     cause: crate::common::order::QuoteAbsence::NoneFolded,
                 },
+                crate::common::order::EntrySpread::Unpriced,
             )),
             Observation::OrderClosed(OrderClosed::of(id, closed).unwrap()),
             Observation::OrderRefused(OrderRefused::new(
@@ -1483,7 +1503,7 @@ mod tests {
             payloads,
             [
                 format!(
-                    r#"{{"event_type":"order_submitted","payload":{{{id},"symbol":"SPY","side":"buy","shares":5000000,"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}}}}}}"#
+                    r#"{{"event_type":"order_submitted","payload":{{{id},"symbol":"SPY","side":"buy","shares":5000000,"quote":{{"unquoted":{{"cause":"none_folded"}}}},"pricing":{{"market":"unquoted"}},"entry_spread":"unpriced"}}}}"#
                 ),
                 format!(
                     r#"{{"event_type":"order_closed","payload":{{{id},"ending":"canceled","executed":{{"shares":3000000,"average_price":12500000}},"closed_at":"2026-10-06T14:00:00Z"}}}}"#

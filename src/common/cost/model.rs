@@ -1,4 +1,4 @@
-//! What a fill is expected to cost per share and how well that is known, per name or per spread decile, under a fee
+//! What a fill is expected to cost per share and how well that is known, per name or per spread bin, under a fee
 //! regime; the error is the floor a net edge must clear before a candidate is admitted.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,18 +7,22 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
 use super::fees::{ChargeRefusal, FeeRegime, Liquidity};
+use super::refit::CostedFill;
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
+use crate::common::journal::RunId;
 use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::market::quote_bars::Spread;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::Monoid;
+use crate::common::time::SessionDate;
 
 /// The fewest fills whose error is read as a floor, since fewer leave the error itself noisy.
 pub const MINIMUM_FILLS: u64 = 20;
 
 /// A measured execution cost per share folded from fills: their count and, in millionths, their sum and sum of
-/// squares, so estimates from any grouping of fills combine exactly.
+/// squares, so estimates from any grouping of fills combine exactly. Each fill counts once whatever its size, so the
+/// point is a mean per print, since weighting by shares would count one print's shares as independent draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CostEstimate {
     /// Saturates rather than wraps, and a count that would wrap marks the sums overflowed.
@@ -34,7 +38,8 @@ enum Sums {
 }
 
 /// Why an estimate has no point or error yet, with the fills it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "refusal", rename_all = "snake_case")]
 pub enum EstimateRefusal {
     #[error(
         "{fills} fill(s) cannot measure a cost: a point takes one and an error {MINIMUM_FILLS}"
@@ -47,6 +52,18 @@ pub enum EstimateRefusal {
     Unrepresentable { fills: u64 },
     #[error("the sums of {fills} fills overflowed")]
     Overflowed { fills: u64 },
+}
+
+impl EstimateRefusal {
+    /// The fills the refused estimate holds.
+    pub fn fills(self) -> u64 {
+        match self {
+            Self::TooFewFills { fills }
+            | Self::IdenticalFills { fills }
+            | Self::Unrepresentable { fills }
+            | Self::Overflowed { fills } => fills,
+        }
+    }
 }
 
 impl CostEstimate {
@@ -162,43 +179,75 @@ impl Monoid for CostEstimate {
     }
 }
 
-/// One of ten spread deciles, numbered 1 (narrowest) to 10 (widest).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Decile(u8);
+/// The most bins a spread-keyed model holds: the tenths of its fitted spreads, fewer where spreads tie.
+pub const MAXIMUM_SPREAD_BINS: usize = 10;
 
-impl Decile {
+/// One of a spread-keyed model's bins, numbered from 1 (narrowest) to its bin count, at most `MAXIMUM_SPREAD_BINS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SpreadBin(u8);
+
+impl SpreadBin {
     pub fn number(self) -> u8 {
         self.0
     }
+
+    /// The bin at `index` from the narrowest; the bin count bounds it below `MAXIMUM_SPREAD_BINS`.
+    fn at(index: usize) -> Self {
+        Self(u8::try_from(index + 1).expect("a model holds at most ten bins"))
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.0 - 1)
+    }
 }
 
-/// Ten cost estimates keyed by the quoted spread in ticks, the unit a per-share cost is compared in, with the nine
-/// spreads that open deciles 2 to 10; a spread at a bound falls in the wider decile.
+/// Cost estimates keyed by the quoted spread in ticks, the unit a per-share cost is compared in: one to ten bins, each
+/// after the first opened by a spread strictly wider than the one before; a spread at a bound falls in the wider bin.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpreadDeciles {
-    lower_bounds: [Spread; 9],
-    estimates: [CostEstimate; 10],
+pub struct SpreadBins {
+    lower_bounds: Vec<Spread>,
+    /// One more than the bounds.
+    estimates: Vec<CostEstimate>,
 }
 
-/// Deciles refused because a bound sits below the one before it, with both bounds.
+/// Bins refused, with what made them so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("decile {} opens at {} ticks, below the {} ticks before it", .decile.number(), .lower.ticks(), .previous.ticks())]
-pub struct SpreadDecilesRefusal {
-    pub decile: Decile,
-    pub previous: Spread,
-    pub lower: Spread,
+pub enum SpreadBinsRefusal {
+    /// A bound at or below the one before it, which would leave the bin between them unreachable.
+    #[error("bin {} opens at {} ticks, not above the {} ticks before it", .bin.number(), .lower.ticks(), .previous.ticks())]
+    NotAscending {
+        bin: SpreadBin,
+        previous: Spread,
+        lower: Spread,
+    },
+    #[error("{bounds} bound(s) need {} estimates, not {estimates}", .bounds + 1)]
+    Count { bounds: usize, estimates: usize },
+    #[error("{bins} bins is more than {MAXIMUM_SPREAD_BINS}")]
+    TooMany { bins: usize },
 }
 
-impl SpreadDeciles {
+impl SpreadBins {
     pub fn new(
-        lower_bounds: [Spread; 9],
-        estimates: [CostEstimate; 10],
-    ) -> Result<Self, SpreadDecilesRefusal> {
+        lower_bounds: Vec<Spread>,
+        estimates: Vec<CostEstimate>,
+    ) -> Result<Self, SpreadBinsRefusal> {
+        if estimates.len() != lower_bounds.len() + 1 {
+            return Err(SpreadBinsRefusal::Count {
+                bounds: lower_bounds.len(),
+                estimates: estimates.len(),
+            });
+        }
+        if estimates.len() > MAXIMUM_SPREAD_BINS {
+            return Err(SpreadBinsRefusal::TooMany {
+                bins: estimates.len(),
+            });
+        }
         for (index, pair) in lower_bounds.windows(2).enumerate() {
-            if pair[1] < pair[0] {
-                return Err(SpreadDecilesRefusal {
-                    // The second bound of the pair at `index` opens decile `index + 3`.
-                    decile: Decile(index as u8 + 3),
+            if pair[1] <= pair[0] {
+                return Err(SpreadBinsRefusal::NotAscending {
+                    // The second bound of the pair at `index` opens bin `index + 3`.
+                    bin: SpreadBin::at(index + 2),
                     previous: pair[0],
                     lower: pair[1],
                 });
@@ -210,64 +259,87 @@ impl SpreadDeciles {
         })
     }
 
-    pub fn decile(&self, spread: Spread) -> Decile {
-        let opened = self
-            .lower_bounds
-            .iter()
-            .filter(|bound| **bound <= spread)
-            .count();
-        Decile(opened as u8 + 1)
+    /// How many bins the model holds, one to ten.
+    pub fn bins(&self) -> usize {
+        self.estimates.len()
+    }
+
+    pub fn bin(&self, spread: Spread) -> SpreadBin {
+        SpreadBin::at(self.lower_bounds.partition_point(|bound| *bound <= spread))
     }
 
     pub fn estimate(&self, spread: Spread) -> CostEstimate {
-        self.estimates[usize::from(self.decile(spread).number() - 1)]
+        self.estimates[self.bin(spread).index()]
+    }
+
+    /// Each bin, its lower bound (none for the narrowest) and its estimate, narrowest first.
+    pub fn estimates(&self) -> impl Iterator<Item = (SpreadBin, Option<Spread>, CostEstimate)> {
+        self.estimates.iter().enumerate().map(|(index, estimate)| {
+            let lower = index.checked_sub(1).map(|bound| self.lower_bounds[bound]);
+            (SpreadBin::at(index), lower, *estimate)
+        })
+    }
+
+    /// Folds `cost` into the bin `spread` lands in.
+    pub(crate) fn absorb(&mut self, spread: Spread, cost: CostEstimate) {
+        let index = self.bin(spread).index();
+        self.estimates[index] = self.estimates[index].combine(cost);
     }
 }
 
-/// Why deciles were not fit: a decile that cannot be priced, with the refusal of its estimate.
+/// Why bins were not fit: a bin that cannot be priced, with the refusal of its estimate, which counts its fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("decile {} is unmeasured: {refusal}", .decile.number())]
-pub struct DecileFitRefusal {
-    pub decile: Decile,
+#[error("spread bin {} is unmeasured: {refusal}", .bin.number())]
+pub struct BinFitRefusal {
+    pub bin: SpreadBin,
     pub refusal: EstimateRefusal,
 }
 
-impl SpreadDeciles {
-    /// Deciles bounded at the tenths of the realized spreads, each estimate folded from the costs realized in it,
-    /// refused unless every decile measures an error; tied spreads can leave a decile short or empty, and a decile
-    /// of identical costs measures none.
-    pub fn fit(realized: &[(Spread, PerShare)]) -> Result<Self, DecileFitRefusal> {
+impl SpreadBins {
+    /// Bins cut only between distinct realized spreads, each closed once it holds a tenth of the rows and at least
+    /// `MINIMUM_FILLS`, a shorter remainder joining the last, each estimate folded from the costs realized in it;
+    /// refused unless every bin measures an error, which fewer than `MINIMUM_FILLS` rows or identical costs cannot.
+    pub fn fit(realized: &[(Spread, PerShare)]) -> Result<Self, BinFitRefusal> {
         let mut spreads: Vec<Spread> = realized.iter().map(|(spread, _)| *spread).collect();
         spreads.sort_unstable();
-        // With no spreads every bound is a placeholder, and the empty narrowest decile refuses the fit.
-        let mut deciles = Self {
-            lower_bounds: std::array::from_fn(|index| {
-                spreads
-                    .get((index + 1) * spreads.len() / 10)
-                    .copied()
-                    .unwrap_or(Spread::from_ticks(0))
-            }),
-            estimates: [CostEstimate::empty(); 10],
-        };
+        let least = (spreads.len().div_ceil(MAXIMUM_SPREAD_BINS) as u64).max(MINIMUM_FILLS);
+        let mut lower_bounds = Vec::new();
+        let mut held = 0_u64;
+        for (index, spread) in spreads.iter().enumerate() {
+            held += 1;
+            // A bin closes only where the next spread differs, so tied spreads never straddle a bound.
+            match spreads.get(index + 1) {
+                Some(next) if held >= least && next > spread => {
+                    lower_bounds.push(*next);
+                    held = 0;
+                }
+                Some(_) | None => {}
+            }
+        }
+        if held < least {
+            lower_bounds.pop();
+        }
+        let estimates = vec![CostEstimate::empty(); lower_bounds.len() + 1];
+        let mut bins = Self::new(lower_bounds, estimates).expect(
+            "bounds cut between distinct sorted spreads ascend, at most ten bins of a tenth each",
+        );
         for (spread, cost) in realized {
-            let slot = usize::from(deciles.decile(*spread).number() - 1);
-            deciles.estimates[slot] = deciles.estimates[slot].combine(CostEstimate::of(*cost));
+            bins.absorb(*spread, CostEstimate::of(*cost));
         }
-        for (index, estimate) in deciles.estimates.iter().enumerate() {
-            estimate.error().map_err(|refusal| DecileFitRefusal {
-                decile: Decile(index as u8 + 1),
-                refusal,
-            })?;
+        for (bin, _, estimate) in bins.estimates() {
+            estimate
+                .error()
+                .map_err(|refusal| BinFitRefusal { bin, refusal })?;
         }
-        Ok(deciles)
+        Ok(bins)
     }
 }
 
-/// One spread-decile cost model under `fees` per fold, each fit on every other fold's rows and none of its own.
+/// One spread-bin cost model under `fees` per fold, each fit on every other fold's rows and none of its own.
 pub fn held_out<F: Ord + Clone>(
     rows: &[(F, Spread, PerShare)],
     fees: FeeRegime,
-) -> Result<BTreeMap<F, CostModel>, DecileFitRefusal> {
+) -> Result<BTreeMap<F, CostModel>, BinFitRefusal> {
     let folds: BTreeSet<&F> = rows.iter().map(|(fold, _, _)| fold).collect();
     folds
         .into_iter()
@@ -277,8 +349,8 @@ pub fn held_out<F: Ord + Clone>(
                 .filter(|(fold, _, _)| fold != held)
                 .map(|(_, spread, cost)| (*spread, *cost))
                 .collect();
-            let deciles = SpreadDeciles::fit(&others)?;
-            let basis = CostBasis::BySpreadDecile(Box::new(deciles));
+            let bins = SpreadBins::fit(&others)?;
+            let basis = CostBasis::BySpreadBin(Box::new(bins));
             Ok((held.clone(), CostModel::new(basis, fees)))
         })
         .collect()
@@ -289,7 +361,7 @@ pub fn held_out<F: Ord + Clone>(
 pub enum CostBasis {
     /// Measured per name; a name outside the map is unpriced rather than given another name's cost.
     ByName(BTreeMap<Symbol, CostEstimate>),
-    BySpreadDecile(Box<SpreadDeciles>),
+    BySpreadBin(Box<SpreadBins>),
 }
 
 /// Why a candidate could not be priced.
@@ -362,6 +434,49 @@ impl CostModel {
         self.fees
     }
 
+    /// This model with each of `fills` folded into the estimate its name or spread bin keys, the bins' bounds kept,
+    /// so a refit is the prior's sums plus the fills' and refitting in batches equals refitting at once.
+    pub fn refit(&self, fills: &[CostedFill]) -> Self {
+        let mut basis = self.basis.clone();
+        for fill in fills {
+            let cost = CostEstimate::of(fill.cost());
+            match &mut basis {
+                CostBasis::ByName(estimates) => {
+                    let estimate = estimates
+                        .entry(fill.symbol().clone())
+                        .or_insert_with(CostEstimate::empty);
+                    *estimate = estimate.combine(cost);
+                }
+                CostBasis::BySpreadBin(bins) => bins.absorb(fill.spread(), cost),
+            }
+        }
+        Self::new(basis, self.fees)
+    }
+
+    /// Each estimate the model holds, keyed as it is priced, with its fills and its point and error or why it has none.
+    pub fn estimates(&self) -> Vec<KeyedEstimate> {
+        match &self.basis {
+            CostBasis::ByName(estimates) => estimates
+                .iter()
+                .map(|(symbol, estimate)| {
+                    KeyedEstimate::read(
+                        EstimateKey::Name {
+                            symbol: symbol.clone(),
+                        },
+                        *estimate,
+                    )
+                })
+                .collect(),
+            CostBasis::BySpreadBin(bins) => bins
+                .estimates()
+                .map(|(bin, lower, estimate)| {
+                    let lower_ticks = lower.map(Spread::ticks);
+                    KeyedEstimate::read(EstimateKey::Bin { bin, lower_ticks }, estimate)
+                })
+                .collect(),
+        }
+    }
+
     /// A share of `symbol` filled on `side` at `price`, taking or resting per `liquidity`, while the book quotes
     /// `spread`.
     pub fn price(
@@ -381,7 +496,7 @@ impl CostModel {
                         symbol: symbol.clone(),
                     })?
             }
-            CostBasis::BySpreadDecile(deciles) => deciles.estimate(spread),
+            CostBasis::BySpreadBin(bins) => bins.estimate(spread),
         };
         Ok(PricedCost {
             point: estimate
@@ -389,6 +504,75 @@ impl CostModel {
                 .plus(self.fees.per_share(liquidity, side, price)?)?,
             floor: estimate.error()?,
         })
+    }
+}
+
+/// What an estimate is keyed by in its model: a name, or a spread bin and the spread in ticks that opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "key", rename_all = "snake_case")]
+pub enum EstimateKey {
+    Name {
+        symbol: Symbol,
+    },
+    Bin {
+        bin: SpreadBin,
+        /// `None` for the narrowest bin, which no spread opens.
+        lower_ticks: Option<u64>,
+    },
+}
+
+/// What an estimate measures from its fills: its point and the error that is its floor, or why it measures none,
+/// whose refusal counts the fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "read", rename_all = "snake_case")]
+pub enum EstimateRead {
+    Measured {
+        fills: u64,
+        point: PerShare,
+        error: PerShare,
+    },
+    /// No error, which a point without one cannot be read against.
+    Unmeasured { refusal: EstimateRefusal },
+}
+
+/// One estimate of a model as journaled: its key and what it measures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyedEstimate {
+    #[serde(flatten)]
+    key: EstimateKey,
+    #[serde(flatten)]
+    read: EstimateRead,
+}
+
+impl KeyedEstimate {
+    fn read(key: EstimateKey, estimate: CostEstimate) -> Self {
+        let read = match estimate
+            .point()
+            .and_then(|point| Ok((point, estimate.error()?)))
+        {
+            Ok((point, error)) => EstimateRead::Measured {
+                fills: estimate.fills(),
+                point,
+                error,
+            },
+            Err(refusal) => EstimateRead::Unmeasured { refusal },
+        };
+        Self { key, read }
+    }
+
+    pub fn key(&self) -> &EstimateKey {
+        &self.key
+    }
+
+    pub fn fills(&self) -> u64 {
+        match self.read {
+            EstimateRead::Measured { fills, .. } => fills,
+            EstimateRead::Unmeasured { refusal } => refusal.fills(),
+        }
+    }
+
+    pub fn measured(&self) -> EstimateRead {
+        self.read
     }
 }
 
@@ -411,17 +595,33 @@ impl CostKey {
     pub fn directory(&self) -> String {
         format!("{COSTS_ROOT}/{}/{}", self.name, self.version)
     }
+
+    pub fn name(&self) -> &ModelName {
+        &self.name
+    }
+
+    pub fn version(&self) -> NonZeroU32 {
+        self.version
+    }
+
+    /// The same model's next version, `None` past the last.
+    pub fn next(&self) -> Option<Self> {
+        Some(Self {
+            name: self.name.clone(),
+            version: self.version.checked_add(1)?,
+        })
+    }
 }
 
 /// A cost model version and the digest of its stored bytes, as a playbook holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "CostPinFields")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CostPinFields", into = "CostPinFields")]
 pub struct CostPin {
     key: CostKey,
     digest: Digest,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CostPinFields {
     name: ModelName,
@@ -434,6 +634,16 @@ impl From<CostPinFields> for CostPin {
         Self {
             key: CostKey::new(fields.name, fields.version),
             digest: fields.sha256,
+        }
+    }
+}
+
+impl From<CostPin> for CostPinFields {
+    fn from(pin: CostPin) -> Self {
+        Self {
+            name: pin.key.name,
+            version: pin.key.version,
+            sha256: pin.digest,
         }
     }
 }
@@ -528,25 +738,66 @@ impl TryFrom<EstimateFields> for CostEstimate {
 /// A cost model's basis as stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the variants are the stored tags, one of them shipped"
+)]
 enum BasisFields {
     ByName(BTreeMap<Symbol, EstimateFields>),
+    BySpreadBin {
+        lower_bounds: Vec<u64>,
+        estimates: Vec<EstimateFields>,
+    },
+    /// Ten deciles whose tied bounds left bins between them unreachable; read, converted and never written.
     BySpreadDecile {
         lower_bounds: [u64; 9],
         estimates: Box<[EstimateFields; 10]>,
     },
 }
 
-/// A cost model as stored: its basis and the fee regime it prices under.
+/// What a refit stored with the version it wrote: the session the refit ran in and the runs whose fills it folded,
+/// which no later refit folds again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Folding {
+    pub session: SessionDate,
+    pub runs: BTreeSet<RunId>,
+}
+
+/// A cost model as stored: its basis, the fee regime it prices under, and the folding of the refit that wrote it,
+/// absent from a version an operator uploaded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CostModelFields {
     basis: BasisFields,
     fees: FeeRegime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folding: Option<Folding>,
+}
+
+/// A stored cost model's fields with only its folding decoded.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "the basis and fees are present but never read")]
+struct FoldingFields {
+    basis: serde::de::IgnoredAny,
+    fees: serde::de::IgnoredAny,
+    #[serde(default)]
+    folding: Option<Folding>,
 }
 
 impl CostModel {
     /// The bytes a cost model is stored as, exact sums included, so a refit from later fills combines with them.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(None)
+    }
+
+    /// The bytes of a refit stored with its `folding`.
+    pub fn encode_folding(&self, folding: &Folding) -> Vec<u8> {
+        self.encode_with(Some(folding.clone()))
+    }
+
+    fn encode_with(&self, folding: Option<Folding>) -> Vec<u8> {
         let basis = match &self.basis {
             CostBasis::ByName(estimates) => BasisFields::ByName(
                 estimates
@@ -554,14 +805,23 @@ impl CostModel {
                     .map(|(symbol, estimate)| (symbol.clone(), EstimateFields::from(*estimate)))
                     .collect(),
             ),
-            CostBasis::BySpreadDecile(deciles) => BasisFields::BySpreadDecile {
-                lower_bounds: deciles.lower_bounds.map(Spread::ticks),
-                estimates: Box::new(deciles.estimates.map(EstimateFields::from)),
+            CostBasis::BySpreadBin(bins) => BasisFields::BySpreadBin {
+                lower_bounds: bins
+                    .lower_bounds
+                    .iter()
+                    .map(|bound| bound.ticks())
+                    .collect(),
+                estimates: bins
+                    .estimates
+                    .iter()
+                    .map(|estimate| EstimateFields::from(*estimate))
+                    .collect(),
             },
         };
         serde_json::to_vec_pretty(&CostModelFields {
             basis,
             fees: self.fees,
+            folding,
         })
         .expect("a cost model serializes to JSON")
     }
@@ -583,6 +843,20 @@ impl CostModel {
                 actual,
             });
         }
+        Self::decode(bytes).map(|(model, _)| model)
+    }
+
+    /// The folding a stored version holds, none for an uploaded version, refused unless its fields are a cost model's
+    /// and its folding decodes; its basis and fees are not decoded, so an older version still names what it folded.
+    pub fn folding(bytes: &[u8]) -> Result<Option<Folding>, CostOpenRefusal> {
+        serde_json::from_slice::<FoldingFields>(bytes)
+            .map(|fields| fields.folding)
+            .map_err(|error| CostOpenRefusal::Unreadable {
+                cause: error.to_string(),
+            })
+    }
+
+    fn decode(bytes: &[u8]) -> Result<(Self, Option<Folding>), CostOpenRefusal> {
         let unreadable = |cause: String| CostOpenRefusal::Unreadable { cause };
         let fields: CostModelFields =
             serde_json::from_slice(bytes).map_err(|error| unreadable(error.to_string()))?;
@@ -594,23 +868,46 @@ impl CostModel {
                     .collect::<Result<_, String>>()
                     .map_err(unreadable)?,
             ),
+            BasisFields::BySpreadBin {
+                lower_bounds,
+                estimates,
+            } => {
+                let estimates = estimates
+                    .into_iter()
+                    .map(CostEstimate::try_from)
+                    .collect::<Result<_, String>>()
+                    .map_err(unreadable)?;
+                let lower_bounds = lower_bounds.into_iter().map(Spread::from_ticks).collect();
+                CostBasis::BySpreadBin(Box::new(
+                    SpreadBins::new(lower_bounds, estimates)
+                        .map_err(|refusal| unreadable(refusal.to_string()))?,
+                ))
+            }
             BasisFields::BySpreadDecile {
                 lower_bounds,
                 estimates,
             } => {
-                let mut read = Vec::with_capacity(10);
-                for estimate in *estimates {
-                    read.push(CostEstimate::try_from(estimate).map_err(unreadable)?);
-                }
-                let estimates: [CostEstimate; 10] =
-                    read.try_into().expect("ten estimates were read");
-                CostBasis::BySpreadDecile(Box::new(
-                    SpreadDeciles::new(lower_bounds.map(Spread::from_ticks), estimates)
+                let estimates: Vec<CostEstimate> = estimates
+                    .into_iter()
+                    .map(CostEstimate::try_from)
+                    .collect::<Result<_, String>>()
+                    .map_err(unreadable)?;
+                // A spread at a run of tied bounds fell in the widest decile they open, so only the last is kept.
+                let kept: Vec<usize> = (0..lower_bounds.len())
+                    .filter(|index| lower_bounds.get(index + 1) != Some(&lower_bounds[*index]))
+                    .collect();
+                let bounds = kept
+                    .iter()
+                    .map(|index| Spread::from_ticks(lower_bounds[*index]));
+                let kept_estimates = std::iter::once(estimates[0])
+                    .chain(kept.iter().map(|index| estimates[index + 1]));
+                CostBasis::BySpreadBin(Box::new(
+                    SpreadBins::new(bounds.collect(), kept_estimates.collect())
                         .map_err(|refusal| unreadable(refusal.to_string()))?,
                 ))
             }
         };
-        Ok(Self::new(basis, fields.fees))
+        Ok((Self::new(basis, fields.fees), fields.folding))
     }
 }
 
@@ -654,13 +951,13 @@ mod tests {
         Spread::from_ticks(ticks)
     }
 
-    /// Bounds at 1 to 9 cents, each decile's point its number in cents and its error a tenth of that.
-    fn deciles() -> SpreadDeciles {
-        SpreadDeciles::new(
-            std::array::from_fn(|index| spread(10_000 * (index as u64 + 1))),
-            std::array::from_fn(|index| {
-                estimate(10_000 * (index as i64 + 1), 1_000 * (index as i64 + 1))
-            }),
+    /// Bounds at 1 to 9 cents, each bin's point its number in cents and its error a tenth of that.
+    fn bins() -> SpreadBins {
+        SpreadBins::new(
+            (1..=9).map(|cents| spread(10_000 * cents)).collect(),
+            (1..=10)
+                .map(|number| estimate(10_000 * number, 1_000 * number))
+                .collect(),
         )
         .unwrap()
     }
@@ -680,27 +977,50 @@ mod tests {
     }
 
     #[test]
-    fn test_a_spread_at_a_bound_falls_in_the_wider_decile() {
-        let deciles = deciles();
+    fn test_a_spread_at_a_bound_falls_in_the_wider_bin() {
+        let bins = bins();
         let numbers = [0, 9_999, 10_000, 10_001, 89_999, 90_000, u64::MAX]
-            .map(|ticks| deciles.decile(spread(ticks)).number());
+            .map(|ticks| bins.bin(spread(ticks)).number());
         assert_eq!(numbers, [1, 1, 2, 2, 9, 10, 10]);
-        assert_eq!(deciles.estimate(spread(25_000)), estimate(30_000, 3_000));
+        assert_eq!(bins.estimate(spread(25_000)), estimate(30_000, 3_000));
     }
 
     #[test]
-    fn test_descending_bounds_are_refused_naming_the_decile_they_open() {
-        let mut bounds: [Spread; 9] = std::array::from_fn(|index| spread(index as u64 * 10));
+    fn test_bounds_not_ascending_or_miscounted_are_refused_naming_the_bin_they_open() {
+        let mut bounds: Vec<Spread> = (0..9).map(|index| spread(index * 10)).collect();
         bounds[4] = spread(5);
         assert_eq!(
-            SpreadDeciles::new(bounds, [estimate(0, 0); 10]),
-            Err(SpreadDecilesRefusal {
-                decile: Decile(6),
+            SpreadBins::new(bounds, vec![estimate(0, 0); 10]),
+            Err(SpreadBinsRefusal::NotAscending {
+                bin: SpreadBin(6),
                 previous: spread(30),
                 lower: spread(5),
             })
         );
-        assert!(SpreadDeciles::new([spread(7); 9], [estimate(0, 0); 10]).is_ok());
+        // A tied bound would leave the bin it opens unreachable.
+        assert_eq!(
+            SpreadBins::new(vec![spread(7), spread(7)], vec![estimate(0, 0); 3]),
+            Err(SpreadBinsRefusal::NotAscending {
+                bin: SpreadBin(3),
+                previous: spread(7),
+                lower: spread(7),
+            })
+        );
+        assert_eq!(
+            SpreadBins::new(vec![spread(7)], vec![estimate(0, 0); 3]),
+            Err(SpreadBinsRefusal::Count {
+                bounds: 1,
+                estimates: 3
+            })
+        );
+        assert_eq!(
+            SpreadBins::new((1..=10).map(spread).collect(), vec![estimate(0, 0); 11]),
+            Err(SpreadBinsRefusal::TooMany { bins: 11 })
+        );
+        assert_eq!(
+            SpreadBins::new(Vec::new(), vec![estimate(0, 0)]).map(|bins| bins.bins()),
+            Ok(1)
+        );
     }
 
     #[test]
@@ -881,8 +1201,8 @@ mod tests {
             regulatory,
             schedule,
         };
-        let model = CostModel::new(CostBasis::BySpreadDecile(Box::new(deciles())), fees);
-        // Decile 2's 2 cents, plus 5,000 removing or less 500 adding, plus a $50 sale's 600 levy.
+        let model = CostModel::new(CostBasis::BySpreadBin(Box::new(bins())), fees);
+        // Bin 2's 2 cents, plus 5,000 removing or less 500 adding, plus a $50 sale's 600 levy.
         let sold = |liquidity: Liquidity| {
             model
                 .price(
@@ -1020,19 +1340,23 @@ mod tests {
             prop_assert!(more <= fewer);
         }
 
-        /// A wider spread never lands in a narrower decile, and every spread lands in one of the ten.
+        /// A wider spread never lands in a narrower bin, and every spread lands in one of the bins.
         #[test]
-        fn test_deciles_are_monotone_in_the_spread(
-            mut bounds in prop::array::uniform9(0u64..1_000_000),
+        fn test_bins_are_monotone_in_the_spread(
+            bounds in prop::collection::btree_set(0u64..1_000_000, 0..10),
             narrower in 0u64..2_000_000,
             widening in 0u64..2_000_000,
         ) {
-            bounds.sort_unstable();
-            let deciles = SpreadDeciles::new(bounds.map(Spread::from_ticks), [estimate(0, 0); 10]).unwrap();
-            let low = deciles.decile(spread(narrower));
-            let high = deciles.decile(spread(narrower + widening));
+            let count = bounds.len() + 1;
+            let bins = SpreadBins::new(
+                bounds.into_iter().map(Spread::from_ticks).collect(),
+                vec![estimate(0, 0); count],
+            ).unwrap();
+            let low = bins.bin(spread(narrower));
+            let high = bins.bin(spread(narrower + widening));
             prop_assert!(low <= high);
-            prop_assert!((1..=10).contains(&low.number()) && (1..=10).contains(&high.number()));
+            let numbers = 1..=u8::try_from(count).unwrap();
+            prop_assert!(numbers.contains(&low.number()) && numbers.contains(&high.number()));
         }
 
         /// Raising the floor by any amount never admits a candidate it refused.
@@ -1056,49 +1380,73 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn test_deciles_fit_open_at_the_realized_tenths_and_fold_each_decile() {
-        let rows: Vec<(Spread, PerShare)> = realized(0)
+    fn rows(fold: u8) -> Vec<(Spread, PerShare)> {
+        realized(fold)
             .into_iter()
             .map(|(_, spread, cost)| (spread, cost))
-            .collect();
-        let deciles = SpreadDeciles::fit(&rows).unwrap();
-        let numbers =
-            [1, 20, 21, 180, 181, 200].map(|ticks| deciles.decile(spread(ticks)).number());
+            .collect()
+    }
+
+    #[test]
+    fn test_distinct_spreads_fit_ten_bins_at_the_realized_tenths() {
+        let rows = rows(0);
+        let bins = SpreadBins::fit(&rows).unwrap();
+        assert_eq!(bins.bins(), 10);
+        let numbers = [1, 20, 21, 180, 181, 200].map(|ticks| bins.bin(spread(ticks)).number());
         assert_eq!(numbers, [1, 1, 2, 9, 10, 10]);
-        let narrowest = deciles.estimate(spread(1));
+        let narrowest = bins.estimate(spread(1));
         assert_eq!(
             (narrowest.fills(), narrowest.point()),
             (20, Ok(per_share(1_050)))
         );
-        assert_eq!(deciles.estimate(spread(200)).point(), Ok(per_share(19_050)));
-        // One fewer leaves the narrowest decile 19 fills, one short of an error.
+        assert_eq!(bins.estimate(spread(200)).point(), Ok(per_share(19_050)));
+        // One fewer leaves a remainder of 19, which joins the ninth bin rather than standing short.
+        let fewer = SpreadBins::fit(&rows[..199]).unwrap();
+        assert_eq!(fewer.bins(), 9);
+        assert_eq!(fewer.estimate(spread(199)).fills(), 39);
         assert_eq!(
-            SpreadDeciles::fit(&rows[..199]),
-            Err(DecileFitRefusal {
-                decile: Decile(1),
+            SpreadBins::fit(&rows[..19]),
+            Err(BinFitRefusal {
+                bin: SpreadBin(1),
                 refusal: EstimateRefusal::TooFewFills { fills: 19 },
             })
         );
     }
 
+    /// Issue #1469's shape: whole-cent spreads where most fills share one, which tenth-point deciles could not fit.
     #[test]
-    fn test_clustered_spreads_that_leave_a_decile_unmeasured_are_refused() {
+    fn test_tied_spreads_fit_fewer_wider_bins() {
         let clustered: Vec<(Spread, PerShare)> = (0..200)
             .map(|index| (spread(5), per_share(100 * index)))
             .collect();
-        // Every bound ties at 5 ticks, so all 200 land in decile 10 and decile 1 is empty.
-        assert_eq!(
-            SpreadDeciles::fit(&clustered),
-            Err(DecileFitRefusal {
-                decile: Decile(1),
-                refusal: EstimateRefusal::TooFewFills { fills: 0 },
+        let one = SpreadBins::fit(&clustered).unwrap();
+        assert_eq!((one.bins(), one.estimate(spread(5)).fills()), (1, 200));
+        // 150 at one cent, 30 at two and 20 at three: the two-cent run closes a bin, the three-cent remainder joins it.
+        let cents: Vec<(Spread, PerShare)> = (0..200_i64)
+            .map(|index| {
+                let ticks = match index {
+                    0..150 => 10_000,
+                    150..180 => 20_000,
+                    _ => 30_000,
+                };
+                (spread(ticks), per_share(ticks as i64 / 10 + index))
             })
-        );
+            .collect();
+        let bins = SpreadBins::fit(&cents).unwrap();
+        let counts: Vec<u64> = bins
+            .estimates()
+            .map(|(_, _, estimate)| estimate.fills())
+            .collect();
+        assert_eq!(counts, [150, 30, 20]);
+        let lowers: Vec<Option<u64>> = bins
+            .estimates()
+            .map(|(_, lower, _)| lower.map(Spread::ticks))
+            .collect();
+        assert_eq!(lowers, [None, Some(20_000), Some(30_000)]);
     }
 
     #[test]
-    fn test_a_decile_of_identical_costs_measures_no_error_and_refuses_the_fit() {
+    fn test_a_bin_of_identical_costs_measures_no_error_and_refuses_the_fit() {
         let identical: Vec<(Spread, PerShare)> = (1..=200)
             .map(|ticks| {
                 let cost = match ticks <= 20 {
@@ -1109,12 +1457,53 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            SpreadDeciles::fit(&identical),
-            Err(DecileFitRefusal {
-                decile: Decile(1),
+            SpreadBins::fit(&identical),
+            Err(BinFitRefusal {
+                bin: SpreadBin(1),
                 refusal: EstimateRefusal::IdenticalFills { fills: 20 },
             })
         );
+        let tied: Vec<(Spread, PerShare)> = (0..40).map(|_| (spread(5), per_share(700))).collect();
+        assert_eq!(
+            SpreadBins::fit(&tied),
+            Err(BinFitRefusal {
+                bin: SpreadBin(1),
+                refusal: EstimateRefusal::IdenticalFills { fills: 40 },
+            })
+        );
+    }
+
+    proptest! {
+        /// Every realized row lands in exactly one bin and no bin is empty, there are one to ten bins, and every bin
+        /// holds an error's worth of fills, so a fit refuses only identical costs.
+        #[test]
+        fn property_a_fit_partitions_the_rows_into_non_empty_bins(
+            rows in prop::collection::vec((0u64..6, -50_000i64..50_000), 20..400),
+            width in prop_oneof![Just(1u64), Just(10_000), Just(1_000_000)],
+        ) {
+            let rows: Vec<(Spread, PerShare)> = rows
+                .into_iter()
+                .map(|(ticks, cost)| (spread(ticks * width), per_share(cost)))
+                .collect();
+            let bins = match SpreadBins::fit(&rows) {
+                Ok(bins) => bins,
+                Err(BinFitRefusal { refusal: EstimateRefusal::IdenticalFills { .. }, .. }) => {
+                    return Err(TestCaseError::reject("a bin of identical costs"));
+                }
+                Err(refusal) => return Err(TestCaseError::fail(refusal.to_string())),
+            };
+            prop_assert!((1..=MAXIMUM_SPREAD_BINS).contains(&bins.bins()));
+            let mut landed = vec![0u64; bins.bins()];
+            for (spread, _) in &rows {
+                let number = usize::from(bins.bin(*spread).number());
+                prop_assert!((1..=bins.bins()).contains(&number));
+                landed[number - 1] += 1;
+            }
+            let held: Vec<u64> = bins.estimates().map(|(_, _, estimate)| estimate.fills()).collect();
+            prop_assert_eq!(&landed, &held);
+            prop_assert_eq!(held.iter().sum::<u64>(), rows.len() as u64);
+            prop_assert!(held.iter().all(|fills| *fills >= MINIMUM_FILLS), "{:?}", held);
+        }
     }
 
     #[test]
@@ -1129,8 +1518,8 @@ mod tests {
         assert_eq!(models.keys().copied().collect::<Vec<_>>(), [1, 2]);
         // Fold 1's model reads fold 2's costs, seven millionths above its own, and fold 2's reads fold 1's.
         let estimate = |fold: u8| match &models[&fold].basis {
-            CostBasis::BySpreadDecile(deciles) => deciles.estimate(spread(1)).point(),
-            CostBasis::ByName(_) => panic!("a held-out model is keyed by spread decile"),
+            CostBasis::BySpreadBin(bins) => bins.estimate(spread(1)).point(),
+            CostBasis::ByName(_) => panic!("a held-out model is keyed by spread bin"),
         };
         assert_eq!(
             (estimate(1), estimate(2)),
@@ -1138,8 +1527,8 @@ mod tests {
         );
         assert_eq!(
             held_out(&realized(1), free()),
-            Err(DecileFitRefusal {
-                decile: Decile(1),
+            Err(BinFitRefusal {
+                bin: SpreadBin(1),
                 refusal: EstimateRefusal::TooFewFills { fills: 0 },
             })
         );
@@ -1165,7 +1554,7 @@ mod tests {
                     (true, None) | (false, _) => (*fold, *ticks, *cost),
                 })
                 .collect();
-            // Replanting can tie another fold's spreads under a decile's minimum, which says nothing of the held
+            // Replanting can leave another fold's bin of identical costs, which says nothing of the held
             // fold's model; with these sizes both fits all but always succeed.
             let (Ok(models), Ok(replanted_models)) = (held_out(&rows, free()), held_out(&replanted, free())) else {
                 return Err(TestCaseError::reject("a fold other than the held one could not be fit"));
@@ -1197,10 +1586,10 @@ mod tests {
     }
 
     fn name() -> ModelName {
-        ModelName::new("spread_deciles").unwrap()
+        ModelName::new("spread_bins").unwrap()
     }
 
-    /// A model by name and one by spread decile, under each fee regime, open from their stored bytes as themselves.
+    /// A model by name and one by spread bin, under each fee regime, open from their stored bytes as themselves.
     #[test]
     fn test_a_stored_cost_model_opens_as_itself_under_each_regime() {
         let by_name = CostBasis::ByName(BTreeMap::from([
@@ -1210,14 +1599,14 @@ mod tests {
                 CostEstimate::of(per_share(-12)),
             ),
         ]));
-        let by_decile = CostBasis::BySpreadDecile(Box::new(
-            SpreadDeciles::new(
-                std::array::from_fn(|index| Spread::from_ticks(index as u64 * 10)),
-                std::array::from_fn(|index| estimate(1_000 + index as i64, 50)),
+        let by_bin = CostBasis::BySpreadBin(Box::new(
+            SpreadBins::new(
+                (0..6).map(|index| Spread::from_ticks(index * 10)).collect(),
+                (0..7).map(|index| estimate(1_000 + index, 50)).collect(),
             )
             .unwrap(),
         ));
-        for basis in [by_name, by_decile] {
+        for basis in [by_name, by_bin] {
             for fees in regimes() {
                 let model = CostModel::new(basis.clone(), fees);
                 let pin = model.pin(CostKey::new(name(), NonZeroU32::MIN));
@@ -1278,5 +1667,68 @@ mod tests {
             let pin = model.pin(CostKey::new(name(), NonZeroU32::MIN));
             prop_assert_eq!(CostModel::open(&pin, &model.encode()), Ok(model));
         }
+    }
+
+    /// An estimate without an error journals the refusal with its count, and reads back as itself.
+    #[test]
+    fn test_an_unmeasured_estimate_journals_its_refusal_and_reads_back() {
+        let keyed = KeyedEstimate::read(
+            EstimateKey::Bin {
+                bin: SpreadBin(2),
+                lower_ticks: Some(10_000),
+            },
+            fills(&[4_000, 5_000, 6_000]),
+        );
+        let journaled = serde_json::to_value(&keyed).unwrap();
+        assert_eq!(
+            journaled,
+            serde_json::json!({
+                "key": "bin", "bin": 2, "lower_ticks": 10_000,
+                "read": "unmeasured", "refusal": {"refusal": "too_few_fills", "fills": 3}
+            })
+        );
+        assert_eq!(keyed.fills(), 3);
+        assert_eq!(
+            serde_json::from_value::<KeyedEstimate>(journaled).unwrap(),
+            keyed
+        );
+    }
+
+    /// Stored deciles, tied bounds included, open as bins that price every spread from the estimate it priced from.
+    #[test]
+    fn test_stored_deciles_open_as_bins_with_their_tied_bounds_dropped() {
+        let estimate_fields = |index: i64| {
+            let estimate = estimate(1_000 * (index + 1), 50);
+            serde_json::to_value(EstimateFields::from(estimate)).unwrap()
+        };
+        let bounds = [0_u64, 10, 10, 10, 20, 30, 30, 40, 50];
+        let stored = serde_json::json!({
+            "basis": {"by_spread_decile": {
+                "lower_bounds": bounds,
+                "estimates": (0..10).map(estimate_fields).collect::<Vec<_>>(),
+            }},
+            "fees": regimes()[0],
+        });
+        let bytes = serde_json::to_vec(&stored).unwrap();
+        let model = CostModel::open(
+            &CostPin::of(CostKey::new(name(), NonZeroU32::MIN), &bytes),
+            &bytes,
+        )
+        .unwrap();
+        let CostBasis::BySpreadBin(bins) = &model.basis else {
+            panic!("stored deciles open as spread bins");
+        };
+        assert_eq!(bins.bins(), 7);
+        // A decile was the count of bounds at or below the spread, plus one.
+        for ticks in [0, 5, 9, 10, 15, 20, 29, 30, 45, 50, 1_000] {
+            let decile = bounds.iter().filter(|bound| **bound <= ticks).count() as i64;
+            assert_eq!(
+                bins.estimate(spread(ticks)),
+                estimate(1_000 * (decile + 1), 50),
+                "{ticks}"
+            );
+        }
+        let reencoded = String::from_utf8(model.encode()).unwrap();
+        assert!(reencoded.contains("by_spread_bin") && !reencoded.contains("by_spread_decile"));
     }
 }

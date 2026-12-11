@@ -4,6 +4,7 @@
 pub mod admission;
 pub mod fees;
 pub mod model;
+pub mod refit;
 
 use std::num::NonZeroU32;
 

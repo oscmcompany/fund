@@ -2,8 +2,8 @@
 //! columns, each parses back to the parts that built it, and each has exactly one producer allowed to write it; a
 //! `ConfigurationKey` is a host's configuration, which an operator writes outside any session.
 
-use crate::common::cost::model::{COST_FILE, CostKey};
-use crate::common::learning::registry::{MANIFEST_FILE, ModelKey, WEIGHTS_FILE};
+use crate::common::cost::model::{COST_FILE, COSTS_ROOT, CostKey};
+use crate::common::learning::registry::{MANIFEST_FILE, ModelKey, ModelName, WEIGHTS_FILE};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
@@ -395,6 +395,18 @@ impl ObjectKey for ConfigurationKey {
         match self {
             Self::Playbook | Self::Model { .. } | Self::CostModel(_) => StorageClass::Standard,
         }
+    }
+}
+
+impl ConfigurationKey {
+    /// The cost model version stored at `path`, accepting only the exact path its key writes, `None` for any other.
+    pub fn cost_model(path: &str) -> Option<CostKey> {
+        let rest = path.strip_prefix(&format!("{CONFIGURATION_ROOT}/{COSTS_ROOT}/"))?;
+        let mut parts = rest.split('/');
+        let name = ModelName::new(parts.next()?).ok()?;
+        let version = parts.next()?.parse().ok()?;
+        let key = CostKey::new(name, version);
+        (Self::CostModel(key.clone()).path() == path).then_some(key)
     }
 }
 
@@ -834,6 +846,11 @@ fn reference_series(stage: &str, provider: Provider, table: ReferenceTable) -> S
 pub struct SeriesPrefix(String);
 
 impl SeriesPrefix {
+    /// Every stored version of the cost model `name`.
+    pub fn cost_versions(name: &ModelName) -> Self {
+        Self(format!("{CONFIGURATION_ROOT}/{COSTS_ROOT}/{name}/"))
+    }
+
     /// Every series of market data, raw and parsed.
     pub fn market_data() -> Self {
         Self(format!("{DATA_ROOT}/"))
@@ -1324,6 +1341,32 @@ pub(crate) mod tests {
                 "configuration/costs/short_ridge/3/cost.json",
             ]
         );
+    }
+
+    /// A listed cost model path reads back as the key that wrote it, under the prefix its name lists, and any other
+    /// path under that prefix reads as none.
+    #[test]
+    fn test_a_listed_cost_model_path_reads_back_as_its_key() {
+        let name = crate::common::learning::registry::ModelName::new("short_ridge").unwrap();
+        assert_eq!(
+            SeriesPrefix::cost_versions(&name).as_str(),
+            "configuration/costs/short_ridge/"
+        );
+        assert_eq!(
+            ConfigurationKey::cost_model("configuration/costs/short_ridge/12/cost.json"),
+            Some(CostKey::new(name, std::num::NonZeroU32::new(12).unwrap()))
+        );
+        for other in [
+            "configuration/costs/short_ridge/012/cost.json",
+            "configuration/costs/short_ridge/0/cost.json",
+            "configuration/costs/short_ridge/12/cost.json.tmp",
+            "configuration/costs/short_ridge/12/other.json",
+            "configuration/costs/short_ridge/12/cost.json/extra",
+            "configuration/models/short_ridge/12/cost.json",
+            "configuration/costs/Short/12/cost.json",
+        ] {
+            assert_eq!(ConfigurationKey::cost_model(other), None, "{other}");
+        }
     }
 
     #[test]

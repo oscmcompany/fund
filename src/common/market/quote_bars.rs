@@ -14,7 +14,10 @@ use crate::common::monoid::{Monoid, Semigroup};
 pub const RELATIVE_SPREAD_SCALE: u128 = 1_000_000;
 
 /// The gap between ask and bid in ticks; zero is a locked book, which is a quote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct Spread(u64);
 
 impl Spread {
@@ -110,6 +113,10 @@ impl StandingQuote {
 
     pub fn ask_size(&self) -> Shares {
         self.ask_size
+    }
+
+    pub fn spread(&self) -> Spread {
+        Spread::of(self.bid, self.ask)
     }
 }
 

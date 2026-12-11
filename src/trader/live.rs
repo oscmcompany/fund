@@ -8,16 +8,22 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
+use crate::common::decision::read_trailing_spread;
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::Read;
 use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, refused_before_open};
+use crate::common::market::quote_bars::Spread;
 use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
 use crate::common::market::ticks::{Millionths, RefusedCasts};
 use crate::common::market::trade_bars::{Correction, MinuteLost, Print, TradeConditions};
 use crate::common::market::{Shares, Symbol};
 use crate::common::monoid::Tally;
-use crate::common::order::{DecisionQuote, DecisionQuotes, QuoteAbsence};
+use crate::common::order::{
+    DecisionQuote, DecisionQuotes, EntrySpread, FillId, Marked, MarkoutHorizon, MarkoutRead,
+    OrderFilled, QuoteAbsence,
+};
+use crate::common::standing::SessionEnding;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
@@ -297,18 +303,30 @@ pub enum Late {
     Misplaced,
 }
 
-/// The session's fold fed by the stream: events held for half the read delay so one late within it still
-/// folds in the tape's order, a clock released behind them, and the instant the stream was last lost.
+/// A fill waiting for the instant its markout reads the touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pending {
+    symbol: Symbol,
+    filled: OrderFilled,
+    horizon: MarkoutHorizon,
+}
+
+/// The session's fold fed by the stream: events held for half the read delay so one late within it still folds in the
+/// tape's order, a clock released behind them, the instant the stream was last lost, and fills waiting for their
+/// markouts, each read at its instant between the events either side of it.
 #[derive(Debug, Clone)]
 pub struct LiveFold {
     fold: EventFold,
     window: TimeDelta,
     held: BinaryHeap<Reverse<Held>>,
     arrivals: u64,
-    lost: Option<DateTime<Utc>>,
+    /// Every instant the stream was lost at, so a markout reads only the losses before its own instant.
+    losses: BTreeSet<DateTime<Utc>>,
     late: Tally<Late>,
     /// The place of the latest event folded, behind which one of the same instant folds misplaced.
     folded: Option<TapeKey>,
+    pending: BTreeMap<(DateTime<Utc>, FillId), Pending>,
+    marked: Vec<MarkoutRead>,
 }
 
 impl LiveFold {
@@ -321,10 +339,78 @@ impl LiveFold {
             window,
             held: BinaryHeap::new(),
             arrivals: 0,
-            lost: None,
+            losses: BTreeSet::new(),
             late: Tally::default(),
             folded: None,
+            pending: BTreeMap::new(),
+            marked: Vec::new(),
         }
+    }
+
+    /// Waits to read `filled`'s touch of `symbol` `horizon` after the fill, or marks it missed when the fold has
+    /// already passed that instant.
+    pub fn mark(&mut self, symbol: Symbol, filled: OrderFilled, horizon: MarkoutHorizon) {
+        let due = horizon.after(filled.filled_at());
+        match self.fold.folded_through() {
+            Some(folded_through) if due < folded_through => {
+                let marked = Marked::Missed { folded_through };
+                self.marked.push(MarkoutRead::new(&filled, horizon, marked));
+            }
+            Some(_) | None => {
+                let key = (due, filled.fill_id().clone());
+                let pending = Pending {
+                    symbol,
+                    filled,
+                    horizon,
+                };
+                self.pending.insert(key, pending);
+            }
+        }
+    }
+
+    /// Reads the touch for every markout due at or before `through`, which no event stamped after it has changed, under
+    /// only the stream's losses before its own instant.
+    fn read_markouts(&mut self, through: DateTime<Utc>) {
+        while let Some(entry) = self.pending.first_entry()
+            && entry.key().0 <= through
+        {
+            let due = entry.key().0;
+            let pending = entry.remove();
+            let quotes = FoldQuotes {
+                fold: &self.fold,
+                lost: self.losses.range(..due).next_back().copied(),
+            };
+            let quote = quotes.decision_quote(&pending.symbol);
+            self.marked.push(MarkoutRead::new(
+                &pending.filled,
+                pending.horizon,
+                Marked::Read { quote },
+            ));
+        }
+    }
+
+    /// The markouts read since the last call, in the order they were read.
+    pub fn markouts(&mut self) -> Vec<MarkoutRead> {
+        std::mem::take(&mut self.marked)
+    }
+
+    /// Every markout read or missed and every one still waiting, which the run's stop, ending its session as `ending`,
+    /// leaves unread, ended at the instant the fold last folded through, or at `stopped` when it folded nothing.
+    pub fn end_markouts(
+        &mut self,
+        stopped: DateTime<Utc>,
+        ending: SessionEnding,
+    ) -> Vec<MarkoutRead> {
+        let mut marked = self.markouts();
+        let pending = std::mem::take(&mut self.pending);
+        let ended_at = self.fold.folded_through().unwrap_or(stopped);
+        let ended = Marked::Ended { ended_at, ending };
+        marked.extend(
+            pending
+                .into_values()
+                .map(|pending| MarkoutRead::new(&pending.filled, pending.horizon, ended)),
+        );
+        marked
     }
 
     /// Holds `events` and then folds, as `tick` does at `now`.
@@ -354,6 +440,15 @@ impl LiveFold {
             let Some(Reverse(held)) = self.held.pop() else {
                 break;
             };
+            // A markout due before this event reads the touch the event is about to change.
+            if let Some(before) = held
+                .keyed
+                .key
+                .known_at()
+                .checked_sub_signed(TimeDelta::nanoseconds(1))
+            {
+                self.read_markouts(before);
+            }
             let after_read = self
                 .fold
                 .released_through()
@@ -381,6 +476,7 @@ impl LiveFold {
         self.fold
             .apply(&FoldEvent::Clock(through), &mut emit)
             .expect("a clock is never refused");
+        self.read_markouts(through);
     }
 
     /// When the next held event leaves the window or the next read falls due behind it, whichever is first.
@@ -389,8 +485,10 @@ impl LiveFold {
             .held
             .peek()
             .map(|Reverse(held)| held.keyed.key.known_at());
+        let markout = self.pending.keys().next().map(|(due, _)| *due);
         held.into_iter()
             .chain(self.fold.next_due())
+            .chain(markout)
             .min()
             .map(|instant| instant + self.window)
     }
@@ -402,7 +500,7 @@ impl LiveFold {
 
     /// Marks the stream lost at `at`: no name has a quote for its orders until one stamped after it folds.
     pub fn lost(&mut self, at: DateTime<Utc>) {
-        self.lost = Some(at);
+        self.losses.insert(at);
     }
 
     /// Events that did not fold where they belonged, by kind.
@@ -414,11 +512,22 @@ impl LiveFold {
         &self.fold
     }
 
+    /// The trailing spread a decision at `at` measures for `symbol` off its trigger, read from the fold as it stands, at
+    /// `at` or the latest instant folded when later; none when unmeasured or the name holds no standing touch.
+    pub fn trailing_spread(&self, symbol: &Symbol, at: DateTime<Utc>) -> Option<Spread> {
+        let at = self
+            .fold
+            .folded_through()
+            .map_or(at, |folded| folded.max(at));
+        let read = self.fold.read(symbol, at).ok()?;
+        read_trailing_spread(&read, &read.touch().standing()?)
+    }
+
     /// The quotes a decision's orders journal, the fold's touches with the stream's loss applied.
     pub fn quotes(&self) -> FoldQuotes<'_> {
         FoldQuotes {
             fold: &self.fold,
-            lost: self.lost,
+            lost: self.losses.last().copied(),
         }
     }
 }
@@ -457,6 +566,11 @@ impl FoldQuotes<'_> {
 impl DecisionQuotes for FoldQuotes<'_> {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
         self.after_loss(self.fold.touch(symbol))
+    }
+
+    /// The fold holds touches alone, so no decision priced an entry.
+    fn entry_spread(&self, _: &Symbol) -> EntrySpread {
+        EntrySpread::Unpriced
     }
 }
 
@@ -1177,6 +1291,137 @@ mod tests {
             [(at("14:00:02"), 1), (at("14:00:06"), 2)]
         );
         assert_eq!(live.late().total(), 0);
+    }
+
+    fn filled(fill: &str, filled_at: DateTime<Utc>) -> OrderFilled {
+        let run = crate::common::journal::RunId::new(uuid::Uuid::nil());
+        OrderFilled::new(
+            crate::common::order::ClientOrderId::new(run, 0),
+            crate::common::order::FillId::new(fill.to_string()),
+            filled_at,
+            Shares::whole(1).unwrap(),
+            Price::from_ticks(10_000_000).unwrap(),
+        )
+    }
+
+    fn bid(markout: &MarkoutRead) -> Option<i64> {
+        match markout.marked() {
+            Marked::Read {
+                quote: DecisionQuote::Quoted(quote),
+            } => Some(quote.bid().ticks() / 10_000),
+            Marked::Read { .. } | Marked::Missed { .. } | Marked::Ended { .. } => None,
+        }
+    }
+
+    /// A markout reads the touch in force at its instant: a quote stamped after it, even one folded in the same tick,
+    /// is not seen, one stamped at it is; a fill learned after the fold has passed its instant is missed, a pending one
+    /// wakes the fold, and one the session ends before is ended at the fold's last clock, not the later stop.
+    #[test]
+    fn test_a_markout_reads_the_touch_in_force_at_its_instant() {
+        let horizon = MarkoutHorizon::from_seconds(2);
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1000)],
+            at("14:00:01"),
+            |_| {},
+        );
+        live.mark(symbol("AAA"), filled("early", at("14:00:01")), horizon);
+        live.mark(symbol("AAA"), filled("exact", at("14:00:02")), horizon);
+        live.mark(symbol("AAA"), filled("late", at("14:00:30")), horizon);
+        assert_eq!(live.next_wake(), Some(at("14:00:01.500")));
+        // Both quotes fold in one tick; the first markout's instant falls between them.
+        live.receive(
+            vec![
+                quote("AAA", at("14:00:03.500"), 1001),
+                quote("AAA", at("14:00:04"), 1002),
+            ],
+            at("14:00:05"),
+            |_| {},
+        );
+        let read = live.markouts();
+        assert_eq!(
+            read.iter()
+                .map(|markout| (markout.fill_id().clone(), bid(markout)))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    crate::common::order::FillId::new("early".to_string()),
+                    Some(1000)
+                ),
+                (
+                    crate::common::order::FillId::new("exact".to_string()),
+                    Some(1002)
+                ),
+            ]
+        );
+        live.mark(symbol("AAA"), filled("missed", at("14:00:01")), horizon);
+        let ended = live.end_markouts(at("14:00:20"), SessionEnding::Halted);
+        assert_eq!(
+            ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
+            [
+                Marked::Missed {
+                    folded_through: at("14:00:04")
+                },
+                Marked::Ended {
+                    ended_at: at("14:00:04"),
+                    ending: SessionEnding::Halted
+                }
+            ]
+        );
+    }
+
+    /// A name off the decision's trigger reads its trailing spread from the fold as it stands, even at a decision
+    /// instant behind what the fold has folded through, and a name the fold does not trade reads none.
+    #[test]
+    fn test_a_name_off_the_trigger_reads_its_trailing_spread_from_the_fold() {
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1000)],
+            at("14:00:05"),
+            |_| {},
+        );
+        assert_eq!(
+            live.trailing_spread(&symbol("AAA"), at("13:59:59")),
+            Some(Spread::from_ticks(10_000))
+        );
+        assert_eq!(live.trailing_spread(&symbol("ZZZ"), at("13:59:59")), None);
+    }
+
+    /// A markout due before the stream is lost reads the touch in force at its instant, even when the loss is learned
+    /// before the fold passes it, while one due after the loss reads the name unquoted.
+    #[test]
+    fn test_a_loss_after_a_markouts_instant_leaves_it_quoted() {
+        let horizon = MarkoutHorizon::from_seconds(2);
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1000)],
+            at("14:00:01"),
+            |_| {},
+        );
+        live.mark(symbol("AAA"), filled("before", at("14:00:01")), horizon);
+        live.mark(symbol("AAA"), filled("after", at("14:00:04")), horizon);
+        live.lost(at("14:00:04"));
+        live.receive(Vec::new(), at("14:00:08"), |_| {});
+        let read = live.markouts();
+        assert_eq!(
+            read.iter()
+                .map(|markout| (markout.fill_id().clone(), bid(markout)))
+                .collect::<Vec<_>>(),
+            [
+                (FillId::new("before".to_string()), Some(1000)),
+                (FillId::new("after".to_string()), None),
+            ]
+        );
+        assert_eq!(
+            read[1].marked(),
+            Marked::Read {
+                quote: DecisionQuote::Unquoted {
+                    cause: QuoteAbsence::StreamLost {
+                        since: at("14:00:04")
+                    }
+                }
+            }
+        );
     }
 
     /// The fold's touch is an order's quote; a watched name has one and is never read, and once the stream is lost no

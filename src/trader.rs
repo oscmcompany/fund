@@ -11,10 +11,12 @@ use tokio::time::Instant;
 use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
+use crate::common::decision::read_trailing_spread;
 use crate::common::fold::read::Read;
-use crate::common::fold::timing::EntryWindow;
+use crate::common::fold::timing::{EntryWindow, Horizon};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
+use crate::common::market::quote_bars::Spread;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{
@@ -23,7 +25,8 @@ use crate::common::market::trade_bars::{
 use crate::common::market::{DollarVolume, Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, Tally, concatenate};
 use crate::common::order::{
-    BrokerFailure, DecisionQuote, DecisionQuotes, OrderSequence, ReadQuotes,
+    BrokerFailure, DecisionQuote, DecisionQuotes, EntrySpread, MarkoutHorizon, MarkoutRead,
+    OrderSequence, ReadQuotes,
 };
 use crate::common::playbook::Played;
 use crate::common::problem::formulate;
@@ -34,8 +37,10 @@ use crate::common::risk::{
 };
 use crate::common::solver::Solver;
 pub use crate::common::standing::Standing;
-use crate::common::standing::{BookFlattened, HaltCause, SessionHalted, backstop_at, backstop_due};
-use crate::common::strategy::{Decide, Decision, Trigger, orders};
+use crate::common::standing::{
+    BookFlattened, HaltCause, SessionEnding, SessionHalted, backstop_at, backstop_due,
+};
+use crate::common::strategy::{Decide, Decided, Decision, Trigger, Want, orders};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
@@ -444,6 +449,23 @@ pub fn resumed(
         losses.take(fill);
     }
     Ok((opened, opening, losses))
+}
+
+/// The horizon a fill at `filled_at` is marked out at: its decision's `forecast` horizon, the time left to `close` for
+/// one forecasting to the close, and, for a strategy that forecasts nothing, its `decision` interval, since a bar's
+/// decision stands until the next bar.
+fn markout_horizon(
+    forecast: Option<Horizon>,
+    decision: DecisionInterval,
+    close: DateTime<Utc>,
+    filled_at: DateTime<Utc>,
+) -> MarkoutHorizon {
+    let seconds = |delta: TimeDelta| u32::try_from(delta.num_seconds().max(0)).unwrap_or(u32::MAX);
+    match forecast {
+        Some(Horizon::After(seconds)) => MarkoutHorizon::from_seconds(seconds.get()),
+        Some(Horizon::Close) => MarkoutHorizon::from_seconds(seconds(close - filled_at)),
+        None => MarkoutHorizon::from_seconds(seconds(decision.length())),
+    }
 }
 
 impl<D: Decide> Session<D> {
@@ -985,6 +1007,8 @@ impl<D: Decide> Session<D> {
         journal: &mut Journal,
     ) -> Result<(), SessionError> {
         let started = Instant::now();
+        // Read before deciding, so its fills mark out at the horizon this decision forecast over.
+        let forecast = self.strategy.horizon(&self.state);
         let decided = self.strategy.decide(
             Decision {
                 state: &self.state,
@@ -995,6 +1019,12 @@ impl<D: Decide> Session<D> {
         );
         self.viability = self.viability.combine(decided.tally());
         let wanted = decided.target();
+        let live = &self.live;
+        let admitted = entry_spreads(&decided, |symbol| {
+            decision_trailing(trigger, symbol, || {
+                live.trailing_spread(symbol, trigger.at())
+            })
+        });
         let phase = self.calendar.phase_at(now);
         let mut losses = std::mem::take(&mut self.losses);
         let barred = losses.bar(&self.settings.limits, |symbol| {
@@ -1087,7 +1117,7 @@ impl<D: Decide> Session<D> {
             &self.book,
             solution.target(),
             &prices,
-            &Quotes::of(self.live.quotes(), trigger),
+            &Quotes::of(self.live.quotes(), trigger, admitted),
             self.settings.limits.per_name(),
             self.settings.patience,
         )
@@ -1097,11 +1127,13 @@ impl<D: Decide> Session<D> {
             Err(failed) => {
                 // The orders already followed are real, so their fills reach the book before the session halts.
                 self.take(failed.outcomes(), journal);
+                self.mark(failed.outcomes(), forecast);
                 self.halt(journal, journal_refused(failed.error()));
                 return Err(SessionError::Journal(failed));
             }
         };
         self.take(&outcomes, journal);
+        self.mark(&outcomes, forecast);
         let reconciliation = match reconcile_and_close(
             broker,
             journal,
@@ -1109,7 +1141,7 @@ impl<D: Decide> Session<D> {
             &self.book,
             rounding_allowance(&self.fills),
             &prices,
-            &Quotes::of(self.live.quotes(), trigger),
+            &Quotes::of(self.live.quotes(), trigger, BTreeMap::new()),
             self.settings.limits.per_name(),
             self.settings.patience,
         )
@@ -1130,7 +1162,8 @@ impl<D: Decide> Session<D> {
         self.fills.clear();
         match reconciliation {
             Reconciliation::Agreed { book } => self.book = book,
-            Reconciliation::Diverged { book, .. } => {
+            Reconciliation::Diverged { book, closing, .. } => {
+                self.mark(&closing, None);
                 self.book = book;
                 self.halt(journal, HaltCause::Diverged);
             }
@@ -1143,7 +1176,9 @@ impl<D: Decide> Session<D> {
     fn take(&mut self, outcomes: &[OrderOutcome], journal: &mut Journal) {
         for outcome in outcomes {
             match outcome {
-                OrderOutcome::Closed(Some(fill)) => {
+                OrderOutcome::Closed {
+                    fill: Some(fill), ..
+                } => {
                     self.book = std::mem::take(&mut self.book).combine(Book::of(fill));
                     self.losses.take(fill);
                     self.fills.push(fill.clone());
@@ -1156,9 +1191,54 @@ impl<D: Decide> Session<D> {
                         client_order_id: *client_order_id,
                     },
                 ),
-                OrderOutcome::Closed(None) | OrderOutcome::Guarded(_) | OrderOutcome::Refused => {}
+                OrderOutcome::Closed { fill: None, .. }
+                | OrderOutcome::Guarded(_)
+                | OrderOutcome::Refused => {}
             }
         }
+    }
+
+    /// Waits for each fill of the closed orders to be marked out at `forecast`, the horizon of the decision that sent
+    /// them; a reconciliation's closes, which no forecast sent, pass none and mark out at the decision interval.
+    fn mark(&mut self, outcomes: &[OrderOutcome], forecast: Option<Horizon>) {
+        for outcome in outcomes {
+            match outcome {
+                OrderOutcome::Closed {
+                    fill: Some(fill),
+                    executions,
+                } => {
+                    for filled in executions {
+                        let horizon = markout_horizon(
+                            forecast,
+                            self.settings.decision,
+                            self.close,
+                            filled.filled_at(),
+                        );
+                        self.live
+                            .mark(fill.symbol().clone(), filled.clone(), horizon);
+                    }
+                }
+                OrderOutcome::Closed { fill: None, .. }
+                | OrderOutcome::Guarded(_)
+                | OrderOutcome::Refused
+                | OrderOutcome::Unresolved { .. } => {}
+            }
+        }
+    }
+
+    /// The fills' markouts read since the last call.
+    pub fn markouts(&mut self) -> Vec<MarkoutRead> {
+        self.live.markouts()
+    }
+
+    /// Every markout not yet taken, those still waiting read as ended by a run ending its session as `ending`, for
+    /// every way a run stops folding, at the fold's last clock or at `stopped` when it folded nothing.
+    pub fn end_markouts(
+        &mut self,
+        stopped: DateTime<Utc>,
+        ending: SessionEnding,
+    ) -> Vec<MarkoutRead> {
+        self.live.end_markouts(stopped, ending)
     }
 
     /// Halts the session for `cause` unless it has halted already, journaling the halt best effort at the wall clock,
@@ -1191,31 +1271,89 @@ impl<D: Decide> Session<D> {
     }
 }
 
-/// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it.
-enum Quotes<'a> {
+/// The spread each entry `decided` wants keys its exit by: the one its admission priced, or for an entry on the paper
+/// account's licence the one `measured` reads at the decision, or that it measured none.
+fn entry_spreads(
+    decided: &Decided,
+    measured: impl Fn(&Symbol) -> Option<Spread>,
+) -> BTreeMap<Symbol, EntrySpread> {
+    decided
+        .wants()
+        .iter()
+        .filter_map(|(symbol, want)| {
+            let spread = match want {
+                Want::Enter { admitted, .. } => {
+                    EntrySpread::Admitted(admitted.expected().trailing())
+                }
+                Want::Exercise { .. } => {
+                    measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
+                }
+                Want::Keep(_) => return None,
+            };
+            Some((symbol.clone(), spread))
+        })
+        .collect()
+}
+
+/// The trailing spread a decision at `trigger` measures for `symbol`, the value `assess` would price an exit at: the
+/// triggering read's for its own name, and otherwise the one `off_trigger` reads; none when unmeasured.
+fn decision_trailing(
+    trigger: Trigger<'_>,
+    symbol: &Symbol,
+    off_trigger: impl FnOnce() -> Option<Spread>,
+) -> Option<Spread> {
+    match trigger {
+        Trigger::Read(read) if read.symbol() == symbol => {
+            read_trailing_spread(read, &read.touch().standing()?)
+        }
+        Trigger::Read(_) | Trigger::Bar { .. } => off_trigger(),
+    }
+}
+
+/// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it,
+/// and the spread each entry the decision wants keys its exit by.
+struct Quotes<'a> {
+    touches: Touches<'a>,
+    entries: BTreeMap<Symbol, EntrySpread>,
+}
+
+/// Where a decision's touches are read.
+enum Touches<'a> {
     Fold(FoldQuotes<'a>),
     Read(ReadQuotes<'a, FoldQuotes<'a>>),
 }
 
 impl<'a> Quotes<'a> {
-    fn of(fold: FoldQuotes<'a>, trigger: Trigger<'a>) -> Self {
-        match trigger {
-            Trigger::Bar { .. } => Self::Fold(fold),
-            Trigger::Read(read) => Self::Read(ReadQuotes::new(
+    fn of(
+        fold: FoldQuotes<'a>,
+        trigger: Trigger<'a>,
+        entries: BTreeMap<Symbol, EntrySpread>,
+    ) -> Self {
+        let touches = match trigger {
+            Trigger::Bar { .. } => Touches::Fold(fold),
+            Trigger::Read(read) => Touches::Read(ReadQuotes::new(
                 fold,
                 read.symbol(),
                 fold.after_loss(read.touch()),
             )),
-        }
+        };
+        Self { touches, entries }
     }
 }
 
 impl DecisionQuotes for Quotes<'_> {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
-        match self {
-            Self::Fold(fold) => fold.decision_quote(symbol),
-            Self::Read(read) => read.decision_quote(symbol),
+        match &self.touches {
+            Touches::Fold(fold) => fold.decision_quote(symbol),
+            Touches::Read(read) => read.decision_quote(symbol),
         }
+    }
+
+    fn entry_spread(&self, symbol: &Symbol) -> EntrySpread {
+        self.entries
+            .get(symbol)
+            .copied()
+            .unwrap_or(EntrySpread::Unpriced)
     }
 }
 
@@ -1308,7 +1446,8 @@ mod tests {
     };
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::order::{
-        ClientOrderId, OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
+        ClientOrderId, Marked, MarkoutHorizon, OrderEnding, OrderExecution, OrderReport,
+        OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
     use crate::common::strategy::{Exercised, Paper, Strategy, Target};
@@ -1445,6 +1584,8 @@ mod tests {
     struct Filling {
         ticks: Mutex<i64>,
         filled: Mutex<Vec<Fill>>,
+        /// Each fill as the account reports it, keyed to the order it filled.
+        reported: Mutex<Vec<crate::broker::BrokerFill>>,
         /// Whether orders fill; when they do not, each stays open and its cancel never takes.
         fills: bool,
         /// Whether reading the book fails, as when the broker answers with a malformed cash field.
@@ -1462,6 +1603,7 @@ mod tests {
             Self {
                 ticks: Mutex::new(ticks),
                 filled: Mutex::new(Vec::new()),
+                reported: Mutex::new(Vec::new()),
                 fills: true,
                 book_unreadable: false,
                 book: Mutex::new(book),
@@ -1496,9 +1638,18 @@ mod tests {
             .unwrap();
             let mut book = self.book.lock().unwrap();
             *book = std::mem::take(&mut *book).combine(Book::of(&fill));
+            let broker_id = BrokerOrderId::new(request.client_order_id().to_string());
+            self.reported
+                .lock()
+                .unwrap()
+                .push(crate::broker::BrokerFill::new(
+                    crate::common::order::FillId::new(request.client_order_id().to_string()),
+                    broker_id.clone(),
+                    fill.clone(),
+                ));
             self.filled.lock().unwrap().push(fill);
             let filled = BrokerOrder::new(
-                BrokerOrderId::new("broker-1".to_string()),
+                broker_id,
                 OrderReport::new(
                     OrderStatus::Closed(OrderEnding::Filled),
                     OrderExecution::new(order.shares(), price),
@@ -1557,6 +1708,13 @@ mod tests {
         /// Every order fills on submit, so none is ever open.
         async fn any_order_open(&self) -> Result<bool, BrokerError> {
             Ok(false)
+        }
+
+        async fn fills_after(
+            &self,
+            _: DateTime<Utc>,
+        ) -> Result<Vec<crate::broker::BrokerFill>, BrokerError> {
+            Ok(self.reported.lock().unwrap().clone())
         }
     }
 
@@ -2451,7 +2609,9 @@ mod tests {
                 "target_decided",
                 "tradability_read",
                 "order_submitted",
+                "order_acknowledged",
                 "order_closed",
+                "order_filled",
                 "book_reconciled"
             ]
         );
@@ -2465,7 +2625,418 @@ mod tests {
             .advance_unstreamed(&|| at("14:09:00"), &tape, &broker, &mut journal)
             .await
             .unwrap();
-        assert_eq!(journaled(&directory).len(), 8);
+        assert_eq!(journaled(&directory).len(), 10);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A session holding the fill of `SPY` at 14:05:02, with its journal's directory.
+    async fn filled_session() -> (Session<Exercised<OneShare>>, std::path::PathBuf) {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let mut session = session(TimeDelta::minutes(5), funded);
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:01:10", 700_000_000));
+        tape.file(print("14:04:30", 701_000_000));
+        for now in ["14:03:00", "14:05:02"] {
+            session
+                .advance_unstreamed(&|| at(now), &tape, &broker, &mut journal)
+                .await
+                .unwrap();
+        }
+        assert_eq!(session.book.position(&spy()).units(), 1_000_000);
+        (session, directory)
+    }
+
+    /// A forecast's fill is marked out at the forecast's horizon, one forecasting to the close at the close, and a
+    /// bar strategy's at its decision interval.
+    #[test]
+    fn test_a_fill_is_marked_out_at_its_decisions_horizon() {
+        let horizon = |forecast| {
+            markout_horizon(
+                forecast,
+                DecisionInterval::OneMinute,
+                at("20:00:00"),
+                at("19:58:30"),
+            )
+        };
+        let after = Horizon::After(std::num::NonZeroU32::new(120).unwrap());
+        assert_eq!(
+            [
+                horizon(Some(after)),
+                horizon(Some(Horizon::Close)),
+                horizon(None)
+            ],
+            [120, 90, 60].map(MarkoutHorizon::from_seconds)
+        );
+    }
+
+    /// A strategy wanting one SPY share whose horizon moves from two minutes to ten once it has decided, as a playbook
+    /// rolling to its next stretch between a decision and its order's close would move it.
+    struct Rolling {
+        seconds: u32,
+    }
+
+    impl Decide for Rolling {
+        fn decide(
+            &mut self,
+            decision: Decision<'_>,
+            _: &CostModel,
+        ) -> crate::common::strategy::Decided {
+            self.seconds = 600;
+            crate::common::strategy::Decided::exercised(
+                &OneShare.decide(decision.state, decision.book),
+                Paper::attested(),
+            )
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            Some(Horizon::After(
+                std::num::NonZeroU32::new(self.seconds).unwrap(),
+            ))
+        }
+    }
+
+    /// A fill is marked out at the horizon its decision forecast over, not one the strategy moved to after deciding.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_is_marked_out_at_the_horizon_it_was_decided_at() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(701_000_000, funded.clone());
+        let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let settings = SessionSettings::new(
+            DecisionInterval::FiveMinute,
+            limits,
+            Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+            Staleness::new(TimeDelta::minutes(5)).unwrap(),
+            MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            OpeningSettle::new(TimeDelta::zero()).unwrap(),
+        );
+        let mut session = session_deciding(
+            Rolling { seconds: 120 },
+            settings,
+            vec![spy()],
+            funded,
+            dollars(10_000),
+            losses,
+            (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:01:10", 700_000_000));
+        tape.file(print("14:04:30", 701_000_000));
+        for now in ["14:03:00", "14:05:02"] {
+            session
+                .advance_unstreamed(&|| at(now), &tape, &broker, &mut journal)
+                .await
+                .unwrap();
+        }
+        assert_eq!(session.book.position(&spy()).units(), 1_000_000);
+        session.tick(at("14:07:10"));
+        assert_eq!(
+            session
+                .markouts()
+                .iter()
+                .map(MarkoutRead::horizon)
+                .collect::<Vec<_>>(),
+            [MarkoutHorizon::from_seconds(120)]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A reconciliation's close is marked out at the decision interval, since no forecast sent it, while the decision's
+    /// own fill is marked out at the horizon it forecast over.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_reconciliations_close_is_marked_out_at_the_decision_interval() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let short = Fill::new(
+            at("14:00:00"),
+            spy(),
+            crate::common::book::Side::Sell,
+            Shares::whole(2).unwrap(),
+            Price::from_ticks(700_000_000).unwrap(),
+            DollarVolume::default(),
+        )
+        .unwrap();
+        let strayed = funded.clone().combine(Book::of(&short));
+        let broker = Filling::new(701_000_000, strayed);
+        let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let settings = SessionSettings::new(
+            DecisionInterval::FiveMinute,
+            limits,
+            Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+            Staleness::new(TimeDelta::minutes(5)).unwrap(),
+            MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            OpeningSettle::new(TimeDelta::zero()).unwrap(),
+        );
+        let mut session = session_deciding(
+            Rolling { seconds: 120 },
+            settings,
+            vec![spy()],
+            funded,
+            dollars(10_000),
+            losses,
+            (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:04:30", 701_000_000));
+        session
+            .advance_unstreamed(&|| at("14:05:02"), &tape, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(session.standing(), &Standing::Halted(HaltCause::Diverged));
+        session.tick(at("14:10:10"));
+        assert_eq!(
+            session
+                .markouts()
+                .iter()
+                .map(MarkoutRead::horizon)
+                .collect::<Vec<_>>(),
+            [
+                MarkoutHorizon::from_seconds(120),
+                MarkoutHorizon::from_seconds(300)
+            ]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The write half of the refit's seam: an entry's order journals the trailing spread its admission priced the exit
+    /// at, 30 basis points here, not its touch's 20.
+    #[test]
+    fn test_an_entry_journals_the_trailing_spread_its_admission_priced() {
+        use crate::common::decision::{assess, fixtures};
+        use crate::common::fold::event::EventNumber;
+        use crate::common::fold::read::{Feature, Features, Unmeasured};
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::{OrderSubmitted, Pricing};
+        let name = fixtures::symbol("AAA");
+        let quote = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let read = Read::new(
+            name.clone(),
+            EventNumber::FIRST,
+            fixtures::instant(1),
+            quote,
+            Features::measure(|feature| {
+                [
+                    (Feature::QuoteImbalance, 1.0),
+                    (Feature::ScreenTrailingSpread, 30.0),
+                ]
+                .into_iter()
+                .find(|(measured, _)| *measured == feature)
+                .map(|(_, value)| value)
+                .ok_or(Unmeasured::BeforeFirstLookback)
+            }),
+            crate::common::fold::halt::HaltState::Trading,
+        );
+        let admitted = assess(&fixtures::model(), &cost(), &read, &mut Vec::new()).unwrap();
+        let decided = Decided::flat()
+            .enter(
+                &Book::default(),
+                name.clone(),
+                Shares::whole(1).unwrap(),
+                admitted,
+            )
+            .unwrap();
+        let admitted = entry_spreads(&decided, |_| None);
+        assert_eq!(
+            admitted,
+            BTreeMap::from([(
+                name.clone(),
+                EntrySpread::Admitted(Spread::from_ticks(30_000))
+            )])
+        );
+        let order = orders(&Book::default(), &decided.target()).remove(0);
+        let request = OrderRequest::priced(
+            order.clone(),
+            ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
+            Pricing::of(&order, quote).unwrap(),
+        );
+        let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
+        assert_eq!(
+            submitted.entry_spread(),
+            &crate::common::risk::SinceSchema::Recorded(EntrySpread::Admitted(Spread::from_ticks(
+                30_000
+            )))
+        );
+    }
+
+    /// A paper entry journals the trailing spread read at its decision, 30 basis points here, so the refit folds its exit
+    /// at that spread, while a name whose spread is unmeasured journals that it was, and its exit is counted so.
+    #[test]
+    fn test_a_paper_exit_is_folded_at_its_entrys_trailing_spread() {
+        use crate::common::cost::refit::{Uncosted, costed};
+        use crate::common::decision::fixtures;
+        use crate::common::fold::event::EventNumber;
+        use crate::common::fold::read::{Feature, Features, Unmeasured};
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::{OrderFilled, OrderSubmitted, Pricing};
+        let (name, unmeasured) = (fixtures::symbol("AAA"), fixtures::symbol("BBB"));
+        let quote = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let decision = Read::new(
+            name.clone(),
+            EventNumber::FIRST,
+            fixtures::instant(1),
+            quote,
+            Features::measure(|feature| match feature == Feature::ScreenTrailingSpread {
+                true => Ok(30.0),
+                false => Err(Unmeasured::BeforeFirstLookback),
+            }),
+            crate::common::fold::halt::HaltState::Trading,
+        );
+        let target = Target::new(BTreeMap::from([
+            (name.clone(), Shares::whole(1).unwrap()),
+            (unmeasured.clone(), Shares::whole(1).unwrap()),
+        ]));
+        let decided = Decided::exercised(&target, Paper::attested());
+        let admitted = entry_spreads(&decided, |symbol| {
+            decision_trailing(Trigger::Read(&decision), symbol, || None)
+        });
+        assert_eq!(
+            admitted,
+            BTreeMap::from([
+                (
+                    name.clone(),
+                    EntrySpread::Exercised(Spread::from_ticks(30_000))
+                ),
+                (unmeasured.clone(), EntrySpread::Unmeasured),
+            ])
+        );
+        let run = RunId::new(Uuid::from_u128(1));
+        let submitted = |sequence: u32, order: &crate::common::strategy::Order| {
+            let request = OrderRequest::priced(
+                order.clone(),
+                ClientOrderId::new(run, sequence),
+                Pricing::of(order, quote).unwrap(),
+            );
+            Observation::OrderSubmitted(OrderSubmitted::of(
+                &request,
+                quote,
+                admitted[order.symbol()],
+            ))
+        };
+        let filled = |sequence: u32, fill: &str| {
+            Observation::OrderFilled(OrderFilled::new(
+                ClientOrderId::new(run, sequence),
+                crate::common::order::FillId::new(fill.to_string()),
+                fixtures::instant(2),
+                Shares::whole(1).unwrap(),
+                Price::from_ticks(fixtures::touch().bid().ticks()).unwrap(),
+            ))
+        };
+        let entries = orders(&Book::default(), &target);
+        let held = entries.iter().fold(Book::default(), |book, order| {
+            book.combine(Book::of(
+                &Fill::new(
+                    fixtures::instant(1),
+                    order.symbol().clone(),
+                    order.side(),
+                    order.shares(),
+                    fixtures::touch().ask(),
+                    DollarVolume::default(),
+                )
+                .unwrap(),
+            ))
+        });
+        let exits = orders(&held, &Target::new(BTreeMap::<Symbol, Shares>::new()));
+        let mut observations = Vec::new();
+        for (sequence, order) in entries.iter().enumerate() {
+            observations.push(submitted(sequence as u32, order));
+        }
+        for (index, order) in exits.iter().enumerate() {
+            let sequence = 10 + index as u32;
+            observations.push(submitted(sequence, order));
+            observations.push(filled(sequence, &format!("exit-{index}")));
+        }
+        let lines: Vec<String> = observations
+            .into_iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                Record::new(
+                    run,
+                    std::num::NonZeroU64::new(index as u64 + 1).unwrap(),
+                    fixtures::instant(2),
+                    None,
+                    observation,
+                )
+                .encode()
+            })
+            .collect();
+        let session = SessionDate::at(fixtures::instant(2));
+        let costed = costed(&[(session, read(&lines.join("\n")))], &BTreeSet::new());
+        assert_eq!(
+            costed
+                .fills()
+                .iter()
+                .map(|fill| (fill.symbol().clone(), fill.spread()))
+                .collect::<Vec<_>>(),
+            [(name, Spread::from_ticks(30_000))]
+        );
+        assert_eq!(
+            costed
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(Uncosted::UnmeasuredSpread, 1)]
+        );
+    }
+
+    /// A bar strategy's fill waits for its markout until the fold passes its decision interval after it, five minutes
+    /// here, since a bar's decision stands until the next bar, and is then read once.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_is_marked_out_once_the_fold_passes_its_horizon() {
+        let (mut session, directory) = filled_session().await;
+        assert_eq!(session.markouts(), []);
+        session.tick(at("14:10:00"));
+        assert_eq!(session.markouts(), []);
+        session.tick(at("14:10:30"));
+        let markouts = session.markouts();
+        assert_eq!(markouts.len(), 1);
+        assert_eq!(markouts[0].horizon(), MarkoutHorizon::from_seconds(300));
+        assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
+        assert_eq!(session.markouts(), []);
+        assert_eq!(
+            session.end_markouts(at("14:10:00"), SessionEnding::ToTheClose),
+            []
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A fill still waiting when the run stops folding is marked out as ended at the stop, naming how the run ended.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_still_waiting_at_the_end_is_marked_out_ended() {
+        let (mut session, directory) = filled_session().await;
+        let ended = session.end_markouts(at("14:05:10"), SessionEnding::StoppedTrading);
+        assert_eq!(
+            ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
+            [Marked::Ended {
+                ended_at: at("14:05:10"),
+                ending: SessionEnding::StoppedTrading
+            }]
+        );
+        assert_eq!(
+            session.end_markouts(at("14:05:11"), SessionEnding::StoppedTrading),
+            []
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

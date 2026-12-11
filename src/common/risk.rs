@@ -390,7 +390,7 @@ pub enum SinceSchema<T> {
 
 impl<T> SinceSchema<T> {
     /// Whether the record predates the field, so it is written absent.
-    fn predates(&self) -> bool {
+    pub fn predates(&self) -> bool {
         match self {
             Self::Recorded(_) => false,
             Self::Predated => true,
