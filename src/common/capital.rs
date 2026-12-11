@@ -1,26 +1,26 @@
 //! The account's capital: the flows Alpaca reports, the founders' attribution of each, and the unit ledger folded from
-//! them and the equity observed at each close. Trading moves the price per unit; flows move the count.
+//! them and the equity each session's runs observed. Trading moves the price per unit; flows move the count.
 //! The attribution file's format lives here and its contents never in git.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::book::Cash;
 use crate::common::journal::{Observation, ReadLine};
-use crate::common::market::{PRICE_SCALE, SHARE_SCALE};
+use crate::common::market::Dollars;
+use crate::common::standing::SessionEnding;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::time::{SessionDate, SessionRange};
 
 /// Millionths of a unit in a `Units`, so issuance rounds to a millionth of a unit and every sum of units is exact.
 pub const UNIT_SCALE: i128 = 1_000_000;
 
-/// Dollars a unit is worth at inception; a convention, since only ratios of the price per unit carry meaning.
-pub const BASE_NAV_DOLLARS: i128 = 100;
-
-/// `Cash` units in a dollar.
-const CASH_PER_DOLLAR: i128 = PRICE_SCALE as i128 * SHARE_SCALE as i128;
+/// What a unit is worth at inception, $100; a convention, since only ratios of the price per unit carry meaning.
+pub fn base_unit_value() -> Cash {
+    Cash::from(Dollars::from_millionths(100_000_000))
+}
 
 /// The id Alpaca gives an account activity, which names a flow in the attribution file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ pub enum FlowIdRefusal {
     Empty,
 }
 
-/// The kind of an external flow, as Alpaca's activity type names it.
+/// The kind of an external flow the ledger models.
 #[derive(
     Debug,
     Clone,
@@ -51,22 +51,66 @@ pub enum FlowIdRefusal {
     strum::IntoStaticStr,
     strum::EnumIter,
 )]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum FlowKind {
-    /// A cash deposit from a bank, `CSD`.
-    #[serde(rename = "CSD")]
-    #[strum(serialize = "CSD")]
+    /// A cash deposit from a bank.
     Deposit,
-    /// A cash withdrawal to a bank, `CSW`.
-    #[serde(rename = "CSW")]
-    #[strum(serialize = "CSW")]
+    /// A cash withdrawal to a bank.
     Withdrawal,
-    /// Cash journaled between accounts on Alpaca's books, either way, `JNLC`.
-    #[serde(rename = "JNLC")]
-    #[strum(serialize = "JNLC")]
+    /// Cash journaled between accounts on the broker's books, either way.
     Journal,
 }
 
-/// One external flow of cash into or out of the account, signed: positive in, negative out.
+/// An external movement of capital the ledger does not model, which refuses the books rather than read as return.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum UnmodelledKind {
+    /// Cash moved in or out by an account transfer.
+    AccountTransferCash,
+    /// Securities moved in or out by an account transfer.
+    AccountTransferSecurities,
+    CashReceipt,
+    /// A journal entry the broker does not say is cash.
+    JournalEntry,
+    /// Securities journaled between accounts.
+    JournalSecurities,
+    /// A cash transaction the broker does not say is a deposit or a withdrawal.
+    CashTransaction,
+}
+
+/// One activity moving capital the ledger does not model, named so an operator can decide it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmodelledCapital {
+    id: FlowId,
+    kind: UnmodelledKind,
+    date: SessionDate,
+}
+
+/// The sign the broker reported a flow's amount with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportedSign {
+    Positive,
+    Negative,
+}
+
+/// One external flow of cash into or out of the account, signed by its effect: positive in, negative out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "CapitalFlowFields")]
 pub struct CapitalFlow {
@@ -74,7 +118,11 @@ pub struct CapitalFlow {
     kind: FlowKind,
     /// The day Alpaca dates the flow, which need not trade.
     date: SessionDate,
+    /// When the broker posted the flow, `None` when it reported no posting instant.
+    known_at: Option<DateTime<Utc>>,
     amount: Cash,
+    /// The sign the amount was reported with, which for a withdrawal may differ from its effect's.
+    reported_sign: ReportedSign,
 }
 
 #[derive(Deserialize)]
@@ -82,14 +130,16 @@ struct CapitalFlowFields {
     id: FlowId,
     kind: FlowKind,
     date: SessionDate,
+    known_at: Option<DateTime<Utc>>,
     amount: Cash,
+    reported_sign: ReportedSign,
 }
 
 /// Why a flow was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowRefusal {
-    /// An amount whose sign the kind forbids, or zero, which moves nothing.
+    /// A reported amount whose sign the kind forbids, or zero, which moves nothing.
     #[error("a {kind} of {amount:?} has the wrong sign")]
     Sign { kind: FlowKind, amount: Cash },
 }
@@ -180,13 +230,14 @@ pub struct Units(i128);
 /// One session of the unit ledger. The price per unit is `equity / units`, derived rather than stored, so the two can
 /// never disagree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NavRow {
+pub struct LedgerRow {
     session: SessionDate,
-    /// The account's equity at the session's close, flows included.
+    /// The account's equity as the session's last observation read it, flows landed on it included.
     equity: Cash,
-    /// The flows that landed on the session, net; zero at inception, whose units open from its equity.
+    /// The flows that landed on the session, net; at inception every flow on or before it, whose units open from its
+    /// equity.
     net_flow: Cash,
-    /// Units outstanding at the close, after the session's flows were issued or redeemed.
+    /// Units outstanding once the session's flows were issued or redeemed.
     units: Units,
 }
 
@@ -201,8 +252,10 @@ pub enum Ledger {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folded {
     inception: SessionDate,
-    rows: Vec<NavRow>,
+    rows: Vec<LedgerRow>,
     holdings: BTreeMap<Founder, Units>,
+    /// Sessions after inception whose flows were priced against equity observed before the session's close.
+    priced_before_close: BTreeSet<SessionDate>,
 }
 
 /// Why the unit ledger could not be folded; each names the session and the numbers that refused it.
@@ -254,6 +307,9 @@ pub enum BooksRefusal {
     EquityUnread { cause: String },
     #[error("the account's flows were not read: {cause}")]
     FlowsUnread { cause: String },
+    /// Capital moved by an activity the ledger does not model, which it will not read as return.
+    #[error("{} activities moved capital the ledger does not model", .unmodelled.len())]
+    CapitalUnmodelled { unmodelled: Vec<UnmodelledCapital> },
     #[error("the attribution file was not read: {cause}")]
     AttributionUnread { cause: String },
     #[error("{0}")]
@@ -262,17 +318,21 @@ pub enum BooksRefusal {
     Unmatched(Unmatched),
     #[error("the journal of {session} did not read: {cause}")]
     JournalUnread { session: SessionDate, cause: String },
+    #[error("the {event_type} record was not journaled: {cause}")]
+    JournalUnwritten { event_type: String, cause: String },
     #[error("the calendar from inception was not read: {cause}")]
     CalendarUnread { cause: String },
     #[error("{0}")]
     Ledger(LedgerRefusal),
 }
 
-/// The account's equity observed at a session's close.
+/// The account's equity observed when a run of the session ended, which may be before the close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquityObserved {
     session: SessionDate,
     equity: Cash,
+    observed_at: DateTime<Utc>,
+    ending: SessionEnding,
 }
 
 /// Every external flow Alpaca reported for the account when read, oldest first.
@@ -281,12 +341,14 @@ pub struct CapitalFlowsRead {
     flows: Vec<CapitalFlow>,
 }
 
-/// The unit ledger's row for the session it was folded through, and each founder's units then.
+/// The unit ledger's row for the session it was folded through, each founder's units then, and every session whose
+/// flows were priced before its close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerFolded {
     inception: SessionDate,
-    row: NavRow,
+    row: LedgerRow,
     holdings: BTreeMap<Founder, Units>,
+    priced_before_close: BTreeSet<SessionDate>,
 }
 
 /// A session whose books were not kept, and why.
@@ -323,27 +385,54 @@ impl From<FlowId> for String {
     }
 }
 
+impl UnmodelledCapital {
+    pub fn new(id: FlowId, kind: UnmodelledKind, date: SessionDate) -> Self {
+        Self { id, kind, date }
+    }
+
+    pub fn id(&self) -> &FlowId {
+        &self.id
+    }
+
+    pub fn kind(&self) -> UnmodelledKind {
+        self.kind
+    }
+}
+
 impl CapitalFlow {
+    /// The flow `reported` describes, signed by its effect. A withdrawal reads as cash leaving whichever sign it was
+    /// reported with, since no live withdrawal has yet shown which the broker sends.
     pub fn new(
         id: FlowId,
         kind: FlowKind,
         date: SessionDate,
-        amount: Cash,
+        known_at: Option<DateTime<Utc>>,
+        reported: Cash,
     ) -> Result<Self, FlowRefusal> {
-        let admitted = match kind {
-            FlowKind::Deposit => amount.units() > 0,
-            FlowKind::Withdrawal => amount.units() < 0,
-            FlowKind::Journal => amount.units() != 0,
+        let refused = FlowRefusal::Sign {
+            kind,
+            amount: reported,
         };
-        match admitted {
-            true => Ok(Self {
-                id,
-                kind,
-                date,
-                amount,
-            }),
-            false => Err(FlowRefusal::Sign { kind, amount }),
-        }
+        let reported_sign = match reported.units().cmp(&0) {
+            std::cmp::Ordering::Greater => ReportedSign::Positive,
+            std::cmp::Ordering::Less => ReportedSign::Negative,
+            std::cmp::Ordering::Equal => return Err(refused),
+        };
+        let amount = match (kind, reported_sign) {
+            (FlowKind::Deposit, ReportedSign::Positive)
+            | (FlowKind::Withdrawal, ReportedSign::Negative)
+            | (FlowKind::Journal, ReportedSign::Positive | ReportedSign::Negative) => reported,
+            (FlowKind::Withdrawal, ReportedSign::Positive) => Cash::from_units(-reported.units()),
+            (FlowKind::Deposit, ReportedSign::Negative) => return Err(refused),
+        };
+        Ok(Self {
+            id,
+            kind,
+            date,
+            known_at,
+            amount,
+            reported_sign,
+        })
     }
 
     pub fn id(&self) -> &FlowId {
@@ -358,8 +447,16 @@ impl CapitalFlow {
         self.date
     }
 
+    pub fn known_at(&self) -> Option<DateTime<Utc>> {
+        self.known_at
+    }
+
     pub fn amount(&self) -> Cash {
         self.amount
+    }
+
+    pub fn reported_sign(&self) -> ReportedSign {
+        self.reported_sign
     }
 }
 
@@ -367,7 +464,25 @@ impl TryFrom<CapitalFlowFields> for CapitalFlow {
     type Error = FlowRefusal;
 
     fn try_from(fields: CapitalFlowFields) -> Result<Self, Self::Error> {
-        Self::new(fields.id, fields.kind, fields.date, fields.amount)
+        let magnitude = fields.amount.units().abs();
+        let reported = Cash::from_units(match fields.reported_sign {
+            ReportedSign::Positive => magnitude,
+            ReportedSign::Negative => -magnitude,
+        });
+        let flow = Self::new(
+            fields.id,
+            fields.kind,
+            fields.date,
+            fields.known_at,
+            reported,
+        )?;
+        match flow.amount == fields.amount {
+            true => Ok(flow),
+            false => Err(FlowRefusal::Sign {
+                kind: fields.kind,
+                amount: fields.amount,
+            }),
+        }
     }
 }
 
@@ -397,6 +512,17 @@ impl TryFrom<String> for Founder {
 impl From<Founder> for String {
     fn from(founder: Founder) -> Self {
         founder.0
+    }
+}
+
+impl Inception {
+    /// The sessions a fold through `through` reads, inception through it; `None` before inception is recorded or
+    /// reached.
+    pub fn range_through(self, through: SessionDate) -> Option<SessionRange> {
+        match self {
+            Self::Set(inception) => SessionRange::new(inception, through).ok(),
+            Self::Unset => None,
+        }
     }
 }
 
@@ -519,7 +645,7 @@ impl From<Units> for String {
     }
 }
 
-impl NavRow {
+impl LedgerRow {
     /// A row no fold produced, for tests of what reads rows.
     #[cfg(test)]
     pub(crate) fn new(session: SessionDate, equity: Cash, net_flow: Cash, units: Units) -> Self {
@@ -548,7 +674,7 @@ impl NavRow {
     }
 
     /// The price per unit in dollars, for presentation only; `None` once every unit is redeemed.
-    pub fn nav_per_unit(&self) -> Option<f64> {
+    pub fn price_per_unit(&self) -> Option<f64> {
         (self.units.0 != 0)
             .then(|| self.equity.dollars() / (self.units.0 as f64 / UNIT_SCALE as f64))
     }
@@ -560,35 +686,70 @@ impl Folded {
     }
 
     /// Every session from inception, oldest first, inception's row first.
-    pub fn rows(&self) -> &[NavRow] {
+    pub fn rows(&self) -> &[LedgerRow] {
         &self.rows
     }
 
     pub fn holdings(&self) -> &BTreeMap<Founder, Units> {
         &self.holdings
     }
+
+    pub fn priced_before_close(&self) -> &BTreeSet<SessionDate> {
+        &self.priced_before_close
+    }
+}
+
+/// The session `flow` lands on in a fold from `inception` through `through`, or `None` while it waits for a later
+/// fold: inception for a flow dated on or before it, else its date's trading day or the next, moved a session on while
+/// that session's observed equity predates the flow's posting. `Err` names a day the calendar does not reach past.
+fn landing(
+    flow: &CapitalFlow,
+    inception: SessionDate,
+    equity: &BTreeMap<SessionDate, EquityObserved>,
+    calendar: &TradingCalendar,
+    through: SessionDate,
+) -> Result<Option<SessionDate>, SessionDate> {
+    if flow.date > through {
+        return Ok(None);
+    }
+    let mut session = match (flow.date <= inception, calendar.is_trading_day(flow.date)) {
+        (true, true | false) => inception,
+        (false, true) => flow.date,
+        (false, false) => calendar.next_trading_day(flow.date).ok_or(flow.date)?,
+    };
+    loop {
+        if session > through {
+            return Ok(None);
+        }
+        let posted_after = match (flow.known_at, equity.get(&session)) {
+            (Some(known_at), Some(observed)) => known_at > observed.observed_at,
+            (Some(_), None) | (None, Some(_) | None) => false,
+        };
+        match (posted_after, session == through) {
+            (false, true | false) => return Ok(Some(session)),
+            (true, true) => return Ok(None),
+            (true, false) => session = calendar.next_trading_day(session).ok_or(session)?,
+        }
+    }
 }
 
 /// The unit ledger of `flows` through `through`, recomputed whole from inception so a corrected equity heals every
-/// session after it. A flow dated on a day that does not trade lands on the next that does; flows landing on or before
-/// inception open the ledger pro rata to each founder's net deposits, each later flow issues or redeems units at its
-/// session's price per unit before the flows, and a flow dated after `through` waits for a later fold.
+/// session after it. Each flow lands as `landing` places it; flows landing on inception open the ledger pro rata to
+/// each founder's net deposits, and each later flow issues or redeems units at its session's price per unit before the
+/// flows.
 pub fn fold(
     flows: &[AttributedFlow],
     inception: Inception,
-    equity: &BTreeMap<SessionDate, Cash>,
+    equity: &BTreeMap<SessionDate, EquityObserved>,
     calendar: &TradingCalendar,
     through: SessionDate,
 ) -> Result<Ledger, LedgerRefusal> {
-    let inception = match inception {
-        Inception::Set(inception) if inception <= through => inception,
-        Inception::Set(_) | Inception::Unset => {
-            return Ok(Ledger::Listed {
-                flows: flows.to_vec(),
-            });
-        }
+    let Some(range) = inception.range_through(through) else {
+        return Ok(Ledger::Listed {
+            flows: flows.to_vec(),
+        });
     };
-    let range = SessionRange::new(inception, through).expect("inception is on or before through");
+    let inception = range.first();
     if !calendar.covers(range) {
         return Err(LedgerRefusal::CalendarShort {
             first: inception,
@@ -598,40 +759,41 @@ pub fn fold(
     if !calendar.is_trading_day(inception) {
         return Err(LedgerRefusal::InceptionNotATradingDay { inception });
     }
-    // Keyed on session, then id, so no reordering of the input can change a sum, a rounding or the refusal named.
-    let mut landed: BTreeMap<SessionDate, BTreeMap<&FlowId, &AttributedFlow>> = BTreeMap::new();
-    let mut reported = BTreeSet::new();
-    if let Some(flow) = flows.iter().find(|flow| !reported.insert(flow.flow.id())) {
-        return Err(LedgerRefusal::ReportedTwice {
-            id: flow.flow.id().clone(),
-        });
+    // Every flow is counted by id and landed before any refusal is raised, so no reordering of the input can change a
+    // sum, a rounding or the refusal named.
+    let mut reported: BTreeMap<&FlowId, usize> = BTreeMap::new();
+    for flow in flows {
+        *reported.entry(flow.flow.id()).or_default() += 1;
     }
-    for flow in flows.iter().filter(|flow| flow.flow.date <= through) {
-        let date = flow.flow.date;
-        let session = match (calendar.is_trading_day(date), date < inception) {
-            (true, true | false) => date,
-            (false, true) => inception,
-            (false, false) => {
-                calendar
-                    .next_trading_day(date)
-                    .ok_or(LedgerRefusal::CalendarShort {
-                        first: inception,
-                        last: date,
-                    })?
+    if let Some((id, _)) = reported.iter().find(|(_, count)| **count > 1) {
+        return Err(LedgerRefusal::ReportedTwice { id: (*id).clone() });
+    }
+    let mut landed: BTreeMap<SessionDate, BTreeMap<&FlowId, &AttributedFlow>> = BTreeMap::new();
+    let mut short = None;
+    for flow in flows {
+        match landing(&flow.flow, inception, equity, calendar, through) {
+            Ok(Some(session)) => {
+                landed
+                    .entry(session)
+                    .or_default()
+                    .insert(flow.flow.id(), flow);
             }
-        };
-        landed
-            .entry(session)
-            .or_default()
-            .insert(flow.flow.id(), flow);
+            Ok(None) => {}
+            Err(day) => short = short.max(Some(day)),
+        }
+    }
+    if let Some(last) = short {
+        return Err(LedgerRefusal::CalendarShort {
+            first: inception,
+            last,
+        });
     }
     let observed = |session: SessionDate| {
         equity
             .get(&session)
-            .copied()
             .ok_or(LedgerRefusal::EquityMissing { session })
     };
-    let opening = observed(inception)?;
+    let opening = observed(inception)?.equity;
     if opening.units() <= 0 {
         return Err(LedgerRefusal::EquityNotPositive {
             session: inception,
@@ -640,8 +802,9 @@ pub fn fold(
     }
     let mut deposits: BTreeMap<&Founder, i128> = BTreeMap::new();
     for flow in landed
-        .range(..=inception)
-        .flat_map(|(_, flows)| flows.values())
+        .get(&inception)
+        .into_iter()
+        .flat_map(BTreeMap::values)
     {
         *deposits.entry(&flow.founder).or_default() += flow.flow.amount.units();
     }
@@ -657,19 +820,18 @@ pub fn fold(
             total: Cash::from_units(total),
         });
     }
-    let units = rounded_quotient(
-        opening.units() * UNIT_SCALE,
-        BASE_NAV_DOLLARS * CASH_PER_DOLLAR,
-    );
+    let units = rounded_quotient(opening.units() * UNIT_SCALE, base_unit_value().units());
     let mut holdings = apportioned(units, &deposits);
-    let mut rows = vec![NavRow {
+    let mut rows = vec![LedgerRow {
         session: inception,
         equity: opening,
-        net_flow: Cash::default(),
+        net_flow: Cash::from_units(total),
         units: Units(units),
     }];
+    let mut priced_before_close = BTreeSet::new();
     for session in calendar.trading_days_in_range(range).into_iter().skip(1) {
-        let equity = observed(session)?;
+        let observation = observed(session)?;
+        let equity = observation.equity;
         let outstanding = rows.last().expect("inception's row is first").units.0;
         let flows: Vec<&AttributedFlow> = landed
             .get(&session)
@@ -678,16 +840,26 @@ pub fn fold(
         let net_flow: i128 = flows.iter().map(|flow| flow.flow.amount.units()).sum();
         let issued = match flows.is_empty() {
             true => 0,
-            false => issue(
-                &flows,
-                &mut holdings,
-                session,
-                equity,
-                net_flow,
-                outstanding,
-            )?,
+            false => {
+                let close = calendar
+                    .session(session)
+                    .expect("a trading day has a session")
+                    .hours()
+                    .1;
+                if observation.observed_at < close {
+                    priced_before_close.insert(session);
+                }
+                issue(
+                    &flows,
+                    &mut holdings,
+                    session,
+                    equity,
+                    net_flow,
+                    outstanding,
+                )?
+            }
         };
-        rows.push(NavRow {
+        rows.push(LedgerRow {
             session,
             equity,
             net_flow: Cash::from_units(net_flow),
@@ -698,6 +870,7 @@ pub fn fold(
         inception,
         rows,
         holdings,
+        priced_before_close,
     }))
 }
 
@@ -755,7 +928,7 @@ fn rounded_quotient(numerator: i128, denominator: i128) -> i128 {
 }
 
 /// `units` split across `deposits` in proportion by largest remainder, so the parts sum to `units` exactly; a tie
-/// goes to the founder named first.
+/// goes to the founder whose name sorts first.
 fn apportioned(units: i128, deposits: &BTreeMap<&Founder, i128>) -> BTreeMap<Founder, Units> {
     let total: i128 = deposits.values().sum();
     let mut parts: Vec<(&Founder, i128, i128)> = deposits
@@ -782,11 +955,11 @@ fn apportioned(units: i128, deposits: &BTreeMap<&Founder, i128>) -> BTreeMap<Fou
         .collect()
 }
 
-/// The equity the last `equity_observed` line of a session's journal holds, which a later run of the session replaces.
-pub fn observed_equity(lines: &[ReadLine]) -> Option<Cash> {
+/// The last `equity_observed` record of a session's journal, which a later run of the session replaces.
+pub fn observed_equity(lines: &[ReadLine]) -> Option<EquityObserved> {
     lines.iter().rev().find_map(|line| match line {
         ReadLine::Read(line) => match line.typed() {
-            Ok(Observation::EquityObserved(observed)) => Some(observed.equity),
+            Ok(Observation::EquityObserved(observed)) => Some(observed),
             Ok(_) | Err(_) => None,
         },
         ReadLine::Unreadable { .. } => None,
@@ -794,12 +967,34 @@ pub fn observed_equity(lines: &[ReadLine]) -> Option<Cash> {
 }
 
 impl EquityObserved {
-    pub fn new(session: SessionDate, equity: Cash) -> Self {
-        Self { session, equity }
+    pub fn new(
+        session: SessionDate,
+        equity: Cash,
+        observed_at: DateTime<Utc>,
+        ending: SessionEnding,
+    ) -> Self {
+        Self {
+            session,
+            equity,
+            observed_at,
+            ending,
+        }
+    }
+
+    pub fn session(&self) -> SessionDate {
+        self.session
     }
 
     pub fn equity(&self) -> Cash {
         self.equity
+    }
+
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+
+    pub fn ending(&self) -> SessionEnding {
+        self.ending
     }
 }
 
@@ -810,7 +1005,7 @@ impl CapitalFlowsRead {
 }
 
 impl LedgerFolded {
-    /// The last row of `folded` and its holdings.
+    /// The last row of `folded`, its holdings and every session it priced before the close.
     pub fn of(folded: &Folded) -> Self {
         Self {
             inception: folded.inception,
@@ -820,6 +1015,7 @@ impl LedgerFolded {
                 .expect("a folded ledger holds inception's row")
                 .clone(),
             holdings: folded.holdings.clone(),
+            priced_before_close: folded.priced_before_close.clone(),
         }
     }
 }
@@ -838,6 +1034,8 @@ mod tests {
 
     use super::*;
     use crate::common::time::calendar::TradingSession;
+
+    const CLOSED: SessionEnding = SessionEnding::ToTheClose;
 
     /// January 2027, whose 1st is a Friday; weekends and the 1st do not trade.
     fn day(of: u32) -> SessionDate {
@@ -863,7 +1061,7 @@ mod tests {
     }
 
     fn dollars(amount: i128) -> Cash {
-        Cash::from_units(amount * CASH_PER_DOLLAR)
+        Cash::from_units(amount * Cash::PER_DOLLAR)
     }
 
     fn founder(name: &str) -> Founder {
@@ -875,7 +1073,7 @@ mod tests {
     }
 
     fn flow(raw: &str, kind: FlowKind, date: SessionDate, amount: i128) -> CapitalFlow {
-        CapitalFlow::new(id(raw), kind, date, dollars(amount)).unwrap()
+        CapitalFlow::new(id(raw), kind, date, None, dollars(amount)).unwrap()
     }
 
     fn attributed(raw: &str, date: SessionDate, amount: i128, name: &str) -> AttributedFlow {
@@ -890,10 +1088,16 @@ mod tests {
         }
     }
 
-    fn equity(observed: &[(u32, i128)]) -> BTreeMap<SessionDate, Cash> {
+    /// Equity observed at each session's 16:00 close.
+    fn equity(observed: &[(u32, i128)]) -> BTreeMap<SessionDate, EquityObserved> {
         observed
             .iter()
-            .map(|(of, amount)| (day(*of), dollars(*amount)))
+            .map(|(of, amount)| {
+                let session = day(*of);
+                let read =
+                    EquityObserved::new(session, dollars(*amount), session.regular_close(), CLOSED);
+                (session, read)
+            })
             .collect()
     }
 
@@ -921,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_flow_kind_reads_as_alpaca_names_it() {
+    fn test_a_flow_kind_reads_in_our_vocabulary() {
         for kind in FlowKind::iter() {
             let named: &'static str = kind.into();
             assert_eq!(
@@ -931,19 +1135,40 @@ mod tests {
             assert_eq!(named.parse::<FlowKind>().unwrap(), kind);
         }
         let names: Vec<&str> = FlowKind::iter().map(Into::into).collect();
-        assert_eq!(names, ["CSD", "CSW", "JNLC"]);
+        assert_eq!(names, ["deposit", "withdrawal", "journal"]);
+        for kind in UnmodelledKind::iter() {
+            let named: &'static str = kind.into();
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{named}\"")
+            );
+        }
     }
 
     #[test]
     fn test_a_flow_refuses_a_sign_its_kind_forbids() {
-        let read = |kind, amount| CapitalFlow::new(id("x"), kind, day(4), dollars(amount));
-        assert!(read(FlowKind::Deposit, 5).is_ok());
-        assert!(read(FlowKind::Withdrawal, -5).is_ok());
-        assert!(read(FlowKind::Journal, 5).is_ok());
-        assert!(read(FlowKind::Journal, -5).is_ok());
+        let read = |kind, amount| CapitalFlow::new(id("x"), kind, day(4), None, dollars(amount));
+        let effect = |kind, amount| {
+            read(kind, amount).map(|flow| (flow.amount().units(), flow.reported_sign()))
+        };
+        assert_eq!(
+            effect(FlowKind::Deposit, 5),
+            Ok((5_000_000_000_000, ReportedSign::Positive))
+        );
+        assert_eq!(
+            effect(FlowKind::Withdrawal, -5),
+            Ok((-5_000_000_000_000, ReportedSign::Negative))
+        );
+        assert_eq!(
+            effect(FlowKind::Journal, 5),
+            Ok((5_000_000_000_000, ReportedSign::Positive))
+        );
+        assert_eq!(
+            effect(FlowKind::Journal, -5),
+            Ok((-5_000_000_000_000, ReportedSign::Negative))
+        );
         for (kind, amount) in [
             (FlowKind::Deposit, -5),
-            (FlowKind::Withdrawal, 5),
             (FlowKind::Deposit, 0),
             (FlowKind::Withdrawal, 0),
             (FlowKind::Journal, 0),
@@ -1112,14 +1337,14 @@ mod tests {
         );
         assert_eq!(
             ledger.rows(),
-            [NavRow {
+            [LedgerRow {
                 session: day(4),
                 equity: dollars(1050),
-                net_flow: Cash::default(),
+                net_flow: dollars(1000),
                 units: Units(10_500_000),
             }]
         );
-        assert_eq!(ledger.rows()[0].nav_per_unit(), Some(100.0));
+        assert_eq!(ledger.rows()[0].price_per_unit(), Some(100.0));
     }
 
     /// The account earns 10% on the 5th, so a unit is worth $110 there, and the $110 founder-b deposits on the 6th,
@@ -1149,7 +1374,7 @@ mod tests {
             .collect();
         assert_eq!(units, [10_500_000, 10_500_000, 11_500_000]);
         assert_eq!(ledger.rows()[2].net_flow(), dollars(110));
-        assert_eq!(ledger.rows()[2].nav_per_unit(), Some(110.0));
+        assert_eq!(ledger.rows()[2].price_per_unit(), Some(110.0));
     }
 
     /// A deposit dated Saturday the 9th lands on Monday the 11th.
@@ -1175,7 +1400,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let sessions: Vec<SessionDate> = ledger.rows().iter().map(NavRow::session).collect();
+        let sessions: Vec<SessionDate> = ledger.rows().iter().map(LedgerRow::session).collect();
         assert_eq!(sessions, [day(4), day(5), day(6), day(7), day(8), day(11)]);
         assert_eq!(ledger.rows()[5].net_flow(), dollars(105));
         assert_eq!(
@@ -1379,66 +1604,325 @@ mod tests {
                 std::num::NonZeroU64::new(sequence).unwrap(),
                 day(4).regular_close(),
                 None,
-                Observation::EquityObserved(EquityObserved::new(day(4), dollars(equity))),
+                Observation::EquityObserved(EquityObserved::new(
+                    day(4),
+                    dollars(equity),
+                    day(4).regular_close(),
+                    CLOSED,
+                )),
             );
             crate::common::journal::read_one(1, &record.encode())
         };
         assert_eq!(observed_equity(&[]), None);
         assert_eq!(
-            observed_equity(&[line(1, 1000), line(2, 1050)]),
+            observed_equity(&[line(1, 1000), line(2, 1050)]).map(|observed| observed.equity()),
             Some(dollars(1050))
         );
     }
 
-    /// A seed deposit before inception and up to a dozen flows of whole cents on the first twenty sessions, only
-    /// founder-a, who holds the seed, withdrawing; each session's equity drifts up to 3% from the last plus its flows.
-    fn scenario() -> impl Strategy<Value = (Vec<AttributedFlow>, BTreeMap<SessionDate, Cash>)> {
-        let flows = prop::collection::vec((0..3_usize, 0..20_usize, 1..5_000_000_i128), 1..12);
+    /// A withdrawal reported positive reads as cash leaving and keeps the sign it came with, on the wire and back.
+    #[test]
+    fn test_a_withdrawal_reported_positive_is_cash_leaving_with_its_sign_kept() {
+        let posted = "2027-01-04T22:00:00Z".parse().unwrap();
+        let flow = CapitalFlow::new(
+            id("x"),
+            FlowKind::Withdrawal,
+            day(4),
+            Some(posted),
+            dollars(5),
+        )
+        .unwrap();
+        assert_eq!(flow.amount(), dollars(-5));
+        assert_eq!(flow.reported_sign(), ReportedSign::Positive);
+        let written = serde_json::to_string(&flow).unwrap();
+        assert_eq!(
+            written,
+            r#"{"id":"x","kind":"withdrawal","date":"2027-01-04","known_at":"2027-01-04T22:00:00Z","amount":"-5000000000000","reported_sign":"positive"}"#
+        );
+        assert_eq!(serde_json::from_str::<CapitalFlow>(&written).unwrap(), flow);
+        let disagreeing = written.replace("\"-5000000000000\"", "\"5000000000000\"");
+        assert!(serde_json::from_str::<CapitalFlow>(&disagreeing).is_err());
+    }
+
+    /// Inception's range runs through the fold's session, and there is none before inception is set or reached.
+    #[test]
+    fn test_inception_ranges_through_a_session_on_or_after_it() {
+        assert_eq!(
+            Inception::Set(day(4)).range_through(day(6)),
+            Some(SessionRange::new(day(4), day(6)).unwrap())
+        );
+        assert_eq!(
+            Inception::Set(day(4)).range_through(day(4)),
+            Some(SessionRange::single(day(4)))
+        );
+        assert_eq!(Inception::Set(day(5)).range_through(day(4)), None);
+        assert_eq!(Inception::Unset.range_through(day(4)), None);
+    }
+
+    /// A run that halted at noon on the 6th observed the equity its $110 deposit was priced against, so the ledger
+    /// names the 6th; the 5th, observed early too, priced no flow and is not named.
+    #[test]
+    fn test_a_flow_priced_against_equity_observed_before_the_close_is_named() {
+        let mut flows = opening();
+        flows.push(attributed("b-2", day(6), 110, "founder-b"));
+        let mut observed = equity(&[(4, 1050), (5, 1155), (6, 1265)]);
+        for of in [5, 6] {
+            let early = EquityObserved::new(
+                day(of),
+                observed[&day(of)].equity(),
+                format!("2027-01-{of:02}T17:00:00Z").parse().unwrap(),
+                SessionEnding::Halted,
+            );
+            observed.insert(day(of), early);
+        }
+        let ledger = folded(
+            fold(
+                &flows,
+                Inception::Set(day(4)),
+                &observed,
+                &calendar(),
+                day(6),
+            )
+            .unwrap(),
+        );
+        assert_eq!(ledger.priced_before_close(), &BTreeSet::from([day(6)]));
+        assert_eq!(
+            LedgerFolded::of(&ledger).priced_before_close,
+            BTreeSet::from([day(6)])
+        );
+        let closed = folded(
+            fold(
+                &flows,
+                Inception::Set(day(4)),
+                &equity(&[(4, 1050), (5, 1155), (6, 1265)]),
+                &calendar(),
+                day(6),
+            )
+            .unwrap(),
+        );
+        assert_eq!(closed.priced_before_close(), &BTreeSet::new());
+    }
+
+    /// A $110 deposit Alpaca dates the 6th but posted after the 6th's close was observed is not in that equity, so it
+    /// lands on the 7th and buys one unit at $110 there; folded through the 6th it waits.
+    #[test]
+    fn test_a_flow_posted_after_its_sessions_observation_lands_on_the_next() {
+        let posted = |instant: &str| {
+            let mut flows = opening();
+            flows.push(AttributedFlow {
+                flow: CapitalFlow::new(
+                    id("b-2"),
+                    FlowKind::Deposit,
+                    day(6),
+                    Some(instant.parse().unwrap()),
+                    dollars(110),
+                )
+                .unwrap(),
+                founder: founder("founder-b"),
+            });
+            flows
+        };
+        let late = posted("2027-01-06T22:00:00Z");
+        let observed = equity(&[(4, 1050), (5, 1155), (6, 1155), (7, 1265)]);
+        let ledger = folded(
+            fold(
+                &late,
+                Inception::Set(day(4)),
+                &observed,
+                &calendar(),
+                day(7),
+            )
+            .unwrap(),
+        );
+        let net_flows: Vec<i128> = ledger
+            .rows()
+            .iter()
+            .map(|row| row.net_flow().units())
+            .collect();
+        assert_eq!(
+            net_flows,
+            [1_000_000_000_000_000, 0, 0, 110_000_000_000_000]
+        );
+        assert_eq!(
+            holdings(&ledger),
+            [("founder-a", 6_300_000), ("founder-b", 5_200_000)]
+        );
+        let waiting = folded(
+            fold(
+                &late,
+                Inception::Set(day(4)),
+                &observed,
+                &calendar(),
+                day(6),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            holdings(&waiting),
+            [("founder-a", 6_300_000), ("founder-b", 4_200_000)]
+        );
+        let early = posted("2027-01-06T20:00:00Z");
+        let on_time = equity(&[(4, 1050), (5, 1155), (6, 1265)]);
+        let ledger = folded(
+            fold(
+                &early,
+                Inception::Set(day(4)),
+                &on_time,
+                &calendar(),
+                day(6),
+            )
+            .unwrap(),
+        );
+        assert_eq!(ledger.rows()[2].net_flow(), dollars(110));
+    }
+
+    /// Two ids each reported twice refuse under the one that sorts first, whichever the input names first.
+    #[test]
+    fn test_the_refusal_named_does_not_depend_on_input_order() {
+        let mut flows = vec![attributed("z-1", day(5), 10, "founder-b")];
+        flows.extend(opening());
+        flows.push(attributed("z-1", day(6), 10, "founder-b"));
+        flows.push(attributed("a-1", day(6), 10, "founder-a"));
+        let observed = equity(&[(4, 1050), (5, 1060), (6, 1080)]);
+        for order in [flows.clone(), flows.into_iter().rev().collect()] {
+            assert_eq!(
+                fold(
+                    &order,
+                    Inception::Set(day(4)),
+                    &observed,
+                    &calendar(),
+                    day(6)
+                ),
+                Err(LedgerRefusal::ReportedTwice { id: id("a-1") })
+            );
+        }
+    }
+
+    /// Three equal deposits split ten units with one millionth left over, which goes to the founder whose name sorts
+    /// first, not the one the input names first.
+    #[test]
+    fn test_an_even_split_gives_its_remainder_to_the_name_that_sorts_first() {
+        let flows = vec![
+            attributed("c-1", day(1), 100, "founder-c"),
+            attributed("b-1", day(1), 100, "founder-b"),
+            attributed("a-1", day(1), 100, "founder-a"),
+        ];
+        let ledger = folded(
+            fold(
+                &flows,
+                Inception::Set(day(4)),
+                &equity(&[(4, 1000)]),
+                &calendar(),
+                day(4),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            holdings(&ledger),
+            [
+                ("founder-a", 3_333_334),
+                ("founder-b", 3_333_333),
+                ("founder-c", 3_333_333)
+            ]
+        );
+    }
+
+    /// A seed before inception, founder-b's sometimes equal to founder-a's so the opening split ties, then up to a
+    /// dozen flows of whole cents on any day of the month, weekends, the 1st and days past the fold included; founder-a
+    /// withdraws from a cent up, and in some cases founder-b withdraws a whole seed, which can overdraw. Each session's
+    /// equity drifts up to 3% from the last plus the flows the fold's own landing rule puts on it.
+    fn scenario()
+    -> impl Strategy<Value = (Vec<AttributedFlow>, BTreeMap<SessionDate, EquityObserved>)> {
+        let flows = prop::collection::vec((0..3_usize, 1..=31_u32, 50..5_000_000_i128), 1..12);
         let drifts = prop::collection::vec(-300..300_i128, 20);
-        (flows, drifts).prop_map(|(raw, drifts)| {
+        let seed = prop_oneof![
+            Just(None),
+            Just(Some(10_000_000_i128)),
+            (1..10_000_000_i128).prop_map(Some)
+        ];
+        let whole = (any::<bool>(), 5..=29_u32);
+        (flows, drifts, seed, whole).prop_map(|(raw, drifts, seed, (whole, whole_on))| {
             let names = ["founder-a", "founder-b", "founder-c"];
-            let sessions = sessions();
+            let cents = |cents: i128| Cash::from_units(cents * Cash::PER_DOLLAR / 100);
+            let entry = |raw: String, kind, date, amount, name: &str| AttributedFlow {
+                flow: CapitalFlow::new(id(&raw), kind, date, None, amount).unwrap(),
+                founder: founder(name),
+            };
             let mut flows: Vec<AttributedFlow> = raw
                 .iter()
                 .enumerate()
-                .map(|(index, (who, offset, cents))| {
-                    let withdrawing = *who == 0 && *offset > 0 && cents % 3 == 0;
-                    let (kind, cents) = match withdrawing {
-                        true => (FlowKind::Withdrawal, -cents / 50),
-                        false => (FlowKind::Deposit, *cents),
+                .map(|(index, (who, of, amount))| {
+                    let (kind, amount) = match *who == 0 && *of > 4 && amount % 3 == 0 {
+                        true => (FlowKind::Withdrawal, -amount / 50),
+                        false => (FlowKind::Deposit, *amount),
                     };
-                    AttributedFlow {
-                        flow: CapitalFlow::new(
-                            id(&format!("flow-{index}")),
-                            kind,
-                            sessions[*offset],
-                            Cash::from_units(cents * CASH_PER_DOLLAR / 100),
-                        )
-                        .unwrap(),
-                        founder: founder(names[*who]),
-                    }
+                    entry(
+                        format!("flow-{index}"),
+                        kind,
+                        day(*of),
+                        cents(amount),
+                        names[*who],
+                    )
                 })
                 .collect();
-            flows.push(attributed("seed", day(1), 100_000, "founder-a"));
+            flows.push(entry(
+                "seed-a".into(),
+                FlowKind::Deposit,
+                day(1),
+                cents(10_000_000),
+                "founder-a",
+            ));
+            if let Some(seeded) = seed {
+                flows.push(entry(
+                    "seed-b".into(),
+                    FlowKind::Deposit,
+                    day(2),
+                    cents(seeded),
+                    "founder-b",
+                ));
+                if whole {
+                    let drawn = cents(-seeded);
+                    flows.push(entry(
+                        "whole-b".into(),
+                        FlowKind::Withdrawal,
+                        day(whole_on),
+                        drawn,
+                        "founder-b",
+                    ));
+                }
+            }
             let mut observed = BTreeMap::new();
             let mut equity = 0_i128;
-            for (index, session) in sessions.iter().take(20).enumerate() {
+            for (index, session) in sessions().into_iter().enumerate() {
                 let landed: i128 = flows
                     .iter()
-                    .filter(|flow| {
-                        flow.flow.date == *session || (index == 0 && flow.flow.date < *session)
-                    })
+                    .filter(|flow| lands_on(flow, &BTreeMap::new(), session))
                     .map(|flow| flow.flow.amount.units())
                     .sum();
                 equity += landed + equity * drifts[index] / 10_000;
-                observed.insert(*session, Cash::from_units(equity));
+                let read = EquityObserved::new(
+                    session,
+                    Cash::from_units(equity),
+                    session.regular_close(),
+                    CLOSED,
+                );
+                observed.insert(session, read);
             }
             (flows, observed)
         })
     }
 
+    /// Whether the fold through the 29th lands `flow` on `session`, by its own rule.
+    fn lands_on(
+        flow: &AttributedFlow,
+        observed: &BTreeMap<SessionDate, EquityObserved>,
+        session: SessionDate,
+    ) -> bool {
+        landing(&flow.flow, day(4), observed, &calendar(), day(29)) == Ok(Some(session))
+    }
+
     proptest! {
-        /// Flows in any order fold to the same ledger.
+        /// Flows in any order fold to the same ledger or the same refusal.
         #[test]
         fn test_flows_in_any_order_land_in_the_same_units(
             (flows, observed) in scenario(),
@@ -1452,10 +1936,8 @@ mod tests {
                     .wrapping_add(1_442_695_040_888_963_407);
                 shuffled.swap(index, (state >> 33) as usize % (index + 1));
             }
-            let through = sessions()[19];
-            let read = fold(&flows, Inception::Set(day(4)), &observed, &calendar(), through);
-            let reordered = fold(&shuffled, Inception::Set(day(4)), &observed, &calendar(), through);
-            prop_assert!(matches!(read, Ok(Ledger::Folded(_))), "{read:?}");
+            let read = fold(&flows, Inception::Set(day(4)), &observed, &calendar(), day(29));
+            let reordered = fold(&shuffled, Inception::Set(day(4)), &observed, &calendar(), day(29));
             prop_assert_eq!(read, reordered);
         }
 
@@ -1463,16 +1945,22 @@ mod tests {
         /// rounding each flow makes, and the founders' units always sum to those outstanding.
         #[test]
         fn test_unit_issuance_conserves_the_price_per_unit((flows, observed) in scenario()) {
-            let ledger = folded(
-                fold(&flows, Inception::Set(day(4)), &observed, &calendar(), sessions()[19]).unwrap(),
-            );
+            let ledger = match fold(&flows, Inception::Set(day(4)), &observed, &calendar(), day(29)) {
+                Ok(Ledger::Folded(ledger)) => ledger,
+                Ok(Ledger::Listed { .. }) => panic!("the ledger was only listed"),
+                Err(LedgerRefusal::Overdrawn { founder, .. }) => {
+                    prop_assert_eq!(founder.as_str(), "founder-b");
+                    return Ok(());
+                }
+                Err(refusal) => panic!("{refusal}"),
+            };
             let total: i128 = ledger.holdings().values().map(|units| units.millionths()).sum();
             prop_assert_eq!(total, ledger.rows().last().unwrap().units().millionths());
             prop_assert_eq!(ledger.rows().len(), 20);
             for pair in ledger.rows().windows(2) {
                 let (previous, row) = (&pair[0], &pair[1]);
                 let before = row.equity().units() - row.net_flow().units();
-                let landed = flows.iter().filter(|flow| flow.flow.date == row.session()).count() as i128;
+                let landed = flows.iter().filter(|flow| lands_on(flow, &observed, row.session())).count() as i128;
                 // E_T × U_{T-1} against P × U_T, P = E_T − F_T: the price after the flows against before, cross-multiplied.
                 let drift = (row.equity().units() * previous.units().millionths()
                     - before * row.units().millionths())

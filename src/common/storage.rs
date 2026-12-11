@@ -856,6 +856,11 @@ impl SeriesPrefix {
         Self(format!("{CONFIGURATION_ROOT}/{COSTS_ROOT}/{name}/"))
     }
 
+    /// The founders' attribution file's own key, listed to tell its absence from a refused read.
+    pub fn capital_flows() -> Self {
+        Self(ObjectKey::path(&ConfigurationKey::CapitalFlows))
+    }
+
     /// Every shipped session of `host`'s journal.
     pub fn journals(host: Host) -> Self {
         Self(format!(
@@ -1332,6 +1337,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             ObjectKey::path(&ConfigurationKey::CapitalFlows),
+            "configuration/capital_flows.toml"
+        );
+        assert_eq!(
+            SeriesPrefix::capital_flows().as_str(),
             "configuration/capital_flows.toml"
         );
     }

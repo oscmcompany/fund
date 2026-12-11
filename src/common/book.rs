@@ -32,6 +32,9 @@ impl From<Cash> for String {
 }
 
 impl Cash {
+    /// `Cash` units in a dollar, a price tick times a millionth of a share.
+    pub const PER_DOLLAR: i128 = PRICE_SCALE as i128 * SHARE_SCALE as i128;
+
     pub fn from_units(units: i128) -> Self {
         Self(units)
     }
@@ -42,7 +45,7 @@ impl Cash {
 
     /// The amount in dollars, for presentation only: sums belong on `units`.
     pub fn dollars(self) -> f64 {
-        self.0 as f64 / (PRICE_SCALE as f64 * SHARE_SCALE as f64)
+        self.0 as f64 / Self::PER_DOLLAR as f64
     }
 
     /// Only a fill's notional or cost, which is at most the notional: under 10^13 ticks × `u64::MAX` units.

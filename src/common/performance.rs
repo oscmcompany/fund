@@ -1,31 +1,31 @@
 //! The live record's reading of a series of session returns on capital: the mean, the share of sessions lost, the worst
-//! session, the deepest drawdown, and the Sharpe beside the index's over the same sessions. Not `risk`, the pre-trade
-//! guard: this describes trades, it never blocks one.
+//! session, the deepest drawdown, and the Sharpe beside the index's over the same sessions. It is descriptive and gates
+//! nothing: its Sharpe carries no error, and unlike `risk`, the pre-trade guard, it never blocks a trade.
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::Cash;
-use crate::common::capital::NavRow;
+use crate::common::capital::LedgerRow;
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{IndexReading, beside_index};
 use crate::common::time::SessionDate;
 
-/// A session's return on capital, its equity less the flows that landed on it over the last session's equity, so a
-/// deposit is never read as a gain; `None` when the last session held nothing to earn a return on.
-pub fn session_return(previous: Cash, equity: Cash, net_flow: Cash) -> Option<f64> {
-    // The gain is exact in integers; it meets floating point only in the one division.
-    let gain = equity.units() - net_flow.units() - previous.units();
-    (previous.units() > 0).then(|| gain as f64 / previous.units() as f64)
+/// A session's return on capital, the change in the price per unit from `previous` to `row`, so a flow, which moves
+/// the count of units and not their price, is never read as a gain; `None` when either row prices no unit.
+pub fn session_return(previous: &LedgerRow, row: &LedgerRow) -> Option<f64> {
+    let (equity, units) = (row.equity().units(), row.units().millionths());
+    let (previous_equity, previous_units) =
+        (previous.equity().units(), previous.units().millionths());
+    // (E_T / U_T) / (E_{T-1} / U_{T-1}) − 1 cross-multiplied, exact in integers until the one division.
+    let (later, earlier) = (equity * previous_units, previous_equity * units);
+    (previous_equity > 0 && previous_units > 0 && units > 0)
+        .then(|| (later - earlier) as f64 / earlier as f64)
 }
 
 /// Each session's return after the first of `rows`, the one series every metric reads, whichever records built it.
-pub fn returns(rows: &[NavRow]) -> Result<Series, SeriesRefusal> {
+pub fn returns(rows: &[LedgerRow]) -> Result<Series, SeriesRefusal> {
     Series::new(rows.windows(2).map(|pair| {
         let (previous, row) = (&pair[0], &pair[1]);
-        (
-            row.session(),
-            session_return(previous.equity(), row.equity(), row.net_flow()),
-        )
+        (row.session(), session_return(previous, row))
     }))
 }
 
@@ -200,6 +200,7 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::*;
+    use crate::common::book::Cash;
     use crate::common::capital::Units;
     use crate::common::laboratory::sharpe::{BesideIndexRefusal, SharpeRefusal};
 
@@ -208,7 +209,17 @@ mod tests {
     }
 
     fn dollars(amount: i128) -> Cash {
-        Cash::from_units(amount * 1_000_000_000_000)
+        Cash::from_units(amount * Cash::PER_DOLLAR)
+    }
+
+    /// A ledger row of `equity` and `flow` dollars and `units` millionths of a unit.
+    fn row(of: u64, equity: i128, flow: i128, units: i128) -> LedgerRow {
+        LedgerRow::new(
+            day(of),
+            dollars(equity),
+            dollars(flow),
+            Units::from_millionths(units),
+        )
     }
 
     fn series(readings: &[f64]) -> Series {
@@ -228,23 +239,40 @@ mod tests {
     /// A flat account that receives a $10,000 deposit earned nothing, though its equity rose half again.
     #[test]
     fn test_a_deposit_into_a_flat_account_is_no_return() {
+        let previous = row(0, 20_000, 0, 200_000_000);
         assert_eq!(
-            session_return(dollars(20_000), dollars(30_000), dollars(10_000)),
+            session_return(&previous, &row(1, 30_000, 10_000, 300_000_000)),
             Some(0.0)
         );
         assert_eq!(
-            session_return(dollars(20_000), dollars(19_000), dollars(-1_000)),
+            session_return(&previous, &row(1, 19_000, -1_000, 190_000_000)),
             Some(0.0)
         );
-        let earned = session_return(dollars(20_000), dollars(20_200), Cash::default()).unwrap();
+        let earned = session_return(&previous, &row(1, 20_200, 0, 200_000_000)).unwrap();
         assert!(close(earned, 0.01), "{earned}");
         assert_eq!(
-            session_return(Cash::default(), dollars(100), dollars(100)),
+            session_return(&row(0, 0, 0, 0), &row(1, 100, 100, 1_000_000)),
             None
         );
         assert_eq!(
-            session_return(dollars(-5), dollars(100), Cash::default()),
+            session_return(&row(0, -5, 0, 1_000_000), &row(1, 100, 0, 1_000_000)),
             None
+        );
+        assert_eq!(session_return(&previous, &row(1, 0, -20_000, 0)), None);
+    }
+
+    /// A $100 deposit on a session that earned 10% buys 0.909091 units at $110, rounded up a millionth, so the price
+    /// per unit, and the return the metrics read, rises a hair less than 10%.
+    #[test]
+    fn test_a_return_is_the_price_per_unit_after_its_flows_rounding() {
+        let reading = session_return(
+            &row(0, 1_000, 0, 10_000_000),
+            &row(1, 1_200, 100, 10_909_091),
+        )
+        .unwrap();
+        assert!(
+            (reading - 0.099_999_990_833_333_4).abs() < 1e-15,
+            "{reading}"
         );
     }
 
@@ -252,17 +280,16 @@ mod tests {
     /// the third under a $121 deposit that bought one unit at $121.
     #[test]
     fn test_the_ledgers_returns_are_its_price_per_unit_changes() {
-        let units = Units::from_millionths;
         let rows = [
-            NavRow::new(day(3), dollars(1_000), Cash::default(), units(10_000_000)),
-            NavRow::new(day(4), dollars(1_100), Cash::default(), units(10_000_000)),
-            NavRow::new(day(5), dollars(1_331), dollars(121), units(11_000_000)),
+            row(3, 1_000, 0, 10_000_000),
+            row(4, 1_100, 0, 10_000_000),
+            row(5, 1_331, 121, 11_000_000),
         ];
         let read = returns(&rows).unwrap();
         let sessions: Vec<SessionDate> = read.readings().keys().copied().collect();
         assert_eq!(sessions, [day(4), day(5)]);
         for (pair, reading) in rows.windows(2).zip(read.readings().values()) {
-            let moved = pair[1].nav_per_unit().unwrap() / pair[0].nav_per_unit().unwrap() - 1.0;
+            let moved = pair[1].price_per_unit().unwrap() / pair[0].price_per_unit().unwrap() - 1.0;
             assert!(close(reading.unwrap(), 0.1), "{reading:?}");
             assert!(
                 close(reading.unwrap(), moved),

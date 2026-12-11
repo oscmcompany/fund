@@ -387,11 +387,20 @@ COMMENT ON COLUMN verdicts."commit" IS 'Git sha the binary that journaled the ve
 COMMENT ON COLUMN verdicts.run_id IS 'The study run that journaled the verdict.';
 
 -- Every fill the trader journaled, once, under the first record of it: the immutable trade record. A fill of an order
--- a run submitted carries the commit that decided it; one no run followed, as a backstop's close, carries none.
+-- a run submitted carries the commit that decided it; one no run followed, as a backstop's close, carries none. Each
+-- carries Alpaca's order id, from its order's acknowledgement when the fill record names none.
 CREATE OR REPLACE VIEW trades AS
 WITH records AS (
     SELECT * FROM sessions('profile_bucket', 'records/journal/producer=trader/')
-    WHERE event_type IN ('order_submitted', 'order_filled', 'fill_uncosted')
+    WHERE event_type IN ('order_submitted', 'order_acknowledged', 'order_filled', 'fill_uncosted')
+),
+acknowledged AS (
+    SELECT
+        payload ->> '$.client_order_id' AS client_order_id,
+        min(payload ->> '$.broker_order_id') AS broker_order_id
+    FROM records
+    WHERE event_type = 'order_acknowledged'
+    GROUP BY ALL
 ),
 submitted AS (
     SELECT
@@ -411,23 +420,28 @@ fills AS (
         millionths(payload ->> '$.shares') AS shares,
         millionths(payload ->> '$.price') AS price,
         records.payload ->> '$.client_order_id' AS client_order_id,
+        coalesce(records.payload ->> '$.broker_order_id', acknowledged.broker_order_id) AS broker_order_id,
         submitted.decided_commit,
         records.timestamp AS journaled_at,
         records."commit" AS journaled_commit,
         records.run_id
     FROM records
     LEFT JOIN submitted ON submitted.client_order_id = (records.payload ->> '$.client_order_id')
+    LEFT JOIN acknowledged ON acknowledged.client_order_id = (records.payload ->> '$.client_order_id')
     WHERE records.event_type IN ('order_filled', 'fill_uncosted')
 )
 SELECT * FROM fills
 QUALIFY row_number() OVER (PARTITION BY fill_id ORDER BY journaled_at, run_id) = 1;
 
--- The account's equity as each trader run observed it when it ended; the session's last observation is the ledger's.
+-- The account's equity as each trader run observed it when it ended, and how it ended; the ledger folds each session's
+-- last observation, which a run that halted or stopped took before the close.
 CREATE OR REPLACE VIEW equity AS
 SELECT
     timestamp,
     CAST(payload ->> '$.session' AS DATE) AS session,
     trillionths(payload ->> '$.equity') AS equity,
+    CAST(payload ->> '$.observed_at' AS TIMESTAMPTZ) AS observed_at,
+    payload ->> '$.ending' AS ending,
     "commit",
     run_id
 FROM sessions('profile_bucket', 'records/journal/producer=trader/')
@@ -444,12 +458,15 @@ SELECT
     flow ->> '$.id' AS id,
     flow ->> '$.kind' AS kind,
     CAST(flow ->> '$.date' AS DATE) AS date,
+    CAST(flow ->> '$.known_at' AS TIMESTAMPTZ) AS known_at,
     trillionths(flow ->> '$.amount') AS amount,
+    flow ->> '$.reported_sign' AS reported_sign,
     min(timestamp) AS first_read_at
 FROM read
 GROUP BY ALL;
 
--- The unit ledger's row each trader run folded through its session, the price per unit derived as equity over units.
+-- The unit ledger's row as each trader run folded it, one row per run rather than per session, the price per unit
+-- derived as equity over units; a session's later run refolds the whole ledger, so its row supersedes an earlier one.
 CREATE OR REPLACE VIEW ledger AS
 SELECT
     timestamp,
@@ -458,8 +475,9 @@ SELECT
     trillionths(payload ->> '$.row.equity') AS equity,
     trillionths(payload ->> '$.row.net_flow') AS net_flow,
     millionths(payload ->> '$.row.units') AS units,
-    trillionths(payload ->> '$.row.equity') / nullif(millionths(payload ->> '$.row.units'), 0) AS nav_per_unit,
+    trillionths(payload ->> '$.row.equity') / nullif(millionths(payload ->> '$.row.units'), 0) AS price_per_unit,
     payload -> '$.holdings' AS holdings,
+    payload -> '$.priced_before_close' AS priced_before_close,
     "commit",
     run_id
 FROM sessions('profile_bucket', 'records/journal/producer=trader/')
