@@ -255,18 +255,21 @@ impl CovarianceModel {
             }
             let center = mean(points.iter().map(|(_, value, _)| *value));
             let market_center = mean(points.iter().map(|(_, _, market)| *market));
-            series.insert(
-                symbol.clone(),
-                Series {
-                    industry,
-                    points: points
-                        .into_iter()
-                        .map(|(index, value, market)| {
-                            (index, value - center, market - market_center)
-                        })
-                        .collect(),
-                },
-            );
+            let points: Vec<(usize, f64, f64)> = points
+                .into_iter()
+                .map(|(index, value, market)| (index, value - center, market - market_center))
+                .collect();
+            // A market varying by less than its square can hold would divide the beta by zero and poison the shrinkage.
+            if points
+                .iter()
+                .map(|(_, _, market)| market * market)
+                .sum::<f64>()
+                == 0.0
+            {
+                unmeasured.insert(symbol.clone(), Unmeasured::FlatMarket { observations });
+                continue;
+            }
+            series.insert(symbol.clone(), Series { industry, points });
         }
         if series.is_empty() {
             return Err(CovarianceRefusal::NoMeasuredNames {
@@ -1077,6 +1080,115 @@ mod tests {
         );
     }
 
+    /// A name traded only while the market moved by subnormal amounts, whose squares underflow to zero, is unmeasured
+    /// rather than a beta of NaN that the shrinkage spreads to every name.
+    #[test]
+    fn test_a_market_spread_that_underflows_is_flat() {
+        let (mut periods, mut industries) = panel(10);
+        for (index, period) in periods.iter_mut().enumerate().skip(4).take(3) {
+            *period = Period::new(
+                period.known_at,
+                simple(1e-200 * (index as f64)),
+                period.returns.clone(),
+            );
+            insert(period, "GGG", 0.01 * wobble(20, index as u64));
+        }
+        industries.insert(symbol("GGG"), Industry::Other);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        assert_eq!(
+            model.loading(&symbol("GGG")),
+            Err(CovarianceAbsence::Unmeasured {
+                symbol: symbol("GGG"),
+                cause: Unmeasured::FlatMarket { observations: 3 }
+            })
+        );
+        assert!(model.loading(&symbol("AAA")).unwrap().market().is_finite());
+    }
+
+    /// Two names loaded on one industry over four shared periods, mirror images so both shrink to one residual: their
+    /// residual's sampling variance reads one degree of freedom, four less a mean, a beta and the loading.
+    #[test]
+    fn test_a_loaded_residual_reads_three_fewer_degrees_of_freedom() {
+        let markets = [0.01, -0.01, 0.02, -0.02];
+        let offsets = [0.003, 0.001, -0.002, 0.004];
+        let periods: Vec<Period> = (0..4)
+            .map(|index| {
+                let (market, offset) = (markets[index], offsets[index]);
+                period(
+                    index as i64,
+                    market,
+                    &[("AAA", market + offset), ("BBB", market - offset)],
+                )
+            })
+            .collect();
+        let industries = BTreeMap::from([
+            (symbol("AAA"), Industry::Energy),
+            (symbol("BBB"), Industry::Energy),
+        ]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        let loading = model.loading(&symbol("AAA")).unwrap();
+        assert!(loading.industry_loading().is_ok());
+        let freedom = 2.0 * loading.residual().powi(2) / loading.error().residual.powi(2);
+        assert!((freedom - 1.0).abs() < 0.01, "{freedom}");
+    }
+
+    /// Two names whose cross term sums to 112,485,328.49999999 squared millionths in one order and 112,485,328.5 in the
+    /// transposed one: pricing the pair once keeps both entries on one side of the rounding.
+    #[test]
+    fn test_a_pair_priced_in_transposed_orders_rounds_to_one_entry() {
+        let (energy, finance) = (
+            factor_index(Industry::Energy),
+            factor_index(Industry::Finance),
+        );
+        let mut factors = [[0.0; FACTORS]; FACTORS];
+        factors[0][0] = 0.000_115_096;
+        factors[energy][energy] = 0.000_327_664_7;
+        factors[finance][finance] = 0.000_318_561_5;
+        for (row, column, value) in [
+            (0, energy, -0.000_039_240_8),
+            (0, finance, -0.000_034_181),
+            (energy, finance, 0.000_036_447_2),
+        ] {
+            factors[row][column] = value;
+            factors[column][row] = value;
+        }
+        let loading = |industry: Industry, market: f64, industry_loading: f64| Loading {
+            industry,
+            market,
+            market_error: 0.0,
+            industry_loading: Ok(IndustryLoading {
+                loading: industry_loading,
+                error: 0.0,
+            }),
+            residual: 0.0,
+            residual_error: 0.0,
+            explained: 0.0,
+        };
+        let (first, second) = (
+            loading(Industry::Energy, 1.059, 0.875),
+            loading(Industry::Finance, 1.321, 0.736),
+        );
+        let model = CovarianceModel {
+            known_at: at(0),
+            loadings: BTreeMap::from([(symbol("AAA"), first), (symbol("BBB"), second)]),
+            factors,
+            unmeasured: BTreeMap::new(),
+        };
+        let scaled = |value: f64| value * RETURN_SCALE * RETURN_SCALE;
+        assert_eq!(
+            (
+                scaled(model.between(&first, &second, false)).round(),
+                scaled(model.between(&second, &first, false)).round(),
+            ),
+            (112_485_328.0, 112_485_329.0)
+        );
+        let covariance = model.priced(&[symbol("AAA"), symbol("BBB")]).unwrap();
+        assert_eq!(
+            (covariance.entry(0, 1), covariance.entry(1, 0)),
+            (112_485_328, 112_485_328)
+        );
+    }
+
     #[test]
     fn test_too_few_periods_a_flat_market_or_no_measured_name_refuse_the_fit() {
         let (periods, industries) = panel(10);
@@ -1331,6 +1443,42 @@ mod tests {
         assert_eq!(shrink(&[(3.0, 1.0)]), vec![3.0]);
     }
 
+    /// The determinant of a square integer matrix by fraction-free elimination, exact while its minors fit in `i128`.
+    fn determinant(mut matrix: Vec<Vec<i128>>) -> i128 {
+        let size = matrix.len();
+        let (mut sign, mut previous) = (1, 1);
+        for pivot in 0..size {
+            let Some(swap) = (pivot..size).find(|row| matrix[*row][pivot] != 0) else {
+                return 0;
+            };
+            if swap != pivot {
+                matrix.swap(swap, pivot);
+                sign = -sign;
+            }
+            for row in pivot + 1..size {
+                for column in pivot + 1..size {
+                    matrix[row][column] = (matrix[row][column] * matrix[pivot][pivot]
+                        - matrix[row][pivot] * matrix[pivot][column])
+                        / previous;
+                }
+            }
+            previous = matrix[pivot][pivot];
+        }
+        sign * matrix[size - 1][size - 1]
+    }
+
+    #[test]
+    fn test_a_determinant_is_exact() {
+        assert_eq!(
+            [
+                determinant(vec![vec![4, 2], vec![2, 1]]),
+                determinant(vec![vec![0, 1], vec![1, 0]]),
+                determinant(vec![vec![2, 0, 1], vec![1, 3, 2], vec![1, 1, 2]]),
+            ],
+            [0, -1, 6]
+        );
+    }
+
     proptest! {
         /// Shrinkage moves no estimate away from the cross-sectional mean and never past it.
         #[test]
@@ -1361,14 +1509,14 @@ mod tests {
             }
         }
 
-        /// Every book's variance under a priced covariance is nonnegative, on names nearly collinear with the market.
+        /// Every principal minor of a priced covariance is nonnegative, so it is positive semidefinite, on names nearly
+        /// collinear with the market.
         #[test]
         fn property_a_priced_covariance_is_positive_semidefinite(
             periods in 3_u64..40,
-            names in prop::collection::vec((0.5..1.5_f64, 0.0..0.000_001_f64, 0_usize..3), 2..6),
-            weights in prop::collection::vec(-1_000_i128..1_000, 6),
+            names in prop::collection::vec((0.5..1.5_f64, 0.0..0.000_001_f64, 0_usize..3), 2..5),
         ) {
-            let raws = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"];
+            let raws = ["AAA", "BBB", "CCC", "DDD"];
             let rows: Vec<Period> = (0..periods)
                 .map(|index| {
                     let market = 0.01 * wobble(1, index);
@@ -1392,13 +1540,14 @@ mod tests {
             let model = CovarianceModel::fit(&rows, placed(&industries), at(1_000)).unwrap();
             let symbols: Vec<Symbol> = industries.keys().cloned().collect();
             let covariance = model.priced(&symbols).unwrap();
-            let mut variance = 0_i128;
-            for (row, first) in weights.iter().take(symbols.len()).enumerate() {
-                for (column, second) in weights.iter().take(symbols.len()).enumerate() {
-                    variance += first * second * i128::from(covariance.entry(row, column));
-                }
+            for subset in 1_usize..1 << symbols.len() {
+                let chosen: Vec<usize> = (0..symbols.len()).filter(|index| subset >> index & 1 == 1).collect();
+                let minor = chosen
+                    .iter()
+                    .map(|row| chosen.iter().map(|column| i128::from(covariance.entry(*row, *column))).collect())
+                    .collect();
+                prop_assert!(determinant(minor) >= 0, "{subset} {covariance:?}");
             }
-            prop_assert!(variance >= 0, "{variance} {covariance:?}");
         }
 
         /// Doubling every return quadruples every entry, up to each entry's rounding and the variances' fixed margin.
