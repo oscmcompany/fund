@@ -1476,7 +1476,7 @@ mod tests {
                     id,
                     order.clone(),
                     earlier,
-                    std::time::Duration::from_millis(1),
+                    1_000,
                     Acknowledgement::Answered,
                 )),
             )

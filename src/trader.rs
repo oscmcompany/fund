@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use crate::broker::Broker;
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::cost::model::CostModel;
+use crate::common::decision::read_trailing_spread;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::{EntryWindow, Horizon};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
@@ -1018,7 +1019,13 @@ impl<D: Decide> Session<D> {
         );
         self.viability = self.viability.combine(decided.tally());
         let wanted = decided.target();
-        let admitted = admitted_spreads(&decided);
+        let fold = self.live.fold();
+        let at = fold
+            .folded_through()
+            .map_or(trigger.at(), |folded| folded.max(trigger.at()));
+        let admitted = admitted_spreads(&decided, |symbol| {
+            decision_trailing(trigger, symbol, || fold.read(symbol, at).ok())
+        });
         let phase = self.calendar.phase_at(now);
         let mut losses = std::mem::take(&mut self.losses);
         let barred = losses.bar(&self.settings.limits, |symbol| {
@@ -1265,16 +1272,39 @@ impl<D: Decide> Session<D> {
     }
 }
 
-/// The trailing spread each entry `decided` admitted priced its exit at, by name.
-fn admitted_spreads(decided: &Decided) -> BTreeMap<Symbol, Spread> {
+/// The trailing spread each entry `decided` admitted priced its exit at, by name, and for an entry on the paper
+/// account's licence the one `measured` reads at the decision, absent when unmeasured.
+fn admitted_spreads(
+    decided: &Decided,
+    measured: impl Fn(&Symbol) -> Option<Spread>,
+) -> BTreeMap<Symbol, Spread> {
     decided
         .wants()
         .iter()
         .filter_map(|(symbol, want)| match want {
             Want::Enter { admitted, .. } => Some((symbol.clone(), admitted.expected().trailing())),
-            Want::Keep(_) | Want::Exercise { .. } => None,
+            Want::Exercise { .. } => measured(symbol).map(|spread| (symbol.clone(), spread)),
+            Want::Keep(_) => None,
         })
         .collect()
+}
+
+/// The trailing spread a decision at `trigger` measures for `symbol`, the value `assess` would price an exit at: the
+/// triggering read's for its own name, and otherwise that of the read `off_trigger` takes; none when unmeasured.
+fn decision_trailing(
+    trigger: Trigger<'_>,
+    symbol: &Symbol,
+    off_trigger: impl FnOnce() -> Option<Read>,
+) -> Option<Spread> {
+    let taken;
+    let read = match trigger {
+        Trigger::Read(read) if read.symbol() == symbol => read,
+        Trigger::Read(_) | Trigger::Bar { .. } => {
+            taken = off_trigger()?;
+            &taken
+        }
+    };
+    read_trailing_spread(read, &read.touch().standing()?)
 }
 
 /// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it,
@@ -2815,7 +2845,7 @@ mod tests {
                 admitted,
             )
             .unwrap();
-        let admitted = admitted_spreads(&decided);
+        let admitted = admitted_spreads(&decided, |_| None);
         assert_eq!(
             admitted,
             BTreeMap::from([(name.clone(), Spread::from_ticks(30_000))])
@@ -2830,6 +2860,122 @@ mod tests {
         assert_eq!(
             submitted.admitted_spread(),
             Some(Spread::from_ticks(30_000))
+        );
+    }
+
+    /// A paper entry journals the trailing spread read at its decision, 30 basis points here, so the refit folds its exit
+    /// at that spread, while a name whose spread is unmeasured journals none and its exit stays uncosted.
+    #[test]
+    fn test_a_paper_exit_is_folded_at_its_entrys_trailing_spread() {
+        use crate::common::cost::refit::{Uncosted, costed};
+        use crate::common::decision::fixtures;
+        use crate::common::fold::event::EventNumber;
+        use crate::common::fold::read::{Feature, Features, Unmeasured};
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::{OrderFilled, OrderSubmitted, Pricing};
+        let (name, unmeasured) = (fixtures::symbol("AAA"), fixtures::symbol("BBB"));
+        let quote = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let decision = Read::new(
+            name.clone(),
+            EventNumber::FIRST,
+            fixtures::instant(1),
+            quote,
+            Features::measure(|feature| match feature == Feature::ScreenTrailingSpread {
+                true => Ok(30.0),
+                false => Err(Unmeasured::BeforeFirstLookback),
+            }),
+            crate::common::fold::halt::HaltState::Trading,
+        );
+        let target = Target::new(BTreeMap::from([
+            (name.clone(), Shares::whole(1).unwrap()),
+            (unmeasured.clone(), Shares::whole(1).unwrap()),
+        ]));
+        let decided = Decided::exercised(&target, Paper::attested());
+        let admitted = admitted_spreads(&decided, |symbol| {
+            decision_trailing(Trigger::Read(&decision), symbol, || None)
+        });
+        assert_eq!(
+            admitted,
+            BTreeMap::from([(name.clone(), Spread::from_ticks(30_000))])
+        );
+        let run = RunId::new(Uuid::from_u128(1));
+        let submitted = |sequence: u32, order: &crate::common::strategy::Order| {
+            let request = OrderRequest::priced(
+                order.clone(),
+                ClientOrderId::new(run, sequence),
+                Pricing::of(order, quote).unwrap(),
+            );
+            Observation::OrderSubmitted(OrderSubmitted::of(
+                &request,
+                quote,
+                admitted.get(order.symbol()).copied(),
+            ))
+        };
+        let filled = |sequence: u32, fill: &str| {
+            Observation::OrderFilled(OrderFilled::new(
+                ClientOrderId::new(run, sequence),
+                crate::common::order::FillId::new(fill.to_string()),
+                fixtures::instant(2),
+                Shares::whole(1).unwrap(),
+                Price::from_ticks(fixtures::touch().bid().ticks()).unwrap(),
+            ))
+        };
+        let entries = orders(&Book::default(), &target);
+        let held = entries.iter().fold(Book::default(), |book, order| {
+            book.combine(Book::of(
+                &Fill::new(
+                    fixtures::instant(1),
+                    order.symbol().clone(),
+                    order.side(),
+                    order.shares(),
+                    fixtures::touch().ask(),
+                    DollarVolume::default(),
+                )
+                .unwrap(),
+            ))
+        });
+        let exits = orders(&held, &Target::new(BTreeMap::<Symbol, Shares>::new()));
+        let mut observations = Vec::new();
+        for (sequence, order) in entries.iter().enumerate() {
+            observations.push(submitted(sequence as u32, order));
+        }
+        for (index, order) in exits.iter().enumerate() {
+            let sequence = 10 + index as u32;
+            observations.push(submitted(sequence, order));
+            observations.push(filled(sequence, &format!("exit-{index}")));
+        }
+        let lines: Vec<String> = observations
+            .into_iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                Record::new(
+                    run,
+                    std::num::NonZeroU64::new(index as u64 + 1).unwrap(),
+                    fixtures::instant(2),
+                    None,
+                    observation,
+                )
+                .encode()
+            })
+            .collect();
+        let session = SessionDate::at(fixtures::instant(2));
+        let costed = costed(&[(session, read(&lines.join("\n")))], &BTreeSet::new());
+        assert_eq!(
+            costed
+                .fills()
+                .iter()
+                .map(|fill| (fill.symbol().clone(), fill.spread()))
+                .collect::<Vec<_>>(),
+            [(name, Spread::from_ticks(30_000))]
+        );
+        assert_eq!(
+            costed
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(Uncosted::NoAdmittedSpread, 1)]
         );
     }
 

@@ -563,6 +563,11 @@ struct Executed {
     executed: Shares,
 }
 
+/// `elapsed` in whole microseconds, saturating at `u64::MAX`.
+fn microseconds(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// One order followed: what to journal, in order, its outcome, and its execution when its fills are still to be read.
 type Followed = (Vec<Observation>, OrderOutcome, Option<Executed>);
 
@@ -618,7 +623,7 @@ async fn follow(broker: &impl Broker, request: &OrderRequest, patience: Patience
         id,
         submitted.id().clone(),
         sent_at,
-        started.elapsed(),
+        microseconds(started.elapsed()),
         acknowledgement,
     ))];
     let order = request.order();
@@ -1446,6 +1451,13 @@ mod tests {
             events[3..],
             ["order_closed", "order_filled", "order_filled"]
         );
+    }
+
+    /// A round trip counts whole microseconds and saturates past what a `u64` holds rather than wrapping.
+    #[test]
+    fn test_a_round_trip_saturates_in_microseconds() {
+        assert_eq!(microseconds(Duration::from_nanos(250_000_999)), 250_000);
+        assert_eq!(microseconds(Duration::MAX), u64::MAX);
     }
 
     /// Fills that sum past the execution are unmatched as over it, not short of it.
