@@ -216,6 +216,8 @@ pub struct DriftRead {
     tally: DriftTally,
     net: Option<Cash>,
     admitted: u64,
+    /// Lines the read could not parse or type, so a partial journal never reads as a whole one.
+    unread: u64,
 }
 
 /// The drift read of `session` from its journal `lines`: an order on the side of its run's last journaled admitted
@@ -227,15 +229,20 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
     let mut fills: BTreeMap<FillId, (Side, Priced, Shares, Price)> = BTreeMap::new();
     let mut tally = DriftTally::empty();
     let mut valued: (Option<Cash>, u64) = (None, 0);
-    let read = lines.iter().filter_map(|line| match line {
-        ReadLine::Read(line) => Some(line),
-        ReadLine::Unreadable { .. } => None,
-    });
-    for line in read {
+    let mut unread: u64 = 0;
+    for line in lines {
+        let line = match line {
+            ReadLine::Read(line) => line,
+            ReadLine::Unreadable { .. } => {
+                unread = unread.saturating_add(1);
+                continue;
+            }
+        };
         if run.replace(line.run_id()) != Some(line.run_id()) {
             admitted.clear();
         }
         let Ok(observation) = line.typed() else {
+            unread = unread.saturating_add(1);
             continue;
         };
         match observation {
@@ -329,6 +336,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         tally: tally.combine(unjournaled),
         net,
         admitted,
+        unread,
     }
 }
 
@@ -662,6 +670,7 @@ mod tests {
                 },
                 net: Some(Cash::from_units(9_000)),
                 admitted: 3,
+                unread: 0,
             }
         );
         assert_eq!(
@@ -677,6 +686,7 @@ mod tests {
                 },
                 "net": "9000",
                 "admitted": 3,
+                "unread": 0,
             })
         );
     }
@@ -691,6 +701,23 @@ mod tests {
                 tally: DriftTally::empty(),
                 net: None,
                 admitted: 0,
+                unread: 0,
+            }
+        );
+    }
+
+    /// A line that does not read is counted, so a partial journal never reads as a whole one.
+    #[test]
+    fn test_an_unreadable_line_is_counted() {
+        let lines = [crate::common::journal::read_one(1, "not a journal line")];
+        assert_eq!(
+            drift(day(), &lines),
+            DriftRead {
+                session: day(),
+                tally: DriftTally::empty(),
+                net: None,
+                admitted: 0,
+                unread: 1,
             }
         );
     }

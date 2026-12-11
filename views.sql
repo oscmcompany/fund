@@ -291,7 +291,8 @@ SELECT
     markout / nullif(forecast, 0) AS realized,
     trillionths(payload ->> '$.net') AS net,
     CAST(payload ->> '$.admitted' AS UBIGINT) AS admitted,
-    net / nullif(admitted, 0) AS net_per_decision
+    net / nullif(admitted, 0) AS net_per_decision,
+    CAST(payload ->> '$.unread' AS UBIGINT) AS unread
 FROM sessions('profile_bucket', 'records/journal/producer=trader/')
 WHERE event_type = 'drift_read'
 QUALIFY row_number() OVER (PARTITION BY session ORDER BY timestamp DESC) = 1;
