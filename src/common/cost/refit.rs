@@ -467,10 +467,6 @@ fn cost(
 pub enum RefitRefusal {
     #[error("the journal of {session} did not read: {cause}")]
     JournalUnread { session: SessionDate, cause: String },
-    /// A trading session's journal is neither on this host nor shipped, so the refit stops rather than fold around
-    /// the fills its runs may have made.
-    #[error("the journal of {session} is neither on this host nor shipped")]
-    JournalAbsent { session: SessionDate },
     #[error("the stored versions were not listed: {cause}")]
     VersionsUnlisted { cause: String },
     #[error("version {version} was not read: {cause}")]
@@ -520,6 +516,10 @@ pub struct CostModelRefitted {
     /// Absent from a record journaled before records named their reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reach: Option<Reach>,
+    /// The trading days in reach whose journal was neither on the host nor shipped, so held no runs to fold; absent
+    /// from a record journaled before records named them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    absent: Option<BTreeSet<SessionDate>>,
     runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
     costed: u64,
     uncosted: Tally<Uncosted>,
@@ -527,11 +527,13 @@ pub struct CostModelRefitted {
 }
 
 impl CostModelRefitted {
-    /// The record of `model` stored as `refit`, folded from `prior` with `costed` read from the journals `reach` began at.
+    /// The record of `model` stored as `refit`, folded from `prior` with `costed` read from the journals `reach` began
+    /// at, skipping the trading days in `absent` that had none.
     pub fn new(
         prior: CostPin,
         refit: CostPin,
         reach: Reach,
+        absent: BTreeSet<SessionDate>,
         model: &CostModel,
         costed: &Costed,
     ) -> Self {
@@ -539,6 +541,7 @@ impl CostModelRefitted {
             prior,
             refit,
             reach: Some(reach),
+            absent: Some(absent),
             runs: costed.runs.clone(),
             costed: costed.fills.len() as u64,
             uncosted: costed.uncosted.clone(),
@@ -557,6 +560,11 @@ impl CostModelRefitted {
     /// Where the refit's reading began, none for a record journaled before records named it.
     pub fn reach(&self) -> Option<&Reach> {
         self.reach.as_ref()
+    }
+
+    /// The trading days the refit skipped with no journal, none for a record journaled before records named them.
+    pub fn absent(&self) -> Option<&BTreeSet<SessionDate>> {
+        self.absent.as_ref()
     }
 
     pub fn estimates(&self) -> &[KeyedEstimate] {
@@ -580,19 +588,21 @@ pub enum Refitting {
 }
 
 /// Refits `model`, stored as `prior`, with the `costed` fills into version `key`, naming `prior`, `session` and the runs
-/// folded by their sessions, and journaling where `reach` began; the writer both cost rules share.
+/// folded by their sessions, and journaling where `reach` began and the trading days `absent` skipped; the writer both
+/// cost rules share.
 pub fn refit_into(
     prior: CostPin,
     model: &CostModel,
     key: CostKey,
     costed: &Costed,
     reach: Reach,
+    absent: BTreeSet<SessionDate>,
     session: SessionDate,
 ) -> NextVersion {
     let refit = model.refit(&costed.fills);
     let bytes = refit.encode_folding(&costed.folding(prior.clone(), session));
     let pin = CostPin::of(key.clone(), &bytes);
-    let refitted = CostModelRefitted::new(prior, pin, reach, &refit, costed);
+    let refitted = CostModelRefitted::new(prior, pin, reach, absent, &refit, costed);
     NextVersion {
         key,
         bytes,
@@ -648,11 +658,12 @@ pub fn reached(
 
 /// Under the exact pin, refits the newest of `versions` from `pin`'s on with the fills `journals` hold from where
 /// `reach` began of every run no version names, into the version after it; `versions` are those a `Walk` for `today`
-/// read.
+/// read, and `absent` the trading days skipped with no journal.
 pub fn next_version(
     pin: &CostPin,
     versions: &[(CostKey, Vec<u8>)],
     reach: Reach,
+    absent: BTreeSet<SessionDate>,
     journals: &[(SessionDate, Vec<ReadLine>)],
     today: SessionDate,
 ) -> Result<Refitting, RefitRefusal> {
@@ -665,7 +676,7 @@ pub fn next_version(
     let (prior, model) = newest(versions, pin)?;
     let key = after(prior.key())?;
     Ok(Refitting::Next(Box::new(refit_into(
-        prior, &model, key, &costed, reach, today,
+        prior, &model, key, &costed, reach, absent, today,
     ))))
 }
 
@@ -1437,7 +1448,7 @@ mod tests {
                      journals: &[(SessionDate, Vec<ReadLine>)],
                      today: SessionDate| {
             let reached = reach(today, stored, journals);
-            match next_version(&pin, stored, reached, journals, today).unwrap() {
+            match next_version(&pin, stored, reached, BTreeSet::new(), journals, today).unwrap() {
                 Refitting::Next(next) => *next,
                 Refitting::NothingCosted { uncosted } => panic!("{uncosted:?}"),
             }
@@ -1525,8 +1536,15 @@ mod tests {
         let newest_first = [earlier_version.clone(), root.clone()];
         let reached = reach(day(6), &newest_first, &today(&lines));
         assert_eq!(reached, Reach::Refitted { session: day(5) });
-        let next = match next_version(&pin, &newest_first, reached.clone(), &today(&lines), day(6))
-            .unwrap()
+        let next = match next_version(
+            &pin,
+            &newest_first,
+            reached.clone(),
+            BTreeSet::new(),
+            &today(&lines),
+            day(6),
+        )
+        .unwrap()
         {
             Refitting::Next(next) => next,
             Refitting::NothingCosted { uncosted } => panic!("{uncosted:?}"),
@@ -1563,6 +1581,7 @@ mod tests {
                 &pin,
                 &newest_first,
                 reached.clone(),
+                BTreeSet::new(),
                 &today(&unfilled),
                 day(6)
             ),
@@ -1571,7 +1590,14 @@ mod tests {
             })
         );
         assert_eq!(
-            next_version(&pin, &[], reached.clone(), &today(&lines), day(6)),
+            next_version(
+                &pin,
+                &[],
+                reached.clone(),
+                BTreeSet::new(),
+                &today(&lines),
+                day(6)
+            ),
             Err(RefitRefusal::VersionAbsent {
                 version: NonZeroU32::MIN
             })
@@ -1582,6 +1608,7 @@ mod tests {
                 &other,
                 std::slice::from_ref(&root),
                 reached,
+                BTreeSet::new(),
                 &today(&lines),
                 day(6)
             ),
@@ -1608,11 +1635,17 @@ mod tests {
         let pin = CostPin::of(versions[1].0.clone(), &versions[1].1);
         let prior = |versions: &[(CostKey, Vec<u8>)]| {
             let reached = reach(day(6), versions, &today(&lines));
-            next_version(&pin, versions, reached, &today(&lines), day(6)).map(|refitting| {
-                match refitting {
-                    Refitting::Next(next) => next.refitted.prior().clone(),
-                    Refitting::NothingCosted { uncosted } => panic!("{uncosted:?}"),
-                }
+            next_version(
+                &pin,
+                versions,
+                reached,
+                BTreeSet::new(),
+                &today(&lines),
+                day(6),
+            )
+            .map(|refitting| match refitting {
+                Refitting::Next(next) => next.refitted.prior().clone(),
+                Refitting::NothingCosted { uncosted } => panic!("{uncosted:?}"),
             })
         };
         assert_eq!(
@@ -1814,10 +1847,18 @@ mod tests {
         );
         let prior_pin = prior.pin(CostKey::new(name, NonZeroU32::MIN));
         let reach = Reach::Refitted { session: day(5) };
-        let refitted = CostModelRefitted::new(prior_pin, pin.clone(), reach, &opened, &costed);
+        let refitted = CostModelRefitted::new(
+            prior_pin,
+            pin.clone(),
+            reach,
+            BTreeSet::from([day(2)]),
+            &opened,
+            &costed,
+        );
         assert_eq!(refitted.refit(), &pin);
         let journaled = serde_json::to_value(&refitted).unwrap();
         assert_eq!(journaled["costed"], 40);
+        assert_eq!(journaled["absent"], serde_json::json!(["2026-10-02"]));
         assert_eq!(
             journaled["reach"],
             serde_json::json!({"since": "refitted", "session": "2026-10-05"})

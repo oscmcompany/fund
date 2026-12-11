@@ -510,19 +510,28 @@ impl SessionLines {
             Self::Absent => Vec::new(),
         }
     }
+}
 
-    /// The lines a refit folds for `session`, refusing a trading day of `calendar` found in neither place.
-    fn required(
-        self,
-        session: SessionDate,
-        calendar: &TradingCalendar,
-    ) -> Result<Vec<ReadLine>, RefitRefusal> {
-        match (self, calendar.is_trading_day(session)) {
-            (Self::Absent, true) => Err(RefitRefusal::JournalAbsent { session }),
-            (Self::Absent, false) => Ok(Vec::new()),
-            (Self::Local(lines) | Self::Shipped(lines), true | false) => Ok(lines),
+/// The lines a refit folds from `found`, each by its session, and the trading days of `calendar` found in neither
+/// place, which held no runs to fold and are skipped; an absent day the calendar does not trade is not named.
+fn fold_sessions(
+    found: Vec<(SessionDate, SessionLines)>,
+    calendar: &TradingCalendar,
+) -> (Vec<(SessionDate, Vec<ReadLine>)>, BTreeSet<SessionDate>) {
+    let mut journals = Vec::new();
+    let mut absent = BTreeSet::new();
+    for (session, lines) in found {
+        match (lines, calendar.is_trading_day(session)) {
+            (SessionLines::Absent, true) => {
+                absent.insert(session);
+            }
+            (SessionLines::Absent, false) => {}
+            (SessionLines::Local(lines) | SessionLines::Shipped(lines), true | false) => {
+                journals.push((session, lines));
+            }
         }
     }
+    (journals, absent)
 }
 
 /// Reads and opens each model the playbook pins and an entry reads, by the family the entry names.
@@ -1157,16 +1166,18 @@ async fn refit_and_write(
             let since = stored.as_ref().map_or(today, |(_, reach)| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
             let (versions, reach) = stored?;
-            let journals = session_journals(profile, journal, calendar, reach.since(), today).await?;
-            next_version(pin, &versions, reach, &journals, today)?
+            let (journals, absent) =
+                session_journals(profile, journal, calendar, reach.since(), today).await?;
+            next_version(pin, &versions, reach, absent, &journals, today)?
         }
         CostChosen::Lineage(followed) => {
             let reach = reach(&followed.walk(today), journal, today);
             let since = reach.as_ref().map_or(today, |reach| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
             let reach = reach?;
-            let journals = session_journals(profile, journal, calendar, reach.since(), today).await?;
-            followed.next_version(reach, &journals, today)?
+            let (journals, absent) =
+                session_journals(profile, journal, calendar, reach.since(), today).await?;
+            followed.next_version(reach, absent, &journals, today)?
         }
     };
     let next = match refitting {
@@ -1229,25 +1240,32 @@ fn reach(walk: &Walk, journal: &Journal, today: SessionDate) -> Result<Reach, Re
     Ok(reach)
 }
 
-/// The lines of each session's journal from `since` through `today`, each by its session, read as `session_journal`
-/// reads them; a trading day of `calendar` found in neither place refuses the refit.
+/// The lines of each session's journal from `since` through `today`, read as `session_journal` reads them, and the
+/// trading days of `calendar` found in neither place, as `fold_sessions` divides them.
 async fn session_journals(
     profile: &Bucket,
     journal: &Journal,
     calendar: &TradingCalendar,
     since: SessionDate,
     today: SessionDate,
-) -> Result<Vec<(SessionDate, Vec<ReadLine>)>, RefitRefusal> {
-    let mut sessions = Vec::new();
+) -> Result<(Vec<(SessionDate, Vec<ReadLine>)>, BTreeSet<SessionDate>), RefitRefusal> {
+    let mut found = Vec::new();
     let mut session = since;
     while session <= today {
-        let found = session_journal(profile, journal, session)
+        let lines = session_journal(profile, journal, session)
             .await
             .map_err(|cause| RefitRefusal::JournalUnread { session, cause })?;
-        sessions.push((session, found.required(session, calendar)?));
+        found.push((session, lines));
         session = session.plus_calendar_days(1);
     }
-    Ok(sessions)
+    let (journals, absent) = fold_sessions(found, calendar);
+    if !absent.is_empty() {
+        tracing::warn!(
+            ?absent,
+            "Cost model refit skips trading days with no journal"
+        );
+    }
+    Ok((journals, absent))
 }
 
 /// The stored versions under `name` with their bytes, newest first, read down to the first at which `walk` ends, so the
@@ -1817,25 +1835,19 @@ mod tests {
     }
 
     #[test]
-    fn test_a_refit_refuses_a_trading_session_found_in_neither_place() {
-        let calendar = monday_only();
+    fn test_a_refit_skips_and_names_a_trading_session_found_in_neither_place() {
+        let found = vec![
+            (session(5), SessionLines::Absent),
+            (session(6), SessionLines::Shipped(lines("shipped"))),
+            (session(7), SessionLines::Local(lines("local"))),
+            (session(10), SessionLines::Absent),
+        ];
         assert_eq!(
-            SessionLines::Absent.required(session(5), &calendar),
-            Err(RefitRefusal::JournalAbsent {
-                session: session(5)
-            })
-        );
-        assert_eq!(
-            SessionLines::Absent.required(session(10), &calendar),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            SessionLines::Shipped(lines("shipped")).required(session(5), &calendar),
-            Ok(lines("shipped"))
-        );
-        assert_eq!(
-            SessionLines::Local(lines("local")).required(session(5), &calendar),
-            Ok(lines("local"))
+            fold_sessions(found, &monday_only()),
+            (
+                vec![(session(6), lines("shipped")), (session(7), lines("local"))],
+                BTreeSet::from([session(5)])
+            )
         );
     }
 

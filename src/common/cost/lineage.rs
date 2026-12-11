@@ -257,6 +257,7 @@ impl Followed {
     pub fn next_version(
         &self,
         reach: Reach,
+        absent: BTreeSet<SessionDate>,
         journals: &[(SessionDate, Vec<ReadLine>)],
         today: SessionDate,
     ) -> Result<Refitting, RefitRefusal> {
@@ -274,6 +275,7 @@ impl Followed {
             key,
             &costed,
             reach,
+            absent,
             today,
         ))))
     }
@@ -676,7 +678,7 @@ mod tests {
                     .map(|(day, lines)| journal(day as u32 + 1, lines))
                     .collect();
                 let reach = lineage.walk(session(today)).reach(&read);
-                match lineage.next_version(reach, &read, session(today)) {
+                match lineage.next_version(reach, BTreeSet::new(), &read, session(today)) {
                     Ok(Refitting::Next(next)) => {
                         let record = Observation::CostModelRefitted(Box::new(next.refitted));
                         lines.push(line(id, prices.len() as u64 + 3, record));
@@ -839,7 +841,7 @@ mod tests {
         let reach = lineage.walk(session(1)).reach(&today);
         let next = wrote(
             lineage
-                .next_version(reach.clone(), &today, session(1))
+                .next_version(reach.clone(), BTreeSet::new(), &today, session(1))
                 .unwrap(),
         );
         assert_eq!(
@@ -856,8 +858,17 @@ mod tests {
             })
         );
         let newest_first: Vec<_> = stored.iter().rev().cloned().collect();
-        let pinned =
-            wrote(next_version(&root().1, &newest_first, reach, &today, session(1)).unwrap());
+        let pinned = wrote(
+            next_version(
+                &root().1,
+                &newest_first,
+                reach,
+                BTreeSet::new(),
+                &today,
+                session(1),
+            )
+            .unwrap(),
+        );
         let (_, origin) = CostModel::read(&pinned.bytes).unwrap();
         assert_eq!(
             (pinned.refitted.prior(), origin),
@@ -972,7 +983,8 @@ mod tests {
         let reach = Reach::Unfollowed {
             session: session(1),
         };
-        let record = CostModelRefitted::new(prior, refit, reach, &model(), &costed);
+        let record =
+            CostModelRefitted::new(prior, refit, reach, BTreeSet::new(), &model(), &costed);
         let encoded = line(
             id,
             sequence,
@@ -1049,7 +1061,11 @@ mod tests {
                 session: session(1)
             }
         );
-        let next = wrote(lineage.next_version(reach, &journals, session(2)).unwrap());
+        let next = wrote(
+            lineage
+                .next_version(reach, BTreeSet::new(), &journals, session(2))
+                .unwrap(),
+        );
         let (_, origin) = CostModel::read(&next.bytes).unwrap();
         assert_eq!(
             (next.key.version().get(), origin),
@@ -1212,7 +1228,7 @@ mod tests {
             let lineage = follow(&root().1, &stored, &journaled).unwrap();
             let read = [journal(28, &lines)];
             let reach = lineage.walk(session(28)).reach(&read);
-            let next = wrote(lineage.next_version(reach, &read, session(28)).unwrap());
+            let next = wrote(lineage.next_version(reach, BTreeSet::new(), &read, session(28)).unwrap());
             prop_assert_eq!(next.key.version().get() as usize, written.stored.len() + 1);
             prop_assert_eq!(next.refitted.prior(), &written.pin(index - 1));
             let fill = CostedFill::new(symbol(), Spread::from_ticks(20_000), per_share(2_000));
