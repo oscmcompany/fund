@@ -79,6 +79,43 @@ pub enum Undecoded {
     BeforeOpen,
 }
 
+/// The count of undecoded messages, outside those stamped before the open, at which the stream first warns; it warns
+/// again at each doubling.
+const UNDECODED_WARNING: u64 = 1_000;
+
+impl Undecoded {
+    /// Whether a message undecoded for this cause counts toward the warning; one before the open is expected.
+    fn mounts(self) -> bool {
+        match self {
+            Self::Ticker | Self::Withdrawn | Self::Refused => true,
+            Self::BeforeOpen => false,
+        }
+    }
+}
+
+/// The messages of `undecoded` that count toward its warning.
+pub fn mounting(undecoded: &Tally<Undecoded>) -> u64 {
+    undecoded
+        .counts()
+        .iter()
+        .filter(|(cause, _)| cause.mounts())
+        .map(|(_, count)| count.get())
+        .sum()
+}
+
+/// Whether undecoded messages mounting from `before` to `after` cross a warning.
+pub fn crosses_warning(before: u64, after: u64) -> bool {
+    warnings_through(after) > warnings_through(before)
+}
+
+/// How many warnings `count` undecoded messages have crossed.
+fn warnings_through(count: u64) -> u32 {
+    match count / UNDECODED_WARNING {
+        0 => 0,
+        multiple => multiple.ilog2() + 1,
+    }
+}
+
 /// What the stream sends the session: a frame's events, or the stream's loss at an instant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Streamed {
@@ -874,6 +911,38 @@ mod tests {
     use chrono::{NaiveDate, NaiveTime};
 
     use super::*;
+
+    /// Undecoded messages warn on reaching a thousand and on each doubling after, counting every cause but a message
+    /// stamped before the open.
+    #[test]
+    fn test_undecoded_messages_warn_at_a_thousand_and_each_doubling() {
+        let crossed = [
+            (0, 999),
+            (999, 1_000),
+            (1_000, 1_999),
+            (1_999, 2_000),
+            (2_000, 3_999),
+            (3_999, 4_000),
+            (0, 5_000),
+            (4_000, 7_999),
+        ]
+        .map(|(before, after)| crosses_warning(before, after));
+        assert_eq!(
+            crossed,
+            [false, true, false, true, false, true, true, false]
+        );
+        let mut undecoded = Tally::default();
+        for cause in [
+            Undecoded::Ticker,
+            Undecoded::Withdrawn,
+            Undecoded::Refused,
+            Undecoded::BeforeOpen,
+            Undecoded::BeforeOpen,
+        ] {
+            undecoded.add(cause);
+        }
+        assert_eq!(mounting(&undecoded), 3);
+    }
     use crate::common::fold::Members;
     use crate::common::fold::context::{DailyLookback, SessionContext};
     use crate::common::fold::event::{QuoteSides, QuoteUpdate};

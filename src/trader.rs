@@ -63,6 +63,28 @@ const MINUTE: TimeDelta = TimeDelta::minutes(1);
 /// incomplete and built no bars.
 const READ_BACK_PATIENCE: TimeDelta = TimeDelta::minutes(2);
 
+/// How long after warning of a name's stale read the next one of it warns again.
+const STALE_WARNING_INTERVAL: TimeDelta = TimeDelta::minutes(1);
+
+/// When each name's stale read was last warned of.
+#[derive(Debug, Default)]
+struct StaleWarnings(BTreeMap<Symbol, DateTime<Utc>>);
+
+impl StaleWarnings {
+    /// Whether a stale read of `symbol` at `now` is warned of: a name's first at once, then at most one per
+    /// `STALE_WARNING_INTERVAL`; a warning due is recorded as given.
+    fn due(&mut self, symbol: &Symbol, now: DateTime<Utc>) -> bool {
+        let due = self
+            .0
+            .get(symbol)
+            .is_none_or(|last| now - *last >= STALE_WARNING_INTERVAL);
+        if due {
+            self.0.insert(symbol.clone(), now);
+        }
+        due
+    }
+}
+
 /// Quote arrival to order acknowledgement as measured on 2026-11-18.
 pub const DECISION_LATENCY_BUDGET: LatencyBudget = LatencyBudget {
     median: Duration::from_millis(27),
@@ -360,6 +382,7 @@ pub struct Session<D: Decide> {
     /// The reads whose decision repeated the last one journaled, and those skipped as stale, since the last tally
     /// journaled.
     tallied: ReadsTallied,
+    stale_warnings: StaleWarnings,
 }
 
 /// A built minute starting at `start` and the rows its first read returned.
@@ -475,6 +498,7 @@ impl<D: Decide> Session<D> {
             viability: ViabilityTally::default(),
             last_journaled: None,
             tallied: ReadsTallied::default(),
+            stale_warnings: StaleWarnings::default(),
         }
     }
 
@@ -908,7 +932,7 @@ impl<D: Decide> Session<D> {
     }
 
     /// Decides on `read` with the clock at `now`, while the session trades and before its close; a read released later
-    /// than the fold's `stale_after` its instant is tallied, not decided.
+    /// than the fold's `stale_after` its instant is tallied and warned of, not decided.
     async fn decide_read(
         &mut self,
         now: DateTime<Utc>,
@@ -922,9 +946,17 @@ impl<D: Decide> Session<D> {
                 return Ok(());
             }
         }
-        let lag = now - read.at();
-        if lag > self.live.stale_after() {
+        let (lag, bound) = (now - read.at(), self.live.stale_after());
+        if lag > bound {
             self.tallied.add_stale(read.symbol(), lag);
+            if self.stale_warnings.due(read.symbol(), now) {
+                tracing::warn!(
+                    symbol = %read.symbol(),
+                    lag_milliseconds = lag.num_milliseconds(),
+                    bound_milliseconds = bound.num_milliseconds(),
+                    "Stale read skipped"
+                );
+            }
             return Ok(());
         }
         self.fold_in(MarketEvent::Clock(now));
@@ -1244,6 +1276,24 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// A name's first stale read warns at once and the next a minute after it, while one in between does not and
+    /// another name's first warns on its own.
+    #[test]
+    fn test_a_stale_read_warns_at_once_then_once_a_minute_per_name() {
+        let mut warnings = StaleWarnings::default();
+        let (aaa, bbb) = (Symbol::new("AAA").unwrap(), Symbol::new("BBB").unwrap());
+        let due = [
+            warnings.due(&aaa, at("14:00:00")),
+            warnings.due(&aaa, at("14:00:01")),
+            warnings.due(&bbb, at("14:00:30")),
+            warnings.due(&aaa, at("14:00:59")),
+            warnings.due(&aaa, at("14:01:00")),
+            warnings.due(&aaa, at("14:01:30")),
+            warnings.due(&bbb, at("14:01:30")),
+        ];
+        assert_eq!(due, [true, false, true, false, true, false, true]);
+    }
     use crate::broker::{BrokerError, BrokerOrder, BrokerOrderId};
     use crate::common::book::Position;
     use crate::common::cost::{BasisPoints, FillStyle};

@@ -56,7 +56,8 @@ use fund::storage::reference::{
 };
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
 use fund::trader::live::{
-    Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, send_events,
+    Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, crosses_warning, mounting,
+    send_events,
 };
 use fund::trader::parameters::{FoldSettings, Parameters};
 use fund::trader::{
@@ -856,7 +857,7 @@ async fn previous_bars(
 /// Streams the quotes and trades of the decoder's names, sending each frame's events to the session and keeping its
 /// trades in `tape`, connecting again `RECONNECT_WAIT` after the stream stops or refuses, for as long as the run lasts.
 /// A stop sends the stream's loss, stamped with the latest event sent so far, or the host's clock before any, and opens
-/// the tape's down span, which the next subscription closes.
+/// the tape's down span, which the next subscription closes. Undecoded messages are warned of as they mount.
 async fn stream_ticks(
     alpaca: Alpaca,
     decoder: Decoder,
@@ -882,7 +883,11 @@ async fn stream_ticks(
                 loop {
                     match stream.next().await {
                         Ok(messages) => {
+                            let before = mounting(&undecoded);
                             let events = decoder.frame(messages, &tape, &mut undecoded);
+                            if crosses_warning(before, mounting(&undecoded)) {
+                                tracing::warn!(?undecoded, "Undecoded messages mounting");
+                            }
                             latest = latest.max(events.iter().map(|keyed| keyed.known_at()).max());
                             if send_events(&sender, events).is_err() {
                                 return;
