@@ -73,6 +73,17 @@ impl Journal {
         }
     }
 
+    /// The sessions whose files this journal's directory holds, oldest first.
+    pub fn sessions(&self) -> io::Result<Vec<SessionDate>> {
+        let mut sessions = Vec::new();
+        for entry in std::fs::read_dir(&self.directory)? {
+            let name = entry?.file_name();
+            sessions.extend(name.to_str().and_then(session_of_file_name));
+        }
+        sessions.sort();
+        Ok(sessions)
+    }
+
     /// Refuses every append from the `sequence`th record on.
     #[cfg(test)]
     pub fn refuse_from(&mut self, sequence: u64) {
@@ -229,7 +240,6 @@ pub fn file_name(session: SessionDate) -> String {
 }
 
 /// The session whose records `name` holds, as `file_name` writes it; `None` for any other file.
-#[cfg(test)]
 fn session_of_file_name(name: &str) -> Option<SessionDate> {
     let date = name.strip_prefix("session-")?.strip_suffix(".jsonl")?;
     let session = SessionDate::from_date(date.parse().ok()?);

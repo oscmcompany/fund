@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, Origin};
 use super::refit::{
-    CostModelRefitted, RefitRefusal, Refitting, Step, Walk, after, costed, refit_into,
+    CostModelRefitted, Reach, RefitRefusal, Refitting, Step, Walk, after, costed, reached,
+    refit_into,
 };
 use crate::common::journal::{ReadLine, RunId};
 use crate::common::learning::registry::{Digest, ModelName};
@@ -237,12 +238,12 @@ impl Followed {
         &self.model
     }
 
-    /// The newest-first walk of the verified chain for a refit in `today`, whose `since` is the first session whose
-    /// journal the refit reads; a version off the chain folded nothing the chain holds, so it never anchors the walk.
+    /// The newest-first walk of the verified chain for a refit in `today`, whose reach is where the refit's reading of
+    /// the journals begins; a version off the chain folded nothing the chain holds, so it never anchors the walk.
     pub fn walk(&self, today: SessionDate) -> Walk {
         let mut walk = Walk::new(today);
-        for (_, origin) in self.chain.iter().rev() {
-            match walk.step(origin) {
+        for (pin, origin) in self.chain.iter().rev() {
+            match walk.step(pin, origin) {
                 Step::Continue => {}
                 Step::End => break,
             }
@@ -250,14 +251,16 @@ impl Followed {
         walk
     }
 
-    /// Refits the chosen version, never a newer one above a refused link, with the fills `sessions` journaled of every
-    /// run the verified chain has not folded, into the version after the newest stored, naming the chosen as its prior.
+    /// Refits the chosen version, never a newer one above a refused link, with the fills `journals` hold from where
+    /// `reach` began of every run the verified chain has not folded, into the version after the newest stored, naming
+    /// the chosen as its prior.
     pub fn next_version(
         &self,
-        sessions: &[(SessionDate, Vec<ReadLine>)],
+        reach: Reach,
+        journals: &[(SessionDate, Vec<ReadLine>)],
         today: SessionDate,
     ) -> Result<Refitting, RefitRefusal> {
-        let costed = costed(sessions, &self.folded);
+        let costed = costed(&reached(journals, &reach, today), &self.folded);
         if costed.fills().is_empty() {
             return Ok(Refitting::NothingCosted {
                 uncosted: costed.uncosted().clone(),
@@ -270,6 +273,7 @@ impl Followed {
             &self.model,
             key,
             &costed,
+            reach,
             today,
         ))))
     }
@@ -659,18 +663,19 @@ mod tests {
                 ));
                 let lineage = follow(&root_pin, &stored, &journaled).unwrap();
                 lines.extend(run_lines(id, prices));
-                let since = lineage.walk(session(today)).since();
-                let reached: Vec<_> = journals
+                let followed = Observation::CostModelFollowed(Box::new(lineage.record().clone()));
+                lines.push(line(id, prices.len() as u64 + 2, followed));
+                let read: Vec<_> = journals
                     .iter()
                     .chain([&lines])
                     .enumerate()
                     .map(|(day, lines)| journal(day as u32 + 1, lines))
-                    .filter(|(session, _)| *session >= since)
                     .collect();
-                match lineage.next_version(&reached, session(today)) {
+                let reach = lineage.walk(session(today)).reach(&read);
+                match lineage.next_version(reach, &read, session(today)) {
                     Ok(Refitting::Next(next)) => {
                         let record = Observation::CostModelRefitted(Box::new(next.refitted));
-                        lines.push(line(id, prices.len() as u64 + 2, record));
+                        lines.push(line(id, prices.len() as u64 + 3, record));
                         stored.push((next.key, next.bytes));
                     }
                     Ok(Refitting::NothingCosted { .. }) => {}
@@ -827,7 +832,12 @@ mod tests {
             .journaled()
             .combine(Journaled::of(session(1), &today[0].1));
         let lineage = follow(&root().1, &stored, &journaled).unwrap();
-        let next = wrote(lineage.next_version(&today, session(1)).unwrap());
+        let reach = lineage.walk(session(1)).reach(&today);
+        let next = wrote(
+            lineage
+                .next_version(reach.clone(), &today, session(1))
+                .unwrap(),
+        );
         assert_eq!(
             (next.key.version().get(), next.refitted.prior()),
             (3, &root().1)
@@ -842,7 +852,8 @@ mod tests {
             })
         );
         let newest_first: Vec<_> = stored.iter().rev().cloned().collect();
-        let pinned = wrote(next_version(&root().1, &newest_first, &today, session(1)).unwrap());
+        let pinned =
+            wrote(next_version(&root().1, &newest_first, reach, &today, session(1)).unwrap());
         let (_, origin) = CostModel::read(&pinned.bytes).unwrap();
         assert_eq!(
             (pinned.refitted.prior(), origin),
@@ -1080,7 +1091,9 @@ mod tests {
             let id = run(1_000);
             let mut lines = run_lines(id, &[50_012_000]);
             let lineage = follow(&root().1, &stored, &journaled).unwrap();
-            let next = wrote(lineage.next_version(&[journal(28, &lines)], session(28)).unwrap());
+            let read = [journal(28, &lines)];
+            let reach = lineage.walk(session(28)).reach(&read);
+            let next = wrote(lineage.next_version(reach, &read, session(28)).unwrap());
             prop_assert_eq!(next.key.version().get() as usize, written.stored.len() + 1);
             prop_assert_eq!(next.refitted.prior(), &written.pin(index - 1));
             let fill = CostedFill::new(symbol(), Spread::from_ticks(20_000), per_share(2_000));

@@ -20,7 +20,7 @@ use fund::common::cost::lineage::{
 };
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use fund::common::cost::refit::{
-    CostModelRefitRefused, RefitRefusal, Refitting, Step, Walk, next_version, origin,
+    CostModelRefitRefused, Reach, RefitRefusal, Refitting, Step, Walk, next_version, origin,
 };
 use fund::common::drift::drift;
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
@@ -1094,27 +1094,27 @@ async fn refit_and_write(
     let refitting = match chosen {
         CostChosen::Pinned(pin) => {
             let mut walk = Walk::new(today);
-            let stored = stored_costs(profile, pin.key().name(), |key, bytes| {
-                Ok(walk.step(&origin(key, bytes)?))
+            let stored = match stored_costs(profile, pin.key().name(), |key, bytes| {
+                Ok(walk.step(&CostPin::of(key.clone(), bytes), &origin(key, bytes)?))
             })
-            .await;
-            let since = match &stored {
-                Ok(_) => walk.since(),
-                Err(_) => today,
+            .await
+            {
+                Ok(versions) => reach(&walk, journal, today).map(|reach| (versions, reach)),
+                Err(refusal) => Err(refusal),
             };
+            let since = stored.as_ref().map_or(today, |(_, reach)| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
-            let versions = stored?;
-            next_version(
-                pin,
-                &versions,
-                &session_journals(journal, since, today)?,
-                today,
-            )?
+            let (versions, reach) = stored?;
+            let journals = session_journals(journal, reach.since(), today)?;
+            next_version(pin, &versions, reach, &journals, today)?
         }
         CostChosen::Lineage(followed) => {
-            let since = followed.walk(today).since();
+            let reach = reach(&followed.walk(today), journal, today);
+            let since = reach.as_ref().map_or(today, |reach| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
-            followed.next_version(&session_journals(journal, since, today)?, today)?
+            let reach = reach?;
+            let journals = session_journals(journal, reach.since(), today)?;
+            followed.next_version(reach, &journals, today)?
         }
     };
     let next = match refitting {
@@ -1125,6 +1125,7 @@ async fn refit_and_write(
         }
     };
     let version = next.key.version();
+    let reach = next.refitted.reach().clone();
     journal
         .append(
             Utc::now(),
@@ -1141,8 +1142,39 @@ async fn refit_and_write(
             version,
             cause: error.to_string(),
         })?;
-    tracing::info!(version = version.get(), "Cost model refit");
+    tracing::info!(version = version.get(), ?reach, "Cost model refit");
     Ok(())
+}
+
+/// Where `walk`'s refit begins reading, from every journal this host holds before `today` when the walk searches them.
+fn reach(walk: &Walk, journal: &Journal, today: SessionDate) -> Result<Reach, RefitRefusal> {
+    let mut journals = Vec::new();
+    if walk.searches() {
+        let held = journal
+            .sessions()
+            .map_err(|error| RefitRefusal::JournalUnread {
+                session: today,
+                cause: error.to_string(),
+            })?;
+        for session in held.into_iter().filter(|session| *session < today) {
+            let lines =
+                journal
+                    .session_lines(session)
+                    .map_err(|error| RefitRefusal::JournalUnread {
+                        session,
+                        cause: error.to_string(),
+                    })?;
+            journals.push((session, lines));
+        }
+    }
+    let reach = walk.reach(&journals);
+    match &reach {
+        Reach::Refitted { .. } | Reach::Followed { .. } => {}
+        Reach::Unfollowed { session } => {
+            tracing::warn!(%session, "Cost model refit reads only its own session: no journal names the upload")
+        }
+    }
+    Ok(reach)
 }
 
 /// The lines of each session's journal from `since` through `today`, each by its session.
