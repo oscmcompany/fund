@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Fill, Side};
-use crate::common::journal::{Observation, ReadLine, RunId};
+use crate::common::journal::{Observation, ReadLine, RunId, UnreadableCause};
 use crate::common::market::quote_bars::StandingQuote;
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
@@ -642,10 +642,20 @@ pub struct FillUncosted {
     shares: Shares,
     price: Price,
     cause: UncostedCause,
+    /// The session's lines that did not read when it was sorted, any of which may have been its order's
+    /// acknowledgement.
+    unread: Vec<LinesUnread>,
+}
+
+/// How many of a session's journal lines naming `event_type` did not read, `None` for lines that name none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinesUnread {
+    event_type: Option<String>,
+    lines: u64,
 }
 
 impl FillUncosted {
-    pub fn new(fill: &BrokerFill, cause: UncostedCause) -> Self {
+    pub fn new(fill: &BrokerFill, cause: UncostedCause, unread: Vec<LinesUnread>) -> Self {
         Self {
             fill_id: fill.id().clone(),
             broker_order_id: fill.order().clone(),
@@ -655,6 +665,7 @@ impl FillUncosted {
             shares: fill.fill().shares(),
             price: fill.fill().price(),
             cause,
+            unread,
         }
     }
 
@@ -665,15 +676,22 @@ impl FillUncosted {
 
 /// What the session's journal `lines`, from every run, leaves out of the account's `fills`: a fill of an order a run
 /// acknowledged, read after its order's fill reads, as `order_filled` under that order's client id, so the refit costs
-/// it against its decision, and any other as `fill_uncosted`; a fill already journaled either way is left out.
+/// it against its decision, and any other as `fill_uncosted` beside the count of lines that did not read, by event type;
+/// a fill already journaled either way is left out.
 pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> {
     let mut journaled: BTreeSet<FillId> = BTreeSet::new();
     let mut acknowledged: BTreeMap<BrokerOrderId, ClientOrderId> = BTreeMap::new();
-    let typed = lines.iter().filter_map(|line| match line {
-        ReadLine::Read(line) => Some(line.typed()),
-        ReadLine::Unreadable { .. } => None,
-    });
-    for observation in typed {
+    let mut unread: BTreeMap<Option<String>, u64> = BTreeMap::new();
+    for line in lines {
+        let observation = match line {
+            ReadLine::Read(line) => line
+                .typed()
+                .map_err(|_| Some(line.event_type().to_string())),
+            ReadLine::Unreadable { cause, .. } => Err(match cause {
+                UnreadableCause::Malformed { event_type, .. } => event_type.clone(),
+                UnreadableCause::NotJson { .. } | UnreadableCause::NoVersion => None,
+            }),
+        };
         match observation {
             Ok(Observation::OrderAcknowledged(order)) => {
                 acknowledged.insert(order.broker_order_id().clone(), order.client_order_id());
@@ -724,10 +742,14 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
             | Ok(Observation::ViabilityRead(_))
             | Ok(Observation::ReadsTallied(_))
             | Ok(Observation::MarkoutRead(_))
-            | Ok(Observation::SessionClosed(_))
-            | Err(_) => {}
+            | Ok(Observation::SessionClosed(_)) => {}
+            Err(event_type) => *unread.entry(event_type).or_default() += 1,
         }
     }
+    let unread: Vec<LinesUnread> = unread
+        .into_iter()
+        .map(|(event_type, lines)| LinesUnread { event_type, lines })
+        .collect();
     fills
         .iter()
         .filter(|fill| !journaled.contains(fill.id()))
@@ -739,9 +761,11 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
                 fill.fill().shares(),
                 fill.fill().price(),
             )),
-            None => {
-                Observation::FillUncosted(FillUncosted::new(fill, UncostedCause::Unacknowledged))
-            }
+            None => Observation::FillUncosted(FillUncosted::new(
+                fill,
+                UncostedCause::Unacknowledged,
+                unread.clone(),
+            )),
         })
         .collect()
 }
@@ -1313,7 +1337,8 @@ mod tests {
                 )),
                 Observation::FillUncosted(FillUncosted::new(
                     &closing,
-                    UncostedCause::Unacknowledged
+                    UncostedCause::Unacknowledged,
+                    Vec::new()
                 )),
             ]
         );
@@ -1331,6 +1356,50 @@ mod tests {
             lines.push(Record::new(run, sequence, at("16:01:00"), None, observation).encode());
         }
         assert_eq!(unfollowed(&read(&lines.join("\n")), &fills), []);
+    }
+
+    /// An uncosted fill journals beside it how many of the session's lines did not read, by the event type each names,
+    /// so an acknowledgement in a schema this build does not read is visible rather than silently uncosted.
+    #[test]
+    fn test_an_uncosted_fill_counts_the_lines_that_did_not_read() {
+        use crate::common::journal::read;
+        let at = |text: &str| -> DateTime<Utc> { format!("2026-10-06T{text}Z").parse().unwrap() };
+        let fill = BrokerFill::new(
+            FillId::new("late".to_string()),
+            BrokerOrderId::new("broker-1".to_string()),
+            Fill::new(
+                at("14:00:01"),
+                Symbol::new("AAA").unwrap(),
+                Side::Buy,
+                Shares::whole(1).unwrap(),
+                Price::from_ticks(10_000_000).unwrap(),
+                DollarVolume::default(),
+            )
+            .unwrap(),
+        );
+        let older = |sequence: u64| {
+            serde_json::json!({
+                "schema_version": 1,
+                "run_id": RunId::new(uuid::Uuid::from_u128(2)),
+                "sequence": sequence,
+                "timestamp": "2026-10-06T14:00:00Z",
+                "event_type": "order_acknowledged",
+                "payload": {"broker_order_id": "broker-1"},
+            })
+            .to_string()
+        };
+        let lines = [older(1), older(2), "not json".to_string()].join("\n");
+        let journaled = unfollowed(&read(&lines), &[fill]);
+        assert_eq!(journaled.len(), 1);
+        let payload = serde_json::to_value(&journaled[0]).unwrap()["payload"].clone();
+        assert_eq!(payload["cause"].as_str(), Some("unacknowledged"));
+        assert_eq!(
+            payload["unread"],
+            serde_json::json!([
+                {"event_type": null, "lines": 1},
+                {"event_type": "order_acknowledged", "lines": 2},
+            ])
+        );
     }
 
     /// Each uncosted cause's name is the one serde journals.

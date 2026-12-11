@@ -511,6 +511,7 @@ mod tests {
         Observation::FillUncosted(crate::common::order::FillUncosted::new(
             &reported,
             UncostedCause::Unacknowledged,
+            Vec::new(),
         ))
     }
 
