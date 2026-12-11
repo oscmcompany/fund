@@ -695,7 +695,7 @@ pub enum Cut {
         kept: Holding,
         borrow: Option<Shortability>,
     },
-    /// `symbol` lowered by the priced risk of holding it beside the rest of the book.
+    /// `symbol` moved from where it would stand alone by the priced risk of holding it beside the rest of the book.
     Coupled {
         symbol: Symbol,
         wanted: Holding,

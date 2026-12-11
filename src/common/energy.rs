@@ -45,6 +45,8 @@ pub struct Temperature {
 pub enum TemperatureRefusal {
     #[error("a target Sharpe of {hundredths} hundredths is not positive")]
     TargetNotPositive { hundredths: i64 },
+    #[error("a target Sharpe of {hundredths} hundredths squares past the integer range")]
+    TargetBeyondRange { hundredths: i64 },
     #[error("an equity of {} units is under a millionth of a dollar", .equity.units())]
     EquityNotPositive { equity: Cash },
 }
@@ -56,7 +58,11 @@ impl Temperature {
     pub fn derived(index_sharpe_hundredths: i64, equity: Cash) -> Result<Self, TemperatureRefusal> {
         // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
         let margin = (SHARPE_MARGIN_OVER_INDEX * 100.0).round() as i64;
-        let target = index_sharpe_hundredths + margin;
+        let target = index_sharpe_hundredths.checked_add(margin).ok_or(
+            TemperatureRefusal::TargetBeyondRange {
+                hundredths: index_sharpe_hundredths,
+            },
+        )?;
         let hundredths = u128::try_from(target)
             .ok()
             .filter(|target| *target > 0)
@@ -69,8 +75,14 @@ impl Temperature {
         let daily = u128::try_from(DAILY_RETURN_TARGET_HUNDREDTHS)
             .expect("the daily return target is positive");
         // S^2 is hundredths^2 / 1e4 and m_daily is hundredths of a basis point, 1e-6; together a factor of 100.
+        // Both terms fit `i128`, so a solve reads them without saturating.
+        let numerator = hundredths
+            .checked_mul(hundredths)
+            .and_then(|squared| squared.checked_mul(100))
+            .filter(|numerator| i128::try_from(*numerator).is_ok())
+            .ok_or(TemperatureRefusal::TargetBeyondRange { hundredths: target })?;
         Ok(Self {
-            numerator: 100 * hundredths * hundredths,
+            numerator,
             denominator: sessions * daily * millionths,
         })
     }
@@ -332,6 +344,12 @@ mod tests {
         assert_eq!(
             Temperature::derived(-200, equity),
             Err(TemperatureRefusal::TargetNotPositive { hundredths: 0 })
+        );
+        assert_eq!(
+            Temperature::derived(i64::MAX - 200, equity),
+            Err(TemperatureRefusal::TargetBeyondRange {
+                hundredths: i64::MAX
+            })
         );
         assert_eq!(
             Temperature::derived(50, Cash::from_units(999_999)),
