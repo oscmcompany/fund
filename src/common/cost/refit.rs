@@ -467,6 +467,10 @@ fn cost(
 pub enum RefitRefusal {
     #[error("the journal of {session} did not read: {cause}")]
     JournalUnread { session: SessionDate, cause: String },
+    /// A trading session's journal is neither on this host nor shipped, so the refit stops rather than fold around
+    /// the fills its runs may have made.
+    #[error("the journal of {session} is neither on this host nor shipped")]
+    JournalAbsent { session: SessionDate },
     #[error("the stored versions were not listed: {cause}")]
     VersionsUnlisted { cause: String },
     #[error("version {version} was not read: {cause}")]

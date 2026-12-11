@@ -446,32 +446,82 @@ async fn follow_lineage(
     for session in sessions(root, &versions) {
         let lines = session_journal(profile, journal, session)
             .await
-            .map_err(|cause| StartRefusal::CostJournalUnread { session, cause })?;
+            .map_err(|cause| StartRefusal::CostJournalUnread { session, cause })?
+            .lines();
         journaled = journaled.combine(Journaled::of(session, &lines));
     }
     follow(root, &versions, &journaled).map_err(StartRefusal::CostRoot)
 }
 
-/// The lines of `session`'s journal: this host's own file when it holds any, and otherwise the copy shipped to the
-/// profile bucket, none when neither exists.
+/// Where `session`'s journal was read from: this host's own file when it holds any lines, and otherwise the copy
+/// shipped to the profile bucket.
 async fn session_journal(
     profile: &Bucket,
     journal: &Journal,
     session: SessionDate,
-) -> Result<Vec<ReadLine>, String> {
+) -> Result<SessionLines, String> {
     let local = journal
         .session_lines(session)
         .map_err(|error| error.to_string())?;
-    if !local.is_empty() {
-        return Ok(local);
+    if let Some(found) = SessionLines::local(local) {
+        return Ok(found);
     }
     let key = JournalKey::new(Host::Trader, session);
-    match profile.get(&Key::from(key)).await {
-        Ok(Some(bytes)) => {
-            fund::storage::journal::decode(&key, bytes).map_err(|refusal| format!("{refusal:?}"))
+    let shipped = match profile.get(&Key::from(key)).await {
+        Ok(Some(bytes)) => Some(
+            fund::storage::journal::decode(&key, bytes)
+                .map_err(|refusal| format!("{refusal:?}"))?,
+        ),
+        Ok(None) => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(SessionLines::shipped(shipped))
+}
+
+/// A session's journal lines by where they were found, or that they were found in neither place.
+#[derive(Debug, PartialEq)]
+enum SessionLines {
+    Local(Vec<ReadLine>),
+    Shipped(Vec<ReadLine>),
+    Absent,
+}
+
+impl SessionLines {
+    /// This host's lines when it holds any; none tells the reader to read the shipped copy.
+    fn local(lines: Vec<ReadLine>) -> Option<Self> {
+        match lines.is_empty() {
+            true => None,
+            false => Some(Self::Local(lines)),
         }
-        Ok(None) => Ok(Vec::new()),
-        Err(error) => Err(error.to_string()),
+    }
+
+    /// The shipped copy's lines, absent when none was shipped.
+    fn shipped(lines: Option<Vec<ReadLine>>) -> Self {
+        match lines {
+            Some(lines) => Self::Shipped(lines),
+            None => Self::Absent,
+        }
+    }
+
+    /// The lines found, none when absent.
+    fn lines(self) -> Vec<ReadLine> {
+        match self {
+            Self::Local(lines) | Self::Shipped(lines) => lines,
+            Self::Absent => Vec::new(),
+        }
+    }
+
+    /// The lines a refit folds for `session`, refusing a trading day of `calendar` found in neither place.
+    fn required(
+        self,
+        session: SessionDate,
+        calendar: &TradingCalendar,
+    ) -> Result<Vec<ReadLine>, RefitRefusal> {
+        match (self, calendar.is_trading_day(session)) {
+            (Self::Absent, true) => Err(RefitRefusal::JournalAbsent { session }),
+            (Self::Absent, false) => Ok(Vec::new()),
+            (Self::Local(lines) | Self::Shipped(lines), true | false) => Ok(lines),
+        }
     }
 }
 
@@ -803,7 +853,7 @@ async fn trade(
         strategy,
         cost,
         parameters.settings(),
-        calendar,
+        calendar.clone(),
         today,
         conditions,
         symbols.into_iter().collect(),
@@ -917,7 +967,7 @@ async fn trade(
     // refits, so no stop leaves a fill of this run out of the loop; a refit refused here is the next run's to fold.
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
     journal_drift(today, journal);
-    *refit_refused = refit_cost(&broker, profile, &chosen, today, journal)
+    *refit_refused = refit_cost(&broker, profile, &chosen, &calendar, today, journal)
         .await
         .err();
     tracing::info!(
@@ -1067,10 +1117,11 @@ async fn refit_cost(
     broker: &impl Broker,
     profile: &Bucket,
     chosen: &CostChosen,
+    calendar: &TradingCalendar,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let refused = match refit_and_write(broker, profile, chosen, today, journal).await {
+    let refused = match refit_and_write(broker, profile, chosen, calendar, today, journal).await {
         Ok(()) => return Ok(()),
         Err(refusal) => refusal,
     };
@@ -1088,6 +1139,7 @@ async fn refit_and_write(
     broker: &impl Broker,
     profile: &Bucket,
     chosen: &CostChosen,
+    calendar: &TradingCalendar,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
@@ -1105,7 +1157,7 @@ async fn refit_and_write(
             let since = stored.as_ref().map_or(today, |(_, reach)| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
             let (versions, reach) = stored?;
-            let journals = session_journals(journal, reach.since(), today)?;
+            let journals = session_journals(profile, journal, calendar, reach.since(), today).await?;
             next_version(pin, &versions, reach, &journals, today)?
         }
         CostChosen::Lineage(followed) => {
@@ -1113,7 +1165,7 @@ async fn refit_and_write(
             let since = reach.as_ref().map_or(today, |reach| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
             let reach = reach?;
-            let journals = session_journals(journal, reach.since(), today)?;
+            let journals = session_journals(profile, journal, calendar, reach.since(), today).await?;
             followed.next_version(reach, &journals, today)?
         }
     };
@@ -1177,23 +1229,22 @@ fn reach(walk: &Walk, journal: &Journal, today: SessionDate) -> Result<Reach, Re
     Ok(reach)
 }
 
-/// The lines of each session's journal from `since` through `today`, each by its session.
-fn session_journals(
+/// The lines of each session's journal from `since` through `today`, each by its session, read as `session_journal`
+/// reads them; a trading day of `calendar` found in neither place refuses the refit.
+async fn session_journals(
+    profile: &Bucket,
     journal: &Journal,
+    calendar: &TradingCalendar,
     since: SessionDate,
     today: SessionDate,
 ) -> Result<Vec<(SessionDate, Vec<ReadLine>)>, RefitRefusal> {
     let mut sessions = Vec::new();
     let mut session = since;
     while session <= today {
-        let lines =
-            journal
-                .session_lines(session)
-                .map_err(|error| RefitRefusal::JournalUnread {
-                    session,
-                    cause: error.to_string(),
-                })?;
-        sessions.push((session, lines));
+        let found = session_journal(profile, journal, session)
+            .await
+            .map_err(|cause| RefitRefusal::JournalUnread { session, cause })?;
+        sessions.push((session, found.required(session, calendar)?));
         session = session.plus_calendar_days(1);
     }
     Ok(sessions)
@@ -1726,6 +1777,66 @@ mod tests {
             )
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn session(day: u32) -> SessionDate {
+        SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, day).unwrap())
+    }
+
+    /// Monday 2026-10-05 trades; Saturday 2026-10-10 does not.
+    fn monday_only() -> TradingCalendar {
+        let monday = fund::common::time::calendar::TradingSession::new(
+            session(5),
+            chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+            chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+        )
+        .unwrap();
+        TradingCalendar::new(
+            vec![monday],
+            SessionRange::new(session(5), session(10)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn lines(text: &str) -> Vec<ReadLine> {
+        fund::common::journal::read(text)
+    }
+
+    #[test]
+    fn test_session_lines_read_this_host_first_and_the_shipped_copy_only_when_it_holds_none() {
+        assert_eq!(
+            SessionLines::local(lines("local")),
+            Some(SessionLines::Local(lines("local")))
+        );
+        assert_eq!(SessionLines::local(Vec::new()), None);
+        assert_eq!(
+            SessionLines::shipped(Some(lines("shipped"))),
+            SessionLines::Shipped(lines("shipped"))
+        );
+        assert_eq!(SessionLines::shipped(None), SessionLines::Absent);
+    }
+
+    #[test]
+    fn test_a_refit_refuses_a_trading_session_found_in_neither_place() {
+        let calendar = monday_only();
+        assert_eq!(
+            SessionLines::Absent.required(session(5), &calendar),
+            Err(RefitRefusal::JournalAbsent {
+                session: session(5)
+            })
+        );
+        assert_eq!(
+            SessionLines::Absent.required(session(10), &calendar),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            SessionLines::Shipped(lines("shipped")).required(session(5), &calendar),
+            Ok(lines("shipped"))
+        );
+        assert_eq!(
+            SessionLines::Local(lines("local")).required(session(5), &calendar),
+            Ok(lines("local"))
+        );
     }
 
     #[test]
