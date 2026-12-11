@@ -1049,6 +1049,17 @@ mod tests {
                 unknown: vec![id("ghost")],
             })
         );
+        let unmatched = attribution.attribute(&flows).unwrap_err();
+        assert_eq!(unmatched.unattributed(), [id("b-1"), id("b-2")]);
+        assert_eq!(unmatched.unknown(), [id("ghost")]);
+        assert_eq!(
+            serde_json::to_string(&unmatched).unwrap(),
+            r#"{"unattributed":["b-1","b-2"],"unknown":["ghost"]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&founder("founder-a")).unwrap(),
+            r#""founder-a""#
+        );
         assert_eq!(
             attribution.attribute(&flows[..1]),
             Err(Unmatched {
