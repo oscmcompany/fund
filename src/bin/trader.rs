@@ -16,7 +16,8 @@ use tracing::Instrument;
 use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::lineage::{
-    Chain, CostModelFollowed, CostRule, Followed, Journaled, RootRefusal, follow, sessions,
+    Chain, CostModelFollowed, CostRule, Followed, Journaled, LineageRead, RootRefusal, follow,
+    sessions,
 };
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use fund::common::cost::refit::{
@@ -429,15 +430,17 @@ async fn read_playbook(
     Ok((playbook, cost, chosen))
 }
 
-/// The newest version a verified chain reaches from `root`, read newest first down to the root, each refit's runs and
-/// journaled bytes checked against the journals of the sessions the versions name.
+/// The newest version a verified chain reaches from `root`, read newest first through the root and the versions below it
+/// written in its session, each refit's runs and journaled bytes checked against the journals of the sessions the
+/// versions name.
 async fn follow_lineage(
     profile: &Bucket,
     journal: &Journal,
     root: &CostPin,
 ) -> Result<Followed, StartRefusal> {
-    let versions = stored_costs(profile, root.key().name(), |key, _| {
-        Ok(toward_root(key, root))
+    let mut read = LineageRead::new(root);
+    let versions = stored_costs(profile, root.key().name(), |key, bytes| {
+        Ok(read.step(key, bytes))
     })
     .await
     .map_err(StartRefusal::CostVersionsUnread)?;
@@ -453,14 +456,6 @@ async fn follow_lineage(
         journaled = journaled.combine(Journaled::of(session, &lines));
     }
     follow(root, &versions, &journaled).map_err(StartRefusal::CostRoot)
-}
-
-/// Whether the newest-first read of `root`'s lineage goes on past `key`: it ends at the root or any version below it.
-fn toward_root(key: &CostKey, root: &CostPin) -> Step {
-    match key.version() <= root.key().version() {
-        true => Step::End,
-        false => Step::Continue,
-    }
 }
 
 /// The sessions whose journal this host shipped to the profile bucket, listed rather than probed, since a read of a
@@ -1952,15 +1947,6 @@ mod tests {
             ModelName::new("by_name").unwrap(),
             std::num::NonZeroU32::new(version).unwrap(),
         )
-    }
-
-    #[test]
-    fn test_a_lineage_read_ends_at_its_root_or_below() {
-        let root = CostPin::of(cost_key(3), b"root");
-        assert_eq!(
-            [2, 3, 4].map(|version| toward_root(&cost_key(version), &root)),
-            [Step::End, Step::End, Step::Continue]
-        );
     }
 
     /// A walk past an upload with no refit searches only the journals of sessions before today for the run that

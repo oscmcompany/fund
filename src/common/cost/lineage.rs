@@ -174,13 +174,63 @@ pub enum Chain {
     },
 }
 
-/// Why no version could be followed: the root itself did not open.
+/// Why no version could be followed: the root itself did not open, or an ancestor whose runs it carries did not read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RootRefusal {
     #[error("the root version {version} is not among the versions read")]
     Absent { version: NonZeroU32 },
     #[error("the root was refused: {0}")]
     Refused(CostOpenRefusal),
+    /// A version the root descends from, written in or after the root's session, was not read, so the runs it folded
+    /// are unknown and a refit could fold them again.
+    #[error("the root's ancestor version {version} is not among the versions read")]
+    AncestorAbsent { version: NonZeroU32 },
+    #[error("the root's ancestor version {version} was refused: {cause}")]
+    AncestorRefused { version: NonZeroU32, cause: String },
+}
+
+/// The newest-first read of a lineage's stored versions: on through the root, then below it through every version
+/// written in the root's session or after, any of which may be an ancestor whose runs the root carries, ending at the
+/// first written before; a root that names no session ends the read there. Assumes versions are numbered in the order
+/// they were written.
+#[derive(Debug, Clone)]
+pub struct LineageRead {
+    root: CostPin,
+    session: Option<SessionDate>,
+}
+
+impl LineageRead {
+    pub fn new(root: &CostPin) -> Self {
+        Self {
+            root: root.clone(),
+            session: None,
+        }
+    }
+
+    /// Takes the next older version, `key` stored as `bytes`.
+    pub fn step(&mut self, key: &CostKey, bytes: &[u8]) -> Step {
+        let written = match CostModel::origin(bytes) {
+            Ok(Origin::Refitted(folding)) => Some(folding.session),
+            Ok(Origin::Unlinked(folding)) => Some(folding.session),
+            Ok(Origin::Uploaded) | Err(_) => None,
+        };
+        match key.version().cmp(&self.root.key().version()) {
+            std::cmp::Ordering::Greater => Step::Continue,
+            std::cmp::Ordering::Equal => {
+                self.session = written;
+                match written {
+                    Some(_) => Step::Continue,
+                    None => Step::End,
+                }
+            }
+            // An upload or an unreadable version names no session, so it never ends the read.
+            std::cmp::Ordering::Less => match (self.session, written) {
+                (Some(root), Some(written)) if written < root => Step::End,
+                (Some(_), Some(_) | None) => Step::Continue,
+                (None, Some(_) | None) => Step::End,
+            },
+        }
+    }
 }
 
 /// The version a run prices with, journaled at its start so a replay opens the same bytes: the rule's root, the version
@@ -329,6 +379,7 @@ pub fn follow(
         Origin::Refitted(folding) => folding.folded().collect(),
         Origin::Unlinked(folding) => folding.runs.clone(),
     };
+    folded.extend(ancestors(root, &root_origin, versions)?);
     let mut chain = vec![(root.clone(), root_origin)];
     let mut chosen = root.clone();
     let mut length = NonZeroU32::MIN;
@@ -375,6 +426,88 @@ pub fn follow(
         folded,
         newest,
     })
+}
+
+/// The runs folded by every version `root`, of `origin`, descends from that was written in its session or after, so a
+/// refit from it never folds them again: a linked refit's priors in turn, each checked against the pin naming it, and
+/// below an unlinked refit, which names no prior, every version so written, as refits before the lineage wrote them
+/// one on another.
+fn ancestors(
+    root: &CostPin,
+    origin: &Origin,
+    versions: &[(CostKey, Vec<u8>)],
+) -> Result<BTreeSet<RunId>, RootRefusal> {
+    let (session, mut below) = match origin {
+        Origin::Uploaded => return Ok(BTreeSet::new()),
+        Origin::Refitted(folding) => (folding.session, Below::Named(folding.prior.clone())),
+        Origin::Unlinked(folding) => (folding.session, Below::Every(root.key().version())),
+    };
+    let lowest = versions
+        .iter()
+        .filter(|(key, _)| key.name() == root.key().name())
+        .map(|(key, _)| key.version())
+        .min();
+    let mut runs = BTreeSet::new();
+    loop {
+        let prior = match below {
+            Below::Named(prior) => prior,
+            Below::Every(version) => {
+                for (key, bytes) in versions
+                    .iter()
+                    .filter(|(key, _)| key.name() == root.key().name() && key.version() < version)
+                {
+                    let refused = |cause: String| RootRefusal::AncestorRefused {
+                        version: key.version(),
+                        cause,
+                    };
+                    match CostModel::origin(bytes).map_err(|error| refused(error.to_string()))? {
+                        Origin::Refitted(folding) if folding.session >= session => {
+                            runs.extend(folding.folded())
+                        }
+                        Origin::Unlinked(folding) if folding.session >= session => {
+                            runs.extend(folding.runs)
+                        }
+                        Origin::Refitted(_) | Origin::Unlinked(_) | Origin::Uploaded => {}
+                    }
+                }
+                return Ok(runs);
+            }
+        };
+        let version = prior.key().version();
+        let Some((key, bytes)) = versions.iter().find(|(key, _)| key == prior.key()) else {
+            // A prior below every version read was written before the read's end, and so before the root's session.
+            return match lowest.is_some_and(|lowest| version < lowest) {
+                true => Ok(runs),
+                false => Err(RootRefusal::AncestorAbsent { version }),
+            };
+        };
+        let refused = |cause: String| RootRefusal::AncestorRefused { version, cause };
+        if CostPin::of(key.clone(), bytes) != prior {
+            return Err(refused(format!(
+                "stored as {}, not the {} its descendant names",
+                CostPin::of(key.clone(), bytes).digest().as_str(),
+                prior.digest().as_str()
+            )));
+        }
+        below = match CostModel::origin(bytes).map_err(|error| refused(error.to_string()))? {
+            Origin::Refitted(folding) if folding.session >= session => {
+                runs.extend(folding.folded());
+                Below::Named(folding.prior)
+            }
+            Origin::Unlinked(folding) if folding.session >= session => {
+                runs.extend(folding.runs);
+                Below::Every(version)
+            }
+            Origin::Refitted(_) | Origin::Unlinked(_) | Origin::Uploaded => return Ok(runs),
+        };
+    }
+}
+
+/// Where the next of a root's ancestors is read: the version a linked refit names, or every version below an unlinked
+/// refit's version.
+enum Below {
+    Named(CostPin),
+    Every(NonZeroU32),
 }
 
 /// Whether the stored `bytes` are a refit whose prior is one of `skipped`, refused or unreached, so it is not reached.
@@ -694,6 +827,109 @@ mod tests {
             stored,
             sessions: journals,
         }
+    }
+
+    /// Rooted at a refit whose session also wrote the version it refit, the lineage carries both versions' runs as
+    /// folded, so the next session's refit folds neither again; an ancestor that was not read refuses the root.
+    #[test]
+    fn test_a_root_refit_carries_the_runs_its_same_session_ancestors_folded() {
+        let written = written(&[vec![vec![50_020_000], vec![50_016_000]]]);
+        assert_eq!(written.stored.len(), 3);
+        let root = written.pin(2);
+        let followed = follow(&root, &written.stored, &written.journaled()).unwrap();
+        assert_eq!(followed.folded, BTreeSet::from([run(1), run(2)]));
+        let read = vec![journal(1, &written.sessions[0]), journal(2, &[])];
+        let reach = followed.walk(session(2)).reach(&read);
+        assert!(matches!(
+            followed.next_version(reach, BTreeSet::new(), &read, session(2)),
+            Ok(Refitting::NothingCosted { .. })
+        ));
+        let without = |version: u32| -> Vec<(CostKey, Vec<u8>)> {
+            written
+                .stored
+                .iter()
+                .filter(|(key, _)| key.version().get() != version)
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            follow(&root, &without(2), &written.journaled()).map(|_| ()),
+            Err(RootRefusal::AncestorAbsent {
+                version: version(2)
+            })
+        );
+        let mut altered = written.stored.clone();
+        altered[1].1 = model().encode();
+        assert!(matches!(
+            follow(&root, &altered, &written.journaled()),
+            Err(RootRefusal::AncestorRefused { version: refused, .. }) if refused == version(2)
+        ));
+    }
+
+    /// Rooted at a refit stored before refits named their prior, the lineage carries the runs of every version below it
+    /// written in its session or after, since those refits each folded into the one before, and of none written before.
+    #[test]
+    fn test_an_unlinked_root_carries_the_runs_of_its_sessions_versions_below_it() {
+        let ((upload_key, upload_bytes), _) = root();
+        let stored = vec![
+            (upload_key, upload_bytes),
+            (
+                key(2),
+                stored_unlinked(
+                    &model(),
+                    "2026-09-30",
+                    &["00000000-0000-0000-0000-000000000001"],
+                ),
+            ),
+            (
+                key(3),
+                stored_unlinked(
+                    &model(),
+                    "2026-10-01",
+                    &["00000000-0000-0000-0000-000000000002"],
+                ),
+            ),
+            (
+                key(4),
+                stored_unlinked(
+                    &model(),
+                    "2026-10-01",
+                    &["00000000-0000-0000-0000-000000000003"],
+                ),
+            ),
+        ];
+        let rooted = CostPin::of(key(4), &stored[3].1);
+        let followed = follow(&rooted, &stored, &Journaled::default()).unwrap();
+        assert_eq!(followed.folded, BTreeSet::from([run(2), run(3)]));
+    }
+
+    /// A lineage's read goes on above and through its root, then below it through the root's session, and ends at the
+    /// first version written before; a root uploaded names no session and ends it.
+    #[test]
+    fn test_a_lineage_read_goes_below_its_root_through_the_roots_session() {
+        let written = written(&[
+            vec![vec![50_020_000]],
+            vec![vec![50_016_000], vec![50_010_000]],
+        ]);
+        assert_eq!(written.stored.len(), 4);
+        let steps = |root: usize| {
+            let mut read = LineageRead::new(&written.pin(root));
+            written
+                .stored
+                .iter()
+                .rev()
+                .map(|(key, bytes)| read.step(key, bytes))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            steps(3),
+            [Step::Continue, Step::Continue, Step::End, Step::Continue]
+        );
+        assert_eq!(
+            steps(2),
+            [Step::Continue, Step::Continue, Step::End, Step::Continue]
+        );
+        assert_eq!(steps(0)[3], Step::End);
     }
 
     #[test]
