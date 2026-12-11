@@ -32,13 +32,14 @@ impl Threshold {
 }
 
 /// A candidate's trade: the name it prices, its entry side, the mid of the touch it was read at, its edge per share net
-/// of the entry, and the priced cost of its exit.
+/// of the entry, the trailing spread its exit was priced at, and the priced cost of that exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     symbol: Symbol,
     side: Side,
     mid: Price,
     edge: PerShare,
+    trailing: Spread,
     priced: PricedCost,
 }
 
@@ -75,6 +76,11 @@ impl Expected {
 
     pub fn priced(&self) -> PricedCost {
         self.priced
+    }
+
+    /// The trailing spread the exit was priced at, which keys the exit's fills when the model is refit.
+    pub fn trailing(&self) -> Spread {
+        self.trailing
     }
 
     /// The edge net of the exit's priced cost.
@@ -195,6 +201,7 @@ pub fn expect(
         side,
         mid,
         edge,
+        trailing,
         priced,
     })
 }

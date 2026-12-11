@@ -1272,7 +1272,7 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
             (
                 "s3:PutObject".to_string(),
                 format!("{records}/configuration/costs/*"),
-                unconditioned.clone()
+                r#"{"StringEquals":{"s3:if-none-match":"*"}}"#.to_string()
             ),
             (
                 "s3:PutObject".to_string(),

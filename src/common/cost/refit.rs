@@ -1,6 +1,6 @@
-//! The cost model refit from journaled fills: each fill of a run no stored version names, in any session since the last
-//! an earlier refit ran in, costed against its order's decision quote, folded into the prior's sums, and stored naming
-//! the runs it folded.
+//! The cost model refit from journaled fills: each exit fill of a run no stored version names, in any session since the
+//! last an earlier refit ran in, costed against its order's decision quote at the spread its entry was admitted at,
+//! folded into the prior's sums, and stored naming the runs it folded.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,9 +17,11 @@ use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, Tally};
 use crate::common::order::{ClientOrderId, OrderFilled, OrderSubmitted, UncostedCause};
+use crate::common::strategy::Leg;
 use crate::common::time::SessionDate;
 
-/// One fill's execution cost per share against its decision's mid, with the name and quoted spread it is keyed by.
+/// One exit fill's execution cost per share against its decision's mid, keyed by its name and by the trailing spread
+/// the admission that entered its position priced the exit at, the spread admission reads the model at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CostedFill {
     symbol: Symbol,
@@ -87,28 +89,52 @@ pub fn realized(
 pub enum Uncosted {
     /// No `order_submitted` in the sessions read names the fill's order.
     NoOrder,
+    /// Its order was journaled before orders were priced, so whether it reduced a position is unknown.
+    NoLegRecorded,
+    /// An increasing leg's fill: admission costs an entry at its decision's touch, and reads the model for the exit
+    /// alone, so only a reducing leg's fill is folded.
+    Increasing,
+    /// Its order was journaled before the decision's quote was.
+    NoQuoteRecorded,
     /// The order's decision held no two-sided quote, so it has no mid to be costed against.
     NoDecisionQuote,
+    /// No increasing order of its name before it, in the sessions read, carried the spread an admission priced its
+    /// exit at, so it has no spread the model is read at.
+    NoAdmittedSpread,
     /// The cost lies past what an amount per share holds.
     OutOfRange,
     /// Journaled as `fill_uncosted`: its order is none a run acknowledged, as the backstop's close of every position
     /// is, so it has no decision to be costed against.
     Unacknowledged,
-    /// A line did not type as this build's observation, so whether it was a fill, or the order one was costed against,
-    /// is unknown.
+    /// A line of an unfolded run did not type as this build's observation, so whether it was a fill, or the order one
+    /// was costed against, is unknown.
     Unreadable,
+    /// A line that did not read at all, so it names no run and is counted by every refit that reads its session.
+    Torn,
 }
 
 /// The journaled fills of every run no refit has folded, each costed or counted by why it was not, with those runs by
-/// the session whose journal held them.
+/// the session whose journal held them; built only by `costed`, so every fill is of a run it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Costed {
-    pub runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
-    pub fills: Vec<CostedFill>,
-    pub uncosted: Tally<Uncosted>,
+    runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
+    fills: Vec<CostedFill>,
+    uncosted: Tally<Uncosted>,
 }
 
 impl Costed {
+    pub fn runs(&self) -> &BTreeMap<SessionDate, BTreeSet<RunId>> {
+        &self.runs
+    }
+
+    pub fn fills(&self) -> &[CostedFill] {
+        &self.fills
+    }
+
+    pub fn uncosted(&self) -> &Tally<Uncosted> {
+        &self.uncosted
+    }
+
     /// What the version a refit in `session` writes from these fills stores: every run folded, whichever session it
     /// ran in.
     pub fn folding(&self, session: SessionDate) -> Folding {
@@ -189,22 +215,28 @@ impl Walk {
     }
 }
 
-/// Costs every fill in `sessions`, each session's journal lines, of a run not in `folded` against its order's decision
-/// quote, in the order the fills were journaled, naming each run that journaled a fill under its session so the
-/// version the refit writes names it. An order is read from any run's lines, since a later run journals a late fill of
-/// an order a folded run sent.
+/// Costs every reducing leg's fill in `sessions`, each session's journal lines, of a run not in `folded` against its
+/// order's decision quote, keyed by the spread the admission behind the latest increasing order of its name before it
+/// priced the exit at, in the order the fills were journaled, naming each run that journaled a fill under its session
+/// so the version the refit writes names it. An order is read from any run's lines, since a later run journals a late
+/// fill of an order a folded run sent.
 pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId>) -> Costed {
-    let mut orders: BTreeMap<ClientOrderId, OrderSubmitted> = BTreeMap::new();
+    let mut orders: BTreeMap<ClientOrderId, Submitted> = BTreeMap::new();
+    let mut entered: BTreeMap<Symbol, Spread> = BTreeMap::new();
     let mut runs: BTreeMap<SessionDate, BTreeSet<RunId>> = BTreeMap::new();
     let mut fills = Vec::new();
     let mut uncosted = Tally::empty();
     let read = sessions.iter().flat_map(|(session, lines)| {
-        lines.iter().filter_map(move |line| match line {
+        lines.iter().map(move |line| match line {
             ReadLine::Read(line) => Some((*session, line)),
             ReadLine::Unreadable { .. } => None,
         })
     });
-    for (session, line) in read {
+    for read in read {
+        let Some((session, line)) = read else {
+            uncosted.add(Uncosted::Torn);
+            continue;
+        };
         let unfolded = !folded.contains(&line.run_id());
         let observation = match (line.typed(), unfolded) {
             (Ok(observation), _) => observation,
@@ -216,7 +248,18 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
         };
         match observation {
             Observation::OrderSubmitted(submitted) => {
-                orders.insert(submitted.client_order_id(), submitted);
+                let exit = match submitted.leg() {
+                    Some(Leg::Increasing) => {
+                        match submitted.admitted_spread() {
+                            Some(spread) => entered.insert(submitted.symbol().clone(), spread),
+                            None => entered.remove(submitted.symbol()),
+                        };
+                        None
+                    }
+                    Some(Leg::Reducing) => entered.get(submitted.symbol()).copied(),
+                    None => None,
+                };
+                orders.insert(submitted.client_order_id(), Submitted { submitted, exit });
             }
             Observation::OrderFilled(_) | Observation::FillUncosted(_) if !unfolded => {}
             Observation::OrderFilled(filled) => {
@@ -282,24 +325,32 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
     }
 }
 
+/// A journaled order, with the spread its exit is keyed by when it reduced a position an admission entered.
+struct Submitted {
+    submitted: OrderSubmitted,
+    exit: Option<Spread>,
+}
+
 fn cost(
-    orders: &BTreeMap<ClientOrderId, OrderSubmitted>,
+    orders: &BTreeMap<ClientOrderId, Submitted>,
     filled: &OrderFilled,
 ) -> Result<CostedFill, Uncosted> {
-    let order = orders
+    let Submitted { submitted, exit } = orders
         .get(&filled.client_order_id())
         .ok_or(Uncosted::NoOrder)?;
-    let decision = order
+    match submitted.leg().ok_or(Uncosted::NoLegRecorded)? {
+        Leg::Reducing => {}
+        Leg::Increasing => return Err(Uncosted::Increasing),
+    }
+    let decision = submitted
         .quote()
-        .and_then(|quote| quote.standing())
+        .ok_or(Uncosted::NoQuoteRecorded)?
+        .standing()
         .ok_or(Uncosted::NoDecisionQuote)?;
+    let spread = exit.ok_or(Uncosted::NoAdmittedSpread)?;
     let cost =
-        realized(order.side(), &decision, filled.price()).map_err(|_| Uncosted::OutOfRange)?;
-    Ok(CostedFill::new(
-        order.symbol().clone(),
-        decision.spread(),
-        cost,
-    ))
+        realized(submitted.side(), &decision, filled.price()).map_err(|_| Uncosted::OutOfRange)?;
+    Ok(CostedFill::new(submitted.symbol().clone(), spread, cost))
 }
 
 /// Why a refit wrote no version, with the version or session that stopped it.
@@ -474,21 +525,60 @@ mod tests {
         .encode()
     }
 
-    fn submitted(run: RunId, sequence: u32, raw: &str, decision: DecisionQuote) -> Observation {
+    /// The spread the fixtures' admissions price an exit at.
+    const ADMITTED: u64 = 20_000;
+
+    /// An order buying one share of `raw` from flat, an increasing leg its admission priced the exit of at `spread`.
+    fn entering(
+        run: RunId,
+        sequence: u32,
+        raw: &str,
+        decision: DecisionQuote,
+        spread: Option<Spread>,
+    ) -> Observation {
         let target = Target::new(BTreeMap::from([(symbol(raw), Shares::whole(1).unwrap())]));
         let order = orders(&Book::default(), &target).remove(0);
         let pricing = Pricing::of(&order, decision).unwrap();
         let request = OrderRequest::priced(order, ClientOrderId::new(run, sequence), pricing);
-        Observation::OrderSubmitted(OrderSubmitted::of(&request, decision))
+        Observation::OrderSubmitted(OrderSubmitted::of(&request, decision, spread))
     }
 
+    /// The line of an entry into `raw` at the touch, admitted at `ADMITTED`, journaled by a run of its own.
+    fn entry(raw: &str) -> String {
+        let entering = entering(run(99), 0, raw, touch(), Some(Spread::from_ticks(ADMITTED)));
+        line(run(99), 1, entering)
+    }
+
+    /// An order selling the one share of `raw` held, a reducing leg.
+    fn submitted(run: RunId, sequence: u32, raw: &str, decision: DecisionQuote) -> Observation {
+        let bought = crate::common::book::Fill::new(
+            at("13:59:00"),
+            symbol(raw),
+            Side::Buy,
+            Shares::whole(1).unwrap(),
+            price(50_000_000),
+            crate::common::market::DollarVolume::default(),
+        )
+        .unwrap();
+        let order = orders(
+            &Book::of(&bought),
+            &Target::new(BTreeMap::<Symbol, Shares>::new()),
+        )
+        .remove(0);
+        let pricing = Pricing::of(&order, decision).unwrap();
+        let request = OrderRequest::priced(order, ClientOrderId::new(run, sequence), pricing);
+        Observation::OrderSubmitted(OrderSubmitted::of(&request, decision, None))
+    }
+
+    /// A fill of the exit `sequence` names, sold at the mirror of `ticks` about the fixtures' mid, so it costs what a
+    /// buy at `ticks` would.
     fn filled(run: RunId, sequence: u32, fill: &str, ticks: i64) -> Observation {
         Observation::OrderFilled(OrderFilled::new(
             ClientOrderId::new(run, sequence),
             FillId::new(fill.to_string()),
             at("14:00:01"),
             Shares::whole(1).unwrap(),
-            price(ticks),
+            price(100_020_000 - ticks),
         ))
     }
 
@@ -533,6 +623,8 @@ mod tests {
             cause: QuoteAbsence::NoneFolded,
         };
         let lines = [
+            entry("AAA"),
+            entry("BBB"),
             line(run, 1, submitted(run, 0, "AAA", touch)),
             line(run, 2, submitted(run, 1, "BBB", unquoted)),
             line(run, 3, filled(run, 0, "first", 50_020_000)),
@@ -569,6 +661,115 @@ mod tests {
                 (Uncosted::Unacknowledged, 1)
             ]
         );
+    }
+
+    /// `observation`'s line with the payload's `field` removed, as a record journaled before the field existed reads.
+    fn without(run: RunId, sequence: u64, observation: Observation, field: &str) -> String {
+        let mut record: serde_json::Value =
+            serde_json::from_str(&line(run, sequence, observation)).unwrap();
+        let removed = record
+            .as_object_mut()
+            .and_then(|record| record.get_mut("payload"))
+            .and_then(|payload| payload.as_object_mut())
+            .and_then(|payload| payload.remove(field));
+        assert!(removed.is_some());
+        record.to_string()
+    }
+
+    /// An entry's own fill is counted, not folded, since admission reads the model for the exit alone; a torn line, an
+    /// exit journaled before its decision's quote was, and one whose name no admission entered are each counted by why.
+    #[test]
+    fn test_only_an_admitted_positions_exit_is_costed() {
+        let (run, other) = (run(1), run(2));
+        let unadmitted = entering(other, 0, "BBB", touch(), None);
+        let lines = [
+            line(
+                run,
+                1,
+                entering(run, 0, "AAA", touch(), Some(Spread::from_ticks(ADMITTED))),
+            ),
+            line(run, 2, filled(run, 0, "entered", 50_000_000)),
+            "{torn".to_string(),
+            without(run, 3, submitted(run, 1, "AAA", touch()), "quote"),
+            line(run, 4, filled(run, 1, "unrecorded", 50_000_000)),
+            line(run, 5, submitted(run, 2, "AAA", touch())),
+            line(run, 6, filled(run, 2, "exited", 50_020_000)),
+            line(other, 1, unadmitted),
+            line(other, 2, submitted(other, 1, "BBB", touch())),
+            line(other, 3, filled(other, 1, "unadmitted", 50_020_000)),
+        ]
+        .join("\n");
+        let costed = costed(&today(&lines), &BTreeSet::new());
+        assert_eq!(
+            costed.fills(),
+            [CostedFill::new(
+                symbol("AAA"),
+                Spread::from_ticks(ADMITTED),
+                per_share(10_000)
+            )]
+        );
+        let uncosted: Vec<(Uncosted, u64)> = costed
+            .uncosted()
+            .counts()
+            .iter()
+            .map(|(cause, count)| (*cause, count.get()))
+            .collect();
+        assert_eq!(
+            uncosted,
+            [
+                (Uncosted::Increasing, 1),
+                (Uncosted::NoQuoteRecorded, 1),
+                (Uncosted::NoAdmittedSpread, 1),
+                (Uncosted::Torn, 1),
+            ]
+        );
+    }
+
+    /// The seam to admission: an exit's fills fold into the bin of the spread its entry's admission priced the exit
+    /// at, not its own touch's, so the model reads them back at that spread.
+    #[test]
+    fn test_an_exit_is_read_back_at_the_spread_its_admission_priced() {
+        let narrow = DecisionQuote::Quoted(LastQuote::of_standing(&quote(50_000_000, 50_005_000)));
+        let fills = (0..20u64).map(|index| {
+            let ticks = 50_018_500 + 2_000 * (index % 2) as i64;
+            line(
+                run(1),
+                index + 3,
+                filled(run(1), 1, &format!("fill-{index}"), ticks),
+            )
+        });
+        let lines: Vec<String> = [
+            line(
+                run(1),
+                1,
+                entering(run(1), 0, "AAA", touch(), Some(Spread::from_ticks(25_000))),
+            ),
+            line(run(1), 2, submitted(run(1), 1, "AAA", narrow)),
+        ]
+        .into_iter()
+        .chain(fills)
+        .collect();
+        let costed = costed(&today(&lines.join("\n")), &BTreeSet::new());
+        let refit = by_bin().refit(costed.fills());
+        assert_eq!(
+            refit
+                .estimates()
+                .iter()
+                .map(KeyedEstimate::fills)
+                .collect::<Vec<_>>(),
+            [0, 0, 20]
+        );
+        let priced = refit
+            .price(
+                &symbol("AAA"),
+                Spread::from_ticks(25_000),
+                price(50_000_000),
+                Side::Sell,
+                Liquidity::Removing,
+            )
+            .unwrap();
+        // Sold 1,000 and 3,000 under the narrow touch's mid, the exits cost 2,000 a share on average.
+        assert_eq!(priced.point(), per_share(2_000));
     }
 
     fn by_name() -> CostModel {
@@ -622,6 +823,7 @@ mod tests {
     fn test_a_crashed_run_is_refit_with_the_closing_run_once() {
         let (crashed, closing) = (run(1), run(2));
         let lines = [
+            entry("AAA"),
             line(crashed, 1, submitted(crashed, 0, "AAA", touch())),
             line(crashed, 2, filled(crashed, 0, "crashed", 50_020_000)),
             line(closing, 1, submitted(closing, 0, "AAA", touch())),
@@ -655,6 +857,7 @@ mod tests {
     fn test_a_run_named_by_a_stored_version_is_not_folded_again_without_its_record() {
         let (halted, later) = (run(1), run(2));
         let lines = [
+            entry("AAA"),
             line(halted, 1, submitted(halted, 0, "AAA", touch())),
             line(halted, 2, filled(halted, 0, "halted", 50_020_000)),
             line(later, 1, submitted(later, 0, "AAA", touch())),
@@ -717,6 +920,7 @@ mod tests {
     fn test_a_late_fill_of_a_folded_runs_order_is_costed() {
         let (sent, later) = (run(1), run(2));
         let lines = [
+            entry("AAA"),
             line(sent, 1, submitted(sent, 0, "AAA", touch())),
             line(sent, 2, filled(sent, 0, "followed", 50_020_000)),
             line(later, 1, filled(sent, 0, "late", 50_016_000)),
@@ -751,6 +955,29 @@ mod tests {
             folded(&[version(1, day(5), &[run(1)]), version(2, day(6), &[run(2)])]),
             Ok(BTreeSet::from([run(1), run(2)]))
         );
+    }
+
+    /// A stored version whose basis this build no longer decodes still names the runs it folded, so it does not stop
+    /// every refit under its name, while a field no cost model has still refuses.
+    #[test]
+    fn test_a_version_whose_basis_no_longer_decodes_still_names_its_runs() {
+        let fees = serde_json::to_string(&free()).unwrap();
+        let folding = r#""folding": {"session": "2026-10-05", "runs": ["00000000-0000-0000-0000-000000000001"]}"#;
+        let retired =
+            format!(r#"{{"basis": {{"by_retired_key": {{}}}}, "fees": {fees}, {folding}}}"#);
+        let uploaded = format!(r#"{{"basis": {{"by_retired_key": {{}}}}, "fees": {fees}}}"#);
+        assert_eq!(
+            folded(&[
+                (cost_key(2), retired.into_bytes()),
+                (cost_key(1), uploaded.into_bytes())
+            ]),
+            Ok(BTreeSet::from([run(1)]))
+        );
+        let unknown = format!(r#"{{"basis": {{"by_name": {{}}}}, "fees": {fees}, "folded": []}}"#);
+        assert!(matches!(
+            folded(&[(cost_key(3), unknown.into_bytes())]),
+            Err(RefitRefusal::VersionUnreadable { .. })
+        ));
     }
 
     /// The sessions a walk over `versions`, newest first, reads from in `today`, and how many versions it took.
@@ -793,6 +1020,7 @@ mod tests {
         let (refitted, crashed, next, after) = (run(1), run(2), run(3), run(4));
         let journal = |id: RunId, fill: &str, ticks: i64| {
             [
+                entry("AAA"),
                 line(id, 1, submitted(id, 0, "AAA", touch())),
                 line(id, 2, filled(id, 0, fill, ticks)),
             ]
@@ -896,7 +1124,8 @@ mod tests {
                 filled(id, 0, &format!("fill-{index}"), *ticks),
             )
         });
-        std::iter::once(line(id, 1, submitted(id, 0, "AAA", touch())))
+        [entry("AAA"), line(id, 1, submitted(id, 0, "AAA", touch()))]
+            .into_iter()
             .chain(fills)
             .collect()
     }
@@ -983,8 +1212,24 @@ mod tests {
     #[test]
     fn test_a_pinned_refit_opens_as_itself_and_journals_its_estimates() {
         let prior = by_name();
-        let session = drawn(&[1_000, 3_000], 20);
-        let refit = prior.refit(&session);
+        let fills = (0..40u64).map(|index| {
+            let ticks = 50_011_000 + 2_000 * (index % 2) as i64;
+            line(
+                run(1),
+                index + 2,
+                filled(run(1), 0, &format!("fill-{index}"), ticks),
+            )
+        });
+        let lines: Vec<String> = [
+            entry("AAA"),
+            line(run(1), 1, submitted(run(1), 0, "AAA", touch())),
+        ]
+        .into_iter()
+        .chain(fills)
+        .chain([line(run(1), 42, filled(run(1), 9, "orphan", 50_011_000))])
+        .collect();
+        let costed = costed(&today(&lines.join("\n")), &BTreeSet::new());
+        let refit = prior.refit(costed.fills());
         let name = ModelName::new("by_name").unwrap();
         let bytes = refit.encode_folding(&Folding {
             session: day(6),
@@ -1001,11 +1246,6 @@ mod tests {
             (floor(&prior).millionths(), floor(&opened).millionths()),
             (230, 131)
         );
-        let costed = Costed {
-            runs: BTreeMap::from([(day(5), BTreeSet::from([run(1)]))]),
-            fills: session,
-            uncosted: Tally::of(Uncosted::NoOrder),
-        };
         let prior_pin = prior.pin(CostKey::new(name, NonZeroU32::MIN));
         let refitted = CostModelRefitted::new(prior_pin, pin.clone(), &opened, &costed);
         assert_eq!(refitted.refit(), &pin);
@@ -1013,7 +1253,7 @@ mod tests {
         assert_eq!(journaled["costed"], 40);
         assert_eq!(
             journaled["runs"],
-            serde_json::json!({"2026-10-05": ["00000000-0000-0000-0000-000000000001"]})
+            serde_json::json!({"2026-10-06": ["00000000-0000-0000-0000-000000000001"]})
         );
         assert_eq!(journaled["uncosted"], serde_json::json!({"no_order": 1}));
         assert_eq!(

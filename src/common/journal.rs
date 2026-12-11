@@ -1340,6 +1340,7 @@ mod tests {
                 crate::common::order::DecisionQuote::Unquoted {
                     cause: crate::common::order::QuoteAbsence::NoneFolded,
                 },
+                None,
             )),
             Observation::OrderClosed(OrderClosed::of(id, closed).unwrap()),
             Observation::OrderRefused(OrderRefused::new(

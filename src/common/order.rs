@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::common::book::{Fill, Side};
 use crate::common::journal::{Observation, ReadLine, RunId, UnreadableCause};
-use crate::common::market::quote_bars::StandingQuote;
+use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
 use crate::common::standing::SessionEnding;
@@ -383,11 +383,24 @@ pub struct OrderSubmitted {
     /// The order's limit, or why it went at the market; absent on a record journaled before orders were priced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pricing: Option<Pricing>,
+    /// The trailing spread the admission licensing an increasing leg priced its exit at; absent on a reducing leg, on
+    /// one no admission licensed, and on a record journaled before it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admitted_spread: Option<Spread>,
 }
 
 impl OrderSubmitted {
-    /// `quote` is the decision's top of book for the order's symbol, or why it held none.
-    pub fn of(request: &OrderRequest, quote: DecisionQuote) -> Self {
+    /// `quote` is the decision's top of book for the order's symbol, or why it held none, and `admitted_spread` the
+    /// spread its admission priced the exit at, journaled only for an increasing leg.
+    pub fn of(
+        request: &OrderRequest,
+        quote: DecisionQuote,
+        admitted_spread: Option<Spread>,
+    ) -> Self {
+        let admitted_spread = match request.order.leg() {
+            Leg::Increasing => admitted_spread,
+            Leg::Reducing => None,
+        };
         Self {
             client_order_id: request.client_order_id,
             symbol: request.order.symbol().clone(),
@@ -395,6 +408,7 @@ impl OrderSubmitted {
             shares: request.order.shares(),
             quote: Some(quote),
             pricing: Some(request.pricing),
+            admitted_spread,
         }
     }
 
@@ -413,6 +427,19 @@ impl OrderSubmitted {
     /// The decision's quote, `None` on a record journaled before it was.
     pub fn quote(&self) -> Option<DecisionQuote> {
         self.quote
+    }
+
+    /// Whether the order reduced a position, read from how it was priced; `None` on a record journaled before orders
+    /// were priced.
+    pub fn leg(&self) -> Option<Leg> {
+        self.pricing.map(|pricing| match pricing {
+            Pricing::Market(MarketCause::Reducing) => Leg::Reducing,
+            Pricing::Market(MarketCause::Unquoted) | Pricing::Limit(_) => Leg::Increasing,
+        })
+    }
+
+    pub fn admitted_spread(&self) -> Option<Spread> {
+        self.admitted_spread
     }
 }
 
@@ -447,14 +474,22 @@ impl DecisionQuote {
     }
 }
 
-/// Where a decision's orders read the quote they decided on.
+/// Where a decision's orders read the quote they decided on, and the spread an admission priced an entry's exit at.
 pub trait DecisionQuotes {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote;
+
+    /// The trailing spread the admission licensing exposure in `symbol` priced its exit at, none when no admission did.
+    fn admitted_spread(&self, symbol: &Symbol) -> Option<Spread>;
 }
 
 impl DecisionQuotes for MarketState {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
         MarketState::decision_quote(self, symbol)
+    }
+
+    /// A state holds quotes alone, so it licenses nothing.
+    fn admitted_spread(&self, _: &Symbol) -> Option<Spread> {
+        None
     }
 }
 
@@ -482,6 +517,10 @@ impl<Q: DecisionQuotes> DecisionQuotes for ReadQuotes<'_, Q> {
             true => self.touch,
             false => self.others.decision_quote(symbol),
         }
+    }
+
+    fn admitted_spread(&self, symbol: &Symbol) -> Option<Spread> {
+        self.others.admitted_spread(symbol)
     }
 }
 
@@ -570,30 +609,32 @@ pub enum Acknowledgement {
     ReadBack,
 }
 
-/// An order the broker took under `broker_order_id`: sent at `sent_at` and acknowledged at `answered_at`, both on this
-/// host's clock, so the pair is the order's round trip to the broker.
+/// An order the broker took under `broker_order_id`, sent at `sent_at` on this host's wall clock, and answered
+/// `round_trip_microseconds` after the send on its monotonic clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderAcknowledged {
     client_order_id: ClientOrderId,
     broker_order_id: BrokerOrderId,
     sent_at: DateTime<Utc>,
-    answered_at: DateTime<Utc>,
+    round_trip_microseconds: u64,
     acknowledgement: Acknowledgement,
 }
 
 impl OrderAcknowledged {
+    /// A `round_trip` past `u64` microseconds saturates; a monotonic clock's elapsed time is never negative.
     pub fn new(
         client_order_id: ClientOrderId,
         broker_order_id: BrokerOrderId,
         sent_at: DateTime<Utc>,
-        answered_at: DateTime<Utc>,
+        round_trip: chrono::TimeDelta,
         acknowledgement: Acknowledgement,
     ) -> Self {
+        let microseconds = round_trip.num_microseconds().unwrap_or(i64::MAX);
         Self {
             client_order_id,
             broker_order_id,
             sent_at,
-            answered_at,
+            round_trip_microseconds: u64::try_from(microseconds).unwrap_or(0),
             acknowledgement,
         }
     }
@@ -626,12 +667,12 @@ impl OrderAcknowledged {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum UncostedCause {
-    /// Its order is none a run of the session acknowledged, as the backstop's close of every position is, so no
+    /// Its order is none a run of the sessions read acknowledged, as the backstop's close of every position is, so no
     /// decision quote prices it.
     Unacknowledged,
 }
 
-/// A fill of the session no run followed from a decision, as the account reported it, and why it carries no cost.
+/// A fill no run followed from a decision, as the account reported it, and why it carries no cost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FillUncosted {
     fill_id: FillId,
@@ -674,10 +715,10 @@ impl FillUncosted {
     }
 }
 
-/// What the session's journal `lines`, from every run, leaves out of the account's `fills`: a fill of an order a run
-/// acknowledged, read after its order's fill reads, as `order_filled` under that order's client id, so the refit costs
-/// it against its decision, and any other as `fill_uncosted` beside the count of lines that did not read, by event type;
-/// a fill already journaled either way is left out.
+/// What the journal `lines` of the sessions read, from every run, leave out of the account's `fills`: a fill of an
+/// order a run acknowledged, read after its order's fill reads, as `order_filled` under that order's client id, so the
+/// refit costs it against its decision, and any other as `fill_uncosted` beside the count of lines that did not read,
+/// by event type; a fill already journaled either way is left out.
 pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> {
     let mut journaled: BTreeSet<FillId> = BTreeSet::new();
     let mut acknowledged: BTreeMap<BrokerOrderId, ClientOrderId> = BTreeMap::new();
@@ -912,8 +953,11 @@ impl OrderFillsUnmatched {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FillsUnmatchedCause {
-    /// The fills read sum to `read` shares, other than those executed, after every read allowed.
+    /// The fills read sum to `read` shares, fewer than those executed, after every read allowed.
     Short { read: Shares, reads: u32 },
+    /// The fills read sum to `read` shares, more than those executed: the book took the execution, while the refit
+    /// costs every fill read.
+    Over { read: Shares, reads: u32 },
     /// The `fills` read sum past what a share count holds, so the broker reported more than any order executes.
     Overflowed { fills: u64 },
     /// The last read allowed failed; the fills earlier reads found are journaled all the same.
@@ -1209,7 +1253,7 @@ mod tests {
                 id,
                 BrokerOrderId::new("broker-1".to_string()),
                 at("14:00:00"),
-                at("14:00:00.250"),
+                chrono::TimeDelta::milliseconds(250),
                 Acknowledgement::ReadBack,
             )),
             Observation::OrderFilled(filled.clone()),
@@ -1219,6 +1263,43 @@ mod tests {
                 FillsUnmatchedCause::Short {
                     read: Shares::whole(2).unwrap(),
                     reads: 3,
+                },
+            )),
+            Observation::OrderFillsUnmatched(OrderFillsUnmatched::new(
+                id,
+                Shares::whole(1).unwrap(),
+                FillsUnmatchedCause::Over {
+                    read: Shares::whole(2).unwrap(),
+                    reads: 1,
+                },
+            )),
+            Observation::MarkoutRead(MarkoutRead::new(
+                &filled,
+                MarkoutHorizon::from_seconds(60),
+                Marked::Read {
+                    quote: DecisionQuote::Quoted(
+                        crate::common::market::state::LastQuote::of_standing(
+                            &StandingQuote::new(
+                                at("14:00:59"),
+                                Price::from_ticks(9_990_000).unwrap(),
+                                Price::from_ticks(10_010_000).unwrap(),
+                                Shares::whole(1).unwrap(),
+                                Shares::whole(3).unwrap(),
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                },
+            )),
+            Observation::MarkoutRead(MarkoutRead::new(
+                &filled,
+                MarkoutHorizon::from_seconds(60),
+                Marked::Read {
+                    quote: DecisionQuote::Unquoted {
+                        cause: QuoteAbsence::StreamLost {
+                            since: at("14:00:30"),
+                        },
+                    },
                 },
             )),
             Observation::MarkoutRead(MarkoutRead::new(
@@ -1247,13 +1328,22 @@ mod tests {
             payloads,
             [
                 format!(
-                    r#"{{"event_type":"order_acknowledged","payload":{{{id},"broker_order_id":"broker-1","sent_at":"2026-10-06T14:00:00Z","answered_at":"2026-10-06T14:00:00.250Z","acknowledgement":"read_back"}}}}"#
+                    r#"{{"event_type":"order_acknowledged","payload":{{{id},"broker_order_id":"broker-1","sent_at":"2026-10-06T14:00:00Z","round_trip_microseconds":250000,"acknowledgement":"read_back"}}}}"#
                 ),
                 format!(
                     r#"{{"event_type":"order_filled","payload":{{{id},{fill},"shares":2000000,"price":10000000}}}}"#
                 ),
                 format!(
                     r#"{{"event_type":"order_fills_unmatched","payload":{{{id},"executed":3000000,"cause":{{"short":{{"read":2000000,"reads":3}}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"order_fills_unmatched","payload":{{{id},"executed":1000000,"cause":{{"over":{{"read":2000000,"reads":1}}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"read","quote":{{"quoted":{{"quoted_at":"2026-10-06T14:00:59Z","bid":9990000,"ask":10010000,"bid_size":1000000,"ask_size":3000000}}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"read","quote":{{"unquoted":{{"cause":{{"stream_lost":{{"since":"2026-10-06T14:00:30Z"}}}}}}}}}}}}"#
                 ),
                 format!(
                     r#"{{"event_type":"markout_read","payload":{{{id},{fill},"horizon":60,"marked":"missed","folded_through":"2026-10-06T14:02:00Z"}}}}"#
@@ -1304,7 +1394,7 @@ mod tests {
                 id,
                 BrokerOrderId::new("broker-1".to_string()),
                 at("14:00:00"),
-                at("14:00:00.250"),
+                chrono::TimeDelta::milliseconds(250),
                 Acknowledgement::Answered,
             )),
             Observation::OrderFilled(OrderFilled::new(
@@ -1652,6 +1742,7 @@ mod tests {
                 shares: whole(5),
                 quote: None,
                 pricing: None,
+                admitted_spread: None,
             }
         );
     }
@@ -1723,13 +1814,26 @@ mod tests {
                 ),
             ),
         ] {
-            let submitted = OrderSubmitted::of(&request, quote);
+            let submitted = OrderSubmitted::of(&request, quote, None);
             assert_eq!(serde_json::to_string(&submitted).unwrap(), written);
             assert_eq!(
                 serde_json::from_str::<OrderSubmitted>(&written).unwrap(),
                 submitted
             );
         }
+        let admitted = OrderSubmitted::of(
+            &request,
+            DecisionQuote::Quoted(LastQuote::of(&quote)),
+            Some(Spread::from_ticks(20_000)),
+        );
+        let written = format!(
+            r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670000000,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}},"pricing":{{"market":"unquoted"}},"admitted_spread":20000}}"#
+        );
+        assert_eq!(serde_json::to_string(&admitted).unwrap(), written);
+        assert_eq!(
+            serde_json::from_str::<OrderSubmitted>(&written).unwrap(),
+            admitted
+        );
         let crossed = format!(
             r#"{prefix},"quote":{{"quoted":{{"quoted_at":"2026-10-05T14:00:00Z","bid":670010001,"ask":670010000,"bid_size":1000000,"ask_size":2000000}}}}}}"#
         );
@@ -1769,8 +1873,11 @@ mod tests {
                 r#"{"market":"unquoted"}"#,
             ),
         ] {
-            let submitted =
-                OrderSubmitted::of(&OrderRequest::priced(order.clone(), id, pricing), quote);
+            let submitted = OrderSubmitted::of(
+                &OrderRequest::priced(order.clone(), id, pricing),
+                quote,
+                None,
+            );
             let written = format!("{prefix}{written}}}");
             assert_eq!(serde_json::to_string(&submitted).unwrap(), written);
             assert_eq!(

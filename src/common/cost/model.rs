@@ -21,7 +21,8 @@ use crate::common::time::SessionDate;
 pub const MINIMUM_FILLS: u64 = 20;
 
 /// A measured execution cost per share folded from fills: their count and, in millionths, their sum and sum of
-/// squares, so estimates from any grouping of fills combine exactly.
+/// squares, so estimates from any grouping of fills combine exactly. Each fill counts once whatever its size, so the
+/// point is a mean per print, since weighting by shares would count one print's shares as independent draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CostEstimate {
     /// Saturates rather than wraps, and a count that would wrap marks the sums overflowed.
@@ -774,6 +775,17 @@ struct CostModelFields {
     folding: Option<Folding>,
 }
 
+/// A stored cost model's fields with only its folding decoded.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "the basis and fees are present but never read")]
+struct FoldingFields {
+    basis: serde::de::IgnoredAny,
+    fees: serde::de::IgnoredAny,
+    #[serde(default)]
+    folding: Option<Folding>,
+}
+
 impl CostModel {
     /// The bytes a cost model is stored as, exact sums included, so a refit from later fills combines with them.
     pub fn encode(&self) -> Vec<u8> {
@@ -834,9 +846,14 @@ impl CostModel {
         Self::decode(bytes).map(|(model, _)| model)
     }
 
-    /// The folding a stored version holds, none for an uploaded version, refused unless it decodes whole.
+    /// The folding a stored version holds, none for an uploaded version, refused unless its fields are a cost model's
+    /// and its folding decodes; its basis and fees are not decoded, so an older version still names what it folded.
     pub fn folding(bytes: &[u8]) -> Result<Option<Folding>, CostOpenRefusal> {
-        Self::decode(bytes).map(|(_, folding)| folding)
+        serde_json::from_slice::<FoldingFields>(bytes)
+            .map(|fields| fields.folding)
+            .map_err(|error| CostOpenRefusal::Unreadable {
+                cause: error.to_string(),
+            })
     }
 
     fn decode(bytes: &[u8]) -> Result<(Self, Option<Folding>), CostOpenRefusal> {

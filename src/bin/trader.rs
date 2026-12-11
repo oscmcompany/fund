@@ -314,6 +314,8 @@ enum TradingStop {
     Session(SessionError),
     #[error("the book was not read at the close: {0}")]
     Book(BrokerError),
+    #[error("the host sent the run its terminate signal")]
+    Terminated,
 }
 
 /// How a session ended, as journaled; a halt's cause is journaled when it happens, and a stop's reason is logged.
@@ -687,8 +689,9 @@ async fn trade(
     let minutes = GapFilled::new(tape.as_ref(), &rest);
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // The stream is stopped on every way out of the session, so it never outlives the trading it feeds.
-    let ran = async {
+    // The stream is stopped on every way out of the session, so it never outlives the trading it feeds, a stop by the
+    // host's terminate signal included.
+    let trading = async {
         let mut streaming_ended = false;
         loop {
             let wake = session.next_wake();
@@ -780,13 +783,12 @@ async fn trade(
             }),
             Err(error) => Err(Stopped::Trading(TradingStop::Book(error))),
         }
-    }
-    .await;
-    // Every way out of a session that opened, an error's included, ends its markouts and refits, so no stop leaves a
-    // fill of this run out of the loop; a refit refused here is the next run's to fold.
-    journal_unfollowed(&broker, today, journal).await;
+    };
+    let ran = until_terminated(trading, terminated()).await;
+    // Every way out of a session that opened, an error's and a terminate signal's included, ends its markouts and
+    // refits, so no stop leaves a fill of this run out of the loop; a refit refused here is the next run's to fold.
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
-    *refit_refused = refit_cost(profile, playbook.cost(), today, journal)
+    *refit_refused = refit_cost(&broker, profile, playbook.cost(), today, journal)
         .await
         .err();
     tracing::info!(
@@ -797,6 +799,31 @@ async fn trade(
     );
     streaming.abort();
     ran
+}
+
+/// `trading`'s ending, or a stop when `terminated` resolves first, so a run the host stops still runs its tail.
+async fn until_terminated(
+    trading: impl Future<Output = Result<Ran, Stopped>>,
+    terminated: impl Future<Output = ()>,
+) -> Result<Ran, Stopped> {
+    tokio::select! {
+        ran = trading => ran,
+        () = terminated => Err(Stopped::Trading(TradingStop::Terminated)),
+    }
+}
+
+/// Resolves when the process is sent SIGTERM, as the host's stop sends it; never, when the signal cannot be caught.
+async fn terminated() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut signal) => {
+            signal.recv().await;
+            tracing::warn!("Terminate signal received, ending the session");
+        }
+        Err(error) => {
+            tracing::error!(%error, "Terminate signal not caught");
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// How long `now` leaves of the `CLOSE_GRACE` after `close`, and none once it has run out.
@@ -840,24 +867,35 @@ async fn journal_viability<D: Decide>(
     }
 }
 
-/// Journals each fill of the session the account reports that no run journaled, as `unfollowed` sorts it, so the refit
-/// costs a late fill of an acknowledged order and counts any other, the backstop's close among them; a failed read or
-/// refused write is logged, and the next run's end reads the session's fills again.
-async fn journal_unfollowed(broker: &impl Broker, today: SessionDate, journal: &mut Journal) {
-    let fills = match broker.fills_after(today.midnight()).await {
+/// Journals each fill the account reports from `since` through `today` that no run journaled, as `unfollowed` sorts it
+/// against every session's lines in that span, so the refit costs a late fill of an acknowledged order, one a run that
+/// died before its tail left included, and counts any other, the backstop's close among them; a failed read or refused
+/// write is logged, and the next run's end reads those fills again.
+async fn journal_unfollowed(
+    broker: &impl Broker,
+    since: SessionDate,
+    today: SessionDate,
+    journal: &mut Journal,
+) {
+    let fills = match broker.fills_after(since.midnight()).await {
         Ok(fills) => fills,
         Err(error) => {
             tracing::error!(%error, "Unfollowed fills not read");
             return;
         }
     };
-    let lines = match journal.session_lines(today) {
-        Ok(lines) => lines,
-        Err(error) => {
-            tracing::error!(%error, "Unfollowed fills not read: the journal did not read");
-            return;
+    let mut lines = Vec::new();
+    let mut session = since;
+    while session <= today {
+        match journal.session_lines(session) {
+            Ok(read) => lines.extend(read),
+            Err(error) => {
+                tracing::error!(%error, %session, "Unfollowed fills not read: the journal did not read");
+                return;
+            }
         }
-    };
+        session = session.plus_calendar_days(1);
+    }
     for observation in unfollowed(&lines, &fills) {
         if let Err(error) = journal.append(Utc::now(), observation) {
             tracing::error!(%error, "Unfollowed fill was not journaled");
@@ -880,12 +918,13 @@ fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
 /// The playbook keeps `pin` until an operator repins it; a refusal is journaled and logged and fails the run, and the
 /// runs it left are folded by the next refit.
 async fn refit_cost(
+    broker: &impl Broker,
     profile: &Bucket,
     pin: &CostPin,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let refused = match refit_and_write(profile, pin, today, journal).await {
+    let refused = match refit_and_write(broker, profile, pin, today, journal).await {
         Ok(()) => return Ok(()),
         Err(refusal) => refusal,
     };
@@ -897,14 +936,19 @@ async fn refit_cost(
     Err(refused)
 }
 
-/// The refit `refit_cost` journals, or why it wrote no version.
+/// The refit `refit_cost` journals, or why it wrote no version, after journaling every unfollowed fill of the sessions
+/// it reads, or of `today` alone when the stored versions do not read.
 async fn refit_and_write(
+    broker: &impl Broker,
     profile: &Bucket,
     pin: &CostPin,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let (versions, since) = stored_costs(profile, pin, today).await?;
+    let stored = stored_costs(profile, pin, today).await;
+    let since = stored.as_ref().map_or(today, |(_, since)| *since);
+    journal_unfollowed(broker, since, today, journal).await;
+    let (versions, since) = stored?;
     let folded = folded(&versions)?;
     let mut sessions = Vec::new();
     let mut session = since;
@@ -920,15 +964,15 @@ async fn refit_and_write(
         session = session.plus_calendar_days(1);
     }
     let costed = costed(&sessions, &folded);
-    if costed.fills.is_empty() {
-        tracing::info!(%since, uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
+    if costed.fills().is_empty() {
+        tracing::info!(%since, uncosted = ?costed.uncosted(), "Cost model not refit: no fill was costed");
         return Ok(());
     }
     let (prior, model) = newest_cost(&versions, pin)?;
     let key = prior.key().next().ok_or(RefitRefusal::VersionsSpent {
         version: prior.key().version(),
     })?;
-    let refit = model.refit(&costed.fills);
+    let refit = model.refit(costed.fills());
     let bytes = refit.encode_folding(&costed.folding(today));
     let refit_pin = CostPin::of(key.clone(), &bytes);
     let version = key.version();
@@ -942,8 +986,8 @@ async fn refit_and_write(
     let refitted = CostModelRefitted::new(prior, refit_pin, &refit, &costed);
     tracing::info!(
         %since,
-        fills = costed.fills.len(),
-        sessions = costed.runs.len(),
+        fills = costed.fills().len(),
+        sessions = costed.runs().len(),
         "Cost model refit"
     );
     if let Err(error) = journal.append(
@@ -1325,6 +1369,7 @@ mod tests {
                 BrokerError::NotPaper,
             ))),
             TradingStop::Book(BrokerError::NotPaper),
+            TradingStop::Terminated,
         ]
         .map(|stop| stop.to_string());
         assert_eq!(
@@ -1334,8 +1379,156 @@ mod tests {
                 "the journal refused a write after 0 orders: disk full",
                 "the broker's book was not read to reconcile: the Alpaca keys trade live, not on paper",
                 "the book was not read at the close: the Alpaca keys trade live, not on paper",
+                "the host sent the run its terminate signal",
             ]
         );
+    }
+
+    /// A terminate signal while trading ends it as a stop, which the tail after it reads as any other, and trading that
+    /// ends first is left as it ended.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_terminate_signal_ends_trading_into_the_tail() {
+        let stopped = until_terminated(std::future::pending(), async {}).await;
+        assert!(matches!(
+            stopped,
+            Err(Stopped::Trading(TradingStop::Terminated))
+        ));
+        assert_eq!(ending(&stopped), SessionEnding::StoppedTrading);
+        let ran = until_terminated(async { Ok(Ran::ToTheClose) }, std::future::pending()).await;
+        assert_eq!(ending(&ran), SessionEnding::ToTheClose);
+    }
+
+    /// A broker that reports `fills` and answers nothing else.
+    struct Reporting {
+        fills: Vec<fund::common::order::BrokerFill>,
+    }
+
+    impl Broker for Reporting {
+        async fn submit(
+            &self,
+            _: &fund::common::order::OrderRequest,
+        ) -> Result<fund::broker::BrokerOrder, BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn order(
+            &self,
+            _: fund::common::order::ClientOrderId,
+        ) -> Result<fund::broker::BrokerOrder, BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn cancel(&self, _: &fund::broker::BrokerOrderId) -> Result<(), BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn tradability(
+            &self,
+            _: &[Symbol],
+        ) -> Result<fund::common::guard::TradabilityRead, BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn book(&self) -> Result<Book, BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn close_all(&self) -> Result<(), BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn any_order_open(&self) -> Result<bool, BrokerError> {
+            Err(BrokerError::NotPaper)
+        }
+
+        async fn fills_after(
+            &self,
+            after: DateTime<Utc>,
+        ) -> Result<Vec<fund::common::order::BrokerFill>, BrokerError> {
+            Ok(self
+                .fills
+                .iter()
+                .filter(|fill| fill.fill().filled_against() > after)
+                .cloned()
+                .collect())
+        }
+    }
+
+    /// A fill of an order an earlier session's run acknowledged and died before journaling is journaled by a later
+    /// session's tail, costed under its order, since the tail reads every session the refit does.
+    #[tokio::test]
+    async fn test_a_fill_an_earlier_session_left_is_journaled_by_a_later_tail() {
+        use fund::common::journal::RunId;
+        use fund::common::order::{
+            Acknowledgement, BrokerFill, ClientOrderId, FillId, OrderAcknowledged,
+        };
+        let directory =
+            std::env::temp_dir().join(format!("fund-unfollowed-{}", uuid::Uuid::new_v4()));
+        let run = RunId::new(uuid::Uuid::from_u128(1));
+        let mut journal = Journal::open(&directory, run).unwrap();
+        let earlier: DateTime<Utc> = "2026-10-06T15:00:00Z".parse().unwrap();
+        let id = ClientOrderId::new(run, 0);
+        let order = fund::broker::BrokerOrderId::new("broker-1".to_string());
+        journal
+            .append(
+                earlier,
+                Observation::OrderAcknowledged(OrderAcknowledged::new(
+                    id,
+                    order.clone(),
+                    earlier,
+                    TimeDelta::milliseconds(1),
+                    Acknowledgement::Answered,
+                )),
+            )
+            .unwrap();
+        let fill = Fill::new(
+            earlier,
+            symbol("AAA"),
+            fund::common::book::Side::Sell,
+            fund::common::market::Shares::whole(1).unwrap(),
+            Price::from_ticks(10_000_000).unwrap(),
+            DollarVolume::default(),
+        )
+        .unwrap();
+        let broker = Reporting {
+            fills: vec![BrokerFill::new(
+                FillId::new("late".to_string()),
+                order,
+                fill,
+            )],
+        };
+        let day = |number: u32| {
+            SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, number).unwrap())
+        };
+        journal_unfollowed(&broker, day(6), day(7), &mut journal).await;
+        let journaled: Vec<serde_json::Value> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .flat_map(|path| {
+                let contents = std::fs::read_to_string(path).unwrap();
+                contents
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|record| record["event_type"] == "order_filled")
+            .collect();
+        assert_eq!(journaled.len(), 1);
+        assert_eq!(
+            (
+                journaled[0]["payload"]["client_order_id"].as_str(),
+                journaled[0]["payload"]["fill_id"].as_str()
+            ),
+            (
+                Some("fund:00000000-0000-0000-0000-000000000001:0"),
+                Some("late")
+            )
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

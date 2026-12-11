@@ -15,6 +15,7 @@ use crate::common::fold::read::Read;
 use crate::common::fold::timing::{EntryWindow, Horizon};
 use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
 use crate::common::market::aggregate::roll_up;
+use crate::common::market::quote_bars::Spread;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{
@@ -38,7 +39,7 @@ pub use crate::common::standing::Standing;
 use crate::common::standing::{
     BookFlattened, HaltCause, SessionEnding, SessionHalted, backstop_at, backstop_due,
 };
-use crate::common::strategy::{Decide, Decision, Trigger, orders};
+use crate::common::strategy::{Decide, Decided, Decision, Trigger, Want, orders};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
@@ -1017,6 +1018,7 @@ impl<D: Decide> Session<D> {
         );
         self.viability = self.viability.combine(decided.tally());
         let wanted = decided.target();
+        let admitted = admitted_spreads(&decided);
         let phase = self.calendar.phase_at(now);
         let mut losses = std::mem::take(&mut self.losses);
         let barred = losses.bar(&self.settings.limits, |symbol| {
@@ -1109,7 +1111,7 @@ impl<D: Decide> Session<D> {
             &self.book,
             solution.target(),
             &prices,
-            &Quotes::of(self.live.quotes(), trigger),
+            &Quotes::of(self.live.quotes(), trigger, admitted),
             self.settings.limits.per_name(),
             self.settings.patience,
         )
@@ -1133,7 +1135,7 @@ impl<D: Decide> Session<D> {
             &self.book,
             rounding_allowance(&self.fills),
             &prices,
-            &Quotes::of(self.live.quotes(), trigger),
+            &Quotes::of(self.live.quotes(), trigger, BTreeMap::new()),
             self.settings.limits.per_name(),
             self.settings.patience,
         )
@@ -1155,7 +1157,7 @@ impl<D: Decide> Session<D> {
         match reconciliation {
             Reconciliation::Agreed { book } => self.book = book,
             Reconciliation::Diverged { book, closing, .. } => {
-                self.mark(&closing, forecast);
+                self.mark(&closing, None);
                 self.book = book;
                 self.halt(journal, HaltCause::Diverged);
             }
@@ -1191,7 +1193,7 @@ impl<D: Decide> Session<D> {
     }
 
     /// Waits for each fill of the closed orders to be marked out at `forecast`, the horizon of the decision that sent
-    /// them.
+    /// them; a reconciliation's closes, which no forecast sent, pass none and mark out at the decision interval.
     fn mark(&mut self, outcomes: &[OrderOutcome], forecast: Option<Horizon>) {
         for outcome in outcomes {
             match outcome {
@@ -1223,14 +1225,14 @@ impl<D: Decide> Session<D> {
         self.live.markouts()
     }
 
-    /// Every markout not yet taken, those still waiting read as ended at `ended_at` by a run ending its session as
-    /// `ending`, for every way a run stops folding.
+    /// Every markout not yet taken, those still waiting read as ended by a run ending its session as `ending`, for
+    /// every way a run stops folding, at the fold's last clock or at `stopped` when it folded nothing.
     pub fn end_markouts(
         &mut self,
-        ended_at: DateTime<Utc>,
+        stopped: DateTime<Utc>,
         ending: SessionEnding,
     ) -> Vec<MarkoutRead> {
-        self.live.end_markouts(ended_at, ending)
+        self.live.end_markouts(stopped, ending)
     }
 
     /// Halts the session for `cause` unless it has halted already, journaling the halt best effort at the wall clock,
@@ -1263,31 +1265,55 @@ impl<D: Decide> Session<D> {
     }
 }
 
-/// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it.
-enum Quotes<'a> {
+/// The trailing spread each entry `decided` admitted priced its exit at, by name.
+fn admitted_spreads(decided: &Decided) -> BTreeMap<Symbol, Spread> {
+    decided
+        .wants()
+        .iter()
+        .filter_map(|(symbol, want)| match want {
+            Want::Enter { admitted, .. } => Some((symbol.clone(), admitted.expected().trailing())),
+            Want::Keep(_) | Want::Exercise { .. } => None,
+        })
+        .collect()
+}
+
+/// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it,
+/// and the spread each admission the decision entered under priced its exit at.
+struct Quotes<'a> {
+    touches: Touches<'a>,
+    admitted: BTreeMap<Symbol, Spread>,
+}
+
+/// Where a decision's touches are read.
+enum Touches<'a> {
     Fold(FoldQuotes<'a>),
     Read(ReadQuotes<'a, FoldQuotes<'a>>),
 }
 
 impl<'a> Quotes<'a> {
-    fn of(fold: FoldQuotes<'a>, trigger: Trigger<'a>) -> Self {
-        match trigger {
-            Trigger::Bar { .. } => Self::Fold(fold),
-            Trigger::Read(read) => Self::Read(ReadQuotes::new(
+    fn of(fold: FoldQuotes<'a>, trigger: Trigger<'a>, admitted: BTreeMap<Symbol, Spread>) -> Self {
+        let touches = match trigger {
+            Trigger::Bar { .. } => Touches::Fold(fold),
+            Trigger::Read(read) => Touches::Read(ReadQuotes::new(
                 fold,
                 read.symbol(),
                 fold.after_loss(read.touch()),
             )),
-        }
+        };
+        Self { touches, admitted }
     }
 }
 
 impl DecisionQuotes for Quotes<'_> {
     fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
-        match self {
-            Self::Fold(fold) => fold.decision_quote(symbol),
-            Self::Read(read) => read.decision_quote(symbol),
+        match &self.touches {
+            Touches::Fold(fold) => fold.decision_quote(symbol),
+            Touches::Read(read) => read.decision_quote(symbol),
         }
+    }
+
+    fn admitted_spread(&self, symbol: &Symbol) -> Option<Spread> {
+        self.admitted.get(symbol).copied()
     }
 }
 
@@ -2682,6 +2708,72 @@ mod tests {
                 .map(MarkoutRead::horizon)
                 .collect::<Vec<_>>(),
             [MarkoutHorizon::from_seconds(120)]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A reconciliation's close is marked out at the decision interval, since no forecast sent it, while the decision's
+    /// own fill is marked out at the horizon it forecast over.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_reconciliations_close_is_marked_out_at_the_decision_interval() {
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let short = Fill::new(
+            at("14:00:00"),
+            spy(),
+            crate::common::book::Side::Sell,
+            Shares::whole(2).unwrap(),
+            Price::from_ticks(700_000_000).unwrap(),
+            DollarVolume::default(),
+        )
+        .unwrap();
+        let strayed = funded.clone().combine(Book::of(&short));
+        let broker = Filling::new(701_000_000, strayed);
+        let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
+        let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+        let limits = Limits::new(
+            dollars(10_000),
+            dollars(5_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let settings = SessionSettings::new(
+            DecisionInterval::FiveMinute,
+            limits,
+            Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+            Staleness::new(TimeDelta::minutes(5)).unwrap(),
+            MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+            OpeningSettle::new(TimeDelta::zero()).unwrap(),
+        );
+        let mut session = session_deciding(
+            Rolling { seconds: 120 },
+            settings,
+            vec![spy()],
+            funded,
+            dollars(10_000),
+            losses,
+            (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print("14:04:30", 701_000_000));
+        session
+            .advance_unstreamed(&|| at("14:05:02"), &tape, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(session.standing(), &Standing::Halted(HaltCause::Diverged));
+        session.tick(at("14:10:10"));
+        assert_eq!(
+            session
+                .markouts()
+                .iter()
+                .map(MarkoutRead::horizon)
+                .collect::<Vec<_>>(),
+            [
+                MarkoutHorizon::from_seconds(120),
+                MarkoutHorizon::from_seconds(300)
+            ]
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
