@@ -932,18 +932,17 @@ mod tests {
             ("false", Account::Live),
         ]
         .map(|(is_paper, stated)| {
-            match AlpacaAccount::new(Alpaca::unkeyed(is_paper), stated) {
-                Ok(account) => format!("{:?}", account.paper()),
-                Err(error) => error.to_string(),
-            }
+            AlpacaAccount::new(Alpaca::unkeyed(is_paper), stated)
+                .map(|account| account.paper())
+                .map_err(|error| error.to_string())
         });
         assert_eq!(
             opened,
             [
-                "Some(Paper(()))",
-                "the Alpaca keys trade on paper, not live",
-                "the Alpaca keys trade live, not on paper",
-                "None",
+                Ok(Some(Paper::attested())),
+                Err("the Alpaca keys trade on paper, not live".to_string()),
+                Err("the Alpaca keys trade live, not on paper".to_string()),
+                Ok(None),
             ]
         );
     }
