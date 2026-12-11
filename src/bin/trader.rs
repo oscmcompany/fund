@@ -435,10 +435,7 @@ async fn follow_lineage(
     root: &CostPin,
 ) -> Result<Followed, StartRefusal> {
     let versions = stored_costs(profile, root.key().name(), |key, _| {
-        Ok(match key.version() <= root.key().version() {
-            true => Step::End,
-            false => Step::Continue,
-        })
+        Ok(toward_root(key, root))
     })
     .await
     .map_err(StartRefusal::CostVersionsUnread)?;
@@ -451,6 +448,14 @@ async fn follow_lineage(
         journaled = journaled.combine(Journaled::of(session, &lines));
     }
     follow(root, &versions, &journaled).map_err(StartRefusal::CostRoot)
+}
+
+/// Whether the newest-first read of `root`'s lineage goes on past `key`: it ends at the root or any version below it.
+fn toward_root(key: &CostKey, root: &CostPin) -> Step {
+    match key.version() <= root.key().version() {
+        true => Step::End,
+        false => Step::Continue,
+    }
 }
 
 /// Where `session`'s journal was read from: this host's own file when it holds any lines, and otherwise the copy
@@ -1832,6 +1837,73 @@ mod tests {
             SessionLines::Shipped(lines("shipped"))
         );
         assert_eq!(SessionLines::shipped(None), SessionLines::Absent);
+        assert_eq!(SessionLines::Local(lines("local")).lines(), lines("local"));
+        assert_eq!(
+            SessionLines::Shipped(lines("shipped")).lines(),
+            lines("shipped")
+        );
+        assert_eq!(SessionLines::Absent.lines(), Vec::new());
+    }
+
+    fn cost_key(version: u32) -> CostKey {
+        CostKey::new(
+            ModelName::new("by_name").unwrap(),
+            std::num::NonZeroU32::new(version).unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_a_lineage_read_ends_at_its_root_or_below() {
+        let root = CostPin::of(cost_key(3), b"root");
+        assert_eq!(
+            [2, 3, 4].map(|version| toward_root(&cost_key(version), &root)),
+            [Step::End, Step::End, Step::Continue]
+        );
+    }
+
+    /// A walk past an upload with no refit searches only the journals of sessions before today for the run that
+    /// followed it.
+    #[test]
+    fn test_a_searching_reach_reads_only_the_sessions_before_today() {
+        use fund::common::cost::model::Origin;
+        let upload = CostPin::of(cost_key(1), b"upload");
+        let reached = |followed_on: &[&str]| {
+            let directory =
+                std::env::temp_dir().join(format!("fund-trader-reach-{}", uuid::Uuid::new_v4()));
+            let mut journal = Journal::open(
+                &directory,
+                fund::common::journal::RunId::new(uuid::Uuid::from_u128(3)),
+            )
+            .unwrap();
+            for day in followed_on {
+                journal
+                    .append(
+                        format!("2026-10-{day}T15:00:00Z").parse().unwrap(),
+                        Observation::CostModelFollowed(Box::new(CostModelFollowed::pinned(
+                            &upload,
+                        ))),
+                    )
+                    .unwrap();
+            }
+            let mut walk = Walk::new(session(7));
+            assert_eq!(walk.step(&upload, &Origin::Uploaded), Step::Continue);
+            let reach = reach(&walk, &journal, session(7)).unwrap();
+            std::fs::remove_dir_all(&directory).unwrap();
+            reach
+        };
+        assert_eq!(
+            reached(&["06", "07", "08"]),
+            Reach::Followed {
+                upload: upload.clone(),
+                session: session(6)
+            }
+        );
+        assert_eq!(
+            reached(&["07", "08"]),
+            Reach::Unfollowed {
+                session: session(7)
+            }
+        );
     }
 
     #[test]
