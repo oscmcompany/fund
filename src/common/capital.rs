@@ -259,6 +259,8 @@ pub enum BooksRefusal {
     Unmatched(Unmatched),
     #[error("the journal of {session} did not read: {cause}")]
     JournalUnread { session: SessionDate, cause: String },
+    #[error("the calendar from inception was not read: {cause}")]
+    CalendarUnread { cause: String },
     #[error("{0}")]
     Ledger(LedgerRefusal),
 }
@@ -628,7 +630,10 @@ pub fn fold(
         });
     }
     let mut deposits: BTreeMap<&Founder, i128> = BTreeMap::new();
-    for flow in landed.range(..=inception).flat_map(|(_, flows)| flows.values()) {
+    for flow in landed
+        .range(..=inception)
+        .flat_map(|(_, flows)| flows.values())
+    {
         *deposits.entry(&flow.founder).or_default() += flow.flow.amount.units();
     }
     if let Some((founder, net)) = deposits.iter().find(|(_, net)| **net < 0) {
@@ -664,7 +669,14 @@ pub fn fold(
         let net_flow: i128 = flows.iter().map(|flow| flow.flow.amount.units()).sum();
         let issued = match flows.is_empty() {
             true => 0,
-            false => issue(&flows, &mut holdings, session, equity, net_flow, outstanding)?,
+            false => issue(
+                &flows,
+                &mut holdings,
+                session,
+                equity,
+                net_flow,
+                outstanding,
+            )?,
         };
         rows.push(NavRow {
             session,
@@ -749,7 +761,10 @@ fn apportioned(units: i128, deposits: &BTreeMap<&Founder, i128>) -> BTreeMap<Fou
     let left = units - parts.iter().map(|(_, part, _)| part).sum::<i128>();
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.sort_by_key(|index| std::cmp::Reverse(parts[*index].2));
-    for index in order.into_iter().take(usize::try_from(left).expect("fewer units are left than founders")) {
+    for index in order
+        .into_iter()
+        .take(usize::try_from(left).expect("fewer units are left than founders"))
+    {
         parts[index].1 += 1;
     }
     parts
@@ -1130,8 +1145,16 @@ mod tests {
             (8, 1050),
             (11, 1155),
         ]);
-        let ledger =
-            folded(fold(&flows, Inception::Set(day(4)), &observed, &calendar(), day(11)).unwrap());
+        let ledger = folded(
+            fold(
+                &flows,
+                Inception::Set(day(4)),
+                &observed,
+                &calendar(),
+                day(11),
+            )
+            .unwrap(),
+        );
         let sessions: Vec<SessionDate> = ledger.rows().iter().map(NavRow::session).collect();
         assert_eq!(sessions, [day(4), day(5), day(6), day(7), day(8), day(11)]);
         assert_eq!(ledger.rows()[5].net_flow(), dollars(105));

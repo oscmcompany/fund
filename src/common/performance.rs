@@ -94,16 +94,22 @@ pub fn live_record(
     let undefined = returns.readings().len() - measured.len();
     let worst = measured
         .iter()
-        .fold(None::<WorstSession>, |worst, (session, reading)| match worst {
-            Some(worst) if worst.reading <= *reading => Some(worst),
-            Some(_) | None => Some(WorstSession {
-                session: *session,
-                reading: *reading,
-            }),
-        })
+        .fold(
+            None::<WorstSession>,
+            |worst, (session, reading)| match worst {
+                Some(worst) if worst.reading <= *reading => Some(worst),
+                Some(_) | None => Some(WorstSession {
+                    session: *session,
+                    reading: *reading,
+                }),
+            },
+        )
         .ok_or(LiveRecordRefusal::NoSessions { undefined })?;
     let count = measured.len() as f64;
-    let losing = measured.iter().filter(|(_, reading)| *reading < 0.0).count();
+    let losing = measured
+        .iter()
+        .filter(|(_, reading)| *reading < 0.0)
+        .count();
     Ok(LiveRecord {
         sessions: measured.len(),
         undefined,
@@ -198,9 +204,7 @@ mod tests {
     use crate::common::laboratory::sharpe::{BesideIndexRefusal, SharpeRefusal};
 
     fn day(of: u64) -> SessionDate {
-        SessionDate::from_date(
-            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Days::new(of),
-        )
+        SessionDate::from_date(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Days::new(of))
     }
 
     fn dollars(amount: i128) -> Cash {
@@ -260,7 +264,10 @@ mod tests {
         for (pair, reading) in rows.windows(2).zip(read.readings().values()) {
             let moved = pair[1].nav_per_unit().unwrap() / pair[0].nav_per_unit().unwrap() - 1.0;
             assert!(close(reading.unwrap(), 0.1), "{reading:?}");
-            assert!(close(reading.unwrap(), moved), "{reading:?} against {moved}");
+            assert!(
+                close(reading.unwrap(), moved),
+                "{reading:?} against {moved}"
+            );
         }
         assert_eq!(returns(&rows[..1]).unwrap(), Series::default());
     }

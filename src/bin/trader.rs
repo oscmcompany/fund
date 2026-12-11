@@ -15,6 +15,10 @@ use tracing::Instrument;
 
 use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
+use fund::common::capital::{
+    Attribution, BooksRefusal, CapitalFlowsRead, EquityObserved, Inception, Ledger, LedgerFolded,
+    LedgerRefused, fold, observed_equity,
+};
 use fund::common::cost::lineage::{
     Chain, CostModelFollowed, CostRule, Followed, Journaled, LineageRead, RootRefusal, Step, Walk,
     follow, sessions,
@@ -110,6 +114,7 @@ async fn main() -> ExitCode {
         let profile = Bucket::profile(&sdk_configuration);
         let archive = Bucket::archive(&sdk_configuration);
         let mut refit_refused = None;
+        let mut books_refused = None;
         let traded = match (&profile, &archive) {
             (Ok(profile), Ok(archive)) => {
                 trade(
@@ -119,6 +124,7 @@ async fn main() -> ExitCode {
                     &mut journal,
                     today,
                     &mut refit_refused,
+                    &mut books_refused,
                 )
                 .await
             }
@@ -154,10 +160,12 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
-        // A refused refit was journaled and logged when it happened, and fails a run that otherwise succeeded.
-        let outcome = match (refit_refused, outcome == ExitCode::SUCCESS) {
-            (Some(_), true) => ExitCode::FAILURE,
-            (Some(_), false) | (None, _) => outcome,
+        // A refused refit or unkept books were journaled and logged when they happened, and fail a run that otherwise
+        // succeeded, which raises the host's alarm.
+        let refused = refit_refused.is_some() || books_refused.is_some();
+        let outcome = match (refused, outcome == ExitCode::SUCCESS) {
+            (true, true) => ExitCode::FAILURE,
+            (true, false) | (false, true | false) => outcome,
         };
         let outcome = match journaled {
             Ok(()) => outcome,
@@ -781,6 +789,7 @@ async fn trade(
     journal: &mut Journal,
     today: SessionDate,
     refit_refused: &mut Option<RefitRefusal>,
+    books_refused: &mut Option<BooksRefusal>,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
     let (playbook, chosen) = read_playbook(profile, journal).await.map_err(refused)?;
@@ -1051,6 +1060,9 @@ async fn trade(
     *refit_refused = refit_cost(&broker, profile, &chosen, &calendar, today, journal)
         .await
         .err();
+    *books_refused = keep_books(broker.inner(), profile, &rest, today, journal)
+        .await
+        .err();
     tracing::info!(
         late = ?session.live().late(),
         unmatched = ?tape.unmatched(),
@@ -1212,6 +1224,131 @@ async fn refit_cost(
         tracing::error!(%error, "Cost model refit refusal was not journaled");
     }
     Err(refused)
+}
+
+/// Keeps the session's books once its run ends: journals the account's equity and every flow it reports, matches the
+/// flows to the founders' attribution file and, from the inception it records, folds the unit ledger through `today` and
+/// journals the session's row. A refusal is journaled and logged and fails the run; an absent attribution file only lists
+/// the flows, so an account no founder attributes needs none.
+async fn keep_books(
+    broker: &AlpacaAccount,
+    profile: &Bucket,
+    rest: &Alpaca,
+    today: SessionDate,
+    journal: &mut Journal,
+) -> Result<(), BooksRefusal> {
+    let refused = match fold_books(broker, profile, rest, today, journal).await {
+        Ok(()) => return Ok(()),
+        Err(refusal) => refusal,
+    };
+    tracing::error!(%refused, "Books not kept");
+    let record = LedgerRefused::new(today, refused.clone());
+    if let Err(error) = journal.append(Utc::now(), Observation::LedgerRefused(record)) {
+        tracing::error!(%error, "Unkept books were not journaled");
+    }
+    Err(refused)
+}
+
+/// The books `keep_books` keeps, or why they were not kept.
+async fn fold_books(
+    broker: &AlpacaAccount,
+    profile: &Bucket,
+    rest: &Alpaca,
+    today: SessionDate,
+    journal: &mut Journal,
+) -> Result<(), BooksRefusal> {
+    let equity = broker
+        .equity()
+        .await
+        .map_err(|error| BooksRefusal::EquityUnread {
+            cause: error.to_string(),
+        })?;
+    append_books(
+        journal,
+        Observation::EquityObserved(EquityObserved::new(today, equity)),
+    );
+    let flows = broker
+        .capital_flows()
+        .await
+        .map_err(|error| BooksRefusal::FlowsUnread {
+            cause: error.to_string(),
+        })?;
+    append_books(
+        journal,
+        Observation::CapitalFlowsRead(CapitalFlowsRead::new(flows.clone())),
+    );
+    let attribution = match profile.get(&ConfigurationKey::CapitalFlows).await {
+        Ok(Some(bytes)) => {
+            let text =
+                String::from_utf8(bytes).map_err(|error| BooksRefusal::AttributionUnread {
+                    cause: error.to_string(),
+                })?;
+            Attribution::parse(&text).map_err(BooksRefusal::Attribution)?
+        }
+        Ok(None) => {
+            tracing::warn!(
+                flows = flows.len(),
+                "No attribution file, so the flows are only listed"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(BooksRefusal::AttributionUnread {
+                cause: error.to_string(),
+            });
+        }
+    };
+    let attributed = attribution
+        .attribute(&flows)
+        .map_err(BooksRefusal::Unmatched)?;
+    let inception = attribution.inception();
+    tracing::info!(
+        flows = attributed.len(),
+        ?inception,
+        "Capital flows attributed"
+    );
+    let start = match inception {
+        Inception::Set(start) if start <= today => start,
+        Inception::Set(_) | Inception::Unset => return Ok(()),
+    };
+    let mut observed = BTreeMap::new();
+    let mut session = start;
+    while session <= today {
+        let lines =
+            journal
+                .session_lines(session)
+                .map_err(|error| BooksRefusal::JournalUnread {
+                    session,
+                    cause: error.to_string(),
+                })?;
+        if let Some(equity) = observed_equity(&lines) {
+            observed.insert(session, equity);
+        }
+        session = session.plus_calendar_days(1);
+    }
+    let range = SessionRange::new(start, today).expect("inception is on or before today");
+    let calendar = rest
+        .calendar(range)
+        .await
+        .map_err(|error| BooksRefusal::CalendarUnread {
+            cause: error.to_string(),
+        })?;
+    match fold(&attributed, inception, &observed, &calendar, today).map_err(BooksRefusal::Ledger)? {
+        Ledger::Folded(folded) => append_books(
+            journal,
+            Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded))),
+        ),
+        Ledger::Listed { .. } => {}
+    }
+    Ok(())
+}
+
+/// Journals one of the books' records; a refused write is logged, which the alarms read, and the books go on.
+fn append_books(journal: &mut Journal, observation: Observation) {
+    let event_type = observation.event_type();
+    if let Err(error) = journal.append(Utc::now(), observation) {
+        tracing::error!(%error, event_type, "Books record was not journaled");
+    }
 }
 
 /// The refit `refit_cost` journals, or why it wrote no version, after journaling every unfollowed fill of the sessions
