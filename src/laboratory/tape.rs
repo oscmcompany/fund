@@ -438,15 +438,59 @@ pub async fn session_tape(
     members: &Members,
     conditions: &TapeConditions,
 ) -> Result<SessionTape, TapeRefusal> {
-    let read = async |kind| {
-        let key = TicksKey::new(kind, provider, session.date());
-        fetch(archive, &key)
-            .await?
-            .ok_or_else(|| TapeRefusal::Absent { path: key.path() })
-    };
-    let quotes = read(TickKind::Quotes).await?;
-    let trades = read(TickKind::Trades).await?;
-    merged_tape(quotes, trades, provider, session, members, conditions)
+    SessionFiles::fetch(archive, provider, session)
+        .await?
+        .tape(members, conditions)
+}
+
+/// One session's quotes and trades files in a provider's spelling, read whole from the archive's ticks family once and
+/// held, so each shard of members builds its tape from them without the bytes being bought again.
+#[derive(Debug, Clone)]
+pub struct SessionFiles {
+    provider: TickProvider,
+    session: TradingSession,
+    quotes: Bytes,
+    trades: Bytes,
+}
+
+impl SessionFiles {
+    /// Reads both of `session`'s files, refusing the session when either is absent.
+    pub async fn fetch(
+        archive: &Bucket,
+        provider: TickProvider,
+        session: &TradingSession,
+    ) -> Result<Self, TapeRefusal> {
+        let read = async |kind| {
+            let key = TicksKey::new(kind, provider, session.date());
+            fetch(archive, &key)
+                .await?
+                .ok_or_else(|| TapeRefusal::Absent { path: key.path() })
+        };
+        let quotes = read(TickKind::Quotes).await?;
+        let trades = read(TickKind::Trades).await?;
+        Ok(Self {
+            provider,
+            session: *session,
+            quotes,
+            trades,
+        })
+    }
+
+    /// The tape of `members` alone from the held files, as `merged_tape` builds it.
+    pub fn tape(
+        &self,
+        members: &Members,
+        conditions: &TapeConditions,
+    ) -> Result<SessionTape, TapeRefusal> {
+        merged_tape(
+            self.quotes.clone(),
+            self.trades.clone(),
+            self.provider,
+            &self.session,
+            members,
+            conditions,
+        )
+    }
 }
 
 /// A column of `batch` downcast to `T`, refused by name when absent or of another type.
@@ -2378,6 +2422,90 @@ pub(crate) mod tests {
             &conditions(),
         )
         .unwrap()
+    }
+
+    const SHARDED: [&str; 3] = ["AAA", "BBB", "CCC"];
+
+    /// `names` traded, ranked in order, and the market set.
+    fn shard(names: &[&str]) -> Members {
+        let contexts = (1..).zip(names).map(|(rank, raw)| {
+            SessionContext::new(
+                &weekdays_before(session().date()),
+                &symbol(raw),
+                NonZeroU16::new(rank).unwrap(),
+                Industry::Other,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        Members::new(contexts, market_set(names))
+    }
+
+    /// A quote and a print of each of `SHARDED` at its own instants, one print refused for its unreadable codes.
+    fn sharded_rows() -> (Vec<Row>, Vec<PrintRow>) {
+        let quotes = (0..)
+            .zip(SHARDED)
+            .map(|(offset, raw)| {
+                (
+                    raw,
+                    Some(1_000 + offset),
+                    None,
+                    [Some(1000), Some(1002), Some(100), Some(100)],
+                )
+            })
+            .collect();
+        let prints = (0..)
+            .zip(SHARDED)
+            .map(|(offset, raw)| {
+                let spelled = if raw == "BBB" { "x" } else { "14" };
+                (
+                    raw,
+                    Some(2_000 + offset),
+                    Some(1_900 + offset),
+                    Some(1001),
+                    Some(100),
+                    Some(spelled),
+                    "11",
+                    "1",
+                )
+            })
+            .collect();
+        (quotes, prints)
+    }
+
+    proptest::proptest! {
+        /// Each of two disjoint shards' tapes built from one held pair of files is the tape `merged_tape` builds for
+        /// that shard from its own copy of the files, which is what `session_tape` read for it before.
+        #[test]
+        fn test_shards_built_from_held_files_are_each_shards_own_tape(
+            names in proptest::sample::subsequence(SHARDED.to_vec(), 1..3),
+        ) {
+            let provider = TickProvider::Massive;
+            let (quotes, prints) = sharded_rows();
+            let held = SessionFiles {
+                provider,
+                session: session(),
+                quotes: file(provider, &quotes),
+                trades: trades_file(provider, &prints),
+            };
+            let rest: Vec<&str> = SHARDED.into_iter().filter(|raw| !names.contains(raw)).collect();
+            for members in [shard(&names), shard(&rest)] {
+                let built = held.tape(&members, &conditions()).unwrap();
+                let own = merged_tape(
+                    file(provider, &quotes),
+                    trades_file(provider, &prints),
+                    provider,
+                    &session(),
+                    &members,
+                    &conditions(),
+                )
+                .unwrap();
+                // Each shard holds a quote of every name besides the `Clock`, so an empty tape cannot pass.
+                proptest::prop_assert!(built.events().len() > 1);
+                proptest::prop_assert_eq!(&built, &own);
+            }
+        }
     }
 
     #[test]
