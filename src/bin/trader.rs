@@ -494,8 +494,8 @@ fn listed_sessions(paths: &[String]) -> BTreeSet<SessionDate> {
         .collect()
 }
 
-/// Where `session`'s journal was read from: this host's own file when it holds any lines, and otherwise the copy
-/// shipped to the profile bucket, read only when `shipped` lists it.
+/// `session`'s journal as this host's own file and the shipped copy together hold it, the shipped copy read only when
+/// `shipped` lists it.
 async fn session_journal(
     profile: &Bucket,
     journal: &Journal,
@@ -517,54 +517,46 @@ async fn session_journal(
     session_lines(local, shipped, session, fetch).await
 }
 
-/// `session`'s lines from `local`, this host's own, or else from the shipped copy `fetch` reads, which is asked for only
-/// when `shipped` lists the session; a failed read of a listed session is an error, never absence.
+/// `session`'s lines from `local`, this host's own, merged with the shipped copy `fetch` reads, which is asked for only
+/// when `shipped` lists the session, so a host replacing another within a session still reads the records the earlier
+/// one shipped; a failed read of a listed session is an error, never absence.
 async fn session_lines(
     local: Vec<ReadLine>,
     shipped: &BTreeSet<SessionDate>,
     session: SessionDate,
     fetch: impl AsyncFnOnce(SessionDate) -> Result<Vec<ReadLine>, String>,
 ) -> Result<SessionLines, String> {
-    if let Some(found) = SessionLines::local(local) {
-        return Ok(found);
-    }
-    match shipped.contains(&session) {
-        true => fetch(session)
-            .await
-            .map(|lines| SessionLines::shipped(Some(lines))),
-        false => Ok(SessionLines::shipped(None)),
-    }
+    let shipped = match shipped.contains(&session) {
+        true => Some(fetch(session).await?),
+        false => None,
+    };
+    Ok(SessionLines::of(local, shipped))
 }
 
-/// A session's journal lines by where they were found, or that they were found in neither place.
+/// A session's journal lines, or that neither this host nor the shipped copies hold any.
 #[derive(Debug, PartialEq)]
 enum SessionLines {
-    Local(Vec<ReadLine>),
-    Shipped(Vec<ReadLine>),
+    Found(Vec<ReadLine>),
     Absent,
 }
 
 impl SessionLines {
-    /// This host's lines when it holds any; none tells the reader to read the shipped copy.
-    fn local(lines: Vec<ReadLine>) -> Option<Self> {
-        match lines.is_empty() {
-            true => None,
-            false => Some(Self::Local(lines)),
-        }
-    }
-
-    /// The shipped copy's lines, absent when none was shipped.
-    fn shipped(lines: Option<Vec<ReadLine>>) -> Self {
-        match lines {
-            Some(lines) => Self::Shipped(lines),
-            None => Self::Absent,
+    /// The shipped copy's lines with each of `local`'s it lacks after them, a record known by its run and sequence;
+    /// absent when neither holds a line.
+    fn of(local: Vec<ReadLine>, shipped: Option<Vec<ReadLine>>) -> Self {
+        match (local.is_empty(), shipped) {
+            (true, None) => Self::Absent,
+            (false, None) => Self::Found(local),
+            (true | false, Some(shipped)) => {
+                Self::Found(fund::common::journal::merge(shipped, local))
+            }
         }
     }
 
     /// The lines found, none when absent.
     fn lines(self) -> Vec<ReadLine> {
         match self {
-            Self::Local(lines) | Self::Shipped(lines) => lines,
+            Self::Found(lines) => lines,
             Self::Absent => Vec::new(),
         }
     }
@@ -584,7 +576,7 @@ fn fold_sessions(
                 absent.insert(session);
             }
             (SessionLines::Absent, false) => {}
-            (SessionLines::Local(lines) | SessionLines::Shipped(lines), true | false) => {
+            (SessionLines::Found(lines), true | false) => {
                 journals.push((session, lines));
             }
         }
@@ -1881,23 +1873,47 @@ mod tests {
         fund::common::journal::read(text)
     }
 
-    #[test]
-    fn test_session_lines_read_this_host_first_and_the_shipped_copy_only_when_it_holds_none() {
-        assert_eq!(
-            SessionLines::local(lines("local")),
-            Some(SessionLines::Local(lines("local")))
+    /// A journal line of run `run` at `sequence`.
+    fn record_line(run: u128, sequence: u64) -> ReadLine {
+        let pin = CostPin::of(cost_key(1), b"upload");
+        let record = fund::common::journal::Record::new(
+            fund::common::journal::RunId::new(uuid::Uuid::from_u128(run)),
+            std::num::NonZeroU64::new(sequence).unwrap(),
+            "2026-10-06T15:00:00Z".parse().unwrap(),
+            None,
+            Observation::CostModelFollowed(Box::new(CostModelFollowed::pinned(&pin))),
         );
-        assert_eq!(SessionLines::local(Vec::new()), None);
+        lines(&record.encode()).remove(0)
+    }
+
+    /// A host started within a session another host shipped reads both hosts' records, each once, and its own alone
+    /// when nothing was shipped.
+    #[tokio::test]
+    async fn test_a_sessions_lines_merge_this_hosts_with_the_shipped_copy() {
+        let listed = BTreeSet::from([session(6)]);
+        let shipped = async |_| Ok(vec![record_line(1, 1), record_line(1, 2)]);
         assert_eq!(
-            SessionLines::shipped(Some(lines("shipped"))),
-            SessionLines::Shipped(lines("shipped"))
+            session_lines(vec![record_line(2, 1)], &listed, session(6), shipped).await,
+            Ok(SessionLines::Found(vec![
+                record_line(1, 1),
+                record_line(1, 2),
+                record_line(2, 1)
+            ]))
         );
-        assert_eq!(SessionLines::shipped(None), SessionLines::Absent);
-        assert_eq!(SessionLines::Local(lines("local")).lines(), lines("local"));
+        let local = vec![record_line(1, 1), record_line(1, 2), record_line(1, 3)];
         assert_eq!(
-            SessionLines::Shipped(lines("shipped")).lines(),
-            lines("shipped")
+            session_lines(local.clone(), &listed, session(6), shipped).await,
+            Ok(SessionLines::Found(local.clone()))
         );
+        assert_eq!(
+            session_lines(local.clone(), &BTreeSet::new(), session(6), shipped).await,
+            Ok(SessionLines::Found(local))
+        );
+        assert_eq!(
+            session_lines(Vec::new(), &BTreeSet::new(), session(6), shipped).await,
+            Ok(SessionLines::Absent)
+        );
+        assert_eq!(SessionLines::Found(lines("found")).lines(), lines("found"));
         assert_eq!(SessionLines::Absent.lines(), Vec::new());
     }
 
@@ -1927,7 +1943,7 @@ mod tests {
         let fetched = async |_| Ok(lines("shipped"));
         assert_eq!(
             session_lines(Vec::new(), &listed, session(6), fetched).await,
-            Ok(SessionLines::Shipped(lines("shipped")))
+            Ok(SessionLines::Found(lines("shipped")))
         );
     }
 
@@ -1996,8 +2012,8 @@ mod tests {
     fn test_a_refit_skips_and_names_a_trading_session_found_in_neither_place() {
         let found = vec![
             (session(5), SessionLines::Absent),
-            (session(6), SessionLines::Shipped(lines("shipped"))),
-            (session(7), SessionLines::Local(lines("local"))),
+            (session(6), SessionLines::Found(lines("shipped"))),
+            (session(7), SessionLines::Found(lines("local"))),
             (session(10), SessionLines::Absent),
         ];
         assert_eq!(
