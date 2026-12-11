@@ -58,7 +58,7 @@ impl FloorSpan {
 }
 
 /// `amount` a share on `shares`, exact in `Cash` units: a millionth of a dollar times a millionth of a share.
-fn per_share_times(amount: PerShare, shares: Shares) -> Cash {
+pub(crate) fn per_share_times(amount: PerShare, shares: Shares) -> Cash {
     Cash::from_units(i128::from(amount.millionths()) * i128::from(shares.units()))
 }
 

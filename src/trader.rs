@@ -1095,7 +1095,9 @@ impl<D: Decide> Session<D> {
             (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => None,
         };
         match (trigger, repeated, journaled_forecast) {
-            (Trigger::Read(read), true, None) => self.tallied.add_repeated(read.symbol(), read.at(), latency),
+            (Trigger::Read(read), true, None) => {
+                self.tallied.add_repeated(read.symbol(), read.at(), latency)
+            }
             (Trigger::Read(_), true | false, Some(_))
             | (Trigger::Read(_), false, None)
             | (Trigger::Bar { .. }, _, _) => {
@@ -1463,8 +1465,10 @@ mod tests {
     use super::*;
     use crate::broker::{BrokerError, BrokerOrder, BrokerOrderId};
     use crate::common::book::Position;
+    use crate::common::cost::PerShare;
     use crate::common::cost::{BasisPoints, FillStyle};
     use crate::common::decision::fixtures::cost;
+    use crate::common::drift::Forecast;
     use crate::common::guard::{Shortability, Tradability, TradabilityRead};
     use crate::common::journal::{ReadLine, Record, RunId, read};
     use crate::common::market::aggregate::{TradeTotals, session_bars};
@@ -1478,6 +1482,7 @@ mod tests {
         OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
+    use crate::common::strategy::Decided;
     use crate::common::strategy::{Exercised, Paper, Strategy, Target};
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
@@ -2329,6 +2334,11 @@ mod tests {
 
     /// A funded session of SPY opened at 14:00 exercising `strategy`, SPY's last close $700 at 14:09.
     fn session_reading<S: Strategy>(strategy: S) -> Session<Exercised<S>> {
+        session_reading_with(Exercised::new(strategy, Paper::attested()))
+    }
+
+    /// A funded session of SPY opened at 14:00 deciding with `decider`, SPY's last close $700 at 14:09.
+    fn session_reading_with<D: Decide>(decider: D) -> Session<D> {
         let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
         let losses = NameLosses::open(&funded, |_| Price::from_ticks(700_000_000).ok()).unwrap();
         let dollars = |count: i128| Cash::from_units(count * DOLLAR);
@@ -2348,8 +2358,8 @@ mod tests {
             MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
             OpeningSettle::new(TimeDelta::zero()).unwrap(),
         );
-        let mut session = session_of(
-            strategy,
+        let mut session = session_deciding(
+            decider,
             settings,
             vec![spy()],
             funded,
@@ -2459,6 +2469,52 @@ mod tests {
             1,
             "{events:?}"
         );
+    }
+
+    /// Wants nothing at every read, scored to the next of `forecasts` in millionths a share, unpriced.
+    struct Forecasts(std::collections::VecDeque<i64>);
+
+    impl Decide for Forecasts {
+        fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
+            let forecast = self.0.pop_front().expect("a forecast for every read");
+            let forecast = Forecast::new(PerShare::from_millionths(forecast).unwrap(), None);
+            Decided::flat().forecasting(Some(forecast))
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
+        }
+    }
+
+    /// Reads deciding the same flat target journal the first decision and, of the rest, only the read whose forecast
+    /// moved past the root mean square of the name's read-to-read changes, naming where it moved from; the others are
+    /// tallied.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_repeated_decision_journals_when_its_forecast_moves_past_its_noise() {
+        let mut session = session_reading_with(Forecasts([100, 110, 100, 130, 130].into()));
+        let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let (mut journal, directory) = journal();
+        for instant in ["14:10:00", "14:10:01", "14:10:02", "14:10:03", "14:10:04"] {
+            read_spy(&mut session, instant, &broker, &mut journal).await;
+        }
+        let forecasts: Vec<serde_json::Value> = journaled(&directory)
+            .iter()
+            .zip(payloads(&directory))
+            .filter(|(event, _)| **event == "target_decided")
+            .map(|(_, payload)| payload["forecast"].clone())
+            .collect();
+        assert_eq!(
+            forecasts,
+            [
+                serde_json::json!({"forecast": 100, "priced": null, "journaled": {"kind": "decided"}}),
+                serde_json::json!({
+                    "forecast": 130,
+                    "priced": null,
+                    "journaled": {"kind": "moved", "from": 100, "noise": 19}
+                }),
+            ]
+        );
+        assert_eq!(session.tallied.repeated()[&spy()].reads(), 3);
     }
 
     /// Two bar decisions and the close each journal the reads tallied since the last, and the three combine to the

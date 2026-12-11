@@ -278,7 +278,41 @@ pub fn assessed(
     read: &Read,
     buffer: &mut Vec<f64>,
 ) -> Assessed {
-    todo!()
+    let unscored = |declined: Declined| Assessed {
+        forecast: None,
+        admitted: Err(declined),
+    };
+    match read.halted() {
+        HaltState::Halted(signal) => return unscored(Declined::Halted { signal }),
+        HaltState::Trading => {}
+    }
+    let Some(touch) = read.touch().standing() else {
+        return unscored(Declined::Untouched);
+    };
+    let Some(trailing) = read_trailing_spread(read, &touch) else {
+        return unscored(Declined::UnmeasuredTrailingSpread);
+    };
+    let Some(basis_points) = model.score(read, buffer) else {
+        return unscored(Declined::Unscored);
+    };
+    let Some(forecast) = forecast_per_share(basis_points, &touch) else {
+        return unscored(Declined::ForecastOutOfRange { basis_points });
+    };
+    match expect(cost, read.symbol(), &touch, trailing, forecast) {
+        Ok(expected) => {
+            let candidate = expected.clone();
+            let admitted = expected.admit().map_err(Declined::from);
+            let priced = Priced::of(&candidate, admitted.is_ok());
+            Assessed {
+                forecast: Some(Forecast::new(forecast, Some(priced))),
+                admitted,
+            }
+        }
+        Err(refusal) => Assessed {
+            forecast: Some(Forecast::new(forecast, None)),
+            admitted: Err(Declined::from(refusal)),
+        },
+    }
 }
 
 /// Fixtures for the live decision's tests: a ridge reading quote imbalance, a cost model and a read at a quoted touch.
@@ -455,6 +489,55 @@ mod tests {
         assert_eq!(assessed, by_hand);
         assert_eq!(assessed.side(), Side::Buy);
         assert!((179_990..=180_010).contains(&assessed.net().millionths()));
+    }
+
+    /// The forecast a read scored is kept whether or not its candidate is admitted: an imbalance of a tenth forecasts
+    /// 20,000 millionths, which the 10,000 half spread and 10,000 exit cost leave inside the floor; an unscored read
+    /// keeps none, and the admission is always `assess`'s.
+    #[test]
+    fn test_a_scored_forecast_is_kept_through_a_decline() {
+        let by_hand = |imbalance: f64| {
+            let read = read("AAA", 1, imbalance);
+            let forecast =
+                forecast_per_share(model().score(&read, &mut Vec::new()).unwrap(), &touch())
+                    .unwrap();
+            let expected = expect(
+                &cost(),
+                &symbol("AAA"),
+                &touch(),
+                Spread::from_ticks(20_000),
+                forecast,
+            )
+            .unwrap();
+            let admitted = expected.clone().admit().is_ok();
+            Forecast::new(forecast, Some(Priced::of(&expected, admitted)))
+        };
+        for (imbalance, admitted) in [(1.0, true), (0.1, false)] {
+            let read = read("AAA", 1, imbalance);
+            let assessed = assessed(&model(), &cost(), &read, &mut Vec::new());
+            assert_eq!(assessed.forecast, Some(by_hand(imbalance)), "{imbalance}");
+            assert_eq!(assessed.admitted.is_ok(), admitted, "{imbalance}");
+            assert_eq!(
+                assessed.admitted,
+                assess(&model(), &cost(), &read, &mut Vec::new())
+            );
+        }
+        let low = by_hand(0.1).forecast().millionths();
+        assert!((19_990..=20_010).contains(&low), "{low}");
+        let unquoted = read_at(
+            "AAA",
+            1,
+            1.0,
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::NoneFolded,
+            },
+        );
+        for unscored in [unquoted, read("AAA", 1, f64::NAN)] {
+            assert_eq!(
+                assessed(&model(), &cost(), &unscored, &mut Vec::new()).forecast,
+                None
+            );
+        }
     }
 
     #[test]

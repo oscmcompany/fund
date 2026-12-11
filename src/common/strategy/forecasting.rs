@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::common::book::{Book, Position, Side};
 use crate::common::cost::admission::Admitted;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
-use crate::common::decision::{Declined, ForecastModel, Sizing, assess};
+use crate::common::decision::{Declined, ForecastModel, Sizing, assessed};
 use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
@@ -146,7 +146,10 @@ impl Forecasting {
             }
             None => decided,
         };
-        let admitted = match assess(&self.model, cost, read, &mut self.buffer) {
+        let assessed = assessed(&self.model, cost, read, &mut self.buffer);
+        // Every return below carries the read's forecast out, whether or not it enters.
+        let decided = decided.forecasting(assessed.forecast);
+        let admitted = match assessed.admitted {
             Ok(admitted) => admitted,
             Err(declined) => {
                 self.unentered.add(Unentered::Declined);
@@ -323,6 +326,32 @@ mod tests {
         assert_eq!(holding, Holding::Long(Shares::from_units(99_900_099)));
         assert_eq!(admitted.side(), Side::Buy);
         assert_eq!(decided.tally().admitted_count(), 1);
+    }
+
+    /// Every read the model scored carries its forecast out on the decision, entered, refused against a holding, or
+    /// inside the floor alike, and an unscored read carries none.
+    #[test]
+    fn test_each_scored_read_decides_with_its_forecast() {
+        use crate::common::decision::assessed;
+        let scored = |imbalance: f64| {
+            assessed(
+                &model(),
+                &cost(),
+                &read("AAA", 1, imbalance),
+                &mut Vec::new(),
+            )
+            .forecast
+        };
+        let mut strategy = forecasting();
+        let entered = on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
+        let opposed = on_read(&mut strategy, &book(&[("AAA", 50_000_000)]), "AAA", 1, -1.0);
+        let inside = on_read(&mut forecasting(), &book(&[]), "AAA", 1, 0.1);
+        let unscored = on_read(&mut forecasting(), &book(&[]), "AAA", 1, f64::NAN);
+        assert_eq!(
+            [entered, opposed, inside, unscored].map(|decided| decided.forecast()),
+            [scored(1.0), scored(-1.0), scored(0.1), None]
+        );
+        assert!(scored(1.0).is_some() && scored(-1.0).is_some() && scored(0.1).is_some());
     }
 
     /// A read inside the floor enters nothing and counts its floor; an admitted sell against a long is refused, as the
