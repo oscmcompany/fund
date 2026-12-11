@@ -1,5 +1,6 @@
-//! What a fill is expected to cost per share and how well that is known, per name or per spread bin, under a fee
-//! regime; the error is the floor a net edge must clear before a candidate is admitted.
+//! What a fill is expected to cost per share and how well, per name or spread bin, under a fee regime; the error is
+//! the floor a net edge must clear. Code before the lineage cannot read a version it writes, so a rollback is a revert,
+//! the playbook re-pinned exactly at a version written before it, and every version above that one moved or deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -649,6 +650,11 @@ impl From<CostPin> for CostPinFields {
 }
 
 impl CostPin {
+    /// The pin a playbook or a refit states: `digest` is what the bytes under `key` must hash to, unchecked until opened.
+    pub fn new(key: CostKey, digest: Digest) -> Self {
+        Self { key, digest }
+    }
+
     /// The pin of stored `bytes` under `key`, whatever they hold; `CostModel::open` reads them.
     pub fn of(key: CostKey, bytes: &[u8]) -> Self {
         Self {
@@ -755,13 +761,54 @@ enum BasisFields {
     },
 }
 
-/// What a refit stored with the version it wrote: the session the refit ran in and the runs whose fills it folded,
-/// which no later refit folds again.
+/// What a refit stored with the version it wrote: the version it folded into, the session it ran in, and the runs
+/// whose fills it folded by the session whose journal holds each, which no later refit folds again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Folding {
+    pub prior: CostPin,
+    pub session: SessionDate,
+    pub runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
+}
+
+impl Folding {
+    /// Every run folded, whichever session it ran in.
+    pub fn folded(&self) -> impl Iterator<Item = RunId> + '_ {
+        self.runs.values().flatten().copied()
+    }
+
+    /// The sessions whose journals the folding names: the one it was written in and each folded run's.
+    pub fn sessions(&self) -> BTreeSet<SessionDate> {
+        std::iter::once(self.session)
+            .chain(self.runs.keys().copied())
+            .collect()
+    }
+}
+
+/// What a refit stored before refits named their prior and each run's session: the session it ran in and the runs it
+/// folded, which no later refit folds again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlinkedFolding {
     pub session: SessionDate,
     pub runs: BTreeSet<RunId>,
+}
+
+/// Where a stored version came from: an operator's upload names no prior, a refit names its folding, and an unlinked
+/// refit folded runs but names no prior, so it roots a lineage and never joins one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Uploaded,
+    Refitted(Folding),
+    Unlinked(UnlinkedFolding),
+}
+
+/// A stored folding, told apart by its fields: only a linked one names a prior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum FoldingFields {
+    Linked(Folding),
+    Unlinked(UnlinkedFolding),
 }
 
 /// A cost model as stored: its basis, the fee regime it prices under, and the folding of the refit that wrote it,
@@ -772,18 +819,28 @@ struct CostModelFields {
     basis: BasisFields,
     fees: FeeRegime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    folding: Option<Folding>,
+    folding: Option<FoldingFields>,
 }
 
 /// A stored cost model's fields with only its folding decoded.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[expect(dead_code, reason = "the basis and fees are present but never read")]
-struct FoldingFields {
+struct OriginFields {
     basis: serde::de::IgnoredAny,
     fees: serde::de::IgnoredAny,
     #[serde(default)]
-    folding: Option<Folding>,
+    folding: Option<FoldingFields>,
+}
+
+impl From<Option<FoldingFields>> for Origin {
+    fn from(folding: Option<FoldingFields>) -> Self {
+        match folding {
+            Some(FoldingFields::Linked(folding)) => Self::Refitted(folding),
+            Some(FoldingFields::Unlinked(folding)) => Self::Unlinked(folding),
+            None => Self::Uploaded,
+        }
+    }
 }
 
 impl CostModel {
@@ -794,10 +851,16 @@ impl CostModel {
 
     /// The bytes of a refit stored with its `folding`.
     pub fn encode_folding(&self, folding: &Folding) -> Vec<u8> {
-        self.encode_with(Some(folding.clone()))
+        self.encode_with(Some(FoldingFields::Linked(folding.clone())))
     }
 
-    fn encode_with(&self, folding: Option<Folding>) -> Vec<u8> {
+    /// The bytes a refit stored with its `folding` before refits named their prior, as #1472's writer wrote them.
+    #[cfg(test)]
+    pub(crate) fn encode_unlinked(&self, folding: &UnlinkedFolding) -> Vec<u8> {
+        self.encode_with(Some(FoldingFields::Unlinked(folding.clone())))
+    }
+
+    fn encode_with(&self, folding: Option<FoldingFields>) -> Vec<u8> {
         let basis = match &self.basis {
             CostBasis::ByName(estimates) => BasisFields::ByName(
                 estimates
@@ -843,20 +906,21 @@ impl CostModel {
                 actual,
             });
         }
-        Self::decode(bytes).map(|(model, _)| model)
+        Self::read(bytes).map(|(model, _)| model)
     }
 
-    /// The folding a stored version holds, none for an uploaded version, refused unless its fields are a cost model's
-    /// and its folding decodes; its basis and fees are not decoded, so an older version still names what it folded.
-    pub fn folding(bytes: &[u8]) -> Result<Option<Folding>, CostOpenRefusal> {
-        serde_json::from_slice::<FoldingFields>(bytes)
-            .map(|fields| fields.folding)
+    /// Where a stored version came from, refused unless its fields are a cost model's and its folding decodes; its
+    /// basis and fees are not decoded, so an older version still names what it folded.
+    pub fn origin(bytes: &[u8]) -> Result<Origin, CostOpenRefusal> {
+        serde_json::from_slice::<OriginFields>(bytes)
+            .map(|fields| Origin::from(fields.folding))
             .map_err(|error| CostOpenRefusal::Unreadable {
                 cause: error.to_string(),
             })
     }
 
-    fn decode(bytes: &[u8]) -> Result<(Self, Option<Folding>), CostOpenRefusal> {
+    /// The model stored as `bytes` and where it came from, refused unless they decode whole; the digest is the caller's.
+    pub fn read(bytes: &[u8]) -> Result<(Self, Origin), CostOpenRefusal> {
         let unreadable = |cause: String| CostOpenRefusal::Unreadable { cause };
         let fields: CostModelFields =
             serde_json::from_slice(bytes).map_err(|error| unreadable(error.to_string()))?;
@@ -907,7 +971,7 @@ impl CostModel {
                 ))
             }
         };
-        Ok((Self::new(basis, fields.fees), fields.folding))
+        Ok((Self::new(basis, fields.fees), Origin::from(fields.folding)))
     }
 }
 

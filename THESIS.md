@@ -38,11 +38,13 @@
   error sets, the threshold admissions cleared as an output, the admitted trades and the net per session against the
   iso-line, journaled at each close or halt as `viability_read`
 - The fill loop closes as each trading run stops: every journaled fill of a reducing order a run submitted, from each
-  session since the last an earlier refit ran in, or this session when none has, is costed against its order's
-  decision quote, keyed by the spread its entry's admission priced the exit at, and folded into a new cost model
-  version with its error journaled beside it, which the floor reads only once an operator repins it; a fill the
-  account reports in those sessions of an order no run acknowledged, the backstop's close among them, is journaled
-  uncosted with its cause, by `costed` in `src/common/cost/refit.rs` and `unfollowed` in `src/common/order.rs`
+  session since the last an earlier refit ran in, or when none has since the first a run followed the upload in, is
+  costed against its order's decision quote, keyed by the spread its entry's admission priced the exit at, and folded
+  into a new cost model version with its error journaled beside it, which the next run's floor reads when its playbook
+  follows the lineage the operator approved, each version verified back to the root by `follow` in
+  `src/common/cost/lineage.rs`; a fill the account reports in those sessions of an order no run acknowledged, the
+  backstop's close among them, is journaled uncosted with its cause, by `costed` in `src/common/cost/refit.rs` and
+  `unfollowed` in `src/common/order.rs`
 - An instrument is admitted when it measures what was planted, not merely detects it: the stated strength must lie
   within the recovered interval, in the arm's direction, at a first attempt's bar, by `Recovery::admits_at` in
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on

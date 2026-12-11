@@ -847,6 +847,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
             | Ok(Observation::CostModelUploaded(_))
             | Ok(Observation::CostModelRefitted(_))
             | Ok(Observation::CostModelRefitRefused(_))
+            | Ok(Observation::CostModelFollowed(_))
             | Ok(Observation::SessionHalted(_))
             | Ok(Observation::BookFlattened(_))
             | Ok(Observation::ViabilityRead(_))
@@ -1195,33 +1196,37 @@ pub enum Pricing {
 pub enum MarketCause {
     /// A reducing leg, never held for want of a fill at its price.
     Reducing,
-    /// An increasing leg whose decision held no standing quote; the submission's `quote` says why.
+    /// An increasing leg whose decision held no standing quote, the submission's `quote` saying why; read from records
+    /// written before such a leg was held as `GuardCause::Unquoted`, and never priced now.
     Unquoted,
 }
 
-/// An increasing leg whose `touch` rounds to no limit on the broker's increment, so it has no price protection to go
-/// out under.
+/// Why a leg adding exposure has no price to go out under: its `touch` rounds to no limit on the broker's increment,
+/// or its decision's `quote` stood no two-sided touch to limit it to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoundsToNothing {
-    pub touch: Price,
+pub enum Unpriced {
+    RoundsToNothing { touch: Price },
+    Unquoted { quote: DecisionQuote },
 }
 
 impl Pricing {
     /// How `order` goes out given the decision's `quote` for its symbol: a leg adding exposure is limited to the far
     /// side of a standing quote, rounded onto the broker's increment on the side that keeps it no worse than the touch
-    /// it was decided on, goes at the market when none stands, and is refused when its touch rounds to nothing; a
-    /// reducing leg always goes at the market, so a position is never left held for want of a fill at its price.
-    pub fn of(order: &Order, quote: DecisionQuote) -> Result<Self, RoundsToNothing> {
+    /// it was decided on, and is held when its touch rounds to nothing or none stands; a reducing leg always goes at the
+    /// market, so a position is never left held for want of a fill at its price.
+    pub fn of(order: &Order, quote: DecisionQuote) -> Result<Self, Unpriced> {
         let (touch, limit) = match (order.leg(), quote.standing()) {
             (Leg::Increasing, Some(standing)) => match order.side() {
                 Side::Buy => (standing.ask(), LimitPrice::at_or_below(standing.ask())),
                 Side::Sell => (standing.bid(), LimitPrice::at_or_above(standing.bid())),
             },
-            (Leg::Increasing, None) => return Ok(Self::Market(MarketCause::Unquoted)),
+            (Leg::Increasing, None) => return Err(Unpriced::Unquoted { quote }),
             (Leg::Reducing, Some(_) | None) => return Ok(Self::Market(MarketCause::Reducing)),
         };
         // Only an ask under the smallest increment rounds to nothing, and no exchange quotes one.
-        limit.map(Self::Limit).ok_or(RoundsToNothing { touch })
+        limit
+            .map(Self::Limit)
+            .ok_or(Unpriced::RoundsToNothing { touch })
     }
 }
 
@@ -1713,7 +1718,8 @@ mod tests {
     }
 
     /// A leg adding exposure is limited to the far side of the touch it was decided on, rounded inside it when the
-    /// touch is off the broker's increment, and a reducing leg or one with no standing quote goes at the market.
+    /// touch is off the broker's increment, and a reducing leg goes at the market; a leg adding exposure with no standing
+    /// touch, the stream lost or the quote one-sided or crossed, is held with the quote that left it unpriced.
     #[test]
     fn test_an_increasing_leg_is_limited_to_its_decision_touch() {
         use crate::common::market::state::LastQuote;
@@ -1759,18 +1765,38 @@ mod tests {
             Pricing::of(reduce, quoted(10_000_000, 10_010_000)),
             Ok(Pricing::Market(MarketCause::Reducing))
         );
-        assert_eq!(
-            Pricing::of(
-                &buy,
-                DecisionQuote::Unquoted {
-                    cause: QuoteAbsence::NoneFolded
-                }
-            ),
-            Ok(Pricing::Market(MarketCause::Unquoted))
-        );
+        let unstanding = [
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::NoneFolded,
+            },
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::StreamLost { since: instant(0) },
+            },
+            DecisionQuote::OneSided {
+                quoted_at: instant(0),
+            },
+            DecisionQuote::Crossed {
+                quoted_at: instant(0),
+                bid: Price::from_ticks(10_010_000).unwrap(),
+                ask: Price::from_ticks(10_000_000).unwrap(),
+            },
+        ];
+        for quote in unstanding {
+            assert_eq!(
+                (Pricing::of(&buy, quote), Pricing::of(short, quote)),
+                (
+                    Err(Unpriced::Unquoted { quote }),
+                    Err(Unpriced::Unquoted { quote })
+                )
+            );
+            assert_eq!(
+                Pricing::of(reduce, quote),
+                Ok(Pricing::Market(MarketCause::Reducing))
+            );
+        }
         assert_eq!(
             Pricing::of(&buy, quoted(10, 50)),
-            Err(RoundsToNothing {
+            Err(Unpriced::RoundsToNothing {
                 touch: Price::from_ticks(50).unwrap()
             })
         );

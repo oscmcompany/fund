@@ -369,6 +369,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
             | Observation::ModelUploaded(_)
             | Observation::CostModelUploaded(_)
             | Observation::CostModelRefitted(_)
+            | Observation::CostModelFollowed(_)
             | Observation::CostModelRefitRefused(_)
             | Observation::SessionHalted(_)
             | Observation::BookFlattened(_)

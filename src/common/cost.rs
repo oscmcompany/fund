@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod fees;
+pub mod lineage;
 pub mod model;
 pub mod refit;
 

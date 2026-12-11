@@ -18,9 +18,9 @@ pub struct Journal {
     commit: Option<Commit>,
     next_sequence: NonZeroU64,
     open: Option<(SessionDate, File)>,
-    /// The sequence from which every append is refused, as a failing disk would.
+    /// The sequences whose appends are refused, as a failing disk would.
     #[cfg(test)]
-    refuses_from: Option<u64>,
+    refuses: Option<std::ops::RangeInclusive<u64>>,
 }
 
 impl Journal {
@@ -45,7 +45,7 @@ impl Journal {
             next_sequence: NonZeroU64::MIN,
             open: None,
             #[cfg(test)]
-            refuses_from: None,
+            refuses: None,
         })
     }
 
@@ -73,10 +73,27 @@ impl Journal {
         }
     }
 
+    /// The sessions whose files this journal's directory holds, oldest first.
+    pub fn sessions(&self) -> io::Result<Vec<SessionDate>> {
+        let mut sessions = Vec::new();
+        for entry in std::fs::read_dir(&self.directory)? {
+            let name = entry?.file_name();
+            sessions.extend(name.to_str().and_then(session_of_file_name));
+        }
+        sessions.sort();
+        Ok(sessions)
+    }
+
     /// Refuses every append from the `sequence`th record on.
     #[cfg(test)]
     pub fn refuse_from(&mut self, sequence: u64) {
-        self.refuses_from = Some(sequence);
+        self.refuses = Some(sequence..=u64::MAX);
+    }
+
+    /// Refuses the `sequence`th record's append alone, as a disk failing once would.
+    #[cfg(test)]
+    pub fn refuse_only(&mut self, sequence: u64) {
+        self.refuses = Some(sequence..=sequence);
     }
 
     /// Every record in this journal's directory, from every run, oldest file first, skipping a line that is not JSON
@@ -128,7 +145,11 @@ impl Journal {
             observation,
         );
         #[cfg(test)]
-        if self.refuses_from.is_some_and(|from| sequence.get() >= from) {
+        if self
+            .refuses
+            .as_ref()
+            .is_some_and(|refuses| refuses.contains(&sequence.get()))
+        {
             return Err(io::Error::other("the journal refuses this write"));
         }
         let written = self.write(&record);
@@ -229,7 +250,6 @@ pub fn file_name(session: SessionDate) -> String {
 }
 
 /// The session whose records `name` holds, as `file_name` writes it; `None` for any other file.
-#[cfg(test)]
 fn session_of_file_name(name: &str) -> Option<SessionDate> {
     let date = name.strip_prefix("session-")?.strip_suffix(".jsonl")?;
     let session = SessionDate::from_date(date.parse().ok()?);

@@ -282,9 +282,9 @@ JSON
 )"
     ;;
   trader)
-    # ListBucket on the profile bucket covers only the cost models, which the refit lists for the newest version; a missing
-    # playbook still answers 403 and the trader reports it unread. A cost model is written only if absent, as the refit
-    # writes it.
+    # ListBucket on the profile bucket covers only the cost models, listed for the newest version, and the trader's
+    # journals, listed so the refit reads only a shipped session; a missing playbook still answers 403. A cost model is
+    # written only if absent, as the refit writes it.
     ROLE_STATEMENTS="$(cat <<JSON
     {"Sid": "ReadArchiveData", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${ARCHIVE_BUCKET}/data/equity/*"},
@@ -301,6 +301,9 @@ JSON
     {"Sid": "ListCostModels", "Effect": "Allow", "Action": ["s3:ListBucket"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
      "Condition": {"StringLike": {"s3:prefix": ["configuration/costs/*"]}}},
+    {"Sid": "ListOwnJournals", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["records/journal/producer=${ROLE}/*"]}}},
     {"Sid": "ReadPinnedModels", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/models/*"},
     {"Sid": "ReadBackOwnRecords", "Effect": "Allow", "Action": ["s3:GetObject"],

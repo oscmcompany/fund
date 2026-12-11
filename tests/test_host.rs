@@ -1270,6 +1270,11 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
                 r#"{"StringLike":{"s3:prefix":["configuration/costs/*"]}}"#.to_string()
             ),
             (
+                "s3:ListBucket".to_string(),
+                records.to_string(),
+                r#"{"StringLike":{"s3:prefix":["records/journal/producer=trader/*"]}}"#.to_string()
+            ),
+            (
                 "s3:PutObject".to_string(),
                 format!("{records}/configuration/costs/*"),
                 r#"{"StringEquals":{"s3:if-none-match":"*"}}"#.to_string()

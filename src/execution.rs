@@ -24,7 +24,7 @@ use crate::common::order::{
     Acknowledgement, BrokerFailure, ClientOrderId, DecisionQuotes, FillsUnmatchedCause,
     OrderAcknowledged, OrderClosed, OrderExecution, OrderFilled, OrderFillsUnmatched, OrderRefused,
     OrderRequest, OrderSequence, OrderState, OrderSubmitted, OrderTrouble, OrderUnresolved,
-    Pricing, RoundsToNothing, UnresolvedCause,
+    Pricing, UnresolvedCause,
 };
 use crate::common::reconcile::{Allowance, BookReconciled, reconcile};
 use crate::common::risk::DollarLimit;
@@ -159,11 +159,11 @@ impl JournalFailure {
 
 /// Sends the orders that take `book` to `target` that the guard passes at `prices`, journaling held-back ones first, in
 /// waves of reducing legs before increasing ones, sells before buys, each wave's orders followed at once and their
-/// fills read together once all have closed. Execution stops after a wave with an unresolved order, a submission the
-/// journal refuses still follows those of its wave already journaled, ids come from `sequence`, and an open beyond zero
-/// is held unless the close before it filled whole. A failed tradability read holds every order as unread; each
-/// submission carries its top of book from `quotes`, or why it had none, and its entry spread, priced by `Pricing::of`,
-/// which holds an increasing leg whose touch rounds to no limit.
+/// fills read together once all have closed. Execution stops after a wave with an unresolved order or a journal
+/// refusal, every record of the wave attempted first, ids come from `sequence`, and an open beyond zero is held unless
+/// the close before it filled whole. A failed tradability read holds every order as unread; each submission carries its
+/// top of book from `quotes`, or why it had none, and its entry spread, priced by `Pricing::of`, which holds an
+/// increasing leg that no standing quote prices or whose touch rounds to no limit.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one independent input an execution runs from"
@@ -227,8 +227,8 @@ pub async fn execute(
             let quote = quotes.decision_quote(order.symbol());
             let pricing = match Pricing::of(order, quote) {
                 Ok(pricing) => pricing,
-                Err(RoundsToNothing { touch }) => {
-                    let held = OrderGuarded::new(order, GuardCause::RoundsToNothing { touch });
+                Err(unpriced) => {
+                    let held = OrderGuarded::new(order, GuardCause::from(unpriced));
                     outcomes.push(OrderOutcome::Guarded(held.cause()));
                     if let Err(error) = journal.append(Utc::now(), Observation::OrderGuarded(held))
                     {
@@ -248,18 +248,26 @@ pub async fn execute(
             }
             requests.push(request);
         }
+        // Each acknowledgement is journaled as it arrives, so a wave dropped for the backstop keeps those it had.
+        let journaling = std::cell::RefCell::new((&mut *journal, None::<std::io::Error>));
+        let acknowledge = |acknowledged: OrderAcknowledged| {
+            let mut held = journaling.borrow_mut();
+            let (journal, refused) = &mut *held;
+            if let Err(error) =
+                journal.append(Utc::now(), Observation::OrderAcknowledged(acknowledged))
+            {
+                refused.get_or_insert(error);
+            }
+        };
         let followed = futures_util::future::join_all(
             requests
                 .iter()
-                .map(|request| follow(broker, request, patience)),
+                .map(|request| follow(broker, request, patience, &acknowledge)),
         )
         .await;
+        let (_, unacknowledged) = journaling.into_inner();
         let followed = with_fills(broker, followed, patience).await;
-        // Submissions already journaled are still sent, so no write-ahead record is left without its order.
-        if let Some(error) = refused {
-            outcomes.extend(followed.into_iter().map(|(_, outcome)| outcome));
-            return Err(JournalFailure::new(outcomes, error));
-        }
+        let mut refused = refused.or(unacknowledged);
         let mut stop = false;
         let mut journaled = Vec::new();
         // Every order of the wave was followed, so each outcome is kept before any is journaled.
@@ -276,10 +284,14 @@ pub async fn execute(
             outcomes.push(outcome);
             journaled.extend(observations);
         }
+        // The journal reopens on the next write, so every record is attempted after a refused one.
         for observation in journaled {
             if let Err(error) = journal.append(Utc::now(), observation) {
-                return Err(JournalFailure::new(outcomes, error));
+                refused.get_or_insert(error);
             }
+        }
+        if let Some(error) = refused {
+            return Err(JournalFailure::new(outcomes, error));
         }
         if stop {
             break;
@@ -569,11 +581,16 @@ fn microseconds(elapsed: Duration) -> u64 {
 /// One order followed: what to journal, in order, its outcome, and its execution when its fills are still to be read.
 type Followed = (Vec<Observation>, OrderOutcome, Option<Executed>);
 
-/// Submits one order and follows it to its close, returning what to journal, in order, and its outcome: the
-/// acknowledgement once the broker holds the order, then its close or why it is unresolved; an executed order's fills
-/// are read with its wave's. Once the order is found, a failed read, failed cancel or refused report spends its
-/// patience, so it is canceled and read back.
-async fn follow(broker: &impl Broker, request: &OrderRequest, patience: Patience) -> Followed {
+/// Submits one order and follows it to its close, handing its acknowledgement to `acknowledge` once the broker holds the
+/// order, before following it further, and returning what else to journal, in order, and its outcome: its close or why
+/// it is unresolved; an executed order's fills are read with its wave's. Once the order is found, a failed read, failed
+/// cancel or refused report spends its patience, so it is canceled and read back.
+async fn follow(
+    broker: &impl Broker,
+    request: &OrderRequest,
+    patience: Patience,
+    acknowledge: &impl Fn(OrderAcknowledged),
+) -> Followed {
     let id = request.client_order_id();
     let unresolved = |cause: UnresolvedCause, executed: Option<OrderExecution>| {
         (
@@ -616,13 +633,14 @@ async fn follow(broker: &impl Broker, request: &OrderRequest, patience: Patience
             }
         },
     };
-    let mut observations = vec![Observation::OrderAcknowledged(OrderAcknowledged::new(
+    acknowledge(OrderAcknowledged::new(
         id,
         submitted.id().clone(),
         sent_at,
         microseconds(started.elapsed()),
         acknowledgement,
-    ))];
+    ));
+    let mut observations = Vec::new();
     let order = request.order();
     let mut state = OrderState::submitted();
     let mut trouble = None;
@@ -825,7 +843,9 @@ mod tests {
     use crate::common::market::state::{MarketEvent, MarketState};
     use crate::common::market::{DollarVolume, Price, Shares, Symbol};
     use crate::common::monoid::{Monoid, concatenate};
-    use crate::common::order::{OrderEnding, OrderReport, OrderStatus};
+    use crate::common::order::{
+        DecisionQuote, EntrySpread, OrderEnding, OrderReport, OrderStatus, QuoteAbsence,
+    };
     use crate::ingest::alpaca::{Account, Alpaca};
 
     /// One scripted answer from the broker: where the order stands with the whole shares executed, or a failure.
@@ -1127,6 +1147,29 @@ mod tests {
         }
     }
 
+    /// A two-sided quote for every symbol, so a leg adding exposure is priced under a limit.
+    struct Quoted;
+
+    impl DecisionQuotes for Quoted {
+        fn decision_quote(&self, _: &Symbol) -> DecisionQuote {
+            let standing = crate::common::market::quote_bars::StandingQuote::new(
+                "2026-10-06T14:00:00Z".parse().unwrap(),
+                Price::from_ticks(99_990_000).unwrap(),
+                Price::from_ticks(100_000_000).unwrap(),
+                Shares::whole(1).unwrap(),
+                Shares::whole(1).unwrap(),
+            )
+            .unwrap();
+            DecisionQuote::Quoted(crate::common::market::state::LastQuote::of_standing(
+                &standing,
+            ))
+        }
+
+        fn entry_spread(&self, _: &Symbol) -> EntrySpread {
+            EntrySpread::Unpriced
+        }
+    }
+
     const OPEN: OrderStatus = OrderStatus::Open;
     const FILLED: OrderStatus = OrderStatus::Closed(OrderEnding::Filled);
     const CANCELED: OrderStatus = OrderStatus::Closed(OrderEnding::Canceled);
@@ -1215,7 +1258,7 @@ mod tests {
             book,
             target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patience,
         )
@@ -1623,9 +1666,10 @@ mod tests {
         );
     }
 
-    /// Each submission carries its own symbol's quote, and a symbol with none carries why.
+    /// Each submission carries its own symbol's quote, and a leg adding exposure in a symbol with none is held with
+    /// why and never sent, while a reducing leg with none still goes at the market.
     #[tokio::test(start_paused = true)]
-    async fn test_each_submission_carries_its_own_symbols_quote() {
+    async fn test_each_submission_carries_its_own_symbols_quote_and_an_unquoted_increase_is_held() {
         let broker = Scripted::new(&[Answer::Refused, Answer::Refused], &[]);
         let quote = crate::common::market::record::Quote::new(
             Symbol::new("SPY").unwrap(),
@@ -1636,40 +1680,77 @@ mod tests {
             Shares::whole(1).unwrap(),
         )
         .unwrap();
+        let lost = "2026-10-05T14:01:00Z".parse().unwrap();
+        let quotes = |symbol: &Symbol| match symbol.as_str() {
+            "SPY" => MarketState::of(MarketEvent::Quote(quote.clone())).decision_quote(symbol),
+            _ => DecisionQuote::Unquoted {
+                cause: QuoteAbsence::StreamLost { since: lost },
+            },
+        };
         let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
         let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
-        execute(
+        let outcomes = execute(
             &broker,
             &mut journal,
             &mut OrderSequence::default(),
-            &Book::default(),
+            &holding(0, &[("QQQ", 1_000_000)]),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::of(MarketEvent::Quote(quote)),
+            &Each(quotes),
             wide(),
             patient(),
         )
         .await
         .unwrap();
-        let submitted: Vec<_> = journal_records(&directory)
+        let unquoted = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::StreamLost { since: lost },
+        };
+        assert_eq!(
+            outcomes,
+            [
+                OrderOutcome::Refused,
+                OrderOutcome::Guarded(GuardCause::Unquoted { quote: unquoted }),
+                OrderOutcome::Refused
+            ]
+        );
+        assert_eq!(broker.calls(), ["submit", "submit"]);
+        let journaled: Vec<_> = journal_records(&directory)
             .iter()
             .map(|record| serde_json::to_value(record.observation()).unwrap())
-            .filter(|read| read["event_type"] == "order_submitted")
+            .filter(|read| {
+                ["order_submitted", "order_guarded"].contains(&read["event_type"].as_str().unwrap())
+            })
             .map(|read| {
                 (
+                    read["event_type"].clone(),
                     read["payload"]["symbol"].clone(),
                     read["payload"]["quote"].clone(),
+                    read["payload"]["pricing"].clone(),
+                    read["payload"]["cause"].clone(),
                 )
             })
             .collect();
+        let null = serde_json::Value::Null;
+        let lost_quote = serde_json::json!({"unquoted": {"cause": {"stream_lost": {"since": "2026-10-05T14:01:00Z"}}}});
         assert_eq!(
-            submitted,
+            journaled,
             [
                 (
-                    serde_json::json!("AAPL"),
-                    serde_json::json!({"unquoted": {"cause": "none_folded"}})
+                    serde_json::json!("order_submitted"),
+                    serde_json::json!("QQQ"),
+                    lost_quote.clone(),
+                    serde_json::json!({"market": "reducing"}),
+                    null.clone()
                 ),
                 (
+                    serde_json::json!("order_guarded"),
+                    serde_json::json!("AAPL"),
+                    null.clone(),
+                    null.clone(),
+                    serde_json::json!({"unquoted": {"quote": lost_quote}})
+                ),
+                (
+                    serde_json::json!("order_submitted"),
                     serde_json::json!("SPY"),
                     serde_json::json!({"quoted": {
                         "quoted_at": "2026-10-05T14:00:00Z",
@@ -1677,11 +1758,26 @@ mod tests {
                         "ask": 670_010_000,
                         "bid_size": 1_000_000,
                         "ask_size": 1_000_000
-                    }})
+                    }}),
+                    serde_json::json!({"limit": 670_010_000}),
+                    null
                 ),
             ]
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Each symbol's quote as `quote` gives it.
+    struct Each<F>(F);
+
+    impl<F: Fn(&Symbol) -> DecisionQuote> DecisionQuotes for Each<F> {
+        fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
+            (self.0)(symbol)
+        }
+
+        fn entry_spread(&self, _: &Symbol) -> EntrySpread {
+            EntrySpread::Unpriced
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1963,7 +2059,7 @@ mod tests {
             &Book::default(),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2014,7 +2110,7 @@ mod tests {
             &Book::default(),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2159,7 +2255,7 @@ mod tests {
             book,
             &target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2231,7 +2327,7 @@ mod tests {
             expected,
             Allowance::NONE,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2520,7 +2616,7 @@ mod tests {
             &Book::default(),
             &target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2552,7 +2648,7 @@ mod tests {
             &Book::default(),
             &buying(&["AAPL", "SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2594,6 +2690,112 @@ mod tests {
         );
     }
 
+    /// A wave dropped while an order is still open, as the backstop drops it, leaves that order's acknowledgement
+    /// journaled, so its fills, read later, are known to be this run's.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_acknowledgement_is_journaled_before_the_wave_ends() {
+        let broker = Scripted::new(&[Answer::Stands(OPEN, 0)], &[Answer::Stands(OPEN, 0)]);
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        let dropped = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute(
+                &broker,
+                &mut journal,
+                &mut OrderSequence::default(),
+                &Book::default(),
+                &buying(&["SPY"], 1),
+                &BTreeMap::new(),
+                &Quoted,
+                wide(),
+                patient(),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err());
+        assert_eq!(
+            journaled(&directory),
+            ["tradability_read", "order_submitted", "order_acknowledged"]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A journal refusing one acknowledgement still journals the wave's other acknowledgement and every order's close
+    /// and fill, since the journal reopens on the next write, and hands back the refusal so the run halts.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_refused_acknowledgement_leaves_the_waves_other_records_journaled() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1); 2], &[]);
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        // The tradability read and two submissions are the first three records; the first acknowledgement is refused.
+        journal.refuse_only(4);
+        let halted = execute(
+            &broker,
+            &mut journal,
+            &mut OrderSequence::default(),
+            &Book::default(),
+            &buying(&["AAPL", "SPY"], 1),
+            &BTreeMap::new(),
+            &Quoted,
+            wide(),
+            patient(),
+        )
+        .await
+        .unwrap_err();
+        let events = journaled(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            events,
+            [
+                "tradability_read",
+                "order_submitted",
+                "order_submitted",
+                "order_acknowledged",
+                "order_closed",
+                "order_filled",
+                "order_closed",
+                "order_filled"
+            ]
+        );
+        assert_eq!(halted.outcomes.len(), 2);
+    }
+
+    /// A journal refusing an acknowledgement still hands back every outcome of the wave before the halt.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_journal_refusing_an_acknowledgement_keeps_every_outcome_of_the_wave() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 1); 2], &[]);
+        let directory = std::env::temp_dir().join(format!("fund-execution-{}", Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(Uuid::new_v4())).unwrap();
+        // The tradability read and two submissions are the first three records; the first acknowledgement is refused.
+        journal.refuse_from(4);
+        let halted = execute(
+            &broker,
+            &mut journal,
+            &mut OrderSequence::default(),
+            &Book::default(),
+            &buying(&["AAPL", "SPY"], 1),
+            &BTreeMap::new(),
+            &Quoted,
+            wide(),
+            patient(),
+        )
+        .await
+        .unwrap_err();
+        let events = journaled(&directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            events,
+            ["tradability_read", "order_submitted", "order_submitted"]
+        );
+        assert_eq!(halted.outcomes.len(), 2);
+        assert!(
+            halted
+                .outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, OrderOutcome::Closed { fill: Some(_), .. }))
+        );
+    }
+
     /// A journal that cannot record a submission stops the run before anything is sent.
     #[tokio::test(start_paused = true)]
     async fn test_a_journal_that_refuses_a_write_stops_the_run_before_sending() {
@@ -2609,7 +2811,7 @@ mod tests {
             &Book::default(),
             &buying(&["SPY"], 1),
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patient(),
         )
@@ -2654,7 +2856,7 @@ mod tests {
             &before,
             &target,
             &BTreeMap::new(),
-            &MarketState::empty(),
+            &Quoted,
             wide(),
             patience,
         )
@@ -2715,6 +2917,7 @@ mod tests {
                 | Observation::CostModelRefitted(_)
                 | Observation::CostModelRefitRefused(_)
                 | Observation::FillUncosted(_)
+                | Observation::CostModelFollowed(_)
                 | Observation::OrderAcknowledged(_)
                 | Observation::OrderFilled(_)
                 | Observation::OrderFillsUnmatched(_)
@@ -2777,7 +2980,7 @@ mod tests {
                 from,
                 &Target::new(to),
                 &BTreeMap::new(),
-                &MarketState::empty(),
+                &Quoted,
                 wide(),
                 patience((500, 30_000)),
             )
@@ -2977,7 +3180,7 @@ mod tests {
                     &book,
                     &target,
                     &prices,
-                    &MarketState::empty(),
+                    &Quoted,
                     wide(),
                     patient(),
                 ))

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::book::{Book, Side};
 use crate::common::market::{DollarVolume, PRICE_SCALE, Price, SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Monoid;
-use crate::common::order::BrokerFailure;
+use crate::common::order::{BrokerFailure, DecisionQuote, Unpriced};
 use crate::common::risk::DollarLimit;
 use crate::common::strategy::{Leg, Order, Target, orders};
 
@@ -99,6 +99,20 @@ pub enum GuardCause {
     RoundsToNothing {
         touch: Price,
     },
+    /// The order opens or adds to a holding and its decision's `quote` stood no two-sided touch to limit it to, so it
+    /// waits for a decision on a fresh quote rather than going at the market.
+    Unquoted {
+        quote: DecisionQuote,
+    },
+}
+
+impl From<Unpriced> for GuardCause {
+    fn from(unpriced: Unpriced) -> Self {
+        match unpriced {
+            Unpriced::RoundsToNothing { touch } => Self::RoundsToNothing { touch },
+            Unpriced::Unquoted { quote } => Self::Unquoted { quote },
+        }
+    }
 }
 
 /// An order the guard held back, journaled so the gap between a target and the book it reached is explained.
@@ -515,7 +529,8 @@ mod tests {
             | GuardCause::HardToBorrow
             | GuardCause::Unclosed
             | GuardCause::BeyondPerName { .. }
-            | GuardCause::RoundsToNothing { .. } => (),
+            | GuardCause::RoundsToNothing { .. }
+            | GuardCause::Unquoted { .. } => (),
         };
         let causes = [
             GuardCause::Untradable,
@@ -535,6 +550,11 @@ mod tests {
             GuardCause::RoundsToNothing {
                 touch: Price::from_ticks(50).unwrap(),
             },
+            GuardCause::Unquoted {
+                quote: DecisionQuote::Unquoted {
+                    cause: crate::common::order::QuoteAbsence::NoneFolded,
+                },
+            },
         ];
         let names: Vec<&str> = causes.iter().map(Into::into).collect();
         assert_eq!(
@@ -549,7 +569,8 @@ mod tests {
                 "hard_to_borrow",
                 "unclosed",
                 "beyond_per_name",
-                "rounds_to_nothing"
+                "rounds_to_nothing",
+                "unquoted"
             ]
         );
         let written: Vec<String> = causes
@@ -569,6 +590,7 @@ mod tests {
                 r#""unclosed""#,
                 r#"{"beyond_per_name":{"price":12500000,"notional":"25000000000000"}}"#,
                 r#"{"rounds_to_nothing":{"touch":50}}"#,
+                r#"{"unquoted":{"quote":{"unquoted":{"cause":"none_folded"}}}}"#,
             ]
         );
         for (cause, json) in causes.iter().zip(&written) {
