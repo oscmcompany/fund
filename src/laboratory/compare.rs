@@ -977,6 +977,7 @@ pub(crate) mod tests {
                         | Observation::OrderClosed(_)
                         | Observation::MarkoutRead(_)
                         | Observation::CostModelRefitted(_)
+                        | Observation::CostModelRefitRefused(_)
                         | Observation::OrderAcknowledged(_)
                         | Observation::OrderFilled(_)
                         | Observation::OrderFillsUnmatched(_)

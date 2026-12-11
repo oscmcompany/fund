@@ -2538,6 +2538,7 @@ mod tests {
                 | Observation::ModelUploaded(_)
                 | Observation::CostModelUploaded(_)
                 | Observation::CostModelRefitted(_)
+                | Observation::CostModelRefitRefused(_)
                 | Observation::OrderAcknowledged(_)
                 | Observation::OrderFilled(_)
                 | Observation::OrderFillsUnmatched(_)

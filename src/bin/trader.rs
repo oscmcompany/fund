@@ -16,7 +16,9 @@ use tracing::Instrument;
 use fund::broker::{Broker, BrokerError, PaperAccount};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
-use fund::common::cost::refit::{CostModelRefitted, costed, ends_walk, folded, session_runs};
+use fund::common::cost::refit::{
+    CostModelRefitRefused, CostModelRefitted, RefitRefusal, costed, ends_walk, folded, session_runs,
+};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
 use fund::common::fold::market::{MarketSet, MarketSetRefusal};
@@ -102,9 +104,18 @@ async fn main() -> ExitCode {
         let sdk_configuration = aws_config::load_from_env().await;
         let profile = Bucket::profile(&sdk_configuration);
         let archive = Bucket::archive(&sdk_configuration);
+        let mut refit_refused = None;
         let traded = match (&profile, &archive) {
             (Ok(profile), Ok(archive)) => {
-                trade(&parameters, profile, archive, &mut journal, today).await
+                trade(
+                    &parameters,
+                    profile,
+                    archive,
+                    &mut journal,
+                    today,
+                    &mut refit_refused,
+                )
+                .await
             }
             (Err(refusal), _) | (_, Err(refusal)) => Err(Stopped::BeforeTheOpen(
                 StartRefusal::Bucket(refusal.clone()),
@@ -137,6 +148,11 @@ async fn main() -> ExitCode {
                 tracing::error!(%refusal, "Session stopped");
                 ExitCode::FAILURE
             }
+        };
+        // A refused refit was journaled and logged when it happened, and fails a run that otherwise succeeded.
+        let outcome = match (refit_refused, outcome == ExitCode::SUCCESS) {
+            (Some(_), true) => ExitCode::FAILURE,
+            (Some(_), false) | (None, _) => outcome,
         };
         let outcome = match journaled {
             Ok(()) => outcome,
@@ -501,6 +517,7 @@ async fn trade(
     archive: &Bucket,
     journal: &mut Journal,
     today: SessionDate,
+    refit_refused: &mut Option<RefitRefusal>,
 ) -> Result<Ran, Stopped> {
     let refused = Stopped::BeforeTheOpen;
     let (playbook, cost) = read_playbook(profile, journal).await.map_err(refused)?;
@@ -716,7 +733,8 @@ async fn trade(
                             )
                             .await;
                             journal_markouts(session.end_markouts(), journal);
-                            refit_cost(profile, playbook.cost(), today, journal).await;
+                            *refit_refused =
+                                refit_cost(profile, playbook.cost(), today, journal).await.err();
                             return Ok(Ran::Halted(cause));
                         }
                     }
@@ -749,7 +767,9 @@ async fn trade(
             journal_markouts(session.markouts(), journal);
         }
         journal_markouts(session.end_markouts(), journal);
-        refit_cost(profile, playbook.cost(), today, journal).await;
+        *refit_refused = refit_cost(profile, playbook.cost(), today, journal)
+            .await
+            .err();
         journal_viability(
             &mut session,
             &broker,
@@ -831,56 +851,61 @@ fn journal_markouts(markouts: Vec<MarkoutRead>, journal: &mut Journal) {
 
 /// Refits the cost model from the fills of every session run no stored version under `pin`'s name names, this one
 /// included, into the version after the newest, written once naming the runs it folded and journaled with each
-/// estimate's error. The playbook keeps `pin` until an operator repins it; a run whose refit failed or lost the write
-/// is folded by the next refit, and the failure is logged, which the alarms read, and the run's ending stands.
-async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal: &mut Journal) {
-    let lines = match journal.session_lines(today) {
-        Ok(lines) => lines,
-        Err(error) => {
-            tracing::error!(%error, "Cost model not refit: the journal did not read");
-            return;
-        }
+/// estimate's error. The playbook keeps `pin` until an operator repins it; a refusal is journaled and logged and fails
+/// the run, and a run whose refit was refused is folded by the next refit.
+async fn refit_cost(
+    profile: &Bucket,
+    pin: &CostPin,
+    today: SessionDate,
+    journal: &mut Journal,
+) -> Result<(), RefitRefusal> {
+    let refused = match refit_and_write(profile, pin, today, journal).await {
+        Ok(()) => return Ok(()),
+        Err(refusal) => refusal,
     };
-    let versions = match stored_costs(profile, pin, &session_runs(&lines)).await {
-        Ok(versions) => versions,
-        Err(error) => {
-            tracing::error!(%error, "Cost model not refit: its versions were not read");
-            return;
-        }
-    };
-    let folded = match folded(&versions) {
-        Ok(folded) => folded,
-        Err(unreadable) => {
-            tracing::error!(%unreadable, "Cost model not refit: a stored version did not read");
-            return;
-        }
-    };
+    tracing::error!(%refused, "Cost model not refit");
+    let record = CostModelRefitRefused::new(pin.key().name().clone(), refused.clone());
+    if let Err(error) = journal.append(Utc::now(), Observation::CostModelRefitRefused(record)) {
+        tracing::error!(%error, "Cost model refit refusal was not journaled");
+    }
+    Err(refused)
+}
+
+/// The refit `refit_cost` journals, or why it wrote no version.
+async fn refit_and_write(
+    profile: &Bucket,
+    pin: &CostPin,
+    today: SessionDate,
+    journal: &mut Journal,
+) -> Result<(), RefitRefusal> {
+    let lines = journal
+        .session_lines(today)
+        .map_err(|error| RefitRefusal::JournalUnread {
+            session: today,
+            cause: error.to_string(),
+        })?;
+    let versions = stored_costs(profile, pin, &session_runs(&lines)).await?;
+    let folded = folded(&versions)?;
     let costed = costed(&lines, &folded);
     if costed.fills.is_empty() {
         tracing::info!(uncosted = ?costed.uncosted, "Cost model not refit: no fill was costed");
-        return;
+        return Ok(());
     }
-    let (prior, model) = match newest_cost(&versions, pin) {
-        Ok(newest) => newest,
-        Err(cause) => {
-            tracing::error!(%cause, "Cost model not refit: the newest version did not open");
-            return;
-        }
-    };
-    let Some(key) = prior.key().next() else {
-        tracing::error!("Cost model not refit: its versions are spent");
-        return;
-    };
+    let (prior, model) = newest_cost(&versions, pin)?;
+    let key = prior.key().next().ok_or(RefitRefusal::VersionsSpent {
+        version: prior.key().version(),
+    })?;
     let refit = model.refit(&costed.fills);
     let bytes = refit.encode_folding(&costed.runs);
     let refit_pin = CostPin::of(key.clone(), &bytes);
-    if let Err(error) = profile
+    let version = key.version();
+    profile
         .create(&ConfigurationKey::CostModel(key), bytes)
         .await
-    {
-        tracing::error!(%error, "Cost model not refit: the new version was not written");
-        return;
-    }
+        .map_err(|error| RefitRefusal::NotWritten {
+            version,
+            cause: error.to_string(),
+        })?;
     let refitted = CostModelRefitted::new(prior, refit_pin, &refit, &costed);
     tracing::info!(
         fills = costed.fills.len(),
@@ -893,6 +918,7 @@ async fn refit_cost(profile: &Bucket, pin: &CostPin, today: SessionDate, journal
     ) {
         tracing::error!(%error, "Cost model refit was not journaled");
     }
+    Ok(())
 }
 
 /// The stored versions under `pin`'s name with their bytes, newest first, read down to the first that `ends_walk` for
@@ -901,11 +927,13 @@ async fn stored_costs(
     profile: &Bucket,
     pin: &CostPin,
     session: &BTreeSet<RunId>,
-) -> Result<Vec<(CostKey, Vec<u8>)>, String> {
+) -> Result<Vec<(CostKey, Vec<u8>)>, RefitRefusal> {
     let listed = profile
         .list(&SeriesPrefix::cost_versions(pin.key().name()))
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RefitRefusal::VersionsUnlisted {
+            cause: error.to_string(),
+        })?;
     let mut keys: Vec<CostKey> = listed
         .iter()
         .filter_map(|path| ConfigurationKey::cost_model(path))
@@ -913,11 +941,15 @@ async fn stored_costs(
     keys.sort_by_key(|key| std::cmp::Reverse(key.version()));
     let mut versions = Vec::new();
     for key in keys {
+        let version = key.version();
         let bytes = profile
             .get(&ConfigurationKey::CostModel(key.clone()))
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("version {} is absent", key.version()))?;
+            .map_err(|error| RefitRefusal::VersionUnread {
+                version,
+                cause: error.to_string(),
+            })?
+            .ok_or(RefitRefusal::VersionAbsent { version })?;
         let ended = ends_walk(&bytes, session);
         versions.push((key, bytes));
         if ended {
@@ -932,18 +964,24 @@ async fn stored_costs(
 fn newest_cost(
     versions: &[(CostKey, Vec<u8>)],
     pin: &CostPin,
-) -> Result<(CostPin, CostModel), String> {
+) -> Result<(CostPin, CostModel), RefitRefusal> {
     let newest = versions
         .iter()
         .filter(|(key, _)| key.version() >= pin.key().version())
         .max_by_key(|(key, _)| key.version())
-        .ok_or_else(|| format!("version {} is absent", pin.key().version()))?;
+        .ok_or(RefitRefusal::VersionAbsent {
+            version: pin.key().version(),
+        })?;
     let read_pin = match newest.0.version() > pin.key().version() {
         // A later version is the refit's own, so its pin is of the bytes read.
         true => CostPin::of(newest.0.clone(), &newest.1),
         false => pin.clone(),
     };
-    let model = CostModel::open(&read_pin, &newest.1).map_err(|refusal| refusal.to_string())?;
+    let model =
+        CostModel::open(&read_pin, &newest.1).map_err(|refusal| RefitRefusal::NewestUnopened {
+            version: newest.0.version(),
+            cause: refusal.to_string(),
+        })?;
     Ok((read_pin, model))
 }
 

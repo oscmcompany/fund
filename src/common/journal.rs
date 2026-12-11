@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Book, Cash, Position};
-use crate::common::cost::refit::CostModelRefitted;
+use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
     Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
@@ -258,6 +258,7 @@ pub enum Observation {
     ModelUploaded(VersionUploaded),
     CostModelUploaded(VersionUploaded),
     CostModelRefitted(Box<CostModelRefitted>),
+    CostModelRefitRefused(CostModelRefitRefused),
     SessionHalted(SessionHalted),
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),

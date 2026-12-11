@@ -5,14 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, KeyedEstimate};
+use std::num::NonZeroU32;
+
+use super::model::{CostKey, CostModel, CostPin, KeyedEstimate};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
 use crate::common::journal::{Observation, ReadLine, RunId};
+use crate::common::learning::registry::ModelName;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, Tally};
 use crate::common::order::{ClientOrderId, OrderFilled, OrderSubmitted};
+use crate::common::time::SessionDate;
 
 /// One fill's execution cost per share against its decision's mid, with the name and quoted spread it is keyed by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,22 +103,15 @@ pub struct Costed {
     pub uncosted: Tally<Uncosted>,
 }
 
-/// A stored version under the pinned name that did not read, so which runs it folded is unknown and no refit is exact.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("cost model version {} did not read: {refusal}", .key.version())]
-pub struct UnreadableVersion {
-    pub key: CostKey,
-    pub refusal: CostOpenRefusal,
-}
-
 /// Every run that a stored version of `versions` names as folded, refused at the first version that does not read.
-pub fn folded(versions: &[(CostKey, Vec<u8>)]) -> Result<BTreeSet<RunId>, UnreadableVersion> {
+pub fn folded(versions: &[(CostKey, Vec<u8>)]) -> Result<BTreeSet<RunId>, RefitRefusal> {
     let mut runs = BTreeSet::new();
     for (key, bytes) in versions {
-        let named = CostModel::folded(bytes).map_err(|refusal| UnreadableVersion {
-            key: key.clone(),
-            refusal,
-        })?;
+        let named =
+            CostModel::folded(bytes).map_err(|refusal| RefitRefusal::VersionUnreadable {
+                version: key.version(),
+                cause: refusal.to_string(),
+            })?;
         runs.extend(named);
     }
     Ok(runs)
@@ -205,6 +202,7 @@ pub fn costed(lines: &[ReadLine], folded: &BTreeSet<RunId>) -> Costed {
                 | Observation::ModelUploaded(_)
                 | Observation::CostModelUploaded(_)
                 | Observation::CostModelRefitted(_)
+                | Observation::CostModelRefitRefused(_)
                 | Observation::SessionHalted(_)
                 | Observation::BookFlattened(_)
                 | Observation::ViabilityRead(_)
@@ -238,6 +236,47 @@ fn cost(
         decision.spread(),
         cost,
     ))
+}
+
+/// Why a refit wrote no version, with the version or session that stopped it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "refusal", rename_all = "snake_case")]
+pub enum RefitRefusal {
+    #[error("the journal of {session} did not read: {cause}")]
+    JournalUnread { session: SessionDate, cause: String },
+    #[error("the stored versions were not listed: {cause}")]
+    VersionsUnlisted { cause: String },
+    #[error("version {version} was not read: {cause}")]
+    VersionUnread { version: NonZeroU32, cause: String },
+    #[error("version {version} was listed and is absent")]
+    VersionAbsent { version: NonZeroU32 },
+    /// A version that does not decode names runs no refit can know, so every refit under its name stops on it rather
+    /// than skip it and risk folding a run twice.
+    #[error("version {version} did not read: {cause}")]
+    VersionUnreadable { version: NonZeroU32, cause: String },
+    #[error("version {version}, the newest, did not open: {cause}")]
+    NewestUnopened { version: NonZeroU32, cause: String },
+    #[error("no version can follow {version}")]
+    VersionsSpent { version: NonZeroU32 },
+    #[error("version {version} was not written: {cause}")]
+    NotWritten { version: NonZeroU32, cause: String },
+}
+
+/// A refit of the cost model named `name` that wrote no version, and why; the run that journals it fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostModelRefitRefused {
+    name: ModelName,
+    refusal: RefitRefusal,
+}
+
+impl CostModelRefitRefused {
+    pub fn new(name: ModelName, refusal: RefitRefusal) -> Self {
+        Self { name, refusal }
+    }
+
+    pub fn refusal(&self) -> &RefitRefusal {
+        &self.refusal
+    }
 }
 
 /// A cost model refit at a close or a halt: the stored version it folded into and the new version it wrote, the runs
@@ -277,18 +316,18 @@ impl CostModelRefitted {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU32, NonZeroU64};
+    use std::num::NonZeroU64;
 
     use chrono::{DateTime, Utc};
     use proptest::prelude::*;
     use uuid::Uuid;
 
     use super::*;
+    use std::num::NonZeroU32;
     use crate::common::book::Book;
     use crate::common::cost::fees::{FeeRegime, Liquidity, RegulatoryFees};
     use crate::common::cost::model::{CostBasis, CostEstimate, SpreadBins};
     use crate::common::journal::{Record, read};
-    use crate::common::learning::registry::ModelName;
     use crate::common::market::state::LastQuote;
     use crate::common::market::{Dollars, Shares};
     use crate::common::monoid::concatenate;
@@ -522,7 +561,35 @@ mod tests {
             .replace("\"runs\"", "\"folded\"");
         stored[1].1 = renamed.into_bytes();
         let refused = folded(&stored).unwrap_err();
-        assert_eq!(refused.key.version().get(), 2);
+        assert!(matches!(
+            refused,
+            RefitRefusal::VersionUnreadable { version, .. } if version.get() == 2
+        ));
+    }
+
+    /// A version that does not read stops the refit as a typed refusal naming the version, journaled under the
+    /// model's name, rather than being skipped, which could fold a run it named a second time.
+    #[test]
+    fn test_an_unreadable_version_is_journaled_as_a_typed_refusal() {
+        let stored = [version(1, &[]), (version(2, &[]).0, b"{}".to_vec())];
+        let refused = folded(&stored).unwrap_err();
+        let record = CostModelRefitRefused::new(ModelName::new("by_name").unwrap(), refused);
+        let journaled = serde_json::to_value(Observation::CostModelRefitRefused(record.clone()))
+            .unwrap();
+        assert_eq!(journaled["event_type"], "cost_model_refit_refused");
+        let payload = &journaled["payload"];
+        assert_eq!(
+            (
+                payload["name"].as_str(),
+                payload["refusal"]["refusal"].as_str(),
+                payload["refusal"]["version"].as_u64()
+            ),
+            (Some("by_name"), Some("version_unreadable"), Some(2))
+        );
+        assert_eq!(
+            serde_json::from_value::<CostModelRefitRefused>(payload.clone()).unwrap(),
+            record
+        );
     }
 
     /// A version stored before versions named their runs reads as naming none, and a version no refit wrote is
