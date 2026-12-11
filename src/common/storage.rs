@@ -851,6 +851,14 @@ impl SeriesPrefix {
         Self(format!("{CONFIGURATION_ROOT}/{COSTS_ROOT}/{name}/"))
     }
 
+    /// Every shipped session of `host`'s journal.
+    pub fn journals(host: Host) -> Self {
+        Self(format!(
+            "{RECORDS_ROOT}/journal/producer={}/",
+            Producer::Host(host)
+        ))
+    }
+
     /// Every series of market data, raw and parsed.
     pub fn market_data() -> Self {
         Self(format!("{DATA_ROOT}/"))

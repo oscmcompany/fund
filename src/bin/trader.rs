@@ -243,6 +243,8 @@ enum StartRefusal {
     Cost(CostOpenRefusal),
     #[error("the cost model's versions were not read: {0}")]
     CostVersionsUnread(RefitRefusal),
+    #[error("the shipped journals were not listed: {0}")]
+    CostJournalsUnlisted(String),
     #[error("the journal of {session} was not read: {cause}")]
     CostJournalUnread { session: SessionDate, cause: String },
     #[error("the cost lineage's root was refused: {0}")]
@@ -439,9 +441,12 @@ async fn follow_lineage(
     })
     .await
     .map_err(StartRefusal::CostVersionsUnread)?;
+    let shipped = shipped_sessions(profile)
+        .await
+        .map_err(StartRefusal::CostJournalsUnlisted)?;
     let mut journaled = Journaled::default();
     for session in sessions(root, &versions) {
-        let lines = session_journal(profile, journal, session)
+        let lines = session_journal(profile, journal, &shipped, session)
             .await
             .map_err(|cause| StartRefusal::CostJournalUnread { session, cause })?
             .lines();
@@ -458,29 +463,77 @@ fn toward_root(key: &CostKey, root: &CostPin) -> Step {
     }
 }
 
+/// The sessions whose journal this host shipped to the profile bucket, listed rather than probed, since a read of a
+/// session never shipped is refused under the trader's grant rather than answered absent.
+async fn shipped_sessions(profile: &Bucket) -> Result<BTreeSet<SessionDate>, String> {
+    let listed = profile
+        .list(&SeriesPrefix::journals(Host::Trader))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(listed_sessions(&listed))
+}
+
+/// The session of each journal key among `paths`, every other path left out.
+fn listed_sessions(paths: &[String]) -> BTreeSet<SessionDate> {
+    paths
+        .iter()
+        .filter_map(|path| match path.parse::<Key>() {
+            Ok(Key::Journal(key)) => Some(key.session()),
+            Ok(
+                Key::Quotes(_)
+                | Key::Trades(_)
+                | Key::Reference(_)
+                | Key::RawQuotes { .. }
+                | Key::RawTrades { .. }
+                | Key::RawReference(_)
+                | Key::Ticks(_)
+                | Key::Logs(_),
+            )
+            | Err(_) => None,
+        })
+        .collect()
+}
+
 /// Where `session`'s journal was read from: this host's own file when it holds any lines, and otherwise the copy
-/// shipped to the profile bucket.
+/// shipped to the profile bucket, read only when `shipped` lists it.
 async fn session_journal(
     profile: &Bucket,
     journal: &Journal,
+    shipped: &BTreeSet<SessionDate>,
     session: SessionDate,
 ) -> Result<SessionLines, String> {
     let local = journal
         .session_lines(session)
         .map_err(|error| error.to_string())?;
+    let fetch = async |session| {
+        let key = JournalKey::new(Host::Trader, session);
+        match profile.get(&Key::from(key)).await {
+            Ok(Some(bytes)) => fund::storage::journal::decode(&key, bytes)
+                .map_err(|refusal| format!("{refusal:?}")),
+            Ok(None) => Err(format!("the journal of {session} was listed but is gone")),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    session_lines(local, shipped, session, fetch).await
+}
+
+/// `session`'s lines from `local`, this host's own, or else from the shipped copy `fetch` reads, which is asked for only
+/// when `shipped` lists the session; a failed read of a listed session is an error, never absence.
+async fn session_lines(
+    local: Vec<ReadLine>,
+    shipped: &BTreeSet<SessionDate>,
+    session: SessionDate,
+    fetch: impl AsyncFnOnce(SessionDate) -> Result<Vec<ReadLine>, String>,
+) -> Result<SessionLines, String> {
     if let Some(found) = SessionLines::local(local) {
         return Ok(found);
     }
-    let key = JournalKey::new(Host::Trader, session);
-    let shipped = match profile.get(&Key::from(key)).await {
-        Ok(Some(bytes)) => Some(
-            fund::storage::journal::decode(&key, bytes)
-                .map_err(|refusal| format!("{refusal:?}"))?,
-        ),
-        Ok(None) => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    Ok(SessionLines::shipped(shipped))
+    match shipped.contains(&session) {
+        true => fetch(session)
+            .await
+            .map(|lines| SessionLines::shipped(Some(lines))),
+        false => Ok(SessionLines::shipped(None)),
+    }
 }
 
 /// A session's journal lines by where they were found, or that they were found in neither place.
@@ -1254,10 +1307,13 @@ async fn session_journals(
     since: SessionDate,
     today: SessionDate,
 ) -> Result<(Vec<(SessionDate, Vec<ReadLine>)>, BTreeSet<SessionDate>), RefitRefusal> {
+    let shipped = shipped_sessions(profile)
+        .await
+        .map_err(|cause| RefitRefusal::JournalsUnlisted { cause })?;
     let mut found = Vec::new();
     let mut session = since;
     while session <= today {
-        let lines = session_journal(profile, journal, session)
+        let lines = session_journal(profile, journal, &shipped, session)
             .await
             .map_err(|cause| RefitRefusal::JournalUnread { session, cause })?;
         found.push((session, lines));
@@ -1843,6 +1899,36 @@ mod tests {
             lines("shipped")
         );
         assert_eq!(SessionLines::Absent.lines(), Vec::new());
+    }
+
+    /// A session the listing does not name is absent without a read, since the trader's grant answers such a read 403;
+    /// a listed session is read, and a refused read of it is an error rather than absence.
+    #[tokio::test]
+    async fn test_only_a_listed_session_is_read_from_the_shipped_copies() {
+        let listed = listed_sessions(&[
+            Key::from(JournalKey::new(Host::Trader, session(6))).path(),
+            "records/journal/producer=trader/year=2026/month=10/day=07/data.parquet.metadata"
+                .to_string(),
+        ]);
+        assert_eq!(listed, BTreeSet::from([session(6)]));
+        assert_eq!(
+            SeriesPrefix::journals(Host::Trader).as_str(),
+            "records/journal/producer=trader/"
+        );
+        let refused = async |_| Err::<Vec<ReadLine>, _>("refused with 403".to_string());
+        assert_eq!(
+            session_lines(Vec::new(), &listed, session(10), refused).await,
+            Ok(SessionLines::Absent)
+        );
+        assert_eq!(
+            session_lines(Vec::new(), &listed, session(6), refused).await,
+            Err("refused with 403".to_string())
+        );
+        let fetched = async |_| Ok(lines("shipped"));
+        assert_eq!(
+            session_lines(Vec::new(), &listed, session(6), fetched).await,
+            Ok(SessionLines::Shipped(lines("shipped")))
+        );
     }
 
     fn cost_key(version: u32) -> CostKey {

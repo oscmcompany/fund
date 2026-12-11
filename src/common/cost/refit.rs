@@ -467,6 +467,8 @@ fn cost(
 pub enum RefitRefusal {
     #[error("the journal of {session} did not read: {cause}")]
     JournalUnread { session: SessionDate, cause: String },
+    #[error("the shipped journals were not listed: {cause}")]
+    JournalsUnlisted { cause: String },
     #[error("the stored versions were not listed: {cause}")]
     VersionsUnlisted { cause: String },
     #[error("version {version} was not read: {cause}")]
