@@ -1,3 +1,1 @@
-@THESIS.md
-
-@AGENTS.md
+AGENTS.md
