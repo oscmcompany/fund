@@ -890,6 +890,22 @@ impl Unread<'_> {
     }
 }
 
+/// Reads each line of `lines` once, passing every typed observation to `visit` and returning the lines that did not
+/// parse or type, in order.
+pub fn observations<'a>(
+    lines: &'a [ReadLine],
+    mut visit: impl FnMut(&'a Line, Observation),
+) -> Vec<Unread<'a>> {
+    let mut skipped = Vec::new();
+    for line in lines {
+        match line.observation() {
+            Ok((line, observation)) => visit(line, observation),
+            Err(unread) => skipped.push(unread),
+        }
+    }
+    skipped
+}
+
 /// Why a line's envelope did not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnreadableCause {

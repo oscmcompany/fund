@@ -12,7 +12,7 @@ use crate::common::cost::PerShare;
 use crate::common::cost::admission::Expected;
 use crate::common::cost::model::PricedCost;
 use crate::common::cost::refit::realized;
-use crate::common::journal::{Observation, ReadLine};
+use crate::common::journal::{self, Observation, ReadLine};
 use crate::common::market::{MAXIMUM_PRICE_TICKS, Price, Shares};
 use crate::common::monoid::Monoid;
 use crate::common::order::{ClientOrderId, EntrySpread, FillId, Marked};
@@ -299,89 +299,82 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
     let mut fills: BTreeMap<FillId, (Side, Priced, Shares, Price)> = BTreeMap::new();
     let mut tally = DriftTally::empty();
     let mut valued: Option<Valued> = None;
-    let mut unread: u64 = 0;
-    for line in lines {
-        let Ok((_, observation)) = line.observation() else {
-            unread = unread.saturating_add(1);
-            continue;
-        };
-        match observation {
-            Observation::OrderSubmitted(submitted) => match submitted.entry_spread() {
-                SinceSchema::Recorded(EntrySpread::Admitted(entry)) => match entry.priced() {
-                    SinceSchema::Recorded(priced) => {
-                        entries.insert(submitted.client_order_id(), (submitted.side(), priced));
-                    }
-                    SinceSchema::Predated => {}
-                },
-                SinceSchema::Recorded(
-                    EntrySpread::Exercised(_)
-                    | EntrySpread::Unmeasured
-                    | EntrySpread::Unpriced
-                    | EntrySpread::Reducing,
-                )
-                | SinceSchema::Predated => {}
+    let unread = journal::observations(lines, |_, observation| match observation {
+        Observation::OrderSubmitted(submitted) => match submitted.entry_spread() {
+            SinceSchema::Recorded(EntrySpread::Admitted(entry)) => match entry.priced() {
+                SinceSchema::Recorded(priced) => {
+                    entries.insert(submitted.client_order_id(), (submitted.side(), priced));
+                }
+                SinceSchema::Predated => {}
             },
-            Observation::OrderFilled(filled) => {
-                if let Some(&(side, priced)) = entries.get(&filled.client_order_id()) {
-                    let entry = (side, priced, filled.shares(), filled.price());
-                    fills.insert(filled.fill_id().clone(), entry);
-                }
+            SinceSchema::Recorded(
+                EntrySpread::Exercised(_)
+                | EntrySpread::Unmeasured
+                | EntrySpread::Unpriced
+                | EntrySpread::Reducing,
+            )
+            | SinceSchema::Predated => {}
+        },
+        Observation::OrderFilled(filled) => {
+            if let Some(&(side, priced)) = entries.get(&filled.client_order_id()) {
+                let entry = (side, priced, filled.shares(), filled.price());
+                fills.insert(filled.fill_id().clone(), entry);
             }
-            Observation::MarkoutRead(markout) => {
-                if let Some((side, priced, shares, price)) = fills.remove(markout.fill_id()) {
-                    let marked = DriftTally::of(priced, side, shares, price, markout.marked());
-                    tally = tally.combine(marked);
-                }
-            }
-            Observation::ViabilityRead(reading) => valued = Some(Valued::of(&reading)),
-            Observation::ConfigurationResolved(_)
-            | Observation::PartitionWritten(_)
-            | Observation::PartitionFailed(_)
-            | Observation::ConditionsWritten(_)
-            | Observation::TicksCopied(_)
-            | Observation::TicksFound(_)
-            | Observation::TicksDeleted(_)
-            | Observation::HealFinished(_)
-            | Observation::ArchiveSurveyed(_)
-            | Observation::ViewsChecked(_)
-            | Observation::DatasetRead(_)
-            | Observation::ExperimentRan(_)
-            | Observation::QuestionDeclared(_)
-            | Observation::VerdictReached(_)
-            | Observation::TargetDecided(_)
-            | Observation::OrderAcknowledged(_)
-            | Observation::OrderClosed(_)
-            | Observation::FillUncosted(_)
-            | Observation::OrderFillsUnmatched(_)
-            | Observation::OrderRefused(_)
-            | Observation::OrderUnresolved(_)
-            | Observation::OrderGuarded(_)
-            | Observation::TradabilityRead(_)
-            | Observation::TradabilityUnread(_)
-            | Observation::BookReconciled(_)
-            | Observation::DecisionSkipped(_)
-            | Observation::SessionOpened(_)
-            | Observation::NamesWatched(_)
-            | Observation::BarBuilt(_)
-            | Observation::MinuteAbandoned(_)
-            | Observation::PlaybookRead(_)
-            | Observation::PlaybookUploaded(_)
-            | Observation::ModelUploaded(_)
-            | Observation::CostModelUploaded(_)
-            | Observation::CostModelRefitted(_)
-            | Observation::CostModelFollowed(_)
-            | Observation::CostModelRefitRefused(_)
-            | Observation::SessionHalted(_)
-            | Observation::BookFlattened(_)
-            | Observation::ReadsTallied(_)
-            | Observation::DriftRead(_)
-            | Observation::EquityObserved(_)
-            | Observation::CapitalFlowsRead(_)
-            | Observation::LedgerFolded(_)
-            | Observation::LedgerRefused(_)
-            | Observation::SessionClosed(_) => {}
         }
-    }
+        Observation::MarkoutRead(markout) => {
+            if let Some((side, priced, shares, price)) = fills.remove(markout.fill_id()) {
+                let marked = DriftTally::of(priced, side, shares, price, markout.marked());
+                tally = tally.combine(marked);
+            }
+        }
+        Observation::ViabilityRead(reading) => valued = Some(Valued::of(&reading)),
+        Observation::ConfigurationResolved(_)
+        | Observation::PartitionWritten(_)
+        | Observation::PartitionFailed(_)
+        | Observation::ConditionsWritten(_)
+        | Observation::TicksCopied(_)
+        | Observation::TicksFound(_)
+        | Observation::TicksDeleted(_)
+        | Observation::HealFinished(_)
+        | Observation::ArchiveSurveyed(_)
+        | Observation::ViewsChecked(_)
+        | Observation::DatasetRead(_)
+        | Observation::ExperimentRan(_)
+        | Observation::QuestionDeclared(_)
+        | Observation::VerdictReached(_)
+        | Observation::TargetDecided(_)
+        | Observation::OrderAcknowledged(_)
+        | Observation::OrderClosed(_)
+        | Observation::FillUncosted(_)
+        | Observation::OrderFillsUnmatched(_)
+        | Observation::OrderRefused(_)
+        | Observation::OrderUnresolved(_)
+        | Observation::OrderGuarded(_)
+        | Observation::TradabilityRead(_)
+        | Observation::TradabilityUnread(_)
+        | Observation::BookReconciled(_)
+        | Observation::DecisionSkipped(_)
+        | Observation::SessionOpened(_)
+        | Observation::NamesWatched(_)
+        | Observation::BarBuilt(_)
+        | Observation::MinuteAbandoned(_)
+        | Observation::PlaybookRead(_)
+        | Observation::PlaybookUploaded(_)
+        | Observation::ModelUploaded(_)
+        | Observation::CostModelUploaded(_)
+        | Observation::CostModelRefitted(_)
+        | Observation::CostModelFollowed(_)
+        | Observation::CostModelRefitRefused(_)
+        | Observation::SessionHalted(_)
+        | Observation::BookFlattened(_)
+        | Observation::ReadsTallied(_)
+        | Observation::DriftRead(_)
+        | Observation::EquityObserved(_)
+        | Observation::CapitalFlowsRead(_)
+        | Observation::LedgerFolded(_)
+        | Observation::LedgerRefused(_)
+        | Observation::SessionClosed(_) => {}
+    });
     let unjournaled = DriftTally {
         unmarked: Unmarked {
             unjournaled: u64::try_from(fills.len()).unwrap_or(u64::MAX),
@@ -389,6 +382,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         },
         ..DriftTally::default()
     };
+    let unread = u64::try_from(unread.len()).unwrap_or(u64::MAX);
     DriftRead {
         session,
         tally: tally.combine(unjournaled),
@@ -858,6 +852,128 @@ mod tests {
     fn test_an_unreadable_line_is_counted() {
         let lines = [read_one(1, "not a journal line")];
         assert_eq!(drift(day(), &lines).unread, 1);
+    }
+
+    /// Drift, the refit and unfollowed all read a session's lines through `journal::observations` and agree on the
+    /// unread total.
+    #[test]
+    fn test_drift_refit_and_unfollowed_agree_on_unread_lines() {
+        use std::collections::BTreeSet;
+
+        use crate::common::cost::refit::{Uncosted, costed};
+        use crate::common::order::{
+            BrokerFill, BrokerOrderId, FillUncosted, UncostedCause, unfollowed,
+        };
+
+        let first = run(1);
+        let broker_fill = |fill_id: &str, order_id: &str| {
+            BrokerFill::new(
+                FillId::new(fill_id.to_string()),
+                BrokerOrderId::new(order_id.to_string()),
+                Fill::new(
+                    at("14:00:01"),
+                    symbol("AAA"),
+                    Side::Buy,
+                    Shares::whole(1).unwrap(),
+                    price(50_000_000),
+                    DollarVolume::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let already_uncosted = broker_fill("already-uncosted", "broker-close");
+        let late_unacknowledged = broker_fill("late-unacknowledged", "broker-late");
+        let valid_submitted = Record::new(
+            first,
+            NonZeroU64::new(1).unwrap(),
+            at("14:00:00"),
+            None,
+            submitted(
+                first,
+                0,
+                &Book::default(),
+                "AAA",
+                10,
+                admitted(15_000, 5_000, 2_000),
+            ),
+        )
+        .encode();
+        let valid_uncosted = Record::new(
+            first,
+            NonZeroU64::new(2).unwrap(),
+            at("14:01:00"),
+            None,
+            Observation::FillUncosted(FillUncosted::new(
+                &already_uncosted,
+                UncostedCause::Unacknowledged,
+                Vec::new(),
+            )),
+        )
+        .encode();
+        let torn_non_json = "not json".to_string();
+        let torn_malformed =
+            r#"{"schema_version":1,"event_type":"order_acknowledged"}"#.to_string();
+        let untyped_payload = serde_json::json!({
+            "schema_version": 1,
+            "run_id": first,
+            "sequence": 3,
+            "timestamp": "2026-10-06T14:02:00Z",
+            "event_type": "order_filled",
+            "payload": {"unexpected": true},
+        })
+        .to_string();
+        let mixed = read(
+            &[
+                valid_submitted,
+                valid_uncosted,
+                torn_non_json,
+                torn_malformed,
+                untyped_payload,
+            ]
+            .join("\n"),
+        );
+
+        assert_eq!(journal::observations(&mixed, |_, _| {}).len(), 3);
+        assert_eq!(drift(day(), &mixed).unread, 3);
+
+        let costed_read = costed(&[(day(), mixed.clone())], &BTreeSet::new());
+        let torn = costed_read
+            .uncosted()
+            .counts()
+            .get(&Uncosted::Torn)
+            .map_or(0, |count| count.get());
+        let unreadable = costed_read
+            .uncosted()
+            .counts()
+            .get(&Uncosted::Unreadable)
+            .map_or(0, |count| count.get());
+        let unacknowledged = costed_read
+            .uncosted()
+            .counts()
+            .get(&Uncosted::Unacknowledged)
+            .map_or(0, |count| count.get());
+        assert_eq!((torn, unreadable, torn + unreadable), (2, 1, 3));
+        assert_eq!(unacknowledged, 1);
+
+        let unfollowed_records = unfollowed(&mixed, &[late_unacknowledged]);
+        assert_eq!(unfollowed_records.len(), 1);
+        let unfollowed_unread =
+            serde_json::to_value(&unfollowed_records[0]).unwrap()["payload"]["unread"].clone();
+        assert_eq!(
+            unfollowed_unread,
+            serde_json::json!([
+                {"event_type": null, "lines": 1},
+                {"event_type": "order_acknowledged", "lines": 1},
+                {"event_type": "order_filled", "lines": 1},
+            ])
+        );
+        let unfollowed_total: u64 = unfollowed_unread
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["lines"].as_u64().unwrap())
+            .sum();
+        assert_eq!(unfollowed_total, 3);
     }
 
     /// The `drift` view's fixture is these reads as journaled: a session's earlier and later reads and the next
