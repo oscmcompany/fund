@@ -1,4 +1,4 @@
-# Abbreviations CLAUDE.md asks to spell out; `..` keeps clippy's defaults.
+# Abbreviations AGENTS.md asks to spell out; `..` keeps clippy's defaults.
 disallowed-names = [
   "..",
   "col",

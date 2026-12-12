@@ -23,7 +23,7 @@
 - A hypothesis becomes a comparison against its baseline in a day, and the comparison carries its own null
 - The question is declared before the answer is read
 - Work runs in parallel, on a laptop or a box, and the box runs what the laptop ran
-- Claude sits in every session, in the same headspace as us
+- An agent sits in every session, in the same headspace as us
 - Not a process-heavy shop
 - The target equation gates a result on its margin over the index's Sharpe and its mean daily net return,
   `SHARPE_MARGIN_OVER_INDEX` and `DAILY_RETURN_TARGET_BASIS_POINTS` in `src/common/laboratory/sharpe.rs`
@@ -50,5 +50,5 @@
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on
 - The measurement equations decide whether a reading is real, the target equation whether the strategy ships, and
   the decision equation is what the shipped strategy executes on each event
-- The rules for writing code live in `CLAUDE.md`, and the rules for running a study in the `study` skill at
-  `.claude/skills/study/SKILL.md`
+- The rules for writing code live in `AGENTS.md`, and the rules for running a study in the `study` skill at
+  `.agents/skills/study/SKILL.md`
