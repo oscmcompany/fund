@@ -2,17 +2,15 @@
 //! polls until each order's fills account for its execution or why they did not is recorded.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::broker::{Broker, BrokerOrderId};
-use crate::common::journal::Observation;
 use crate::common::market::Shares;
 use crate::common::order::{
     BrokerFailure, ClientOrderId, FillsUnmatchedCause, OrderFilled, OrderFillsUnmatched,
 };
-
-use super::{Followed, OrderOutcome, Patience};
 
 /// Reads of the account's fills an executed order is given for its fills to account for its execution, a poll apart.
 const FILL_READS: u32 = 3;
@@ -40,50 +38,22 @@ impl Executed {
             executed,
         }
     }
-}
 
-/// `followed`, a wave's orders, with each executed order's fills read and journaled after its close, every order's
-/// from one read of the account's fills at a time.
-pub(super) async fn with_fills(
-    broker: &impl Broker,
-    followed: Vec<Followed>,
-    patience: Patience,
-) -> Vec<(Vec<Observation>, OrderOutcome)> {
-    let unread: Vec<&Executed> = followed
-        .iter()
-        .filter_map(|(_, _, unread)| unread.as_ref())
-        .collect();
-    let mut read = read_fills(broker, &unread, patience).await;
-    followed
-        .into_iter()
-        .map(|(mut observations, outcome, unread)| {
-            let Some(unread) = unread else {
-                return (observations, outcome);
-            };
-            let (executions, unmatched) = read.remove(&unread.id).unwrap_or_default();
-            observations.extend(executions.iter().cloned().map(Observation::OrderFilled));
-            observations.extend(unmatched.map(Observation::OrderFillsUnmatched));
-            let outcome = match outcome {
-                OrderOutcome::Closed { fill, .. } => OrderOutcome::Closed { fill, executions },
-                OrderOutcome::Guarded(_)
-                | OrderOutcome::Refused
-                | OrderOutcome::Unresolved { .. } => outcome,
-            };
-            (observations, outcome)
-        })
-        .collect()
+    pub(super) fn id(&self) -> ClientOrderId {
+        self.id
+    }
 }
 
 /// One order's fills as read, and why they do not account for its execution when they never do.
-type OrderFills = (Vec<OrderFilled>, Option<OrderFillsUnmatched>);
+pub(super) type OrderFills = (Vec<OrderFilled>, Option<OrderFillsUnmatched>);
 
 /// The fills the broker reports for each of `orders`, read for all of them at once from a second before the first was
 /// sent and kept by fill id across reads, an order's fills set once they sum to its execution, until every order's do
 /// or `FILL_READS` reads have passed, with why an order's do not when they never do.
-async fn read_fills(
+pub(super) async fn read_fills(
     broker: &impl Broker,
     orders: &[&Executed],
-    patience: Patience,
+    poll: Duration,
 ) -> BTreeMap<ClientOrderId, OrderFills> {
     let mut filled: BTreeMap<ClientOrderId, Vec<OrderFilled>> =
         orders.iter().map(|order| (order.id, Vec::new())).collect();
@@ -155,6 +125,6 @@ async fn read_fills(
                 })
                 .collect();
         }
-        tokio::time::sleep(patience.poll()).await;
+        tokio::time::sleep(poll).await;
     }
 }

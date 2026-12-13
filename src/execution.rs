@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
-use self::fills::{Executed, with_fills};
+use self::fills::{Executed, read_fills};
 use crate::broker::{Broker, BrokerError, BrokerFill, BrokerOrder, BrokerOrderId};
 use crate::common::book::Side;
 use crate::common::book::{Book, Fill};
@@ -569,6 +569,38 @@ fn microseconds(elapsed: Duration) -> u64 {
 
 /// One order followed: what to journal, in order, its outcome, and its execution when its fills are still to be read.
 type Followed = (Vec<Observation>, OrderOutcome, Option<Executed>);
+
+/// `followed`, a wave's orders, with each executed order's fills read and journaled after its close, every order's
+/// from one read of the account's fills at a time.
+async fn with_fills(
+    broker: &impl Broker,
+    followed: Vec<Followed>,
+    patience: Patience,
+) -> Vec<(Vec<Observation>, OrderOutcome)> {
+    let unread: Vec<&Executed> = followed
+        .iter()
+        .filter_map(|(_, _, unread)| unread.as_ref())
+        .collect();
+    let mut read = read_fills(broker, &unread, patience.poll()).await;
+    followed
+        .into_iter()
+        .map(|(mut observations, outcome, unread)| {
+            let Some(unread) = unread else {
+                return (observations, outcome);
+            };
+            let (executions, unmatched) = read.remove(&unread.id()).unwrap_or_default();
+            observations.extend(executions.iter().cloned().map(Observation::OrderFilled));
+            observations.extend(unmatched.map(Observation::OrderFillsUnmatched));
+            let outcome = match outcome {
+                OrderOutcome::Closed { fill, .. } => OrderOutcome::Closed { fill, executions },
+                OrderOutcome::Guarded(_)
+                | OrderOutcome::Refused
+                | OrderOutcome::Unresolved { .. } => outcome,
+            };
+            (observations, outcome)
+        })
+        .collect()
+}
 
 /// Submits one order and follows it to its close, handing its acknowledgement to `acknowledge` once the broker holds the
 /// order, before following it further, and returning what else to journal, in order, and its outcome: its close or why

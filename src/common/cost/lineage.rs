@@ -2,7 +2,7 @@
 //! of refits reaches from the operator's root, each link naming its prior and the runs it folded, and journaled.
 
 #[cfg(test)]
-pub(crate) mod fixture;
+mod fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;

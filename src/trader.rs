@@ -15,6 +15,7 @@ use crate::common::drift::ForecastNoise;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::EntryWindow;
 use crate::common::journal::Observation;
+use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
 use crate::common::market::trade_bars::{TradeBar, TradeConditions, TradeFold};
@@ -49,7 +50,7 @@ pub use resume::{coverage, coverage_from_fills, last_closes, resumed, warm};
 
 use decide::StaleWarnings;
 use live::{LiveFold, Streamed};
-use minute::{MINUTE, Recheck, first_print};
+use minute::Recheck;
 
 /// Quote arrival to order acknowledgement as measured on 2026-11-18.
 pub const DECISION_LATENCY_BUDGET: LatencyBudget = LatencyBudget {
@@ -87,6 +88,16 @@ impl DecisionInterval {
         match self {
             Self::OneMinute => TimeDelta::minutes(1),
             Self::FiveMinute => TimeDelta::minutes(5),
+        }
+    }
+
+    /// `minutes` rolled up into `self` bars, as the archive rolls a session's minutes; none when the minutes are the
+    /// decision bars already. Panics on a daily bar under five-minute decisions.
+    fn roll_up(self, minutes: &[TradeBar]) -> Vec<TradeBar> {
+        match self {
+            Self::OneMinute => Vec::new(),
+            Self::FiveMinute => roll_up(minutes, BarInterval::FiveMinute)
+                .expect("one-minute bars roll up to five minutes"),
         }
     }
 

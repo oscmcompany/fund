@@ -100,3 +100,132 @@ impl MarkoutQueue {
         marked
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::common::journal::RunId;
+    use crate::common::market::{Price, Shares};
+    use crate::common::order::{ClientOrderId, QuoteAbsence};
+
+    fn at(text: &str) -> DateTime<Utc> {
+        format!("2026-10-06T{text}Z").parse().unwrap()
+    }
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    fn filled(id: &str, filled_at: DateTime<Utc>) -> OrderFilled {
+        OrderFilled::new(
+            ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
+            FillId::new(id.to_string()),
+            filled_at,
+            Shares::whole(1).unwrap(),
+            Price::from_ticks(10_000_000).unwrap(),
+        )
+    }
+
+    fn horizon(seconds: u32) -> MarkoutHorizon {
+        MarkoutHorizon::from_seconds(seconds)
+    }
+
+    #[test]
+    fn test_markout_queue_boundaries_read_due_and_end() {
+        let mut queue = MarkoutQueue::default();
+        assert_eq!(queue.next_due(), None);
+
+        let ten = horizon(10);
+        // due (14:00:10) < folded_through (14:00:11): immediately missed.
+        let missed_fill = filled("missed", at("14:00:00"));
+        queue.push(
+            symbol("AAA"),
+            missed_fill.clone(),
+            ten,
+            Some(at("14:00:11")),
+        );
+        assert_eq!(queue.next_due(), None);
+        assert_eq!(
+            queue.take_marked(),
+            vec![MarkoutRead::new(
+                &missed_fill,
+                ten,
+                Marked::Missed {
+                    folded_through: at("14:00:11"),
+                },
+            )]
+        );
+        assert_eq!(queue.take_marked(), Vec::new());
+
+        // due (14:00:15) == folded_through (14:00:15): queued, not missed.
+        let boundary_fill = filled("boundary", at("14:00:05"));
+        queue.push(
+            symbol("AAA"),
+            boundary_fill.clone(),
+            ten,
+            Some(at("14:00:15")),
+        );
+        assert_eq!(queue.next_due(), Some(at("14:00:15")));
+        assert_eq!(queue.take_marked(), Vec::new());
+
+        // due (14:00:30) with None folded_through, pushed before an earlier due (14:00:25) to prove due-order sorting.
+        let unclocked_fill = filled("unclocked", at("14:00:20"));
+        queue.push(symbol("CCC"), unclocked_fill.clone(), ten, None);
+        let later_fill = filled("later", at("14:00:15"));
+        queue.push(symbol("BBB"), later_fill.clone(), ten, Some(at("14:00:15")));
+        assert_eq!(queue.next_due(), Some(at("14:00:15")));
+
+        // read_due at due == through reads only the 14:00:15 fill and leaves later fills queued.
+        let mut queried = Vec::new();
+        let none_folded = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::NoneFolded,
+        };
+        queue.read_due(at("14:00:15"), |due, name| {
+            queried.push((due, name.clone()));
+            none_folded
+        });
+        assert_eq!(queried, vec![(at("14:00:15"), symbol("AAA"))]);
+        assert_eq!(queue.next_due(), Some(at("14:00:25")));
+
+        // read_due at due < through reads the 14:00:25 fill and leaves the 14:00:30 fill queued.
+        let stream_lost = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::StreamLost {
+                since: at("14:00:20"),
+            },
+        };
+        queue.read_due(at("14:00:26"), |due, name| {
+            queried.push((due, name.clone()));
+            stream_lost
+        });
+        assert_eq!(
+            queried,
+            vec![
+                (at("14:00:15"), symbol("AAA")),
+                (at("14:00:25"), symbol("BBB")),
+            ]
+        );
+        assert_eq!(queue.next_due(), Some(at("14:00:30")));
+
+        // end drains already-read markouts followed by every remaining pending fill in due order.
+        let ended = queue.end(at("20:00:00"), SessionEnding::ToTheClose);
+        assert_eq!(
+            ended,
+            vec![
+                MarkoutRead::new(&boundary_fill, ten, Marked::Read { quote: none_folded }),
+                MarkoutRead::new(&later_fill, ten, Marked::Read { quote: stream_lost }),
+                MarkoutRead::new(
+                    &unclocked_fill,
+                    ten,
+                    Marked::Ended {
+                        ended_at: at("20:00:00"),
+                        ending: SessionEnding::ToTheClose,
+                    },
+                ),
+            ]
+        );
+        assert_eq!(queue.next_due(), None);
+        assert_eq!(queue.take_marked(), Vec::new());
+    }
+}

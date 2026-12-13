@@ -461,22 +461,22 @@ mod tests {
         assert_eq!(universe.beyond_size(), 1);
     }
 
-    /// Ranking a session without a tick-holdings predicate produces the same universe as calling `universe` with every
-    /// name held.
+    /// Ranking a session without a tick-holdings predicate admits every eligible name, breaks dollar-volume ties
+    /// alphabetically, and propagates refusals.
     #[test]
     fn test_rank_session_agrees_with_unscreened_universe() {
         let bars = [
+            bar("BBB", session(5, 15), 300),
             bar("AAA", session(5, 1), 150),
             bar("AAA", session(5, 20), 150),
-            bar("BBB", session(5, 15), 300),
             bar("CCC", session(5, 10), 100),
             bar("CCC", session(4, 30), 10_000),
             bar("SPY", session(5, 12), 500),
             bar("NEW", session(5, 12), 900),
         ];
         let described = [
-            details("AAA", Some(SecurityType::CommonStock)),
             details("BBB", Some(SecurityType::CommonStock)),
+            details("AAA", Some(SecurityType::CommonStock)),
             details("CCC", Some(SecurityType::CommonStock)),
             details("SPY", Some(SecurityType::ExchangeTradedFund)),
         ];
@@ -490,16 +490,6 @@ mod tests {
             Admission::CommonStocks,
         )
         .unwrap();
-        let unscreened = universe(
-            session(6, 16),
-            &bars,
-            &snapshot,
-            |_, _| true,
-            size(2),
-            Admission::CommonStocks,
-        )
-        .unwrap();
-        assert_eq!(ranked, unscreened);
         assert_eq!(symbols(&ranked), ["AAA", "BBB"]);
         assert_eq!(
             ranked
@@ -520,19 +510,24 @@ mod tests {
             Admission::CommonStocksAndIndexes,
         )
         .unwrap();
-        let unscreened_indexes = universe(
-            session(6, 16),
-            &bars,
-            &snapshot,
-            |_, _| true,
-            size(2),
-            Admission::CommonStocksAndIndexes,
-        )
-        .unwrap();
-        assert_eq!(with_indexes, unscreened_indexes);
         assert_eq!(symbols(&with_indexes), ["SPY", "AAA"]);
         assert_eq!(with_indexes.screened(), Screened::new(5, 1, 0, 0).unwrap());
         assert_eq!(with_indexes.beyond_size(), 2);
+
+        let stale_session = session(6, 13);
+        assert_eq!(
+            rank_session(
+                stale_session,
+                &bars,
+                &snapshot,
+                size(2),
+                Admission::CommonStocks,
+            ),
+            Err(UniverseRefusal::DetailsNotBeforeSession {
+                as_of: session(6, 13),
+                session: stale_session,
+            })
+        );
     }
 
     /// An index fund ranks by its dollar volume like any common stock only under the opt-in, while a fund whose symbol

@@ -19,10 +19,9 @@ use fund::common::capital::{
     Attribution, BooksRefusal, CapitalFlowsRead, EquityObserved, Ledger, LedgerFolded,
     LedgerRefused, fold, observed_equity,
 };
-use fund::common::cost::lineage::{Chain, CostRule, RootRefusal};
-use fund::common::cost::model::{CostModel, CostOpenRefusal};
+use fund::common::cost::lineage::{Chain, CostRule};
+use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::{CostModelRefitRefused, RefitRefusal};
-use fund::common::cost::store::SessionLines;
 use fund::common::drift::drift;
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::halt::halt_window_opens;
@@ -30,7 +29,7 @@ use fund::common::fold::market::{MarketSet, MarketSetRefusal};
 use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{NamesWatched, Observation, SessionOpened};
+use fund::common::journal::{NamesWatched, Observation, SessionLines, SessionOpened};
 use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, rank_session};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -59,16 +58,16 @@ use fund::execution::CachedTradability;
 use fund::ingest::alpaca::Alpaca;
 use fund::ingest::{FetchError, VariableRefusal};
 use fund::journal::Journal;
-use fund::records::{RefusedToStart, resolved, ship_logged, start};
+use fund::records::{
+    RefusedToStart, SessionJournalRefusal, resolved, session_journal, ship_logged,
+    shipped_sessions, start,
+};
 use fund::storage::reference::{
     ReferenceRefusal, SnapshotError, decode_details_snapshot, latest_conditions,
     latest_quote_conditions, latest_snapshot,
 };
 use fund::storage::{Bucket, BucketError, parquet, trade_bars};
-use fund::trader::cost::{
-    CostChosen, CostFollowRefusal, follow_lineage, refit_and_write, session_journal,
-    shipped_sessions,
-};
+use fund::trader::cost::{CostChosen, CostFollowRefusal, follow_lineage, refit_and_write};
 use fund::trader::live::{
     Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, crosses_warning, mounting,
     send_events,
@@ -250,10 +249,8 @@ enum StartRefusal {
     CostAbsent { key: ConfigurationKey },
     #[error("the cost model was refused: {0}")]
     Cost(CostOpenRefusal),
-    #[error("the cost model's versions were not read: {0}")]
-    CostVersionsUnread(RefitRefusal),
-    #[error("the cost lineage's root was refused: {0}")]
-    CostRoot(RootRefusal),
+    #[error(transparent)]
+    CostFollow(#[from] CostFollowRefusal),
     #[error("the calendar was not read: {0}")]
     Calendar(FetchError),
     #[error("the session closed at {close}")]
@@ -369,22 +366,10 @@ async fn read_playbook(
                 Ok(None) => return Err(StartRefusal::CostAbsent { key }),
                 Err(error) => return Err(StartRefusal::CostUnread(error)),
             };
-            let model = CostModel::open(pin, &bytes).map_err(StartRefusal::Cost)?;
-            CostChosen::Pinned {
-                pin: pin.clone(),
-                model,
-            }
+            CostChosen::open_pinned(pin.clone(), &bytes).map_err(StartRefusal::Cost)?
         }
         CostRule::Lineage { root } => {
-            let followed = follow_lineage(profile, journal, root)
-                .await
-                .map_err(|refusal| match refusal {
-                    CostFollowRefusal::VersionsUnread(error) => {
-                        StartRefusal::CostVersionsUnread(error)
-                    }
-                    CostFollowRefusal::Root(error) => StartRefusal::CostRoot(error),
-                })?;
-            CostChosen::Lineage(Box::new(followed))
+            CostChosen::lineage(follow_lineage(profile, journal, root).await?)
         }
     };
     let followed = chosen.record();
@@ -1073,8 +1058,10 @@ async fn fold_books(
     let reader: &Journal = journal;
     let observed = observed_through(
         range,
-        shipped_sessions(profile).await,
-        async |shipped, session| session_journal(profile, reader, shipped, session).await,
+        shipped_sessions(profile, Host::Trader).await,
+        async |shipped, session| {
+            session_journal(profile, Host::Trader, reader, shipped, session).await
+        },
     )
     .await?;
     let calendar = rest
@@ -1130,7 +1117,10 @@ async fn read_attribution(profile: &Bucket) -> Result<Option<Attribution>, Books
 async fn observed_through(
     range: SessionRange,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
-    read: impl AsyncFn(&BTreeSet<SessionDate>, SessionDate) -> Result<SessionLines, String>,
+    read: impl AsyncFn(
+        &BTreeSet<SessionDate>,
+        SessionDate,
+    ) -> Result<SessionLines, SessionJournalRefusal>,
 ) -> Result<BTreeMap<SessionDate, EquityObserved>, BooksRefusal> {
     let shipped = shipped.map_err(|error| BooksRefusal::JournalsUnlisted {
         cause: error.to_string(),
@@ -1140,7 +1130,10 @@ async fn observed_through(
     while session <= range.last() {
         let lines = read(&shipped, session)
             .await
-            .map_err(|cause| BooksRefusal::JournalUnread { session, cause })?;
+            .map_err(|cause| BooksRefusal::JournalUnread {
+                session,
+                cause: cause.to_string(),
+            })?;
         if let Some(equity) = observed_equity(&lines.lines()) {
             observed.insert(session, equity);
         }
@@ -1283,7 +1276,6 @@ mod tests {
     use fund::common::book::Cash;
     use fund::common::journal::ReadLine;
     use fund::execution::{JournalFailure, ReconcileFailure};
-    use fund::trader::cost::session_lines;
 
     /// A broker error for tests that need one, whose display reads `timed out`.
     fn unanswered() -> BrokerError {
@@ -1556,10 +1548,11 @@ mod tests {
                 true => vec![equity_line(day, 1_200)],
                 false => Vec::new(),
             };
-            session_lines(local, listed, day, async |day| {
-                Ok(vec![equity_line(day, 1_100)])
-            })
-            .await
+            let shipped = match listed.contains(&day) {
+                true => Some(vec![equity_line(day, 1_100)]),
+                false => None,
+            };
+            Ok(SessionLines::of(local, shipped))
         })
         .await
         .unwrap();
@@ -1569,13 +1562,13 @@ mod tests {
             .collect();
         assert_eq!(read, [(session(6), 1_100), (session(7), 1_200)]);
         assert_eq!(
-            observed_through(range, Ok(BTreeSet::new()), async |_, day| Err(format!(
-                "the journal of {day} did not read"
-            )))
+            observed_through(range, Ok(BTreeSet::new()), async |_, day| Err(
+                SessionJournalRefusal::ListedButGone { session: day }
+            ))
             .await,
             Err(BooksRefusal::JournalUnread {
                 session: session(5),
-                cause: "the journal of 2026-10-05 did not read".to_string()
+                cause: "the journal of 2026-10-05 was listed but is gone".to_string()
             })
         );
     }
@@ -1591,7 +1584,7 @@ mod tests {
                 series: SeriesPrefix::journals(Host::Trader),
                 reason: "listing the journals failed".to_string(),
             }),
-            async |_, day| Ok(SessionLines::Found(vec![equity_line(day, 1_000)])),
+            async |_, day| Ok(SessionLines::of(vec![equity_line(day, 1_000)], None)),
         )
         .await;
         match refused {

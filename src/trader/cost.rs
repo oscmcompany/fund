@@ -9,47 +9,62 @@ use crate::broker::Broker;
 use crate::common::cost::lineage::{
     CostModelFollowed, Followed, Journaled, LineageRead, RootRefusal, Step, Walk, follow, sessions,
 };
-use crate::common::cost::model::{CostKey, CostModel, CostPin};
+use crate::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use crate::common::cost::refit::{Reach, RefitRefusal, Refitting, next_version, origin};
-use crate::common::cost::store::{SessionLines, fold_sessions, listed_sessions, reach_sessions};
-use crate::common::journal::{Observation, ReadLine};
+use crate::common::cost::store::{fold_sessions, listed_versions};
+use crate::common::journal::{Observation, ReadLine, SessionLines};
 use crate::common::learning::registry::ModelName;
 use crate::common::monoid::Monoid;
 use crate::common::order::unfollowed;
-use crate::common::storage::{ConfigurationKey, Host, JournalKey, Key, SeriesPrefix};
+use crate::common::storage::{ConfigurationKey, Host, SeriesPrefix};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::journal::Journal;
+use crate::records::{SessionJournalRefusal, session_journal, shipped_sessions};
 use crate::storage::{Bucket, BucketError};
 
 /// The cost model version a run prices with, as its playbook's rule reached it, which the run's refit folds into.
-pub enum CostChosen {
+/// Guaranteed by construction to pair a pin only with the model opened against it.
+pub struct CostChosen(Chosen);
+
+enum Chosen {
     Pinned { pin: CostPin, model: CostModel },
     Lineage(Box<Followed>),
 }
 
 impl CostChosen {
+    /// Opens `bytes` against `pin`, guaranteeing the pin and model agree.
+    pub fn open_pinned(pin: CostPin, bytes: &[u8]) -> Result<Self, CostOpenRefusal> {
+        let model = CostModel::open(&pin, bytes)?;
+        Ok(Self(Chosen::Pinned { pin, model }))
+    }
+
+    /// The version a verified lineage walk reached.
+    pub fn lineage(followed: Followed) -> Self {
+        Self(Chosen::Lineage(Box::new(followed)))
+    }
+
     /// The model every decision of the run is priced with.
     pub fn model(&self) -> &CostModel {
-        match self {
-            Self::Pinned { model, .. } => model,
-            Self::Lineage(followed) => followed.model(),
+        match &self.0 {
+            Chosen::Pinned { model, .. } => model,
+            Chosen::Lineage(followed) => followed.model(),
         }
     }
 
     /// The record journaled at the run's start, naming the version chosen.
     pub fn record(&self) -> CostModelFollowed {
-        match self {
-            Self::Pinned { pin, .. } => CostModelFollowed::pinned(pin),
-            Self::Lineage(followed) => followed.record().clone(),
+        match &self.0 {
+            Chosen::Pinned { pin, .. } => CostModelFollowed::pinned(pin),
+            Chosen::Lineage(followed) => followed.record().clone(),
         }
     }
 
     /// The name the run's refit writes under, which a refused refit's record names.
     pub fn name(&self) -> &ModelName {
-        match self {
-            Self::Pinned { pin, .. } => pin.key().name(),
-            Self::Lineage(followed) => followed.record().chosen().key().name(),
+        match &self.0 {
+            Chosen::Pinned { pin, .. } => pin.key().name(),
+            Chosen::Lineage(followed) => followed.record().chosen().key().name(),
         }
     }
 }
@@ -77,11 +92,13 @@ pub async fn follow_lineage(
     })
     .await
     .map_err(CostFollowRefusal::VersionsUnread)?;
-    let shipped = shipped_sessions(profile).await;
+    let shipped = shipped_sessions(profile, Host::Trader).await;
     let journaled = boot_journaled(
         sessions(root, &versions),
         shipped,
-        async |shipped, session| session_journal(profile, journal, shipped, session).await,
+        async |shipped, session| {
+            session_journal(profile, Host::Trader, journal, shipped, session).await
+        },
     )
     .await;
     follow(root, &versions, &journaled).map_err(CostFollowRefusal::Root)
@@ -94,7 +111,10 @@ pub async fn follow_lineage(
 async fn boot_journaled(
     sessions: BTreeSet<SessionDate>,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
-    read: impl AsyncFn(&BTreeSet<SessionDate>, SessionDate) -> Result<SessionLines, String>,
+    read: impl AsyncFn(
+        &BTreeSet<SessionDate>,
+        SessionDate,
+    ) -> Result<SessionLines, SessionJournalRefusal>,
 ) -> Journaled {
     let shipped = shipped.unwrap_or_else(|error| {
         tracing::error!(%error, "Cost lineage reads this host's journals alone: the shipped ones were not listed");
@@ -112,52 +132,6 @@ async fn boot_journaled(
         journaled = journaled.combine(Journaled::of(session, &lines));
     }
     journaled
-}
-
-/// The sessions whose journal this host shipped to the profile bucket, listed rather than probed, since a read of a
-/// session never shipped is refused under the trader's grant rather than answered absent.
-pub async fn shipped_sessions(profile: &Bucket) -> Result<BTreeSet<SessionDate>, BucketError> {
-    let listed = profile.list(&SeriesPrefix::journals(Host::Trader)).await?;
-    Ok(listed_sessions(&listed))
-}
-
-/// `session`'s journal as this host's own file and the shipped copy together hold it, the shipped copy read only when
-/// `shipped` lists it.
-pub async fn session_journal(
-    profile: &Bucket,
-    journal: &Journal,
-    shipped: &BTreeSet<SessionDate>,
-    session: SessionDate,
-) -> Result<SessionLines, String> {
-    let local = journal
-        .session_lines(session)
-        .map_err(|error| error.to_string())?;
-    let fetch = async |session| {
-        let key = JournalKey::new(Host::Trader, session);
-        match profile.get(&Key::from(key)).await {
-            Ok(Some(bytes)) => crate::storage::journal::decode(&key, bytes)
-                .map_err(|refusal| format!("{refusal:?}")),
-            Ok(None) => Err(format!("the journal of {session} was listed but is gone")),
-            Err(error) => Err(error.to_string()),
-        }
-    };
-    session_lines(local, shipped, session, fetch).await
-}
-
-/// `session`'s lines from `local`, this host's own, merged with the shipped copy `fetch` reads, which is asked for only
-/// when `shipped` lists the session, so a host replacing another within a session still reads the records the earlier
-/// one shipped; a failed read of a listed session is an error, never absence.
-pub async fn session_lines(
-    local: Vec<ReadLine>,
-    shipped: &BTreeSet<SessionDate>,
-    session: SessionDate,
-    fetch: impl AsyncFnOnce(SessionDate) -> Result<Vec<ReadLine>, String>,
-) -> Result<SessionLines, String> {
-    let shipped = match shipped.contains(&session) {
-        true => Some(fetch(session).await?),
-        false => None,
-    };
-    Ok(SessionLines::of(local, shipped))
 }
 
 /// Journals each fill the account reports from `since` through `today` that no run journaled, as `unfollowed` sorts it
@@ -197,7 +171,7 @@ async fn journal_unfollowed(
 }
 
 /// Refits `chosen` through `today`, journaling unfollowed fills of the sessions it reads (or of `today` alone when
-/// stored versions do not read) and the refit record before writing the new version to `profile`.
+/// its reach cannot be determined) and the refit record before writing the new version to `profile`.
 pub async fn refit_and_write(
     broker: &impl Broker,
     profile: &Bucket,
@@ -206,8 +180,8 @@ pub async fn refit_and_write(
     today: SessionDate,
     journal: &mut Journal,
 ) -> Result<(), RefitRefusal> {
-    let refitting = match chosen {
-        CostChosen::Pinned { pin, .. } => {
+    let refitting = match &chosen.0 {
+        Chosen::Pinned { pin, .. } => {
             let mut walk = Walk::new(today);
             let stored = match stored_costs(profile, pin.key().name(), |key, bytes| {
                 Ok(walk.step(&CostPin::of(key.clone(), bytes), &origin(key, bytes)?))
@@ -224,7 +198,7 @@ pub async fn refit_and_write(
                 session_journals(profile, journal, calendar, reach.since(), today).await?;
             next_version(pin, &versions, reach, absent, &journals, today, Utc::now())?
         }
-        CostChosen::Lineage(followed) => {
+        Chosen::Lineage(followed) => {
             let reach = reach(&followed.walk(today), journal, today);
             let since = reach.as_ref().map_or(today, |reach| reach.since());
             journal_unfollowed(broker, since, today, journal).await;
@@ -275,7 +249,7 @@ fn reach(walk: &Walk, journal: &Journal, today: SessionDate) -> Result<Reach, Re
                 session: today,
                 cause: error.to_string(),
             })?;
-        for session in reach_sessions(walk, held, today) {
+        for session in held.into_iter().filter(|session| *session < today) {
             let lines =
                 journal
                     .session_lines(session)
@@ -305,18 +279,20 @@ async fn session_journals(
     since: SessionDate,
     today: SessionDate,
 ) -> Result<(Vec<(SessionDate, Vec<ReadLine>)>, BTreeSet<SessionDate>), RefitRefusal> {
-    let shipped =
-        shipped_sessions(profile)
-            .await
-            .map_err(|error| RefitRefusal::JournalsUnlisted {
-                cause: error.to_string(),
-            })?;
+    let shipped = shipped_sessions(profile, Host::Trader)
+        .await
+        .map_err(|error| RefitRefusal::JournalsUnlisted {
+            cause: error.to_string(),
+        })?;
     let mut found = Vec::new();
     let mut session = since;
     while session <= today {
-        let lines = session_journal(profile, journal, &shipped, session)
+        let lines = session_journal(profile, Host::Trader, journal, &shipped, session)
             .await
-            .map_err(|cause| RefitRefusal::JournalUnread { session, cause })?;
+            .map_err(|cause| RefitRefusal::JournalUnread {
+                session,
+                cause: cause.to_string(),
+            })?;
         found.push((session, lines));
         session = session.plus_calendar_days(1);
     }
@@ -339,15 +315,11 @@ async fn newest_cost(profile: &Bucket, chosen: &CostKey) -> Result<CostKey, Refi
         .map_err(|error| RefitRefusal::VersionsUnlisted {
             cause: error.to_string(),
         })?;
-    Ok(listed
-        .iter()
-        .filter_map(|path| ConfigurationKey::cost_model(path))
-        .fold(chosen.clone(), |newest, key| {
-            match key.version() > newest.version() {
-                true => key,
-                false => newest,
-            }
-        }))
+    Ok(listed_versions(&listed)
+        .into_iter()
+        .next()
+        .filter(|key| key.version() > chosen.version())
+        .unwrap_or_else(|| chosen.clone()))
 }
 
 /// The stored versions under `name` with their bytes, newest first, read down to the first at which `walk` ends, so the
@@ -363,13 +335,8 @@ async fn stored_costs(
         .map_err(|error| RefitRefusal::VersionsUnlisted {
             cause: error.to_string(),
         })?;
-    let mut keys: Vec<CostKey> = listed
-        .iter()
-        .filter_map(|path| ConfigurationKey::cost_model(path))
-        .collect();
-    keys.sort_by_key(|key| std::cmp::Reverse(key.version()));
     let mut versions = Vec::new();
-    for key in keys {
+    for key in listed_versions(&listed) {
         let version = key.version();
         let bytes = profile
             .get(&ConfigurationKey::CostModel(key.clone()))
@@ -572,8 +539,8 @@ mod tests {
                 shipped.is_empty(),
                 read == session(5),
             ) {
-                (true, true) => Err("the journal of 2026-10-05 did not read".to_string()),
-                (true, false) => Ok(SessionLines::Found(vec![record_line(1, 1)])),
+                (true, true) => Err(SessionJournalRefusal::ListedButGone { session: read }),
+                (true, false) => Ok(SessionLines::of(vec![record_line(1, 1)], None)),
                 (false, true | false) => panic!("no session was listed"),
             },
         )
@@ -581,69 +548,44 @@ mod tests {
         assert_eq!(journaled, Journaled::of(session(6), &[record_line(1, 1)]));
     }
 
-    /// A host started within a session another host shipped reads both hosts' records, each once, and its own alone
-    /// when nothing was shipped.
-    #[tokio::test]
-    async fn test_a_sessions_lines_merge_this_hosts_with_the_shipped_copy() {
-        let listed = BTreeSet::from([session(6)]);
-        let shipped = async |_| Ok(vec![record_line(1, 1), record_line(1, 2)]);
-        assert_eq!(
-            session_lines(vec![record_line(2, 1)], &listed, session(6), shipped).await,
-            Ok(SessionLines::Found(vec![
-                record_line(1, 1),
-                record_line(1, 2),
-                record_line(2, 1)
-            ]))
-        );
-        let local = vec![record_line(1, 1), record_line(1, 2), record_line(1, 3)];
-        assert_eq!(
-            session_lines(local.clone(), &listed, session(6), shipped).await,
-            Ok(SessionLines::Found(local.clone()))
-        );
-        assert_eq!(
-            session_lines(local.clone(), &BTreeSet::new(), session(6), shipped).await,
-            Ok(SessionLines::Found(local))
-        );
-        assert_eq!(
-            session_lines(Vec::new(), &BTreeSet::new(), session(6), shipped).await,
-            Ok(SessionLines::Absent)
-        );
-        assert_eq!(SessionLines::Found(lines("found")).lines(), lines("found"));
-        assert_eq!(SessionLines::Absent.lines(), Vec::new());
-    }
+    #[test]
+    fn test_cost_chosen_validates_pinned_bytes_and_reports_followed_lineage() {
+        use crate::common::cost::PerShare;
+        use crate::common::cost::fees::{FeeRegime, RegulatoryFees};
+        use crate::common::cost::model::CostBasis;
+        use crate::common::market::Dollars;
 
-    /// A session the listing does not name is absent without a read, since the trader's grant answers such a read 403;
-    /// a listed session is read, and a refused read of it is an error rather than absence.
-    #[tokio::test]
-    async fn test_only_a_listed_session_is_read_from_the_shipped_copies() {
-        let listed = listed_sessions(&[
-            Key::from(JournalKey::new(Host::Trader, session(6))).path(),
-            "records/journal/producer=trader/year=2026/month=10/day=07/data.parquet.metadata"
-                .to_string(),
-        ]);
-        assert_eq!(listed, BTreeSet::from([session(6)]));
-        assert_eq!(
-            SeriesPrefix::journals(Host::Trader).as_str(),
-            "records/journal/producer=trader/"
-        );
-        let refused = async |_| Err::<Vec<ReadLine>, _>("refused with 403".to_string());
-        assert_eq!(
-            session_lines(Vec::new(), &listed, session(10), refused).await,
-            Ok(SessionLines::Absent)
-        );
-        assert_eq!(
-            session_lines(Vec::new(), &listed, session(6), refused).await,
-            Err("refused with 403".to_string())
-        );
-        let fetched = async |_| Ok(lines("shipped"));
-        assert_eq!(
-            session_lines(Vec::new(), &listed, session(6), fetched).await,
-            Ok(SessionLines::Found(lines("shipped")))
-        );
+        let free = FeeRegime::CommissionFree {
+            regulatory: RegulatoryFees::new(
+                Dollars::from_millionths(0),
+                PerShare::from_millionths(0).unwrap(),
+            )
+            .unwrap(),
+        };
+        let model = CostModel::new(CostBasis::ByName(std::collections::BTreeMap::new()), free);
+        let bytes = model.encode();
+        let pin = CostPin::of(cost_key(1), &bytes);
+
+        let expected_name = ModelName::new("by_name").unwrap();
+        let chosen = CostChosen::open_pinned(pin.clone(), &bytes).unwrap();
+        assert_eq!(chosen.model(), &model);
+        assert_eq!(chosen.record(), CostModelFollowed::pinned(&pin));
+        assert_eq!(chosen.name(), &expected_name);
+        assert!(matches!(
+            CostChosen::open_pinned(pin.clone(), b"corrupted"),
+            Err(CostOpenRefusal::Digest { .. })
+        ));
+
+        let followed = follow(&pin, &[(cost_key(1), bytes)], &Journaled::default()).unwrap();
+        let expected_record = followed.record().clone();
+        let lineage = CostChosen::lineage(followed);
+        assert_eq!(lineage.model(), &model);
+        assert_eq!(lineage.record(), expected_record);
+        assert_eq!(lineage.name(), &expected_name);
     }
 
     /// A walk past an upload with no refit searches only the journals of sessions before today for the run that
-    /// followed it.
+    /// followed it; a walk that does not search earlier journals never reads the journal directory.
     #[test]
     fn test_a_searching_reach_reads_only_the_sessions_before_today() {
         let upload = CostPin::of(cost_key(1), b"upload");
@@ -677,6 +619,17 @@ mod tests {
         );
         assert_eq!(
             reached(&["07", "08"]),
+            Reach::Unfollowed {
+                session: session(7)
+            }
+        );
+
+        let missing =
+            std::env::temp_dir().join(format!("fund-trader-reach-gone-{}", uuid::Uuid::new_v4()));
+        let journal = Journal::open(&missing, RunId::new(uuid::Uuid::from_u128(4))).unwrap();
+        std::fs::remove_dir_all(&missing).unwrap();
+        assert_eq!(
+            reach(&Walk::new(session(7)), &journal, session(7)).unwrap(),
             Reach::Unfollowed {
                 session: session(7)
             }

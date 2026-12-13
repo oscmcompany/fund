@@ -1,4 +1,4 @@
-//! Shared lineage simulator and test fixtures: a synthetic cost model, run journals, and single- or two-host
+//! Lineage simulator and test fixtures: a synthetic cost model, run journals, and single- or two-host
 //! refit sequences written under the lineage rule.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,43 +27,43 @@ use crate::common::order::{
 use crate::common::strategy::{Target, orders};
 use crate::common::time::SessionDate;
 
-pub(crate) fn per_share(millionths: i64) -> PerShare {
+pub(super) fn per_share(millionths: i64) -> PerShare {
     PerShare::from_millionths(millionths).unwrap()
 }
 
-pub(crate) fn price(millionths: i64) -> Price {
+pub(super) fn price(millionths: i64) -> Price {
     Price::from_ticks(millionths).unwrap()
 }
 
-pub(crate) fn symbol() -> Symbol {
+pub(super) fn symbol() -> Symbol {
     Symbol::new("AAA").unwrap()
 }
 
-pub(crate) fn run(id: u128) -> RunId {
+pub(super) fn run(id: u128) -> RunId {
     RunId::new(Uuid::from_u128(id))
 }
 
-pub(crate) fn session(day: u32) -> SessionDate {
+pub(super) fn session(day: u32) -> SessionDate {
     SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, day).unwrap())
 }
 
-pub(crate) fn name() -> ModelName {
+pub(super) fn name() -> ModelName {
     ModelName::new("by_name").unwrap()
 }
 
-pub(crate) fn key(version: u32) -> CostKey {
+pub(super) fn key(version: u32) -> CostKey {
     CostKey::new(name(), NonZeroU32::new(version).unwrap())
 }
 
-pub(crate) fn version(number: u32) -> NonZeroU32 {
+pub(super) fn version(number: u32) -> NonZeroU32 {
     NonZeroU32::new(number).unwrap()
 }
 
-pub(crate) fn at() -> DateTime<Utc> {
+pub(super) fn at() -> DateTime<Utc> {
     "2026-10-06T15:00:00Z".parse().unwrap()
 }
 
-pub(crate) fn model() -> CostModel {
+pub(super) fn model() -> CostModel {
     let free = FeeRegime::CommissionFree {
         regulatory: RegulatoryFees::new(Dollars::from_millionths(0), per_share(0)).unwrap(),
     };
@@ -82,18 +82,18 @@ pub(crate) fn model() -> CostModel {
 }
 
 /// The operator's uploaded root, version 1, and its pin.
-pub(crate) fn root() -> ((CostKey, Vec<u8>), CostPin) {
+pub(super) fn root() -> ((CostKey, Vec<u8>), CostPin) {
     let bytes = model().encode();
     let pin = CostPin::of(key(1), &bytes);
     ((key(1), bytes), pin)
 }
 
 /// The journal of `day` holding `lines`, as the refit reads it.
-pub(crate) fn journal(day: u32, lines: &[String]) -> (SessionDate, Vec<ReadLine>) {
+pub(super) fn journal(day: u32, lines: &[String]) -> (SessionDate, Vec<ReadLine>) {
     (session(day), read(&lines.join("\n")))
 }
 
-pub(crate) fn line(run: RunId, sequence: u64, observation: Observation) -> String {
+pub(super) fn line(run: RunId, sequence: u64, observation: Observation) -> String {
     Record::new(
         run,
         NonZeroU64::new(sequence).unwrap(),
@@ -106,7 +106,7 @@ pub(crate) fn line(run: RunId, sequence: u64, observation: Observation) -> Strin
 
 /// One run's journal: an entry into AAA admitted at a 2 cent spread, then its exit at that touch filled at the
 /// mirror of each of `prices` about the mid, so each fill costs what a buy at its price would.
-pub(crate) fn run_lines(id: RunId, prices: &[i64]) -> Vec<String> {
+pub(super) fn run_lines(id: RunId, prices: &[i64]) -> Vec<String> {
     let quote = StandingQuote::new(
         at(),
         price(50_000_000),
@@ -166,43 +166,39 @@ pub(crate) fn run_lines(id: RunId, prices: &[i64]) -> Vec<String> {
 /// A lineage as the trader's refit writes it: the stored versions, root first, each session's journal lines as the
 /// hosts that wrote them together hold them, and each host's own.
 #[derive(Debug, Clone)]
-pub(crate) struct Written {
+pub(super) struct Written {
     stored: Vec<(CostKey, Vec<u8>)>,
     sessions: Vec<Vec<String>>,
     hosts: Vec<[Vec<String>; 2]>,
 }
 
 impl Written {
-    pub(crate) fn stored(&self) -> &[(CostKey, Vec<u8>)] {
+    pub(super) fn stored(&self) -> &[(CostKey, Vec<u8>)] {
         &self.stored
     }
 
-    pub(crate) fn sessions(&self) -> &[Vec<String>] {
+    pub(super) fn sessions(&self) -> &[Vec<String>] {
         &self.sessions
     }
 
-    pub(crate) fn hosts(&self) -> &[[Vec<String>; 2]] {
-        &self.hosts
-    }
-
-    pub(crate) fn journaled(&self) -> Journaled {
+    pub(super) fn journaled(&self) -> Journaled {
         journaled_of(self.sessions())
     }
 
     /// What `host`'s own journals hold, as a host that read no other's would follow from.
-    pub(crate) fn journaled_by(&self, host: usize) -> Journaled {
-        let own: Vec<Vec<String>> = self.hosts().iter().map(|by| by[host].clone()).collect();
+    pub(super) fn journaled_by(&self, host: usize) -> Journaled {
+        let own: Vec<Vec<String>> = self.hosts.iter().map(|by| by[host].clone()).collect();
         journaled_of(&own)
     }
 
-    pub(crate) fn pin(&self, index: usize) -> CostPin {
+    pub(super) fn pin(&self, index: usize) -> CostPin {
         let (key, bytes) = &self.stored()[index];
         CostPin::of(key.clone(), bytes)
     }
 }
 
 /// What the journals of `sessions`, the first on 2026-10-01, hold.
-pub(crate) fn journaled_of(sessions: &[Vec<String>]) -> Journaled {
+pub(super) fn journaled_of(sessions: &[Vec<String>]) -> Journaled {
     concatenate(sessions.iter().enumerate().map(|(day, lines)| {
         let (session, lines) = journal(day as u32 + 1, lines);
         Journaled::of(session, &lines)
@@ -210,7 +206,7 @@ pub(crate) fn journaled_of(sessions: &[Vec<String>]) -> Journaled {
 }
 
 /// `followed`'s refit on `day` into the version after the newest of `stored`, journaled at that day's midnight.
-pub(crate) fn refit_on(
+pub(super) fn refit_on(
     followed: &Followed,
     stored: &[(CostKey, Vec<u8>)],
     reach: Reach,
@@ -233,10 +229,10 @@ pub(crate) fn refit_on(
 }
 
 /// Runs that follow the lineage at once, each its host, 0 or 1, and its fill prices.
-pub(crate) type Wave = Vec<(usize, Vec<i64>)>;
+pub(super) type Wave = Vec<(usize, Vec<i64>)>;
 
 /// Writes `sessions`, each a list of runs' fill prices, as one host running them one after another does.
-pub(crate) fn written(sessions: &[Vec<Vec<i64>>]) -> Written {
+pub(super) fn written(sessions: &[Vec<Vec<i64>>]) -> Written {
     let waves: Vec<Vec<Wave>> = sessions
         .iter()
         .map(|runs| {
@@ -253,7 +249,7 @@ pub(crate) fn written(sessions: &[Vec<Vec<i64>>]) -> Written {
 /// refits, as hosts running at once do, and at its end refits the version it followed from the journals its walk
 /// reaches into the version after the newest stored, journals the record in its host's journal and stores the
 /// version unless its key is stored already, as `Bucket::create` refuses.
-pub(crate) fn written_by(sessions: &[Vec<Wave>]) -> Written {
+pub(super) fn written_by(sessions: &[Vec<Wave>]) -> Written {
     let (root_version, root_pin) = root();
     let mut stored = vec![root_version];
     let mut journals: Vec<Vec<String>> = Vec::new();

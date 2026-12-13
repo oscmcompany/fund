@@ -15,7 +15,6 @@ use crate::ingest::FetchError;
 use crate::ingest::alpaca::{Alpaca, AlpacaTradeOutcome};
 use crate::journal::Journal;
 
-use super::resume::rolled_up;
 use super::{DecisionInterval, Session, SessionError, decision_before};
 
 /// How long after a minute's first read falls due it is read once more, to measure what that read missed.
@@ -226,7 +225,7 @@ impl<D: Decide> Session<D> {
                         true => {
                             let unrolled = std::mem::take(&mut self.unrolled);
                             match self.abandoned_in(end) {
-                                None => rolled_up(&unrolled, decision),
+                                None => decision.roll_up(&unrolled),
                                 Some(minute) => {
                                     tracing::warn!(%minute, "Decision bar not rolled up, a minute in it incomplete");
                                     Vec::new()

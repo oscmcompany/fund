@@ -3,15 +3,83 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::EquityObserved;
 use super::attribution::{AttributedFlow, Founder, Inception};
 use super::flow::{CapitalFlow, FlowId};
 use crate::common::book::Cash;
 use crate::common::market::Dollars;
+use crate::common::standing::SessionEnding;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
+
+/// The account's equity observed when a run of the session ended, which may be before the close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquityObserved {
+    session: SessionDate,
+    equity: Cash,
+    observed_at: DateTime<Utc>,
+    ending: SessionEnding,
+}
+
+impl EquityObserved {
+    pub fn new(
+        session: SessionDate,
+        equity: Cash,
+        observed_at: DateTime<Utc>,
+        ending: SessionEnding,
+    ) -> Self {
+        Self {
+            session,
+            equity,
+            observed_at,
+            ending,
+        }
+    }
+
+    pub fn session(&self) -> SessionDate {
+        self.session
+    }
+
+    pub fn equity(&self) -> Cash {
+        self.equity
+    }
+
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+
+    pub fn ending(&self) -> SessionEnding {
+        self.ending
+    }
+}
+
+/// The unit ledger's row for the session it was folded through, each founder's units then, and every session whose
+/// flows were priced before its close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerFolded {
+    inception: SessionDate,
+    row: LedgerRow,
+    holdings: BTreeMap<Founder, Units>,
+    priced_before_close: BTreeSet<SessionDate>,
+}
+
+impl LedgerFolded {
+    /// The last row of `folded`, its holdings and every session it priced before the close.
+    pub fn of(folded: &Folded) -> Self {
+        Self {
+            inception: folded.inception(),
+            row: folded
+                .rows()
+                .last()
+                .expect("a folded ledger holds inception's row")
+                .clone(),
+            holdings: folded.holdings().clone(),
+            priced_before_close: folded.priced_before_close().clone(),
+        }
+    }
+}
 
 /// Millionths of a unit in a `Units`, so issuance rounds to a millionth of a unit and every sum of units is exact.
 pub const UNIT_SCALE: i128 = 1_000_000;
@@ -441,9 +509,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::common::capital::LedgerFolded;
     use crate::common::capital::flow::FlowKind;
-    use crate::common::standing::SessionEnding;
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
 

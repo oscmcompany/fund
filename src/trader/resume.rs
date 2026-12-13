@@ -7,8 +7,6 @@ use chrono::{DateTime, Utc};
 
 use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
 use crate::common::journal::{ObservationKind, ReadLine, RunId};
-use crate::common::market::aggregate::roll_up;
-use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState};
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{Price, StampedPrice, Symbol};
@@ -75,23 +73,13 @@ pub fn warm(
         .into_iter()
         .filter(|bar| symbols.contains(bar.symbol()))
         .collect();
-    let rolled = rolled_up(&minutes, decision);
+    let rolled = decision.roll_up(&minutes);
     concatenate(
         minutes
             .into_iter()
             .chain(rolled)
             .map(|bar| MarketState::of(MarketEvent::Trades(bar))),
     )
-}
-
-/// `minutes` rolled up into `decision` bars, as the archive rolls a session's minutes; none when the minutes are the
-/// decision bars already. Panics on a daily bar under five-minute decisions.
-pub(super) fn rolled_up(minutes: &[TradeBar], decision: DecisionInterval) -> Vec<TradeBar> {
-    match decision {
-        DecisionInterval::OneMinute => Vec::new(),
-        DecisionInterval::FiveMinute => roll_up(minutes, BarInterval::FiveMinute)
-            .expect("one-minute bars roll up to five minutes"),
-    }
 }
 
 /// Each symbol's latest close among `bars`, however many bars without one follow it.

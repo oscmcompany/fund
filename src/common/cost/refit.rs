@@ -1810,4 +1810,61 @@ mod tests {
             refitted
         );
     }
+
+    /// An untyped line of an already-folded run is not counted unreadable while a torn line still is, and an empty
+    /// intervening session slice leaves the current session's admitted entries intact.
+    #[test]
+    fn test_costed_ignores_folded_untyped_lines_and_preserves_entries_across_empty_slices() {
+        let untyped = serde_json::json!({
+            "schema_version": 1,
+            "run_id": run(1),
+            "sequence": 2,
+            "timestamp": "2026-10-04T14:00:00Z",
+            "event_type": "order_filled",
+            "payload": {"unexpected": true},
+        })
+        .to_string();
+        let first_slice = read(&[entry("AAA"), untyped, "not json".to_string()].join("\n"));
+        let exit_slice = read(
+            &[
+                line(run(2), 1, submitted(run(2), 0, "AAA", touch())),
+                line(run(2), 2, filled(run(2), 0, "fill-0", 50_011_000)),
+            ]
+            .join("\n"),
+        );
+        let sessions = [
+            (day(4), first_slice),
+            (day(5), Vec::new()),
+            (day(4), exit_slice),
+        ];
+
+        let expected_fill = [CostedFill::new(
+            symbol("AAA"),
+            Spread::from_ticks(20_000),
+            per_share(1_000),
+        )];
+        let folded_read = costed(&sessions, &BTreeSet::from([run(1)]));
+        assert_eq!(folded_read.fills(), expected_fill);
+        assert_eq!(
+            folded_read
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(Uncosted::Torn, 1)]
+        );
+
+        let unfolded_read = costed(&sessions, &BTreeSet::new());
+        assert_eq!(unfolded_read.fills(), expected_fill);
+        assert_eq!(
+            unfolded_read
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(Uncosted::Unreadable, 1), (Uncosted::Torn, 1)]
+        );
+    }
 }

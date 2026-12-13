@@ -1,10 +1,9 @@
 //! The account's capital: the flows Alpaca reports, the founders' attribution of each, and the unit ledger folded from
 //! them and the equity each session's runs observed. Trading moves the price per unit; flows move the count.
-//! The attribution file's format lives here and its contents never in git.
 
-pub mod attribution;
-pub mod flow;
-pub mod ledger;
+mod attribution;
+mod flow;
+mod ledger;
 
 pub use attribution::{
     AttributedFlow, Attribution, AttributionRefusal, Founder, FounderRefusal, Inception, Unmatched,
@@ -14,17 +13,13 @@ pub use flow::{
     UnmodelledKind,
 };
 pub use ledger::{
-    Folded, Ledger, LedgerRefusal, LedgerRow, UNIT_SCALE, Units, base_unit_value, fold,
+    EquityObserved, Folded, Ledger, LedgerFolded, LedgerRefusal, LedgerRow, UNIT_SCALE, Units,
+    base_unit_value, fold,
 };
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::common::book::Cash;
 use crate::common::journal::{Observation, ReadLine};
-use crate::common::standing::SessionEnding;
 use crate::common::time::SessionDate;
 
 /// Why a session's books were not kept, as journaled; a run that journals one fails, which raises the host's alarm.
@@ -56,29 +51,10 @@ pub enum BooksRefusal {
     Ledger(LedgerRefusal),
 }
 
-/// The account's equity observed when a run of the session ended, which may be before the close.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EquityObserved {
-    session: SessionDate,
-    equity: Cash,
-    observed_at: DateTime<Utc>,
-    ending: SessionEnding,
-}
-
 /// Every external flow Alpaca reported for the account when read, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapitalFlowsRead {
     flows: Vec<CapitalFlow>,
-}
-
-/// The unit ledger's row for the session it was folded through, each founder's units then, and every session whose
-/// flows were priced before its close.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerFolded {
-    inception: SessionDate,
-    row: LedgerRow,
-    holdings: BTreeMap<Founder, Units>,
-    priced_before_close: BTreeSet<SessionDate>,
 }
 
 /// A session whose books were not kept, and why.
@@ -99,57 +75,9 @@ pub fn observed_equity(lines: &[ReadLine]) -> Option<EquityObserved> {
     })
 }
 
-impl EquityObserved {
-    pub fn new(
-        session: SessionDate,
-        equity: Cash,
-        observed_at: DateTime<Utc>,
-        ending: SessionEnding,
-    ) -> Self {
-        Self {
-            session,
-            equity,
-            observed_at,
-            ending,
-        }
-    }
-
-    pub fn session(&self) -> SessionDate {
-        self.session
-    }
-
-    pub fn equity(&self) -> Cash {
-        self.equity
-    }
-
-    pub fn observed_at(&self) -> DateTime<Utc> {
-        self.observed_at
-    }
-
-    pub fn ending(&self) -> SessionEnding {
-        self.ending
-    }
-}
-
 impl CapitalFlowsRead {
     pub fn new(flows: Vec<CapitalFlow>) -> Self {
         Self { flows }
-    }
-}
-
-impl LedgerFolded {
-    /// The last row of `folded`, its holdings and every session it priced before the close.
-    pub fn of(folded: &Folded) -> Self {
-        Self {
-            inception: folded.inception(),
-            row: folded
-                .rows()
-                .last()
-                .expect("a folded ledger holds inception's row")
-                .clone(),
-            holdings: folded.holdings().clone(),
-            priced_before_close: folded.priced_before_close().clone(),
-        }
     }
 }
 
@@ -164,6 +92,8 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::*;
+    use crate::common::book::Cash;
+    use crate::common::standing::SessionEnding;
 
     const CLOSED: SessionEnding = SessionEnding::ToTheClose;
 

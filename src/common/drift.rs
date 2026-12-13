@@ -911,6 +911,7 @@ mod tests {
         )
         .encode();
         let torn_non_json = "not json".to_string();
+        let torn_no_version = r#"{"event_type":"order_filled"}"#.to_string();
         let torn_malformed =
             r#"{"schema_version":1,"event_type":"order_acknowledged"}"#.to_string();
         let untyped_payload = serde_json::json!({
@@ -927,33 +928,31 @@ mod tests {
                 valid_submitted,
                 valid_uncosted,
                 torn_non_json,
+                torn_no_version,
                 torn_malformed,
                 untyped_payload,
             ]
             .join("\n"),
         );
 
-        assert_eq!(journal::observations(&mixed, |_, _| {}).len(), 3);
-        assert_eq!(drift(day(), &mixed).unread, 3);
+        assert_eq!(journal::observations(&mixed, |_, _| {}).len(), 4);
+        assert_eq!(drift(day(), &mixed).unread, 4);
 
         let costed_read = costed(&[(day(), mixed.clone())], &BTreeSet::new());
-        let torn = costed_read
+        let counts: Vec<(Uncosted, u64)> = costed_read
             .uncosted()
             .counts()
-            .get(&Uncosted::Torn)
-            .map_or(0, |count| count.get());
-        let unreadable = costed_read
-            .uncosted()
-            .counts()
-            .get(&Uncosted::Unreadable)
-            .map_or(0, |count| count.get());
-        let unacknowledged = costed_read
-            .uncosted()
-            .counts()
-            .get(&Uncosted::Unacknowledged)
-            .map_or(0, |count| count.get());
-        assert_eq!((torn, unreadable, torn + unreadable), (2, 1, 3));
-        assert_eq!(unacknowledged, 1);
+            .iter()
+            .map(|(cause, count)| (*cause, count.get()))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (Uncosted::Unacknowledged, 1),
+                (Uncosted::Unreadable, 1),
+                (Uncosted::Torn, 3),
+            ]
+        );
 
         let unfollowed_records = unfollowed(&mixed, &[late_unacknowledged]);
         assert_eq!(unfollowed_records.len(), 1);
@@ -962,7 +961,7 @@ mod tests {
         assert_eq!(
             unfollowed_unread,
             serde_json::json!([
-                {"event_type": null, "lines": 1},
+                {"event_type": null, "lines": 2},
                 {"event_type": "order_acknowledged", "lines": 1},
                 {"event_type": "order_filled", "lines": 1},
             ])
@@ -973,7 +972,7 @@ mod tests {
             .iter()
             .map(|entry| entry["lines"].as_u64().unwrap())
             .sum();
-        assert_eq!(unfollowed_total, 3);
+        assert_eq!(unfollowed_total, 4);
     }
 
     /// The `drift` view's fixture is these reads as journaled: a session's earlier and later reads and the next

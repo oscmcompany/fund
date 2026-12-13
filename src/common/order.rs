@@ -1,8 +1,8 @@
 //! An order's life at the broker: the identifier it is sent under, the reports read back about it, and the state
 //! those reports fold into, which ends at most once and yields the fill the book takes.
 
-pub mod markout;
-pub mod unfollowed;
+mod markout;
+mod unfollowed;
 
 pub use markout::{Marked, MarkoutHorizon, MarkoutRead};
 pub use unfollowed::{FillUncosted, LinesUnread, UncostedCause, unfollowed};
