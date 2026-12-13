@@ -8,6 +8,7 @@
 !/tools/snapshot.json
 .claude/tasks/
 .claude/settings.local.json*
+.agents/skills/*/measurements.md
 .claude/skills/*/measurements.md
 .scratchpad/
 /studies/src/bin/

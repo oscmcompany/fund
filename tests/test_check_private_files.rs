@@ -52,7 +52,7 @@ fn check(paths: &[&str]) -> (i32, String) {
     )
 }
 
-const PUBLIC: [&str; 11] = [
+const PUBLIC: [&str; 12] = [
     "src/journal.rs",
     "src/common/journal.rs",
     "src/common/journal/record.rs",
@@ -61,6 +61,7 @@ const PUBLIC: [&str; 11] = [
     "data/equity_details.csv",
     "secretspec.toml",
     "views.sql",
+    ".agents/skills/report-findings/glossary.md",
     ".claude/skills/report-findings/glossary.md",
     "src/models/registry.rs",
     "src/laboratory/dbn.rs",
@@ -94,6 +95,7 @@ fn test_each_private_file_fails_and_is_named() {
         "jobs/parse_ticks.sh",
         "journal/README.md",
         ".scratchpad/plan.md",
+        ".agents/skills/report-findings/measurements.md",
         ".claude/skills/report-findings/measurements.md",
         "studies/journal/échange.md",
         "data/équité.parquet",

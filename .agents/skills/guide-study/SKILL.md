@@ -1,13 +1,13 @@
 ---
-name: study
+name: guide-study
 description: The research method for a study in the oscmcompany/fund repository — controls, baselines, nulls, confirm reads, standard errors, kills and screens. Load before designing, writing, running or reading a study (a `studies/src/bin/` binary, a `studies/jobs/` script, or anything journaled through a `Study`); not for ordinary coding work.
 ---
 
-# Study
+# Guide Study
 
 > How a study is built and read, so that a reading survives its own null
 
-These rules sit beside CLAUDE.md, which still holds where studies live, how they journal, and how a data source is
+These rules sit beside AGENTS.md, which still holds where studies live, how they journal, and how a data source is
 promoted into the archive.
 
 - Prove an instrument can see before trusting it: before reading a measurement that reports nothing, confirm it
