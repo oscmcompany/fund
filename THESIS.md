@@ -50,5 +50,5 @@
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on
 - The measurement equations decide whether a reading is real, the target equation whether the strategy ships, and
   the decision equation is what the shipped strategy executes on each event
-- The rules for writing code live in `AGENTS.md`, and the rules for running a study in the `study` skill at
-  `.agents/skills/study/SKILL.md`
+- The rules for writing code live in `AGENTS.md`, and the rules for running a study in the `guide-study` skill at
+  `.agents/skills/guide-study/SKILL.md`

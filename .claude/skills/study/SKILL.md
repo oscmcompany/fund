@@ -1,1 +1,0 @@
-../../../.agents/skills/study/SKILL.md

@@ -129,7 +129,7 @@ This is a collection of guidelines and references.
 - Assert mathematical properties the output must have as an object (mass integrates to one, no negative
   probabilities, a mean that lands on the forward) rather than agreement with a fixture
 - Prove a test can see before trusting it: break the code a new assertion covers, watch the test fail and
-  restore it; a measurement's version of the rule, with the rest of the research method, is the `study` skill,
+  restore it; a measurement's version of the rule, with the rest of the research method, is the `guide-study` skill,
   loaded whenever a study is designed, written, run or read
 - A tooling trap or a recurring review comment that a check could detect is owed a check, not a memory — a
   memory is read after the trap fires; only a hazard of a typed command that no check can observe stays a note
