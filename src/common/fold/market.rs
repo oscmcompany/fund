@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use super::lookback::{SecondsBack, TimeTrail};
 use super::read::{FeatureValue, Unmeasured};
 use crate::common::book::Side;
-use crate::common::market::ranking::Universe;
+use crate::common::market::ranking::Ranking;
 use crate::common::market::{DollarVolume, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::time::SessionDate;
@@ -37,7 +37,7 @@ pub struct MarketSet {
 
 impl MarketSet {
     /// The first `size` of `universe`'s ranked names.
-    pub fn of(universe: &Universe, size: MarketUniverseSize) -> Self {
+    pub fn of(universe: &Ranking, size: MarketUniverseSize) -> Self {
         let size = size.names().get();
         Self {
             session: universe.session(),
@@ -192,7 +192,7 @@ fn size_of(names: u16) -> MarketUniverseSize {
 
 /// `session`'s universe of `names`, ranked in the order given by February 2026 bars.
 #[cfg(test)]
-fn universe_of(session: SessionDate, names: &[&str]) -> Universe {
+fn universe_of(session: SessionDate, names: &[&str]) -> Ranking {
     use chrono::NaiveDate;
 
     use crate::common::market::aggregate::TradeTotals;

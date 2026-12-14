@@ -2,6 +2,7 @@
 //! broker, reconciling, and folding fills and markouts into the session.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::Instant;
@@ -21,7 +22,7 @@ use crate::common::market::{Price, SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::order::{
     BrokerFailure, DecisionQuote, DecisionQuotes, EntrySpread, FillsUnmatchedCause, MarkoutHorizon,
-    MarkoutRead, OrderFilled, ReadQuotes,
+    MarkoutRead, OrderFilled, OrderFillsUnmatched, ReadQuotes,
 };
 use crate::common::problem::{Objective, Venue, formulate};
 use crate::common::reconcile::rounding_allowance;
@@ -45,6 +46,9 @@ use super::{
 
 /// How long after warning of a name's stale read the next one of it warns again.
 const STALE_WARNING_INTERVAL: TimeDelta = TimeDelta::minutes(1);
+
+/// How long the close's one broker fill read may take before every order it covers is journaled unread.
+const CLOSE_FILL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An executed order whose markout-time fill read was short or unread, waiting for one bounded close read.
 #[derive(Debug, Clone)]
@@ -497,12 +501,10 @@ impl<D: Decide> Session<D> {
                     let anchor = now.min(fill.filled_against());
                     let horizon =
                         markout_horizon(forecast, self.settings.decision, self.close, anchor);
-                    // No fill of the order is stamped after the broker reported it closed.
-                    let span = (
-                        horizon.after(anchor),
-                        horizon.after(executed.closed_at().max(anchor)),
-                    );
-                    self.live.queue_fill_read(executed.clone(), horizon, span);
+                    // The span closes a horizon after the broker's close; a fill stamped later is marked out on the
+                    // fold's clock.
+                    self.live
+                        .queue_fill_read(executed.clone(), horizon, horizon.after(anchor));
                 }
                 OrderOutcome::Closed {
                     fill: None,
@@ -587,11 +589,7 @@ impl<D: Decide> Session<D> {
                         });
                     }
                     FillsUnmatchedCause::Over { .. } | FillsUnmatchedCause::Overflowed { .. } => {
-                        if let Err(error) =
-                            journal.append(Utc::now(), Observation::OrderFillsUnmatched(unmatched))
-                        {
-                            tracing::error!(%error, "Unmatched fills were not journaled");
-                        }
+                        journal_unmatched(journal, unmatched);
                     }
                 }
             }
@@ -599,9 +597,10 @@ impl<D: Decide> Session<D> {
         Ok(())
     }
 
-    /// One bounded broker fill read at session end for every executed order deferred after an earlier short or unread
-    /// read or not yet read, journaling newly seen fills and any remaining mismatch; a fill the session did not journal
-    /// is the next session's refit tail to journal.
+    /// One broker fill read at session end, bounded by `CLOSE_FILL_READ_TIMEOUT`, for every executed order deferred after
+    /// an earlier short or unread read or not yet read, journaling newly seen fills and any remaining mismatch, or every
+    /// order unread when the read runs out of time; a fill the session did not journal is the next session's refit tail
+    /// to journal.
     pub async fn flush_pending_fills(&mut self, broker: &impl Broker, journal: &mut Journal) {
         let unread = |captured| DeferredFillRead {
             captured,
@@ -624,7 +623,28 @@ impl<D: Decide> Session<D> {
                 )
             })
             .collect();
-        let mut outcomes = read_fills_once(broker, &queries).await;
+        let read = tokio::time::timeout(CLOSE_FILL_READ_TIMEOUT, read_fills_once(broker, &queries));
+        let mut outcomes = match read.await {
+            Ok(outcomes) => outcomes,
+            Err(_) => {
+                tracing::warn!(
+                    orders = entries.len(),
+                    "Close fill read unanswered before its timeout"
+                );
+                for entry in entries {
+                    let executed = entry.captured.executed();
+                    let unread = OrderFillsUnmatched::new(
+                        executed.id(),
+                        executed.executed(),
+                        FillsUnmatchedCause::Unread(BrokerFailure::Unanswered {
+                            cause: "no answer before the close fill read's timeout".to_string(),
+                        }),
+                    );
+                    journal_unmatched(journal, unread);
+                }
+                return;
+            }
+        };
         for entry in entries {
             let Some(outcome) = outcomes.remove(&entry.captured.executed().id()) else {
                 continue;
@@ -638,11 +658,8 @@ impl<D: Decide> Session<D> {
                 }
                 self.mark_captured(&entry.captured, filled);
             }
-            if let Some(unmatched) = unmatched
-                && let Err(error) =
-                    journal.append(Utc::now(), Observation::OrderFillsUnmatched(unmatched))
-            {
-                tracing::error!(%error, "Unmatched fills were not journaled");
+            if let Some(unmatched) = unmatched {
+                journal_unmatched(journal, unmatched);
             }
         }
     }
@@ -658,6 +675,13 @@ impl<D: Decide> Session<D> {
                 .live
                 .mark(read.executed().symbol().clone(), filled.clone(), horizon),
         }
+    }
+}
+
+/// Journals `unmatched`, logging a refusal, since the order's book already took its execution.
+fn journal_unmatched(journal: &mut Journal, unmatched: OrderFillsUnmatched) {
+    if let Err(error) = journal.append(Utc::now(), Observation::OrderFillsUnmatched(unmatched)) {
+        tracing::error!(%error, "Unmatched fills were not journaled");
     }
 }
 

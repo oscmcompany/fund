@@ -18,7 +18,7 @@ use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag};
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::Read;
-use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, refused_before_open};
+use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, refused_outside_session_before_open};
 use crate::common::market::quote_bars::Spread;
 use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
 use crate::common::market::ticks::{Millionths, RefusedCasts};
@@ -26,12 +26,10 @@ use crate::common::market::trade_bars::{Correction, MinuteLost, Print, TradeCond
 use crate::common::market::{Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::order::{
-    DecisionQuote, DecisionQuotes, EntrySpread, MarkoutHorizon, MarkoutRead, OrderFilled,
+    DecisionQuote, DecisionQuotes, EntrySpread, Executed, MarkoutHorizon, MarkoutRead, OrderFilled,
     QuoteAbsence,
 };
 use crate::common::standing::SessionEnding;
-use crate::common::time::SessionDate;
-use crate::execution::Executed;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
@@ -75,8 +73,7 @@ pub enum Undecoded {
     Withdrawn,
     /// A tick the decoding refused, as the tape refuses its row.
     Refused,
-    /// Stamped before the open and of a kind the fold takes only in session, or a pause or resumption before the
-    /// pre-open halt window, so never held.
+    /// A quote or print stamped before the open, which the fold takes only in session, so never held.
     BeforeOpen,
 }
 
@@ -117,10 +114,12 @@ fn warnings_through(count: u64) -> u32 {
     }
 }
 
-/// What the stream sends the session: a subscription instant, a frame's events, or the stream's loss at an instant.
+/// What the stream sends the session: its first subscription's instant or a later one's, a frame's events, or the
+/// stream's loss at an instant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Streamed {
-    Subscribed { at: DateTime<Utc>, first: bool },
+    Subscribed { at: DateTime<Utc> },
+    Resubscribed { at: DateTime<Utc> },
     Events(Vec<Keyed>),
     Lost { at: DateTime<Utc> },
 }
@@ -149,7 +148,6 @@ pub struct Decoder {
     letters: QuoteLetters,
     conditions: TradeConditions,
     open: DateTime<Utc>,
-    pause_window_start: DateTime<Utc>,
 }
 
 impl Decoder {
@@ -168,13 +166,7 @@ impl Decoder {
             letters,
             conditions,
             open,
-            pause_window_start: SessionDate::at(open).midnight(),
         }
-    }
-
-    /// Sets the pre-open pause window start once the stream first subscribes.
-    pub fn set_pause_window_start(&mut self, start: DateTime<Utc>) {
-        self.pause_window_start = start;
     }
 
     /// The open of the session the decoder reads for.
@@ -280,15 +272,11 @@ impl Decoder {
         if let Some(delivered) = delivered {
             tape.delivered(delivered);
         }
-        // Before the open only what the fold keeps is held, so a stream opened early holds no backlog of quotes.
+        // Before the open no quote or print is held, so a stream opened early holds no backlog of quotes; a pause or
+        // resumption passes to the fold, which alone holds the pause window and refuses one before it.
         let decoded = events.len();
         events.retain(|keyed| {
-            !refused_before_open(
-                &keyed.event,
-                keyed.key.known_at(),
-                self.open,
-                self.pause_window_start,
-            )
+            !refused_outside_session_before_open(&keyed.event, keyed.key.known_at(), self.open)
         });
         for _ in events.len()..decoded {
             undecoded.add(Undecoded::BeforeOpen);
@@ -373,11 +361,10 @@ impl LiveFold {
         self.bounds
     }
 
-    /// Records the stream's subscription instant, setting the fold's pre-open pause window on the first subscription.
-    pub fn subscribed(&mut self, at: DateTime<Utc>, first: bool) {
-        if first {
-            self.fold.set_pause_window_start(at);
-        }
+    /// Sets the fold's pre-open pause window at the stream's first subscription instant; a resubscription after a loss
+    /// moves nothing, so the session needs no call for one.
+    pub fn subscribed(&mut self, at: DateTime<Utc>) {
+        self.fold.set_pause_window_start(at);
     }
 
     /// Drains the arrival lag tallied since the last call, returning `None` when nothing was observed.
@@ -395,16 +382,16 @@ impl LiveFold {
             .push(symbol, filled, horizon, self.fold.folded_through());
     }
 
-    /// Queues an executed order to capture its touches over `span`, the instants its fills can be marked out at, and
-    /// to read its fills once the fold has crossed it.
+    /// Queues an executed order to capture its touches from `opens` through the horizon after its close, the instants
+    /// its fills can be marked out at, and to read its fills once the fold has crossed them.
     pub fn queue_fill_read(
         &mut self,
         executed: Executed,
         horizon: MarkoutHorizon,
-        span: (DateTime<Utc>, DateTime<Utc>),
+        opens: DateTime<Utc>,
     ) {
         self.fill_reads
-            .push(executed, horizon, span, self.fold.folded_through());
+            .push(executed, horizon, opens, self.fold.folded_through());
     }
 
     /// Orders whose span the fold has crossed, held until a broker read takes them.
@@ -525,11 +512,14 @@ impl LiveFold {
                 .folded
                 .as_ref()
                 .is_some_and(|folded| held.keyed.key < *folded);
-            let arrived = held.keyed.arrived.unwrap_or(now);
-            let lag = arrived - held.keyed.key.known_at();
+            // An event no stream stamped arrived at no measured instant, so no lag is recorded for it.
+            let lag = held
+                .keyed
+                .arrived
+                .map(|arrived| arrived - held.keyed.key.known_at());
             match self.fold.apply(&held.keyed.event, &mut emit) {
                 Ok(_) => {
-                    self.arrival_lag.record(lag);
+                    record_lag(&mut self.arrival_lag, lag);
                     match (after_read, misplaced) {
                         (true, true | false) => {
                             self.late.add(Late::AfterRead);
@@ -545,7 +535,7 @@ impl LiveFold {
                 }
                 Err(FoldRefusal::OutOfOrder { .. }) => {
                     // The window's own refusals are the lag's tail, so leaving them out would shrink the next window.
-                    self.arrival_lag.record(lag);
+                    record_lag(&mut self.arrival_lag, lag);
                     self.late.add(Late::OutOfOrder);
                     self.arrival_lag.record_late(Late::OutOfOrder);
                 }
@@ -628,6 +618,13 @@ impl LiveFold {
 pub struct FoldQuotes<'a> {
     fold: &'a EventFold,
     lost: Option<DateTime<Utc>>,
+}
+
+/// Records `lag` into `arrival_lag` when the event was stamped on arrival.
+fn record_lag(arrival_lag: &mut ArrivalLag, lag: Option<TimeDelta>) {
+    if let Some(lag) = lag {
+        arrival_lag.record(lag);
+    }
 }
 
 fn quoted_at(quote: DecisionQuote) -> Option<DateTime<Utc>> {
@@ -1589,11 +1586,12 @@ mod tests {
             ),
             crate::common::order::BrokerOrderId::new("broker-1".to_string()),
             symbol("AAA"),
-            (at("14:00:01"), at("14:00:04")),
+            at("14:00:01"),
+            at("14:00:04"),
             Shares::whole(1).unwrap(),
         );
         let horizon = MarkoutHorizon::from_seconds(2);
-        live.queue_fill_read(executed, horizon, (at("14:00:03"), at("14:00:06")));
+        live.queue_fill_read(executed, horizon, at("14:00:03"));
         live.lost(at("14:00:04"));
         live.receive(Vec::new(), at("14:00:08"), |_| {});
         let ready = live.take_ready_fill_reads();
@@ -1786,20 +1784,20 @@ mod tests {
         assert_eq!(live.late().total(), 0);
     }
 
-    /// A pause streamed before the stream subscribed is dropped and counted, leaving the name's first read free,
-    /// while one at or after the subscribe instant carries into the session and refuses it.
+    /// A pause streamed before the stream subscribed passes the decoder and is refused by the fold, the window's one
+    /// holder, leaving the name's first read free, while one at or after the subscribe instant carries into the
+    /// session and refuses it.
     #[test]
     fn test_a_pause_before_the_halt_window_is_ignored() {
         let subscribed = at("12:30:00");
         let first_read = |paused: &str| {
-            let mut decoder = Decoder::new(
+            let decoder = Decoder::new(
                 BTreeSet::from([symbol("AAA")]),
                 BTreeSet::new(),
                 quote_letters(),
                 TradeConditions::new(BTreeMap::new()),
                 at("13:30:00"),
             );
-            decoder.set_pause_window_start(subscribed);
             let tape = StreamedTape::new(at("13:30:00"));
             let mut undecoded = Tally::default();
             let frame = format!(
@@ -1815,10 +1813,12 @@ mod tests {
                 &mut RefusedCasts::default(),
             );
             let mut live = LiveFold::new(fold());
-            live.subscribed(subscribed, true);
+            live.subscribed(subscribed);
             let mut reads = Vec::new();
             live.receive(events, at("13:30:10"), |read| reads.push(read));
-            let dropped = undecoded
+            assert_eq!(undecoded.total(), 0);
+            let refused = live
+                .late()
                 .counts()
                 .iter()
                 .map(|(kind, count)| (*kind, count.get()))
@@ -1828,14 +1828,14 @@ mod tests {
                     .iter()
                     .map(|read| (read.at(), read.halted()))
                     .collect::<Vec<_>>(),
-                dropped,
+                refused,
             )
         };
         assert_eq!(
             first_read("12:29:59.999"),
             (
                 vec![(at("13:30:06"), HaltState::Trading)],
-                vec![(Undecoded::BeforeOpen, 1)]
+                vec![(Late::OutsideSession, 1)]
             )
         );
         assert_eq!(
@@ -2011,6 +2011,34 @@ mod tests {
         assert!(send_events(&sender, vec![event]).is_err());
     }
 
+    /// A folded event no stream stamped records no lag, and a stamped quote of a name the fold does not hold records
+    /// only that it was late.
+    #[test]
+    fn test_unstamped_and_non_member_events_record_no_lag() {
+        use crate::common::fold::arrival::LateKind;
+
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1000)],
+            at("14:00:01"),
+            |_| {},
+        );
+        assert!(matches!(
+            live.quotes().decision_quote(&symbol("AAA")),
+            DecisionQuote::Quoted(_)
+        ));
+        assert_eq!(live.take_arrival_lag(), None);
+
+        live.receive(
+            vec![quote("ZZZ", at("14:00:02"), 1000).with_arrived(at("14:00:02.040"))],
+            at("14:00:03"),
+            |_| {},
+        );
+        let tallied = live.take_arrival_lag().unwrap();
+        assert_eq!(tallied.count(), 0);
+        assert_eq!(tallied.late(), &BTreeMap::from([(LateKind::NotAMember, 1)]));
+    }
+
     /// Folding events stamped with arrival time tallies their arrival lag and late counts, resets on take, and uses
     /// the supplied arrival bounds for both reorder window and stale cutoffs.
     #[test]
@@ -2035,7 +2063,7 @@ mod tests {
         assert_eq!(bounds.stale_after(), TimeDelta::milliseconds(550));
 
         let mut live = LiveFold::with_bounds(fold(), bounds);
-        live.subscribed(at("13:20:00"), true);
+        live.subscribed(at("13:20:00"));
         assert_eq!(live.bounds(), bounds);
 
         let first = quote("AAA", at("13:30:01"), 1000)

@@ -6,10 +6,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::market::Symbol;
 use crate::common::order::{
-    ClientOrderId, DecisionQuote, FillId, Marked, MarkoutHorizon, MarkoutRead, OrderFilled,
+    ClientOrderId, DecisionQuote, Executed, FillId, Marked, MarkoutHorizon, MarkoutRead,
+    OrderFilled,
 };
 use crate::common::standing::SessionEnding;
-use crate::execution::Executed;
 
 /// A fill waiting for the instant its markout reads the touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +115,13 @@ struct Touch {
 }
 
 /// An executed order's touches over every instant one of its fills can be marked out at: from `opens`, the horizon
-/// after the earliest instant it could fill, to `closes`, the horizon after the broker reported it closed, so each
-/// fill read later is marked out at its own instant on the fold's clock.
+/// after the earliest instant it could fill, through `closes()`, the horizon after the broker reported it closed, so
+/// each fill read later is marked out at its own instant on the fold's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedFillRead {
     executed: Executed,
     horizon: MarkoutHorizon,
     opens: DateTime<Utc>,
-    closes: DateTime<Utc>,
     /// Where the fold already stood when the order was queued, if past `opens`; an instant before it is missed.
     missed_before: Option<DateTime<Utc>>,
     touches: Vec<Touch>,
@@ -136,6 +135,14 @@ impl CapturedFillRead {
 
     pub fn horizon(&self) -> MarkoutHorizon {
         self.horizon
+    }
+
+    /// The last instant whose touch is captured: the horizon after the broker reported the order closed, or `opens` when
+    /// that is later.
+    fn closes(&self) -> DateTime<Utc> {
+        self.horizon
+            .after(self.executed.closed_at())
+            .max(self.opens)
     }
 
     /// The first instant whose touch is captured: `opens`, or where the fold stood if it had passed it.
@@ -168,10 +175,10 @@ impl CapturedFillRead {
 
     fn complete(&self) -> bool {
         self.captured_through
-            .is_some_and(|captured| captured >= self.closes)
+            .is_some_and(|captured| captured >= self.closes())
             || self
                 .missed_before
-                .is_some_and(|missed| missed > self.closes)
+                .is_some_and(|missed| missed > self.closes())
     }
 
     /// The markout at `instant`: missed when the fold had passed it before the order was queued, the touch captured
@@ -206,20 +213,19 @@ pub(super) struct FillReadQueue {
 }
 
 impl FillReadQueue {
-    /// Queues `executed` to capture its touches from `opens` through `closes`; when `folded_through` has already
-    /// passed `opens`, the instants before it are missed, and past `closes` the order is ready at once.
+    /// Queues `executed` to capture its touches from `opens` through the horizon after its close; when `folded_through`
+    /// has already passed `opens`, the instants before it are missed, and past the span the order is ready at once.
     pub(super) fn push(
         &mut self,
         executed: Executed,
         horizon: MarkoutHorizon,
-        (opens, closes): (DateTime<Utc>, DateTime<Utc>),
+        opens: DateTime<Utc>,
         folded_through: Option<DateTime<Utc>>,
     ) {
         let read = CapturedFillRead {
             executed,
             horizon,
             opens,
-            closes,
             missed_before: folded_through.filter(|folded_through| opens < *folded_through),
             touches: Vec::new(),
             captured_through: None,
@@ -265,7 +271,7 @@ impl FillReadQueue {
 
     /// The earliest instant a pending order's span closes, if any.
     pub(super) fn next_due(&self) -> Option<DateTime<Utc>> {
-        self.pending.values().map(|read| read.closes).min()
+        self.pending.values().map(CapturedFillRead::closes).min()
     }
 
     /// Orders whose span the fold has crossed, still held until a broker read takes them.
@@ -417,7 +423,8 @@ mod tests {
             ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
             BrokerOrderId::new("broker-1".to_string()),
             symbol("AAA"),
-            (at(sent_at), at(closed_at)),
+            at(sent_at),
+            at(closed_at),
             Shares::whole(2).unwrap(),
         )
     }
@@ -434,12 +441,12 @@ mod tests {
                 since: at("14:01:00.3"),
             },
         };
-        let span = (at("14:01:00"), at("14:01:00.5"));
+        let opens = at("14:01:00");
         let mut queue = FillReadQueue::default();
         queue.push(
             executed("14:00:00", "14:00:00.5"),
             horizon(60),
-            span,
+            opens,
             Some(at("14:00:30")),
         );
         assert_eq!(queue.next_due(), Some(at("14:01:00.5")));
@@ -479,7 +486,7 @@ mod tests {
         queue.push(
             executed("14:00:00", "14:00:00.5"),
             horizon(60),
-            span,
+            opens,
             Some(at("14:01:00.2")),
         );
         queue.capture_due(at("14:01:01"), |_, _| second);
@@ -498,7 +505,7 @@ mod tests {
         queue.push(
             executed("14:00:00", "14:00:00.5"),
             horizon(60),
-            span,
+            opens,
             Some(at("14:01:01")),
         );
         let ready = queue.take_ready();
@@ -511,6 +518,71 @@ mod tests {
         );
         assert_eq!(queue.take_pending(), []);
     }
+
+    /// Every span comparison holds at equality: an order queued where the fold stands at `opens` misses nothing, a
+    /// capture at its first instant takes the touch, one at the horizon after the close readies it, and the instants
+    /// at the close and where the fold stood read; an instant before `opens`, the broker's clock behind the fold's,
+    /// reads the first touch, and an order queued with the fold at its close waits rather than readies.
+    #[test]
+    fn test_fill_read_span_boundaries_hold_at_equality() {
+        let first = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::NoneFolded,
+        };
+        let second = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::StreamLost {
+                since: at("14:01:00.3"),
+            },
+        };
+        let mut queue = FillReadQueue::default();
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            at("14:01:00"),
+            Some(at("14:01:00")),
+        );
+        let mut asked = Vec::new();
+        queue.capture_due(at("14:01:00"), |from, _| {
+            asked.push(from);
+            first
+        });
+        assert_eq!(asked, [at("14:01:00")]);
+        assert!(queue.ready().is_empty());
+        queue.capture_due(at("14:01:00.5"), |_, _| second);
+        let ready = queue.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.5")),
+            Some(Marked::Read { quote: second })
+        );
+        assert_eq!(
+            ready[0].marked_at(at("14:00:59")),
+            Some(Marked::Read { quote: first })
+        );
+
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            at("14:01:00"),
+            Some(at("14:01:00.2")),
+        );
+        queue.capture_due(at("14:01:00.5"), |_, _| second);
+        let ready = queue.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.2")),
+            Some(Marked::Read { quote: second })
+        );
+
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            at("14:01:00"),
+            Some(at("14:01:00.5")),
+        );
+        assert!(queue.ready().is_empty());
+        assert_eq!(queue.next_due(), Some(at("14:01:00.5")));
+    }
+
     /// A capture behind what was already captured, as before a late event, takes nothing, so a later touch never
     /// reaches back over instants an earlier one held.
     #[test]
@@ -527,7 +599,7 @@ mod tests {
         queue.push(
             executed("14:00:00", "14:00:00.5"),
             horizon(60),
-            (at("14:01:00"), at("14:01:00.5")),
+            at("14:01:00"),
             None,
         );
         queue.capture_due(at("14:01:00.4"), |_, _| held);

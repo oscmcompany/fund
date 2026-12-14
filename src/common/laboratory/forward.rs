@@ -535,14 +535,15 @@ pub struct Labeler {
     rule: HaltRule,
     /// The session's open, from which a halt known before it counts.
     open: DateTime<Utc>,
-    /// Pre-open pauses stamped before this instant are ignored; defaults to session midnight, or live subscribe time.
+    /// Pre-open pauses stamped before this instant are ignored: session midnight with no run, else the one set.
     pause_window_start: DateTime<Utc>,
     /// Per name, the horizon probes waiting on its next event.
     waiting: BTreeMap<Symbol, Vec<Waiting>>,
 }
 
 impl Labeler {
-    /// A labeler of `session`, measuring each index return against SPY.
+    /// A labeler of `session` with no journaled run, measuring each index return against SPY and keeping pre-open
+    /// pauses from `TradingSession::unjournaled_pause_window_start`.
     pub fn new(
         horizons: &ForwardHorizons,
         resting: RestingWindow,
@@ -552,7 +553,7 @@ impl Labeler {
         let (open, close) = session.hours();
         Self {
             open,
-            pause_window_start: session.date().midnight(),
+            pause_window_start: session.unjournaled_pause_window_start(),
             resting,
             last_read: last_read(close),
             index: IndexName::Spy.symbol(),

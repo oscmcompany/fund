@@ -2776,6 +2776,7 @@ mod tests {
             crate::laboratory::tape::tests::file(crate::common::storage::TickProvider::Alpaca, &[]),
             crate::common::storage::TickProvider::Alpaca,
             &trading,
+            trading.unjournaled_pause_window_start(),
             &members_one,
             &crate::laboratory::tape::tests::quote_letters(),
         )

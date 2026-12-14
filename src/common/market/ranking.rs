@@ -120,13 +120,13 @@ impl Screened {
 
 /// A session's ranked names, of which there is at least one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Universe {
+pub struct Ranking {
     session: SessionDate,
     members: Vec<Member>,
     screened: Screened,
 }
 
-impl Universe {
+impl Ranking {
     pub fn session(&self) -> SessionDate {
         self.session
     }
@@ -142,7 +142,7 @@ impl Universe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum UniverseRefusal {
+pub enum RankingRefusal {
     #[error("{symbol}'s bar is {interval}, not daily")]
     NotDaily {
         symbol: Symbol,
@@ -182,9 +182,9 @@ pub fn rank_session<'a>(
     daily_bars: impl IntoIterator<Item = &'a TradeBar>,
     details: &DetailsSnapshot,
     admission: Admission,
-) -> Result<Universe, UniverseRefusal> {
+) -> Result<Ranking, RankingRefusal> {
     if details.as_of() >= session {
-        return Err(UniverseRefusal::DetailsNotBeforeSession {
+        return Err(RankingRefusal::DetailsNotBeforeSession {
             as_of: details.as_of(),
             session,
         });
@@ -198,21 +198,21 @@ pub fn rank_session<'a>(
     let mut seen: BTreeSet<(&Symbol, SessionDate)> = BTreeSet::new();
     for bar in daily_bars {
         if bar.interval() != BarInterval::OneDay {
-            return Err(UniverseRefusal::NotDaily {
+            return Err(RankingRefusal::NotDaily {
                 symbol: bar.symbol().clone(),
                 interval: bar.interval(),
             });
         }
         let bar_session = SessionDate::at(bar.timestamp());
         if bar_session >= session {
-            return Err(UniverseRefusal::Lookahead {
+            return Err(RankingRefusal::Lookahead {
                 symbol: bar.symbol().clone(),
                 bar_session,
                 session,
             });
         }
         if !seen.insert((bar.symbol(), bar_session)) {
-            return Err(UniverseRefusal::RepeatedBar {
+            return Err(RankingRefusal::RepeatedBar {
                 symbol: bar.symbol().clone(),
                 bar_session,
             });
@@ -225,7 +225,7 @@ pub fn rank_session<'a>(
     let mut described: BTreeMap<&Symbol, &SecurityDetails> = BTreeMap::new();
     for detail in details.details() {
         if described.insert(detail.symbol(), detail).is_some() {
-            return Err(UniverseRefusal::RepeatedDetails {
+            return Err(RankingRefusal::RepeatedDetails {
                 symbol: detail.symbol().clone(),
             });
         }
@@ -248,7 +248,7 @@ pub fn rank_session<'a>(
         }
     }
     if ranked.len() > usize::from(u16::MAX) {
-        return Err(UniverseRefusal::TooManyNames {
+        return Err(RankingRefusal::TooManyNames {
             admitted: ranked.len(),
         });
     }
@@ -266,8 +266,8 @@ pub fn rank_session<'a>(
         })
         .collect();
     match members.is_empty() {
-        true => Err(UniverseRefusal::Empty { screened }),
-        false => Ok(Universe {
+        true => Err(RankingRefusal::Empty { screened }),
+        false => Ok(Ranking {
             session,
             members,
             screened,
@@ -351,7 +351,7 @@ mod tests {
         )
     }
 
-    fn symbols(universe: &Universe) -> Vec<&str> {
+    fn symbols(universe: &Ranking) -> Vec<&str> {
         universe
             .members()
             .iter()
@@ -459,7 +459,7 @@ mod tests {
         };
         assert_eq!(
             build(&[bar("AAA", session(6, 16), 1)], session(6, 13)),
-            Err(UniverseRefusal::Lookahead {
+            Err(RankingRefusal::Lookahead {
                 symbol: symbol("AAA"),
                 bar_session: session(6, 16),
                 session: session(6, 16),
@@ -467,7 +467,7 @@ mod tests {
         );
         assert_eq!(
             build(&[], session(6, 16)),
-            Err(UniverseRefusal::DetailsNotBeforeSession {
+            Err(RankingRefusal::DetailsNotBeforeSession {
                 as_of: session(6, 16),
                 session: session(6, 16),
             })
@@ -481,7 +481,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             build(&[minute], session(6, 13)),
-            Err(UniverseRefusal::NotDaily {
+            Err(RankingRefusal::NotDaily {
                 symbol: symbol("AAA"),
                 interval: BarInterval::OneMinute,
             })
@@ -491,7 +491,7 @@ mod tests {
                 &[bar("AAA", session(5, 2), 1), bar("AAA", session(5, 2), 2)],
                 session(6, 13)
             ),
-            Err(UniverseRefusal::RepeatedBar {
+            Err(RankingRefusal::RepeatedBar {
                 symbol: symbol("AAA"),
                 bar_session: session(5, 2),
             })
@@ -507,13 +507,13 @@ mod tests {
                 &DetailsSnapshot::new(session(6, 13), twice.to_vec()),
                 Admission::CommonStocks,
             ),
-            Err(UniverseRefusal::RepeatedDetails {
+            Err(RankingRefusal::RepeatedDetails {
                 symbol: symbol("AAA"),
             })
         );
         assert_eq!(
             build(&[bar("BBB", session(5, 2), 1)], session(6, 13)),
-            Err(UniverseRefusal::Empty {
+            Err(RankingRefusal::Empty {
                 screened: Screened::new(1, 1, 0).unwrap(),
             })
         );
@@ -588,7 +588,7 @@ mod tests {
             prop_assert_eq!(build(&bars), build(&reversed));
             let every = match build(&bars) {
                 Ok(every) => every,
-                Err(UniverseRefusal::Empty { screened }) => {
+                Err(RankingRefusal::Empty { screened }) => {
                     prop_assert_eq!(screened.traded(), screened.not_admitted());
                     return Ok(());
                 }

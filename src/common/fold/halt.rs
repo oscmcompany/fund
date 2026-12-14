@@ -492,6 +492,35 @@ mod tests {
         assert_eq!(halt.printed(instant(41), rule), None);
     }
 
+    /// With no declared rule a pause no resumption code closes holds through a firm quote ten minutes into it, a
+    /// five-minute silence reads as trading, and a declared rule folds as itself.
+    #[test]
+    fn test_an_unforecast_fold_holds_an_unresumed_pause_and_reads_no_silence() {
+        let mut paused = NameHalt::default();
+        paused.halt(instant(0), instant(0), Halt::Paused);
+        assert_eq!(
+            paused.firm_quote(instant(600), FoldHalts::Unforecast).code,
+            None
+        );
+        assert_eq!(
+            paused.at(instant(600), FoldHalts::Unforecast),
+            HaltState::Halted(HaltSignal::Condition)
+        );
+        let mut quiet = NameHalt::default();
+        quiet.printed(instant(0), FoldHalts::Unforecast);
+        assert_eq!(
+            quiet.at(instant(300), FoldHalts::Unforecast),
+            HaltState::Trading
+        );
+        assert_eq!(
+            quiet
+                .firm_quote(instant(300), FoldHalts::Unforecast)
+                .silence,
+            None
+        );
+        assert_eq!(FoldHalts::from(gap(30)), FoldHalts::Declared(gap(30)));
+    }
+
     #[test]
     fn test_each_rule_is_spelled_and_read_back() {
         let spelled = [conditions(60), gap(30)].map(|rule| rule.to_string());

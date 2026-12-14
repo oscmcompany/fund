@@ -3,68 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::TimeDelta;
 
-use crate::broker::{Broker, BrokerOrderId};
-use crate::common::market::{Shares, Symbol};
+use crate::broker::Broker;
+use crate::common::market::Shares;
 use crate::common::order::{
-    BrokerFailure, ClientOrderId, FillsUnmatchedCause, OrderFilled, OrderFillsUnmatched,
+    BrokerFailure, ClientOrderId, Executed, FillsUnmatchedCause, OrderFilled, OrderFillsUnmatched,
 };
-
-/// An order followed to its close having executed `executed`, whose fills are read on the fold's clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Executed {
-    id: ClientOrderId,
-    order: BrokerOrderId,
-    symbol: Symbol,
-    sent_at: DateTime<Utc>,
-    /// When the broker reported the order closed, so no fill of it is stamped later.
-    closed_at: DateTime<Utc>,
-    executed: Shares,
-}
-
-impl Executed {
-    pub fn new(
-        id: ClientOrderId,
-        order: BrokerOrderId,
-        symbol: Symbol,
-        (sent_at, closed_at): (DateTime<Utc>, DateTime<Utc>),
-        executed: Shares,
-    ) -> Self {
-        Self {
-            id,
-            order,
-            symbol,
-            sent_at,
-            closed_at,
-            executed,
-        }
-    }
-
-    pub fn id(&self) -> ClientOrderId {
-        self.id
-    }
-
-    pub fn order(&self) -> &BrokerOrderId {
-        &self.order
-    }
-
-    pub fn symbol(&self) -> &Symbol {
-        &self.symbol
-    }
-
-    pub fn sent_at(&self) -> DateTime<Utc> {
-        self.sent_at
-    }
-
-    pub fn closed_at(&self) -> DateTime<Utc> {
-        self.closed_at
-    }
-
-    pub fn executed(&self) -> Shares {
-        self.executed
-    }
-}
 
 /// One order's newly read fills from a single broker query and why its cumulative fills still do not account for its
 /// execution, if they do not.
@@ -95,7 +40,7 @@ pub async fn read_fills_once(
     orders: &[(&Executed, &[OrderFilled], u32)],
 ) -> BTreeMap<ClientOrderId, FillReadOutcome> {
     // The broker reads `after` to the whole second, so the read starts a second early and covers every order.
-    let Some(after) = orders.iter().map(|(order, _, _)| order.sent_at).min() else {
+    let Some(after) = orders.iter().map(|(order, _, _)| order.sent_at()).min() else {
         return BTreeMap::new();
     };
     let read = broker.fills_after(after - TimeDelta::seconds(1)).await;
@@ -106,12 +51,12 @@ pub async fn read_fills_once(
             Ok(fills) => fills,
             Err(error) => {
                 outcomes.insert(
-                    order.id,
+                    order.id(),
                     FillReadOutcome {
                         added: Vec::new(),
                         unmatched: Some(OrderFillsUnmatched::new(
-                            order.id,
-                            order.executed,
+                            order.id(),
+                            order.executed(),
                             FillsUnmatchedCause::Unread(BrokerFailure::from(error)),
                         )),
                     },
@@ -120,12 +65,12 @@ pub async fn read_fills_once(
             }
         };
         let mut added: Vec<OrderFilled> = Vec::new();
-        for fill in fills.iter().filter(|fill| *fill.order() == order.order) {
+        for fill in fills.iter().filter(|fill| fill.order() == order.order()) {
             if seen.iter().all(|known| known.fill_id() != fill.id())
                 && added.iter().all(|known| known.fill_id() != fill.id())
             {
                 added.push(OrderFilled::new(
-                    order.id,
+                    order.id(),
                     fill.id().clone(),
                     fill.fill().filled_against(),
                     fill.fill().shares(),
@@ -140,7 +85,7 @@ pub async fn read_fills_once(
                 sum.checked_plus(fill.shares())
             });
         let cause = match summed {
-            Some(total) => match total.cmp(&order.executed) {
+            Some(total) => match total.cmp(&order.executed()) {
                 std::cmp::Ordering::Equal => None,
                 std::cmp::Ordering::Less => Some(FillsUnmatchedCause::Short { read: total, reads }),
                 std::cmp::Ordering::Greater => {
@@ -152,8 +97,8 @@ pub async fn read_fills_once(
             }),
         };
         let unmatched =
-            cause.map(|cause| OrderFillsUnmatched::new(order.id, order.executed, cause));
-        outcomes.insert(order.id, FillReadOutcome { added, unmatched });
+            cause.map(|cause| OrderFillsUnmatched::new(order.id(), order.executed(), cause));
+        outcomes.insert(order.id(), FillReadOutcome { added, unmatched });
     }
     outcomes
 }

@@ -431,17 +431,20 @@ impl SessionTape {
 }
 
 /// `provider`'s quotes and trades of `members` over `session`, read whole from the archive's ticks family, with the
-/// conditions table that places each print's codes or letters.
+/// conditions table that places each print's codes or letters and pre-open pauses kept from `pause_window_start`.
 pub async fn session_tape(
     archive: &Bucket,
     provider: TickProvider,
     session: &TradingSession,
+    pause_window_start: DateTime<Utc>,
     members: &Members,
     conditions: &TapeConditions,
 ) -> Result<SessionTape, TapeRefusal> {
-    SessionFiles::fetch(archive, provider, session)
-        .await?
-        .tape(members, conditions)
+    SessionFiles::fetch(archive, provider, session).await?.tape(
+        members,
+        conditions,
+        pause_window_start,
+    )
 }
 
 /// One session's quotes and trades files in a provider's spelling, read whole from the archive's ticks family once and
@@ -477,24 +480,16 @@ impl SessionFiles {
         })
     }
 
-    /// The tape of `members` alone from the held files, as `merged_tape` builds it.
+    /// The tape of `members` alone from the held files, as `merged_tape` builds it, keeping pre-open pauses from
+    /// `pause_window_start`: `journal::pause_window_start` over a run the trader journaled, so the replay folds the
+    /// pauses that run's live fold kept, or `TradingSession::unjournaled_pause_window_start` where no run exists.
     pub fn tape(
-        &self,
-        members: &Members,
-        conditions: &TapeConditions,
-    ) -> Result<SessionTape, TapeRefusal> {
-        self.tape_from(members, conditions, self.session.date().midnight())
-    }
-
-    /// As `tape`, keeping pre-open pauses from `pause_window_start`, which `journal::pause_window_start` reads from a
-    /// run the trader journaled so the replay folds the pauses that run's live fold kept.
-    pub fn tape_from(
         &self,
         members: &Members,
         conditions: &TapeConditions,
         pause_window_start: DateTime<Utc>,
     ) -> Result<SessionTape, TapeRefusal> {
-        merged_tape_from(
+        merged_tape(
             self.quotes.clone(),
             self.trades.clone(),
             self.provider,
@@ -1245,14 +1240,16 @@ fn whole_quotes(
     Ok(quote_events(rows, noted))
 }
 
-/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions from session midnight
-/// onward, from a cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue
-/// at the participant's where one is kept and usable (else the SIP's), an instant's updates in the tape's order (bid,
-/// ask, bid size, ask size), closed by a `Clock` at the close.
+/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions from
+/// `pause_window_start` onward (as `SessionFiles::tape` chooses it), from a cleaned quotes file in `provider`'s
+/// spelling, each known at the SIP's stamp and stamped by the venue at the participant's where one is kept and usable
+/// (else the SIP's), an instant's updates in the tape's order (bid, ask, bid size, ask size), closed by a `Clock` at
+/// the close.
 pub fn quote_tape(
     file: Bytes,
     provider: TickProvider,
     session: &TradingSession,
+    pause_window_start: DateTime<Utc>,
     members: &Members,
     listing: &QuoteLetters,
 ) -> Result<SessionTape, TapeRefusal> {
@@ -1261,7 +1258,7 @@ pub fn quote_tape(
         file,
         provider,
         session,
-        session.date().midnight(),
+        pause_window_start,
         &spelled(members),
         listing,
         &mut quoted,
@@ -1276,27 +1273,6 @@ pub fn quote_tape(
 /// `quote_tape` with the members' prints from a cleaned trades file merged in, stamped as quotes are and classified by
 /// `conditions`, in `merged`'s order.
 pub fn merged_tape(
-    quotes: Bytes,
-    trades: Bytes,
-    provider: TickProvider,
-    session: &TradingSession,
-    members: &Members,
-    conditions: &TapeConditions,
-) -> Result<SessionTape, TapeRefusal> {
-    merged_tape_from(
-        quotes,
-        trades,
-        provider,
-        session,
-        session.date().midnight(),
-        members,
-        conditions,
-    )
-}
-
-/// As `merged_tape`, keeping pre-open pauses from `pause_window_start` onward (such as a live stream's journaled
-/// subscribe instant).
-pub fn merged_tape_from(
     quotes: Bytes,
     trades: Bytes,
     provider: TickProvider,
@@ -1585,6 +1561,7 @@ pub(crate) mod tests {
             conditioned_file(TickProvider::Alpaca, &rows, 2, &[Some("C:Y"), Some("C:R")]),
             TickProvider::Alpaca,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -1647,6 +1624,7 @@ pub(crate) mod tests {
             conditioned_file(TickProvider::Alpaca, &rows, 2, &conditions),
             TickProvider::Alpaca,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -1732,6 +1710,7 @@ pub(crate) mod tests {
             conditioned_file(TickProvider::Massive, &rows, 2, &conditions),
             TickProvider::Massive,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -1779,7 +1758,7 @@ pub(crate) mod tests {
     /// Replay starting from a live subscription instant excludes pre-open pauses before that instant and keeps those
     /// at or after it.
     #[test]
-    fn test_merged_tape_from_respects_pause_window_start() {
+    fn test_merged_tape_respects_pause_window_start() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
             (
                 raw,
@@ -1796,7 +1775,7 @@ pub(crate) mod tests {
         ];
         let quote_conditions = [Some("43"), Some("43"), Some("16"), Some("1")];
         let quotes = conditioned_file(TickProvider::Massive, &rows, 2, &quote_conditions);
-        let tape = merged_tape_from(
+        let tape = merged_tape(
             quotes,
             trades_file(TickProvider::Massive, &[]),
             TickProvider::Massive,
@@ -1833,6 +1812,99 @@ pub(crate) mod tests {
                 ("clock", "", 0),
             ]
         );
+    }
+
+    /// A replay of a run reads the pause window that run journaled: a pause before its `stream_subscribed` is not
+    /// folded, so the name opens unhalted as it did live, while the same tape with no record keeps the predated hour
+    /// before the open and opens the name halted.
+    #[test]
+    fn test_a_replay_opens_a_name_as_the_runs_subscription_left_it() {
+        use crate::common::fold::halt::{HaltSignal, HaltState};
+        use crate::common::journal::{Observation, Subscription, pause_window_start};
+        let row = |milliseconds: i64| -> Row {
+            (
+                "AAA",
+                Some(milliseconds),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows = [row(-30_000), row(0)];
+        let files = SessionFiles {
+            provider: TickProvider::Massive,
+            session: session(),
+            quotes: conditioned_file(TickProvider::Massive, &rows, 2, &[Some("43"), Some("1")]),
+            trades: trades_file(TickProvider::Massive, &[]),
+        };
+        let first_read = |run: &[Observation]| {
+            let opens = pause_window_start(run, instant(0));
+            let tape = files.tape(&members(), &conditions(), opens).unwrap();
+            let point_in_time = PointInTime::new(
+                ReadDelay::from_milliseconds(500),
+                EntryWindow::new(0, 389),
+                Horizon::Close,
+                KnownAtSource::SipStamp,
+            );
+            let mut fold =
+                EventFold::open_from(&session(), point_in_time, members(), halts(), opens).unwrap();
+            let mut reads = Vec::new();
+            for event in tape.events() {
+                fold.apply(event, |read| reads.push(read)).unwrap();
+            }
+            reads
+                .first()
+                .map(|read| (read.at(), read.halted()))
+                .unwrap()
+        };
+        let run = [Observation::StreamSubscribed(Subscription::new(instant(
+            -20_000,
+        )))];
+        assert_eq!(first_read(&run), (instant(500), HaltState::Trading));
+        assert_eq!(
+            first_read(&[]),
+            (instant(500), HaltState::Halted(HaltSignal::Condition))
+        );
+    }
+
+    /// A subscription after the open keeps every quote from the open on, refusing only the pause before it.
+    #[test]
+    fn test_a_subscription_after_the_open_keeps_the_sessions_quotes() {
+        let row = |milliseconds: i64| -> Row {
+            (
+                "AAA",
+                Some(milliseconds),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows = [row(-60_000), row(1_000), row(130_000)];
+        let quote_conditions = [Some("43"), Some("1"), Some("1")];
+        let tape = merged_tape(
+            conditioned_file(TickProvider::Massive, &rows, 2, &quote_conditions),
+            trades_file(TickProvider::Massive, &[]),
+            TickProvider::Massive,
+            &session(),
+            instant(120_000),
+            &members(),
+            &conditions(),
+        )
+        .unwrap();
+        let shape: Vec<(&str, i64)> = tape
+            .events()
+            .iter()
+            .map(|event| match event {
+                FoldEvent::Quote(update) => {
+                    ("quote", (update.known_at() - instant(0)).num_milliseconds())
+                }
+                FoldEvent::Halt(update) => (
+                    <&str>::from(update.halt()),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Print(_) | FoldEvent::Depth(_) => ("other", 0),
+                FoldEvent::Clock(_) => ("clock", 0),
+            })
+            .collect();
+        assert_eq!(shape, [("quote", 1_000), ("quote", 130_000), ("clock", 0)]);
     }
 
     /// Rows of one instant and name with equal sides order by class, as the stream's events do, never by the
@@ -1909,6 +1981,7 @@ pub(crate) mod tests {
             conditioned_file(TickProvider::Massive, &rows, 2, &conditions),
             TickProvider::Massive,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -2126,6 +2199,7 @@ pub(crate) mod tests {
             file(TickProvider::Massive, &rows),
             TickProvider::Massive,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -2190,6 +2264,7 @@ pub(crate) mod tests {
             file(TickProvider::Alpaca, &rows),
             TickProvider::Alpaca,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -2223,6 +2298,7 @@ pub(crate) mod tests {
                 file(TickProvider::Massive, &[row]),
                 TickProvider::Massive,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 &members(),
                 &quote_letters(),
             )
@@ -2301,6 +2377,7 @@ pub(crate) mod tests {
                 ),
                 TickProvider::Massive,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 &members(),
                 &quote_letters()
             ),
@@ -2311,6 +2388,7 @@ pub(crate) mod tests {
                 file(TickProvider::Alpaca, &rows),
                 TickProvider::Massive,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 &members(),
                 &quote_letters()
             ),
@@ -2389,6 +2467,7 @@ pub(crate) mod tests {
             file(TickProvider::Massive, &rows),
             TickProvider::Massive,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &quote_letters(),
         )
@@ -2637,6 +2716,7 @@ pub(crate) mod tests {
             trades_file(provider, prints),
             provider,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &conditions(),
         )
@@ -2710,12 +2790,13 @@ pub(crate) mod tests {
             };
             let rest: Vec<&str> = SHARDED.into_iter().filter(|raw| !names.contains(raw)).collect();
             for members in [shard(&names), shard(&rest)] {
-                let built = held.tape(&members, &conditions()).unwrap();
+                let built = held.tape(&members, &conditions(), session().unjournaled_pause_window_start()).unwrap();
                 let own = merged_tape(
                     file(provider, &quotes),
                     trades_file(provider, &prints),
                     provider,
                     &session(),
+                    session().unjournaled_pause_window_start(),
                     &members,
                     &conditions(),
                 )
@@ -2978,6 +3059,7 @@ pub(crate) mod tests {
                 grouped_trades_file(TickProvider::Massive, &prints, group_rows),
                 TickProvider::Massive,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 &members(),
                 &conditions(),
             )

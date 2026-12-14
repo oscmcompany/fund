@@ -152,6 +152,20 @@ pub fn refused_before_open(
         .is_some()
 }
 
+/// Whether the fold refuses `event`, known at `known_at`, as outside a session opening at `open` whatever its pause
+/// window: a quote or print before the open, never a pause or resumption.
+pub fn refused_outside_session_before_open(
+    event: &FoldEvent,
+    known_at: DateTime<Utc>,
+    open: DateTime<Utc>,
+) -> bool {
+    // A window opened at the earliest instant refuses no pause, leaving only the session's own refusal.
+    match Opening::of(event).refuses(known_at, open, DateTime::<Utc>::MIN_UTC) {
+        Some(BeforeOpen::OutsideSession) => true,
+        Some(BeforeOpen::BeforeHaltWindow) | None => false,
+    }
+}
+
 /// A read waiting for its instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DueRead {
@@ -265,7 +279,8 @@ pub struct EventFold {
     point_in_time: PointInTime,
     halts: FoldHalts,
     hours: (DateTime<Utc>, DateTime<Utc>),
-    /// Pre-open pauses stamped before this instant are refused; defaults to session midnight, or live subscribe time.
+    /// Pre-open pauses stamped before this instant are refused: the run's first subscription, or session midnight
+    /// with no run.
     pause_window_start: DateTime<Utc>,
     entry_window: (DateTime<Utc>, DateTime<Utc>),
     members: Members,
@@ -279,9 +294,9 @@ pub struct EventFold {
 }
 
 impl EventFold {
-    /// A fold of `session` reading halts under `halts` with every pre-open pause from session midnight onward,
-    /// refusing an empty entry window on the session, a context built for another session, or a market set selected
-    /// for another session.
+    /// A fold of `session` reading halts under `halts` with no journaled run, keeping pre-open pauses from
+    /// `TradingSession::unjournaled_pause_window_start`, refusing an empty entry window on the session, a context built
+    /// for another session, or a market set selected for another session.
     pub fn open(
         session: &TradingSession,
         point_in_time: PointInTime,
@@ -293,7 +308,7 @@ impl EventFold {
             point_in_time,
             members,
             halts,
-            session.date().midnight(),
+            session.unjournaled_pause_window_start(),
         )
     }
 
@@ -345,7 +360,7 @@ impl EventFold {
         self.pause_window_start
     }
 
-    /// Sets the start of the pre-open pause window once a live stream subscribes.
+    /// Sets the start of the pre-open pause window once a live stream first subscribes, the one place it is held.
     pub fn set_pause_window_start(&mut self, start: DateTime<Utc>) {
         self.pause_window_start = start;
     }

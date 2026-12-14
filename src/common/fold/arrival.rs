@@ -1,22 +1,49 @@
 //! Observed arrival lag of streamed events (`arrived - known_at`) and the reorder window and stale-read bound derived
 //! from its high quantiles over prior sessions' journaled lag, the bounds journaled at session open.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 
 use super::timing::ModelReadDelay;
+use crate::common::journal::{Observation, ReadLine, observations};
 use crate::common::monoid::Monoid;
+use crate::common::time::SessionDate;
+
+/// The last bucket's upper bound in microseconds (one minute), and the overflow bucket's lag when no positive maximum is
+/// held.
+const LAST_BUCKET_UPPER_BOUND_MICROSECONDS: u64 = 60_000_000;
 
 /// Upper bounds in microseconds for arrival-lag histogram buckets; lags past the last land in `OVERFLOW_BUCKET`.
 const BUCKET_UPPER_BOUNDS_MICROSECONDS: [u64; 23] = [
-    0, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 150_000, 200_000, 250_000, 300_000,
-    400_000, 500_000, 750_000, 1_000_000, 1_500_000, 2_000_000, 3_000_000, 5_000_000, 10_000_000,
-    30_000_000, 60_000_000,
+    0,
+    1_000,
+    2_000,
+    5_000,
+    10_000,
+    20_000,
+    50_000,
+    100_000,
+    150_000,
+    200_000,
+    250_000,
+    300_000,
+    400_000,
+    500_000,
+    750_000,
+    1_000_000,
+    1_500_000,
+    2_000_000,
+    3_000_000,
+    5_000_000,
+    10_000_000,
+    30_000_000,
+    LAST_BUCKET_UPPER_BOUND_MICROSECONDS,
 ];
 
-/// Bucket key for lags exceeding `BUCKET_UPPER_BOUNDS_MICROSECONDS`'s last entry (one minute).
+/// Bucket key for lags exceeding `LAST_BUCKET_UPPER_BOUND_MICROSECONDS`.
 const OVERFLOW_BUCKET: u64 = u64::MAX;
 
 /// Why a streamed event did not fold where it belonged, by kind, journaled beside the arrival lag distribution.
@@ -51,11 +78,59 @@ pub enum LateKind {
     Misplaced,
 }
 
+/// The quantile the reorder window is set at.
+pub const WINDOW_QUANTILE: Quantile = Quantile::constant(99, 100);
+
+/// The quantile the stale-read bound adds to the read delay.
+pub const STALE_QUANTILE: Quantile = Quantile::constant(999, 1_000);
+
+/// A quantile level `numerator / denominator`, held above zero and at most one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quantile {
+    numerator: u64,
+    denominator: u64,
+}
+
+/// Why a ratio is not a quantile level, with the ratio refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QuantileRefusal {
+    #[error("quantile {numerator}/{denominator} is not above zero")]
+    NotAboveZero { numerator: u64, denominator: u64 },
+    #[error("quantile {numerator}/{denominator} is above one")]
+    AboveOne { numerator: u64, denominator: u64 },
+}
+
+impl Quantile {
+    pub const fn new(numerator: u64, denominator: u64) -> Result<Self, QuantileRefusal> {
+        match (numerator == 0, numerator > denominator) {
+            (true, true | false) => Err(QuantileRefusal::NotAboveZero {
+                numerator,
+                denominator,
+            }),
+            (false, true) => Err(QuantileRefusal::AboveOne {
+                numerator,
+                denominator,
+            }),
+            (false, false) => Ok(Self {
+                numerator,
+                denominator,
+            }),
+        }
+    }
+
+    /// A level fixed in source, refused at compile time when the ratio is invalid.
+    const fn constant(numerator: u64, denominator: u64) -> Self {
+        match Self::new(numerator, denominator) {
+            Ok(quantile) => quantile,
+            Err(_) => panic!("a quantile constant is above zero and at most one"),
+        }
+    }
+}
+
 /// Bucketed microsecond arrival lag (`arrived - known_at`) of events folded or refused out of order, and late counts; a
 /// commutative monoid so per-bar records fold across runs and sessions without losing quantile accuracy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArrivalLag {
-    count: u64,
     min_microseconds: Option<i64>,
     max_microseconds: Option<i64>,
     /// Counts keyed by bucket upper bound in microseconds (`u64::MAX` for lags past one minute).
@@ -107,7 +182,6 @@ impl ArrivalLag {
                     true => i64::MIN,
                     false => i64::MAX,
                 });
-        self.count = self.count.saturating_add(1);
         self.min_microseconds = Some(
             self.min_microseconds
                 .map_or(microseconds, |existing| existing.min(microseconds)),
@@ -127,12 +201,15 @@ impl ArrivalLag {
         *entry = entry.saturating_add(1);
     }
 
+    /// Lags recorded, the sum of the buckets.
     pub fn count(&self) -> u64 {
-        self.count
+        self.buckets
+            .values()
+            .fold(0_u64, |total, count| total.saturating_add(*count))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0 && self.late.is_empty()
+        self.buckets.is_empty() && self.late.is_empty()
     }
 
     pub fn min_microseconds(&self) -> Option<i64> {
@@ -151,24 +228,30 @@ impl ArrivalLag {
         &self.late
     }
 
-    /// Upper bound of the bucket holding the `numerator / denominator` quantile (e.g., `99, 100` for p99), using exact
-    /// ceiling rank so the quantile never understates observed lag; `None` when empty or the ratio is invalid.
-    pub fn quantile(&self, numerator: u64, denominator: u64) -> Option<TimeDelta> {
-        if self.count == 0 || denominator == 0 || numerator == 0 || numerator > denominator {
-            return None;
-        }
-        let target =
-            (u128::from(self.count) * u128::from(numerator)).div_ceil(u128::from(denominator));
+    /// Upper bound of the bucket holding `level`, using exact ceiling rank so the quantile never understates observed
+    /// lag; `None` when no lag was recorded.
+    pub fn quantile(&self, level: Quantile) -> Option<TimeDelta> {
+        self.quantiles([level]).map(|[quantile]| quantile)
+    }
+
+    /// Each of `levels` as `quantile` reads it, all or none.
+    pub fn quantiles<const N: usize>(&self, levels: [Quantile; N]) -> Option<[TimeDelta; N]> {
+        NonZeroU64::new(self.count()).map(|count| levels.map(|level| self.ranked(count, level)))
+    }
+
+    fn ranked(&self, count: NonZeroU64, level: Quantile) -> TimeDelta {
+        let target = (u128::from(count.get()) * u128::from(level.numerator))
+            .div_ceil(u128::from(level.denominator));
         let mut seen = 0_u128;
         let mut last_bound = 0_u64;
         for (&bound, &bucket_count) in &self.buckets {
             seen += u128::from(bucket_count);
             last_bound = bound;
             if seen >= target {
-                return Some(bound_to_delta(bound, self.max_microseconds));
+                return bound_to_delta(bound, self.max_microseconds);
             }
         }
-        Some(bound_to_delta(last_bound, self.max_microseconds))
+        bound_to_delta(last_bound, self.max_microseconds)
     }
 }
 
@@ -188,7 +271,7 @@ fn bound_to_delta(bound: u64, max_microseconds: Option<i64>) -> TimeDelta {
     let microseconds = match bound {
         OVERFLOW_BUCKET => max_microseconds
             .filter(|&max| max > 0)
-            .unwrap_or(60_000_000),
+            .unwrap_or(LAST_BUCKET_UPPER_BOUND_MICROSECONDS as i64),
         other => i64::try_from(other).unwrap_or(i64::MAX),
     };
     TimeDelta::microseconds(microseconds)
@@ -200,7 +283,6 @@ impl Monoid for ArrivalLag {
     }
 
     fn combine(mut self, other: Self) -> Self {
-        self.count = self.count.saturating_add(other.count);
         self.min_microseconds = match (self.min_microseconds, other.min_microseconds) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -223,11 +305,99 @@ impl Monoid for ArrivalLag {
     }
 }
 
+/// Up to `lookback` of `listed`'s sessions before `today`, newest first, each once.
+pub fn prior_sessions(
+    today: SessionDate,
+    listed: impl IntoIterator<Item = SessionDate>,
+    lookback: usize,
+) -> Vec<SessionDate> {
+    let prior: BTreeSet<SessionDate> = listed
+        .into_iter()
+        .filter(|session| *session < today)
+        .collect();
+    prior.into_iter().rev().take(lookback).collect()
+}
+
+/// One session's journaled arrival lag, every `ArrivalLagRead` record in `lines` combined.
+pub fn session_arrival_lag(lines: &[ReadLine]) -> ArrivalLag {
+    let mut session = ArrivalLag::empty();
+    observations(lines, |_, observation| match observation {
+        Observation::ArrivalLagRead(lag) => {
+            session = std::mem::take(&mut session).combine(lag);
+        }
+        Observation::ConfigurationResolved(_)
+        | Observation::PartitionWritten(_)
+        | Observation::PartitionFailed(_)
+        | Observation::ConditionsWritten(_)
+        | Observation::TicksCopied(_)
+        | Observation::TicksFound(_)
+        | Observation::TicksDeleted(_)
+        | Observation::HealFinished(_)
+        | Observation::ArchiveSurveyed(_)
+        | Observation::ViewsChecked(_)
+        | Observation::DatasetRead(_)
+        | Observation::ExperimentRan(_)
+        | Observation::QuestionDeclared(_)
+        | Observation::VerdictReached(_)
+        | Observation::OrderSubmitted(_)
+        | Observation::OrderAcknowledged(_)
+        | Observation::OrderClosed(_)
+        | Observation::OrderFilled(_)
+        | Observation::FillUncosted(_)
+        | Observation::OrderFillsUnmatched(_)
+        | Observation::OrderRefused(_)
+        | Observation::OrderUnresolved(_)
+        | Observation::OrderGuarded(_)
+        | Observation::TradabilityRead(_)
+        | Observation::TradabilityUnread(_)
+        | Observation::BookReconciled(_)
+        | Observation::TargetDecided(_)
+        | Observation::DecisionSkipped(_)
+        | Observation::SessionOpened(_)
+        | Observation::NamesWatched(_)
+        | Observation::StreamSubscribed(_)
+        | Observation::StreamResubscribed(_)
+        | Observation::ArrivalBoundsDerived(_)
+        | Observation::BarBuilt(_)
+        | Observation::MinuteAbandoned(_)
+        | Observation::PlaybookRead(_)
+        | Observation::PlaybookUploaded(_)
+        | Observation::ModelUploaded(_)
+        | Observation::CostModelUploaded(_)
+        | Observation::CostModelRefitted(_)
+        | Observation::CostModelRefitRefused(_)
+        | Observation::CostModelFollowed(_)
+        | Observation::SessionHalted(_)
+        | Observation::BookFlattened(_)
+        | Observation::ViabilityRead(_)
+        | Observation::ReadsTallied(_)
+        | Observation::MarkoutRead(_)
+        | Observation::DriftRead(_)
+        | Observation::SessionClosed(_)
+        | Observation::EquityObserved(_)
+        | Observation::CapitalFlowsRead(_)
+        | Observation::LedgerFolded(_)
+        | Observation::LedgerRefused(_) => {}
+    });
+    session
+}
+
+/// Sessions' arrival lag combined, with the number combined; a session that recorded no lag, only late counts, is
+/// left out of both.
+pub fn fold_prior_arrival_lag(sessions: impl IntoIterator<Item = ArrivalLag>) -> (ArrivalLag, u32) {
+    sessions
+        .into_iter()
+        .filter(|session| session.count() > 0)
+        .fold((ArrivalLag::empty(), 0), |(combined, counted), session| {
+            (combined.combine(session), counted.saturating_add(1))
+        })
+}
+
 /// How the session's reorder window and stale bound were set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum BoundsSource {
-    /// Derived from prior sessions' journaled arrival lag quantiles (p99 window, read_delay + p99.9 stale bound).
+    /// Derived from prior sessions' journaled arrival lag at `WINDOW_QUANTILE` and `STALE_QUANTILE`.
     Derived { observations: u64, sessions: u32 },
     /// No prior arrival-lag observations were held; fell back to half the read delay and read delay plus window.
     ColdStart,
@@ -246,7 +416,8 @@ pub struct ArrivalBounds {
 }
 
 impl ArrivalBounds {
-    /// Derives the reorder window (p99 of prior arrival lag) and stale-read bound (`read_delay + p99.9`) from `prior`,
+    /// Derives the reorder window (`WINDOW_QUANTILE` of prior arrival lag) and stale-read bound (`read_delay +
+    /// STALE_QUANTILE`) from `prior`,
     /// each quantile held to at most `read_delay`, past which a held event would reach the model later than it trained on;
     /// falling back to `read_delay / 2` and `read_delay + window` on cold start, and zero when unforecast.
     pub fn derive(read_delay: ModelReadDelay, prior: &ArrivalLag, sessions: u32) -> Self {
@@ -258,10 +429,10 @@ impl ArrivalBounds {
             };
         };
         let delay_duration = delay.duration();
-        match (prior.quantile(99, 100), prior.quantile(999, 1_000)) {
-            (Some(p99), Some(p999)) => {
-                let window = p99.clamp(TimeDelta::zero(), delay_duration);
-                let stale_after = delay_duration + p999.clamp(window, delay_duration);
+        match prior.quantiles([WINDOW_QUANTILE, STALE_QUANTILE]) {
+            Some([window_quantile, stale_quantile]) => {
+                let window = window_quantile.clamp(TimeDelta::zero(), delay_duration);
+                let stale_after = delay_duration + stale_quantile.clamp(window, delay_duration);
                 Self {
                     window_microseconds: to_microseconds(window),
                     stale_after_microseconds: to_microseconds(stale_after),
@@ -271,7 +442,7 @@ impl ArrivalBounds {
                     },
                 }
             }
-            _ => Self::cold_start(read_delay),
+            None => Self::cold_start(read_delay),
         }
     }
 
@@ -328,23 +499,32 @@ mod tests {
     use proptest::prelude::*;
     use strum::IntoEnumIterator;
 
+    use uuid::Uuid;
+
     use super::*;
     use crate::common::fold::timing::ReadDelay;
+    use crate::common::journal::{NamesWatched, Record, RunId, read};
     use crate::common::monoid::laws;
 
     #[test]
     fn test_arrival_lag_quantiles_and_derived_bounds() {
         let mut lag = ArrivalLag::empty();
-        assert_eq!(lag.quantile(99, 100), None);
-        // 98 events at 50ms, 1 at 200ms, 1 at 750ms -> p99 = 200ms, p99.9 = 750ms.
+        assert_eq!(lag.quantile(WINDOW_QUANTILE), None);
+        // 98 lags of 45 ms, one of 180 ms and one of 600 ms land in the 50, 200 and 750 ms buckets.
         for _ in 0..98 {
             lag.record(TimeDelta::milliseconds(45));
         }
         lag.record(TimeDelta::milliseconds(180));
         lag.record(TimeDelta::milliseconds(600));
         assert_eq!(lag.count(), 100);
-        assert_eq!(lag.quantile(99, 100), Some(TimeDelta::milliseconds(200)));
-        assert_eq!(lag.quantile(999, 1_000), Some(TimeDelta::milliseconds(750)));
+        assert_eq!(
+            lag.quantile(WINDOW_QUANTILE),
+            Some(TimeDelta::milliseconds(200))
+        );
+        assert_eq!(
+            lag.quantile(STALE_QUANTILE),
+            Some(TimeDelta::milliseconds(750))
+        );
 
         let delay = ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000));
         let derived = ArrivalBounds::derive(delay, &lag, 3);
@@ -382,7 +562,192 @@ mod tests {
         lag.record(TimeDelta::microseconds(-5_000));
         assert_eq!(lag.min_microseconds(), Some(-5_000));
         assert_eq!(lag.max_microseconds(), Some(-5_000));
-        assert_eq!(lag.quantile(99, 100), Some(TimeDelta::zero()));
+        assert_eq!(lag.quantile(WINDOW_QUANTILE), Some(TimeDelta::zero()));
+    }
+
+    fn whole() -> Quantile {
+        Quantile::new(1, 1).unwrap()
+    }
+
+    /// A lag on a bucket's upper bound lands in that bucket, and reads back as it.
+    #[test]
+    fn test_a_lag_on_a_bucket_bound_lands_in_that_bucket() {
+        let mut lag = ArrivalLag::empty();
+        lag.record(TimeDelta::milliseconds(50));
+        assert_eq!(lag.buckets(), &BTreeMap::from([(50_000, 1)]));
+        assert_eq!(lag.count(), 1);
+        assert_eq!(lag.quantile(whole()), Some(TimeDelta::milliseconds(50)));
+    }
+
+    /// A lag past the last bucket reads back as the largest lag held, which the derived bounds hold to the read delay.
+    #[test]
+    fn test_a_lag_past_the_last_bucket_reads_as_the_largest_held() {
+        let mut lag = ArrivalLag::empty();
+        lag.record(TimeDelta::seconds(90));
+        assert_eq!(lag.buckets(), &BTreeMap::from([(u64::MAX, 1)]));
+        assert_eq!(lag.quantile(whole()), Some(TimeDelta::seconds(90)));
+        let delay = ModelReadDelay::Under(ReadDelay::from_milliseconds(1_000));
+        let derived = ArrivalBounds::derive(delay, &lag, 1);
+        assert_eq!(derived.window(), TimeDelta::milliseconds(1_000));
+        assert_eq!(derived.stale_after(), TimeDelta::milliseconds(2_000));
+    }
+
+    /// A level is refused at zero, including zero over zero, and above one, and held from just above zero through one.
+    #[test]
+    fn test_a_quantile_is_above_zero_and_at_most_one() {
+        assert_eq!(
+            Quantile::new(0, 0),
+            Err(QuantileRefusal::NotAboveZero {
+                numerator: 0,
+                denominator: 0,
+            })
+        );
+        assert_eq!(
+            Quantile::new(0, 100),
+            Err(QuantileRefusal::NotAboveZero {
+                numerator: 0,
+                denominator: 100,
+            })
+        );
+        assert_eq!(
+            Quantile::new(101, 100),
+            Err(QuantileRefusal::AboveOne {
+                numerator: 101,
+                denominator: 100,
+            })
+        );
+        assert_eq!(
+            Quantile::new(1, 0),
+            Err(QuantileRefusal::AboveOne {
+                numerator: 1,
+                denominator: 0,
+            })
+        );
+        assert!(Quantile::new(1, u64::MAX).is_ok());
+        assert!(Quantile::new(100, 100).is_ok());
+        assert_eq!(WINDOW_QUANTILE, Quantile::new(99, 100).unwrap());
+        assert_eq!(STALE_QUANTILE, Quantile::new(999, 1_000).unwrap());
+    }
+
+    /// The count is the buckets' sum, across a record and a combine, and late counts add none.
+    #[test]
+    fn test_the_count_is_the_sum_of_the_buckets() {
+        let mut first = ArrivalLag::empty();
+        first.record(TimeDelta::milliseconds(3));
+        first.record(TimeDelta::milliseconds(400));
+        first.record_late(LateKind::OutOfOrder);
+        let mut second = ArrivalLag::empty();
+        second.record(TimeDelta::seconds(90));
+        let combined = first.combine(second);
+        assert_eq!(combined.count(), 3);
+        assert_eq!(
+            combined.buckets(),
+            &BTreeMap::from([(5_000, 1), (400_000, 1), (u64::MAX, 1)])
+        );
+        let encoded = serde_json::to_value(&combined).unwrap();
+        assert_eq!(encoded.get("count"), None);
+    }
+
+    /// Each source encodes under its own name in the `source` tag and decodes back to itself.
+    #[test]
+    fn test_bounds_source_names_round_trip() {
+        let sources = [
+            (
+                BoundsSource::Derived {
+                    observations: 100,
+                    sessions: 3,
+                },
+                serde_json::json!({"source": "derived", "observations": 100, "sessions": 3}),
+            ),
+            (
+                BoundsSource::ColdStart,
+                serde_json::json!({"source": "cold_start"}),
+            ),
+            (
+                BoundsSource::Unforecast,
+                serde_json::json!({"source": "unforecast"}),
+            ),
+        ];
+        for (source, encoded) in sources {
+            assert_eq!(serde_json::to_value(source).unwrap(), encoded);
+            assert_eq!(
+                serde_json::from_value::<BoundsSource>(encoded).unwrap(),
+                source
+            );
+        }
+    }
+
+    fn lines(observations: Vec<Observation>) -> Vec<ReadLine> {
+        let text = observations
+            .into_iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                Record::new(
+                    RunId::new(Uuid::from_u128(1)),
+                    NonZeroU64::new(index as u64 + 1).unwrap(),
+                    "2026-10-07T14:00:00Z".parse().unwrap(),
+                    None,
+                    observation,
+                )
+                .encode()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        read(&text)
+    }
+
+    fn session(raw: &str) -> SessionDate {
+        SessionDate::from_date(raw.parse().unwrap())
+    }
+
+    /// Of three sessions, today's is never read, one that recorded only late counts is not counted, and the rest
+    /// combine every record they hold.
+    #[test]
+    fn test_prior_arrival_lag_folds_only_earlier_sessions_that_recorded_lag() {
+        let today = session("2026-10-08");
+        let mut measured = ArrivalLag::empty();
+        measured.record(TimeDelta::milliseconds(40));
+        let mut also_measured = ArrivalLag::empty();
+        also_measured.record(TimeDelta::milliseconds(180));
+        also_measured.record_late(LateKind::Misplaced);
+        let mut late_only = ArrivalLag::empty();
+        late_only.record_late(LateKind::NotAMember);
+        let mut todays = ArrivalLag::empty();
+        todays.record(TimeDelta::seconds(5));
+        let journals = BTreeMap::from([
+            (
+                session("2026-10-06"),
+                lines(vec![
+                    Observation::ArrivalLagRead(measured.clone()),
+                    Observation::NamesWatched(NamesWatched::new(Default::default())),
+                    Observation::ArrivalLagRead(also_measured.clone()),
+                ]),
+            ),
+            (
+                session("2026-10-07"),
+                lines(vec![Observation::ArrivalLagRead(late_only)]),
+            ),
+            (today, lines(vec![Observation::ArrivalLagRead(todays)])),
+        ]);
+
+        let recent = prior_sessions(today, journals.keys().copied(), 20);
+        assert_eq!(recent, [session("2026-10-07"), session("2026-10-06")]);
+        assert_eq!(
+            prior_sessions(today, journals.keys().copied(), 1),
+            [session("2026-10-07")]
+        );
+        let (combined, sessions) = fold_prior_arrival_lag(
+            recent
+                .iter()
+                .map(|session| session_arrival_lag(&journals[session])),
+        );
+        assert_eq!(sessions, 1);
+        assert_eq!(combined.count(), 2);
+        assert_eq!(
+            combined.buckets(),
+            &BTreeMap::from([(50_000, 1), (200_000, 1)])
+        );
+        assert_eq!(combined.late(), &BTreeMap::from([(LateKind::Misplaced, 1)]));
     }
 
     #[test]

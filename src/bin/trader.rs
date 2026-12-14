@@ -22,26 +22,26 @@ use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::{CostModelRefitRefused, RefitRefusal};
 use fund::common::drift::drift;
-use fund::common::fold::arrival::{ArrivalBounds, ArrivalLag};
+use fund::common::fold::arrival::{
+    ArrivalBounds, ArrivalLag, fold_prior_arrival_lag, prior_sessions, session_arrival_lag,
+};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::market::MarketSet;
 use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{
-    NamesWatched, Observation, SessionLines, SessionOpened, StreamSubscribed, observations,
-};
+use fund::common::journal::{NamesWatched, Observation, SessionLines, SessionOpened};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
 use fund::common::learning::ridge::Ridge;
 use fund::common::market::quote_conditions::{LettersRefusal, QuoteLetters};
-use fund::common::market::ranking::{Admission, UniverseRefusal, rank_session};
+use fund::common::market::ranking::{Admission, RankingRefusal, rank_session};
 use fund::common::market::record::BarInterval;
 use fund::common::market::state::MarketState;
 use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
-use fund::common::monoid::{Monoid, Tally};
+use fund::common::monoid::Tally;
 use fund::common::order::MarkoutRead;
 use fund::common::playbook::{
     ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
@@ -313,8 +313,8 @@ enum DailyRefusal {
     DetailsVanished { key: ReferenceKey },
     #[error("the security details did not read: {0:?}")]
     Details(ReferenceRefusal),
-    #[error("the universe was refused: {0}")]
-    Universe(UniverseRefusal),
+    #[error("the ranking was refused: {0}")]
+    Ranking(RankingRefusal),
     #[error("a context was refused: {0}")]
     Context(ContextRefusal),
 }
@@ -495,7 +495,7 @@ async fn open_fold(
         .map_err(|refusal| daily(DailyRefusal::Details(refusal)))?;
     // Ranked by prior-month dollar volume, so market flow sums the same set live as in a study.
     let ranked = rank_session(today, bars.iter(), &details, Admission::CommonStocks)
-        .map_err(|refusal| daily(DailyRefusal::Universe(refusal)))?;
+        .map_err(|refusal| daily(DailyRefusal::Ranking(refusal)))?;
     let market = match forecast_fold.market() {
         Some(size) => MarketSet::of(&ranked, size),
         None => MarketSet::empty(today),
@@ -731,7 +731,10 @@ async fn trade(
     let arrival_bounds =
         ArrivalBounds::derive(fold.point_in_time().read_delay(), &prior_lag, lag_sessions);
     journal
-        .append(Utc::now(), Observation::ArrivalBounds(arrival_bounds))
+        .append(
+            Utc::now(),
+            Observation::ArrivalBoundsDerived(arrival_bounds),
+        )
         .map_err(|error| refused(StartRefusal::Journal(error)))?;
     let forecasts = playbook.forecasts();
     let mut session = Session::new(
@@ -960,13 +963,10 @@ fn journal_drift(today: SessionDate, journal: &mut Journal) {
     }
 }
 
-/// Journals each stream subscription instant; a refused write is logged and the session goes on.
-fn journal_subscriptions(subscriptions: Vec<StreamSubscribed>, journal: &mut Journal) {
-    for subscription in subscriptions {
-        if let Err(error) = journal.append(
-            subscription.at(),
-            Observation::StreamSubscribed(subscription),
-        ) {
+/// Journals each stream subscription at its instant; a refused write is logged and the session goes on.
+fn journal_subscriptions(subscriptions: Vec<(DateTime<Utc>, Observation)>, journal: &mut Journal) {
+    for (at, subscription) in subscriptions {
+        if let Err(error) = journal.append(at, subscription) {
             tracing::error!(%error, "Stream subscription was not journaled");
         }
     }
@@ -984,24 +984,18 @@ async fn prior_arrival_lag(
         tracing::warn!(%error, "Local journal sessions were not listed for arrival lag");
         Vec::new()
     });
-    let mut sessions: BTreeSet<SessionDate> = local
-        .into_iter()
-        .filter(|session| *session < today)
-        .collect();
     let shipped = shipped_sessions(profile, Host::Trader)
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "Shipped journal sessions were not listed for arrival lag");
             BTreeSet::new()
         });
-    sessions.extend(shipped.iter().copied().filter(|session| *session < today));
-    let recent: Vec<SessionDate> = sessions
-        .into_iter()
-        .rev()
-        .take(ARRIVAL_LAG_LOOKBACK_SESSIONS)
-        .collect();
-    let mut combined = ArrivalLag::empty();
-    let mut counted = 0_u32;
+    let recent = prior_sessions(
+        today,
+        local.into_iter().chain(shipped.iter().copied()),
+        ARRIVAL_LAG_LOOKBACK_SESSIONS,
+    );
+    let mut lags = Vec::with_capacity(recent.len());
     for session in recent {
         let lines = match session_journal(profile, Host::Trader, journal, &shipped, session).await {
             Ok(lines) => lines,
@@ -1010,21 +1004,9 @@ async fn prior_arrival_lag(
                 continue;
             }
         };
-        let Some(lines) = lines.into_lines() else {
-            continue;
-        };
-        let mut session_lag = ArrivalLag::empty();
-        observations(&lines, |_, observation| {
-            if let Observation::ArrivalLagRead(lag) = observation {
-                session_lag = std::mem::take(&mut session_lag).combine(lag);
-            }
-        });
-        if session_lag.count() > 0 {
-            combined = combined.combine(session_lag);
-            counted = counted.saturating_add(1);
-        }
+        lags.push(session_arrival_lag(&lines.lines()));
     }
-    (combined, counted)
+    fold_prior_arrival_lag(lags)
 }
 
 /// Journals each fill's markout; a refused write is logged, which the alarms read, and the session goes on.
@@ -1274,7 +1256,7 @@ async fn previous_bars(
 /// the tape's down span, which the next subscription closes. Undecoded messages are warned of as they mount.
 async fn stream_ticks(
     alpaca: Alpaca,
-    mut decoder: Decoder,
+    decoder: Decoder,
     tape: Arc<StreamedTape>,
     sender: UnboundedSender<Streamed>,
 ) {
@@ -1288,9 +1270,6 @@ async fn stream_ticks(
             Ok(mut stream) => {
                 let subscribed = Utc::now();
                 let is_first = std::mem::take(&mut first);
-                if is_first {
-                    decoder.set_pause_window_start(subscribed);
-                }
                 tape.subscribed(subscribed);
                 tracing::info!(
                     symbols = symbols.len(),
@@ -1298,13 +1277,11 @@ async fn stream_ticks(
                     first = is_first,
                     "Stream subscribed"
                 );
-                if sender
-                    .send(Streamed::Subscribed {
-                        at: subscribed,
-                        first: is_first,
-                    })
-                    .is_err()
-                {
+                let sent = match is_first {
+                    true => Streamed::Subscribed { at: subscribed },
+                    false => Streamed::Resubscribed { at: subscribed },
+                };
+                if sender.send(sent).is_err() {
                     return;
                 }
                 loop {

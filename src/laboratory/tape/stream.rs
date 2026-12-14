@@ -528,11 +528,13 @@ pub struct TapeStream {
 }
 
 impl TapeStream {
-    /// `provider`'s ticks of `members` over `session` in the archive, the trades read only for a `Complete` tape.
+    /// `provider`'s ticks of `members` over `session` in the archive, the trades read only for a `Complete` tape, with
+    /// pre-open pauses kept from `pause_window_start` as `SessionFiles::tape` takes it.
     pub async fn open(
         archive: &Bucket,
         provider: TickProvider,
         session: &TradingSession,
+        pause_window_start: DateTime<Utc>,
         members: &Members,
         conditions: &TapeConditions,
         contents: TapeContents,
@@ -544,7 +546,16 @@ impl TapeStream {
             TapeContents::QuotesOnly => None,
         };
         let names = spelled(members);
-        Self::of(quotes, trades, provider, session, names, conditions).await
+        Self::of(
+            quotes,
+            trades,
+            provider,
+            session,
+            pause_window_start,
+            names,
+            conditions,
+        )
+        .await
     }
 
     async fn of(
@@ -552,12 +563,12 @@ impl TapeStream {
         trades: Option<TickFile>,
         provider: TickProvider,
         session: &TradingSession,
+        pause_window_start: DateTime<Utc>,
         names: BTreeSet<Symbol>,
         conditions: &TapeConditions,
     ) -> Result<Self, TapeRefusal> {
         let hours = session.hours();
-        let pause_window_start = session.date().midnight();
-        // Quote groups from session midnight onward are read for the pre-open pauses `quote_rows` keeps from them.
+        // Quote groups from the pause window onward are read for the pre-open pauses `quote_rows` keeps from them.
         let quoted = (pause_window_start.min(hours.0), hours.1);
         let quotes = TickCursor::open(quotes, provider, quoted, &names).await?;
         let trades = match trades {
@@ -755,6 +766,7 @@ mod tests {
                 trades,
                 provider,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 names(),
                 &conditions(),
             )
@@ -935,6 +947,7 @@ mod tests {
                 grouped_trades_file(provider, &prints, 2),
                 provider,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 &members(),
                 &conditions(),
             )
@@ -946,7 +959,7 @@ mod tests {
             )
             .unwrap();
             assert_same(read, &whole)?;
-            let quoted = quote_tape(grouped_file(provider, &quotes, 2), provider, &session(), &members(), &crate::laboratory::tape::tests::quote_letters())
+            let quoted = quote_tape(grouped_file(provider, &quotes, 2), provider, &session(), session().unjournaled_pause_window_start(), &members(), &crate::laboratory::tape::tests::quote_letters())
                 .unwrap();
             let read = streamed(provider, grouped_file(provider, &quotes, quote_groups), None).unwrap();
             assert_same(read, &quoted)?;
@@ -977,6 +990,7 @@ mod tests {
             crate::laboratory::tape::tests::conditioned_file(provider, &rows, 1, &conditions),
             provider,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &crate::laboratory::tape::tests::quote_letters(),
         )
@@ -1014,6 +1028,7 @@ mod tests {
             grouped_file(provider, &by_name, 3),
             provider,
             &session(),
+            session().unjournaled_pause_window_start(),
             &members(),
             &crate::laboratory::tape::tests::quote_letters(),
         )
@@ -1147,9 +1162,17 @@ mod tests {
         ];
         let opened = run(async {
             let file = TickFile::Held(grouped_file(provider, &rows, 2));
-            TapeStream::of(file, None, provider, &session(), names(), &conditions())
-                .await
-                .map(|_| ())
+            TapeStream::of(
+                file,
+                None,
+                provider,
+                &session(),
+                session().unjournaled_pause_window_start(),
+                names(),
+                &conditions(),
+            )
+            .await
+            .map(|_| ())
         });
         assert_eq!(
             opened,
@@ -1246,6 +1269,7 @@ mod tests {
                 grouped_file(provider, &rows, group_rows),
                 provider,
                 &session(),
+                session().unjournaled_pause_window_start(),
                 &members(),
                 &crate::laboratory::tape::tests::quote_letters(),
             )
@@ -1256,10 +1280,17 @@ mod tests {
                     file: grouped_file(provider, &rows, group_rows),
                     armed: Arc::clone(&armed),
                 };
-                let mut stream =
-                    TapeStream::of(file, None, provider, &session(), names(), &conditions())
-                        .await
-                        .unwrap();
+                let mut stream = TapeStream::of(
+                    file,
+                    None,
+                    provider,
+                    &session(),
+                    session().unjournaled_pause_window_start(),
+                    names(),
+                    &conditions(),
+                )
+                .await
+                .unwrap();
                 armed.store(true, std::sync::atomic::Ordering::SeqCst);
                 assert_eq!(
                     stream.next_chunk().await,
@@ -1296,10 +1327,17 @@ mod tests {
         };
         let (first, second) = run(async {
             let file = TickFile::Held(grouped_file(provider, &backwards, 2));
-            let mut stream =
-                TapeStream::of(file, None, provider, &session(), names(), &conditions())
-                    .await
-                    .unwrap();
+            let mut stream = TapeStream::of(
+                file,
+                None,
+                provider,
+                &session(),
+                session().unjournaled_pause_window_start(),
+                names(),
+                &conditions(),
+            )
+            .await
+            .unwrap();
             // The first group reads whole; the refusal is met taking the second.
             let read = stream.next_chunk().await;
             assert!(matches!(read, Ok(Some(_))), "{read:?}");

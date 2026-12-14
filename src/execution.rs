@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
-pub use self::fills::{Executed, FillReadOutcome, read_fills_once};
+pub use self::fills::{FillReadOutcome, read_fills_once};
 use crate::broker::{Broker, BrokerError, BrokerFill, BrokerOrder, BrokerOrderId};
 use crate::common::book::Side;
 use crate::common::book::{Book, Fill};
@@ -22,6 +22,7 @@ use crate::common::guard::{
 use crate::common::journal::Observation;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::Monoid;
+pub use crate::common::order::Executed;
 use crate::common::order::{
     Acknowledgement, BrokerFailure, ClientOrderId, DecisionQuotes, OrderAcknowledged, OrderClosed,
     OrderExecution, OrderRefused, OrderRequest, OrderSequence, OrderState, OrderSubmitted,
@@ -686,7 +687,8 @@ async fn follow(
             id,
             submitted.id().clone(),
             order.symbol().clone(),
-            (sent_at, closed_at),
+            sent_at,
+            closed_at,
             execution.shares(),
         )
     });
@@ -1500,6 +1502,40 @@ mod tests {
             serde_json::to_value(outcome.unmatched().unwrap().cause()).unwrap(),
             serde_json::json!({"overflowed": {"fills": 2}})
         );
+    }
+
+    /// A fill id the broker reports twice in one read is added once, so a two-share order filled by it is matched.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_reported_twice_in_one_read_is_added_once() {
+        let broker = Scripted::new(&[Answer::Stands(FILLED, 2)], &[]);
+        *broker.fill_reads.lock().unwrap() = VecDeque::from([FillRead::Fills(vec![
+            ("fill-1", 2_000_000),
+            ("fill-1", 2_000_000),
+        ])]);
+        let (outcomes, _) = run_journaled(&broker, &buying(&["SPY"], 2), patient()).await;
+        let OrderOutcome::Closed {
+            executed: Some(executed),
+            ..
+        } = &outcomes[0]
+        else {
+            panic!("the order closed with an execution");
+        };
+        let outcome = read_fills_once(&broker, &[(executed, &[], 0)])
+            .await
+            .remove(&executed.id())
+            .unwrap();
+        assert_eq!(
+            outcome
+                .added()
+                .iter()
+                .map(|fill| (fill.fill_id().clone(), fill.shares().units()))
+                .collect::<Vec<_>>(),
+            [(
+                crate::common::order::FillId::new("fill-1".to_string()),
+                2_000_000
+            )]
+        );
+        assert_eq!(outcome.unmatched(), None);
     }
 
     /// A target the book already holds reads no tradability, so nothing is journaled.
@@ -2832,7 +2868,8 @@ mod tests {
                 | Observation::ReadsTallied(_)
                 | Observation::NamesWatched(_)
                 | Observation::StreamSubscribed(_)
-                | Observation::ArrivalBounds(_)
+                | Observation::StreamResubscribed(_)
+                | Observation::ArrivalBoundsDerived(_)
                 | Observation::ArrivalLagRead(_)
                 | Observation::SessionClosed(_)
                 | Observation::PlaybookRead(_)

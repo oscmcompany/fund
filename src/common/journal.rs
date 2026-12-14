@@ -256,8 +256,9 @@ pub enum Observation {
     DecisionSkipped(DecisionSkipped),
     SessionOpened(SessionOpened),
     NamesWatched(NamesWatched),
-    StreamSubscribed(StreamSubscribed),
-    ArrivalBounds(ArrivalBounds),
+    StreamSubscribed(Subscription),
+    StreamResubscribed(Subscription),
+    ArrivalBoundsDerived(ArrivalBounds),
     ArrivalLagRead(ArrivalLag),
     BarBuilt(BarBuilt),
     MinuteAbandoned(MinuteAbandoned),
@@ -338,46 +339,88 @@ impl NamesWatched {
     }
 }
 
-/// The instant the live stream subscribed, journaled so replay filters pre-open pauses from the exact instant the
-/// trader began observing.
+/// An instant the live stream subscribed at: the run's first, journaled as `stream_subscribed`, is where replay keeps
+/// pre-open pauses from, and each after a loss is journaled as `stream_resubscribed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamSubscribed {
+pub struct Subscription {
     at: DateTime<Utc>,
-    first: bool,
 }
 
-impl StreamSubscribed {
-    pub fn new(at: DateTime<Utc>, first: bool) -> Self {
-        Self { at, first }
+impl Subscription {
+    pub fn new(at: DateTime<Utc>) -> Self {
+        Self { at }
     }
 
     pub fn at(self) -> DateTime<Utc> {
         self.at
-    }
-
-    pub fn first(self) -> bool {
-        self.first
     }
 }
 
 /// How long before the open a run journaled before `stream_subscribed` kept pre-open pauses.
 pub const PREDATED_PRE_OPEN_HALT_WINDOW: TimeDelta = TimeDelta::minutes(60);
 
-/// Where a replay of one run keeps pre-open pauses from, as that run's live fold did: its first subscription's
+/// Where a replay of one run keeps pre-open pauses from, as that run's live fold did: its `stream_subscribed`
 /// instant, or for a run journaled before subscriptions were, `PREDATED_PRE_OPEN_HALT_WINDOW` before `open`.
 pub fn pause_window_start<'a>(
     run: impl IntoIterator<Item = &'a Observation>,
     open: DateTime<Utc>,
 ) -> DateTime<Utc> {
     run.into_iter()
-        .find_map(|observation| {
-            if let Observation::StreamSubscribed(subscribed) = observation
-                && subscribed.first()
-            {
-                Some(subscribed.at())
-            } else {
-                None
-            }
+        .find_map(|observation| match observation {
+            Observation::StreamSubscribed(subscribed) => Some(subscribed.at()),
+            Observation::ConfigurationResolved(_)
+            | Observation::PartitionWritten(_)
+            | Observation::PartitionFailed(_)
+            | Observation::ConditionsWritten(_)
+            | Observation::TicksCopied(_)
+            | Observation::TicksFound(_)
+            | Observation::TicksDeleted(_)
+            | Observation::HealFinished(_)
+            | Observation::ArchiveSurveyed(_)
+            | Observation::ViewsChecked(_)
+            | Observation::DatasetRead(_)
+            | Observation::ExperimentRan(_)
+            | Observation::QuestionDeclared(_)
+            | Observation::VerdictReached(_)
+            | Observation::OrderSubmitted(_)
+            | Observation::OrderAcknowledged(_)
+            | Observation::OrderClosed(_)
+            | Observation::OrderFilled(_)
+            | Observation::FillUncosted(_)
+            | Observation::OrderFillsUnmatched(_)
+            | Observation::OrderRefused(_)
+            | Observation::OrderUnresolved(_)
+            | Observation::OrderGuarded(_)
+            | Observation::TradabilityRead(_)
+            | Observation::TradabilityUnread(_)
+            | Observation::BookReconciled(_)
+            | Observation::TargetDecided(_)
+            | Observation::DecisionSkipped(_)
+            | Observation::SessionOpened(_)
+            | Observation::NamesWatched(_)
+            | Observation::StreamResubscribed(_)
+            | Observation::ArrivalBoundsDerived(_)
+            | Observation::ArrivalLagRead(_)
+            | Observation::BarBuilt(_)
+            | Observation::MinuteAbandoned(_)
+            | Observation::PlaybookRead(_)
+            | Observation::PlaybookUploaded(_)
+            | Observation::ModelUploaded(_)
+            | Observation::CostModelUploaded(_)
+            | Observation::CostModelRefitted(_)
+            | Observation::CostModelRefitRefused(_)
+            | Observation::CostModelFollowed(_)
+            | Observation::SessionHalted(_)
+            | Observation::BookFlattened(_)
+            | Observation::ViabilityRead(_)
+            | Observation::ReadsTallied(_)
+            | Observation::MarkoutRead(_)
+            | Observation::DriftRead(_)
+            | Observation::SessionClosed(_)
+            | Observation::EquityObserved(_)
+            | Observation::CapitalFlowsRead(_)
+            | Observation::LedgerFolded(_)
+            | Observation::LedgerRefused(_) => None,
         })
         .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)
 }
@@ -1742,11 +1785,13 @@ mod tests {
                 Symbol::new("AAPL").unwrap(),
                 Symbol::new("MSFT").unwrap(),
             ]))),
-            Observation::StreamSubscribed(StreamSubscribed::new(
+            Observation::StreamSubscribed(Subscription::new(
                 "2026-10-07T13:20:00Z".parse().unwrap(),
-                true,
             )),
-            Observation::ArrivalBounds(ArrivalBounds::cold_start(
+            Observation::StreamResubscribed(Subscription::new(
+                "2026-10-07T14:40:00Z".parse().unwrap(),
+            )),
+            Observation::ArrivalBoundsDerived(ArrivalBounds::cold_start(
                 crate::common::fold::timing::ModelReadDelay::Under(
                     crate::common::fold::timing::ReadDelay::from_milliseconds(1_000),
                 ),
@@ -1838,13 +1883,14 @@ mod tests {
                 r#"{"event_type":"tradability_read","payload":{"readings":{"VWDRY":"whole_shares_only"},"shortability":{"VWDRY":"easy_to_borrow"},"read_at":{"VWDRY":"2026-10-07T14:04:59Z"}}}"#.to_string(),
                 r#"{"event_type":"tradability_unread","payload":{"cause":{"exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"book_reconciled","payload":{"expected_cash":"1000","reported_cash":"-5","allowance":"0","gaps":[{"symbol":"SPY","expected":"0","reported":"-2000000"}]}}"#.to_string(),
-                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}},"iterations":0}}}"#.to_string(),
+                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}},"relaxation":"skipped"}}}"#.to_string(),
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
-                r#"{"event_type":"stream_subscribed","payload":{"at":"2026-10-07T13:20:00Z","first":true}}"#.to_string(),
-                r#"{"event_type":"arrival_bounds","payload":{"window_microseconds":500000,"stale_after_microseconds":1500000,"source":"cold_start"}}"#.to_string(),
-                r#"{"event_type":"arrival_lag_read","payload":{"count":1,"min_microseconds":40000,"max_microseconds":40000,"buckets":{"50000":1},"late":{}}}"#.to_string(),
+                r#"{"event_type":"stream_subscribed","payload":{"at":"2026-10-07T13:20:00Z"}}"#.to_string(),
+                r#"{"event_type":"stream_resubscribed","payload":{"at":"2026-10-07T14:40:00Z"}}"#.to_string(),
+                r#"{"event_type":"arrival_bounds_derived","payload":{"window_microseconds":500000,"stale_after_microseconds":1500000,"source":"cold_start"}}"#.to_string(),
+                r#"{"event_type":"arrival_lag_read","payload":{"min_microseconds":40000,"max_microseconds":40000,"buckets":{"50000":1},"late":{}}}"#.to_string(),
                 r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}},"between":{"first":"2026-10-07T14:04:01Z","last":"2026-10-07T14:04:30Z"}}}"#.to_string(),
                 r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
                 r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back":{"exhausted":{"attempts":3,"last":"timed out"}}}}}"#.to_string(),
@@ -2680,10 +2726,11 @@ mod tests {
                 }),
             any_bar_built().prop_map(Observation::BarBuilt),
             (0_i64..4_000_000_000, any::<bool>()).prop_map(|(seconds, first)| {
-                Observation::StreamSubscribed(StreamSubscribed::new(
-                    DateTime::from_timestamp(seconds, 0).unwrap(),
-                    first,
-                ))
+                let subscription = Subscription::new(DateTime::from_timestamp(seconds, 0).unwrap());
+                match first {
+                    true => Observation::StreamSubscribed(subscription),
+                    false => Observation::StreamResubscribed(subscription),
+                }
             }),
             (
                 prop::option::of(1_u32..5_000),
@@ -2702,7 +2749,9 @@ mod tests {
                     for lag in lags {
                         prior.record(chrono::TimeDelta::microseconds(lag));
                     }
-                    Observation::ArrivalBounds(ArrivalBounds::derive(read_delay, &prior, sessions))
+                    Observation::ArrivalBoundsDerived(ArrivalBounds::derive(
+                        read_delay, &prior, sessions,
+                    ))
                 }),
             (
                 prop::collection::vec(-5_000_i64..20_000_000, 0..10),
@@ -2803,9 +2852,9 @@ mod tests {
         let at = |text: &str| -> DateTime<Utc> { format!("2026-10-06T{text}Z").parse().unwrap() };
         let open = at("13:30:00");
         let run = [
-            Observation::StreamSubscribed(StreamSubscribed::new(at("13:45:00"), false)),
-            Observation::StreamSubscribed(StreamSubscribed::new(at("13:52:10"), true)),
-            Observation::StreamSubscribed(StreamSubscribed::new(at("14:20:00"), false)),
+            Observation::StreamResubscribed(Subscription::new(at("13:45:00"))),
+            Observation::StreamSubscribed(Subscription::new(at("13:52:10"))),
+            Observation::StreamResubscribed(Subscription::new(at("14:20:00"))),
         ];
         assert_eq!(pause_window_start(&run, open), at("13:52:10"));
         assert_eq!(pause_window_start(&run[..1], open), at("12:30:00"));
