@@ -1,12 +1,11 @@
-//! The names a session's study covers: the largest admitted names by dollar volume over the calendar month before the
-//! session, among those every tick provider holds, as known before the session opened.
+//! The names a session ranks: admitted names ordered by dollar volume over the calendar month before the session, as
+//! known before the session opened.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
 use chrono::{Datelike, Months};
-use strum::IntoEnumIterator;
 
 use crate::common::market::industry::Industry;
 use crate::common::market::record::BarInterval;
@@ -15,24 +14,9 @@ use crate::common::market::security_details::{
 };
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{DollarVolume, IndexName, Symbol};
-use crate::common::storage::TickProvider;
 use crate::common::time::SessionDate;
 
-/// How many names a universe keeps at most.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UniverseSize(NonZeroU16);
-
-impl UniverseSize {
-    pub fn new(names: NonZeroU16) -> Self {
-        Self(names)
-    }
-
-    pub fn names(self) -> NonZeroU16 {
-        self.0
-    }
-}
-
-/// Which security types a universe ranks.
+/// Which security types a session ranks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     CommonStocks,
@@ -40,7 +24,7 @@ pub enum Admission {
     CommonStocksAndIndexes,
 }
 
-/// One name of a universe, ranked first for the largest prior-month dollar volume.
+/// One ranked name of a session, ranked first for the largest prior-month dollar volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     symbol: Symbol,
@@ -84,7 +68,6 @@ pub struct Screened {
     traded: u32,
     undescribed: u32,
     not_admitted: u32,
-    unheld: u32,
 }
 
 /// Counts whose causes outnumber the names traded, which no screen could produce.
@@ -100,15 +83,13 @@ impl Screened {
         traded: u32,
         undescribed: u32,
         not_admitted: u32,
-        unheld: u32,
     ) -> Result<Self, ScreenedOutnumbersTraded> {
-        let screened_out = u64::from(undescribed) + u64::from(not_admitted) + u64::from(unheld);
+        let screened_out = u64::from(undescribed) + u64::from(not_admitted);
         match screened_out <= u64::from(traded) {
             true => Ok(Self {
                 traded,
                 undescribed,
                 not_admitted,
-                unheld,
             }),
             false => Err(ScreenedOutnumbersTraded {
                 traded,
@@ -131,26 +112,21 @@ impl Screened {
         self.not_admitted
     }
 
-    /// An admitted name some tick provider does not hold.
-    pub fn unheld(&self) -> u32 {
-        self.unheld
-    }
-
-    /// Held admitted names, ranked or past the size limit.
+    /// Admitted names ranked in the session.
     pub fn passed(&self) -> u32 {
-        self.traded - self.undescribed - self.not_admitted - self.unheld
+        self.traded - self.undescribed - self.not_admitted
     }
 }
 
 /// A session's ranked names, of which there is at least one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Universe {
+pub struct Ranking {
     session: SessionDate,
     members: Vec<Member>,
     screened: Screened,
 }
 
-impl Universe {
+impl Ranking {
     pub fn session(&self) -> SessionDate {
         self.session
     }
@@ -163,19 +139,10 @@ impl Universe {
     pub fn screened(&self) -> Screened {
         self.screened
     }
-
-    /// Names that passed the screen but ranked below the size limit.
-    pub fn beyond_size(&self) -> u32 {
-        let members = self
-            .members
-            .last()
-            .map_or(0, |member| u32::from(member.rank().get()));
-        self.screened.passed() - members
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum UniverseRefusal {
+pub enum RankingRefusal {
     #[error("{symbol}'s bar is {interval}, not daily")]
     NotDaily {
         symbol: Symbol,
@@ -204,20 +171,20 @@ pub enum UniverseRefusal {
     RepeatedDetails { symbol: Symbol },
     #[error("no name survived the screen: {screened:?}")]
     Empty { screened: Screened },
+    #[error("{admitted} admitted names exceed the {} rank ceiling", u16::MAX)]
+    TooManyNames { admitted: usize },
 }
 
-/// The `size` names of `details` that `admission` admits with the most dollar volume in `daily_bars` over the calendar
-/// month before `session`, among those `held` says every tick provider holds; ties rank alphabetically.
-pub fn universe<'a>(
+/// Every name of `details` that `admission` admits, ranked by dollar volume in `daily_bars` over the calendar month
+/// before `session`; ties rank alphabetically.
+pub fn rank_session<'a>(
     session: SessionDate,
     daily_bars: impl IntoIterator<Item = &'a TradeBar>,
     details: &DetailsSnapshot,
-    held: impl Fn(TickProvider, &Symbol) -> bool,
-    size: UniverseSize,
     admission: Admission,
-) -> Result<Universe, UniverseRefusal> {
+) -> Result<Ranking, RankingRefusal> {
     if details.as_of() >= session {
-        return Err(UniverseRefusal::DetailsNotBeforeSession {
+        return Err(RankingRefusal::DetailsNotBeforeSession {
             as_of: details.as_of(),
             session,
         });
@@ -231,21 +198,21 @@ pub fn universe<'a>(
     let mut seen: BTreeSet<(&Symbol, SessionDate)> = BTreeSet::new();
     for bar in daily_bars {
         if bar.interval() != BarInterval::OneDay {
-            return Err(UniverseRefusal::NotDaily {
+            return Err(RankingRefusal::NotDaily {
                 symbol: bar.symbol().clone(),
                 interval: bar.interval(),
             });
         }
         let bar_session = SessionDate::at(bar.timestamp());
         if bar_session >= session {
-            return Err(UniverseRefusal::Lookahead {
+            return Err(RankingRefusal::Lookahead {
                 symbol: bar.symbol().clone(),
                 bar_session,
                 session,
             });
         }
         if !seen.insert((bar.symbol(), bar_session)) {
-            return Err(UniverseRefusal::RepeatedBar {
+            return Err(RankingRefusal::RepeatedBar {
                 symbol: bar.symbol().clone(),
                 bar_session,
             });
@@ -258,7 +225,7 @@ pub fn universe<'a>(
     let mut described: BTreeMap<&Symbol, &SecurityDetails> = BTreeMap::new();
     for detail in details.details() {
         if described.insert(detail.symbol(), detail).is_some() {
-            return Err(UniverseRefusal::RepeatedDetails {
+            return Err(RankingRefusal::RepeatedDetails {
                 symbol: detail.symbol().clone(),
             });
         }
@@ -277,44 +244,35 @@ pub fn universe<'a>(
         {
             None => screened.undescribed += 1,
             Some(false) => screened.not_admitted += 1,
-            Some(true) => match TickProvider::iter().all(|provider| held(provider, symbol)) {
-                true => ranked.push((dollar_volume, *detail)),
-                false => screened.unheld += 1,
-            },
+            Some(true) => ranked.push((dollar_volume, *detail)),
         }
+    }
+    if ranked.len() > usize::from(u16::MAX) {
+        return Err(RankingRefusal::TooManyNames {
+            admitted: ranked.len(),
+        });
     }
     ranked.sort_by_key(|(dollar_volume, detail)| (Reverse(*dollar_volume), detail.symbol()));
     let members: Vec<Member> = ranked
         .into_iter()
-        .zip((1..=size.0.get()).filter_map(NonZeroU16::new))
-        .map(|((dollar_volume, detail), rank)| Member {
+        .enumerate()
+        .map(|(index, (dollar_volume, detail))| Member {
             symbol: detail.symbol().clone(),
-            rank,
+            rank: NonZeroU16::new(u16::try_from(index + 1).expect("admitted count fits u16"))
+                .expect("one-based rank is nonzero"),
             dollar_volume,
             industry_code: detail.industry_code(),
             central_index_key: detail.central_index_key(),
         })
         .collect();
     match members.is_empty() {
-        true => Err(UniverseRefusal::Empty { screened }),
-        false => Ok(Universe {
+        true => Err(RankingRefusal::Empty { screened }),
+        false => Ok(Ranking {
             session,
             members,
             screened,
         }),
     }
-}
-
-/// The `size` names of `details` that `admission` admits with the most dollar volume in `daily_bars` over the calendar
-/// month before `session`, without screening against per-provider tick holdings; ties rank alphabetically.
-pub fn rank_session<'a>(
-    session: SessionDate,
-    daily_bars: impl IntoIterator<Item = &'a TradeBar>,
-    details: &DetailsSnapshot,
-    size: UniverseSize,
-    admission: Admission,
-) -> Result<Universe, UniverseRefusal> {
-    universe(session, daily_bars, details, |_, _| true, size, admission)
 }
 
 /// Whether `admission` ranks `symbol`, described as `kind`.
@@ -347,8 +305,6 @@ fn admits(admission: Admission, kind: SecurityType, symbol: &Symbol) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use chrono::NaiveDate;
     use proptest::prelude::*;
 
@@ -395,11 +351,7 @@ mod tests {
         )
     }
 
-    fn size(names: u16) -> UniverseSize {
-        UniverseSize::new(NonZeroU16::new(names).unwrap())
-    }
-
-    fn symbols(universe: &Universe) -> Vec<&str> {
+    fn symbols(universe: &Ranking) -> Vec<&str> {
         universe
             .members()
             .iter()
@@ -407,127 +359,45 @@ mod tests {
             .collect()
     }
 
-    /// Only May's bars rank a June session, so June's own earlier sessions and April's are ignored; a name some
-    /// provider does not hold, a fund and an undescribed name are each counted by cause.
+    /// Only May's bars rank a June session, so June's own earlier sessions and April's are ignored; a fund and an
+    /// undescribed name are each counted by cause, and dollar-volume ties break alphabetically.
     #[test]
-    fn test_a_universe_ranks_the_prior_month_among_held_common_stocks() {
+    fn test_rank_session_ranks_every_admitted_prior_month_name() {
         let bars = [
-            bar("AAA", session(5, 1), 100),
-            bar("AAA", session(5, 30), 100),
             bar("BBB", session(5, 15), 300),
+            bar("AAA", session(5, 1), 150),
+            bar("AAA", session(5, 30), 150),
             bar("CCC", session(4, 30), 10_000),
             bar("CCC", session(6, 2), 10_000),
             bar("CCC", session(5, 2), 50),
             bar("SPY", session(5, 2), 99_000),
             bar("ZZZ", session(5, 2), 99_000),
-            bar("UNH", session(5, 2), 99_000),
             bar("NEW", session(5, 2), 99_000),
         ];
         let described = [
-            details("AAA", Some(SecurityType::CommonStock)),
             details("BBB", Some(SecurityType::CommonStock)),
+            details("AAA", Some(SecurityType::CommonStock)),
             details("CCC", Some(SecurityType::CommonStock)),
             details("SPY", Some(SecurityType::ExchangeTradedFund)),
-            details("UNH", Some(SecurityType::CommonStock)),
             details("ZZZ", None),
         ];
-        let held = |provider: TickProvider, symbol: &Symbol| match provider {
-            TickProvider::Massive => true,
-            TickProvider::Alpaca => symbol.as_str() != "UNH",
-        };
-        let universe = universe(
-            session(6, 16),
-            &bars,
-            &DetailsSnapshot::new(session(6, 13), described.to_vec()),
-            held,
-            size(2),
-            Admission::CommonStocks,
-        )
-        .unwrap();
-        assert_eq!(symbols(&universe), ["BBB", "AAA"]);
+        let snapshot = DetailsSnapshot::new(session(6, 13), described.to_vec());
+        let universe =
+            rank_session(session(6, 16), &bars, &snapshot, Admission::CommonStocks).unwrap();
+        assert_eq!(symbols(&universe), ["AAA", "BBB", "CCC"]);
         assert_eq!(
             universe
                 .members()
                 .iter()
                 .map(|member| (member.rank().get(), member.dollar_volume().dollars()))
                 .collect::<Vec<_>>(),
-            [(1, 3000.0), (2, 2000.0)]
+            [(1, 3000.0), (2, 3000.0), (3, 500.0)]
         );
         assert_eq!(
             universe.members()[0].industry(),
             Industry::BusinessEquipment
         );
-        assert_eq!(universe.screened(), Screened::new(7, 2, 1, 1).unwrap());
-        assert_eq!(universe.beyond_size(), 1);
-    }
-
-    /// Ranking a session without a tick-holdings predicate admits every eligible name, breaks dollar-volume ties
-    /// alphabetically, and propagates refusals.
-    #[test]
-    fn test_rank_session_agrees_with_unscreened_universe() {
-        let bars = [
-            bar("BBB", session(5, 15), 300),
-            bar("AAA", session(5, 1), 150),
-            bar("AAA", session(5, 20), 150),
-            bar("CCC", session(5, 10), 100),
-            bar("CCC", session(4, 30), 10_000),
-            bar("SPY", session(5, 12), 500),
-            bar("NEW", session(5, 12), 900),
-        ];
-        let described = [
-            details("BBB", Some(SecurityType::CommonStock)),
-            details("AAA", Some(SecurityType::CommonStock)),
-            details("CCC", Some(SecurityType::CommonStock)),
-            details("SPY", Some(SecurityType::ExchangeTradedFund)),
-        ];
-        let snapshot = DetailsSnapshot::new(session(6, 13), described.to_vec());
-
-        let ranked = rank_session(
-            session(6, 16),
-            &bars,
-            &snapshot,
-            size(2),
-            Admission::CommonStocks,
-        )
-        .unwrap();
-        assert_eq!(symbols(&ranked), ["AAA", "BBB"]);
-        assert_eq!(
-            ranked
-                .members()
-                .iter()
-                .map(|member| (member.rank().get(), member.dollar_volume().dollars()))
-                .collect::<Vec<_>>(),
-            [(1, 3000.0), (2, 3000.0)]
-        );
-        assert_eq!(ranked.screened(), Screened::new(5, 1, 1, 0).unwrap());
-        assert_eq!(ranked.beyond_size(), 1);
-
-        let with_indexes = rank_session(
-            session(6, 16),
-            &bars,
-            &snapshot,
-            size(2),
-            Admission::CommonStocksAndIndexes,
-        )
-        .unwrap();
-        assert_eq!(symbols(&with_indexes), ["SPY", "AAA"]);
-        assert_eq!(with_indexes.screened(), Screened::new(5, 1, 0, 0).unwrap());
-        assert_eq!(with_indexes.beyond_size(), 2);
-
-        let stale_session = session(6, 13);
-        assert_eq!(
-            rank_session(
-                stale_session,
-                &bars,
-                &snapshot,
-                size(2),
-                Admission::CommonStocks,
-            ),
-            Err(UniverseRefusal::DetailsNotBeforeSession {
-                as_of: session(6, 13),
-                session: stale_session,
-            })
-        );
+        assert_eq!(universe.screened(), Screened::new(6, 2, 1).unwrap());
     }
 
     /// An index fund ranks by its dollar volume like any common stock only under the opt-in, while a fund whose symbol
@@ -549,24 +419,20 @@ mod tests {
             details("XYZ", Some(SecurityType::Index)),
         ];
         let snapshot = DetailsSnapshot::new(session(6, 13), described.to_vec());
-        let build = |admission| {
-            universe(
-                session(6, 16),
-                &bars,
-                &snapshot,
-                |_, _| true,
-                size(5),
-                admission,
-            )
-            .unwrap()
-        };
-        let indexes = build(Admission::CommonStocksAndIndexes);
+        let indexes = rank_session(
+            session(6, 16),
+            &bars,
+            &snapshot,
+            Admission::CommonStocksAndIndexes,
+        )
+        .unwrap();
         assert_eq!(symbols(&indexes), ["SPY", "AAA", "QQQ"]);
-        assert_eq!(indexes.screened(), Screened::new(5, 0, 2, 0).unwrap());
-        let common = build(Admission::CommonStocks);
+        assert_eq!(indexes.screened(), Screened::new(5, 0, 2).unwrap());
+        let common =
+            rank_session(session(6, 16), &bars, &snapshot, Admission::CommonStocks).unwrap();
         assert_eq!(symbols(&common), ["AAA"]);
-        assert_eq!(common.screened(), Screened::new(5, 0, 4, 0).unwrap());
-        let index_typed = universe(
+        assert_eq!(common.screened(), Screened::new(5, 0, 4).unwrap());
+        let index_typed = rank_session(
             session(6, 16),
             &bars,
             &DetailsSnapshot::new(
@@ -576,8 +442,6 @@ mod tests {
                     details("SPY", Some(SecurityType::Index)),
                 ],
             ),
-            |_, _| true,
-            size(5),
             Admission::CommonStocksAndIndexes,
         )
         .unwrap();
@@ -591,18 +455,11 @@ mod tests {
         let common = [details("AAA", Some(SecurityType::CommonStock))];
         let build = |bars: &[TradeBar], as_of: SessionDate| {
             let snapshot = DetailsSnapshot::new(as_of, common.to_vec());
-            universe(
-                session(6, 16),
-                bars,
-                &snapshot,
-                |_, _| true,
-                size(5),
-                Admission::CommonStocks,
-            )
+            rank_session(session(6, 16), bars, &snapshot, Admission::CommonStocks)
         };
         assert_eq!(
             build(&[bar("AAA", session(6, 16), 1)], session(6, 13)),
-            Err(UniverseRefusal::Lookahead {
+            Err(RankingRefusal::Lookahead {
                 symbol: symbol("AAA"),
                 bar_session: session(6, 16),
                 session: session(6, 16),
@@ -610,7 +467,7 @@ mod tests {
         );
         assert_eq!(
             build(&[], session(6, 16)),
-            Err(UniverseRefusal::DetailsNotBeforeSession {
+            Err(RankingRefusal::DetailsNotBeforeSession {
                 as_of: session(6, 16),
                 session: session(6, 16),
             })
@@ -624,7 +481,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             build(&[minute], session(6, 13)),
-            Err(UniverseRefusal::NotDaily {
+            Err(RankingRefusal::NotDaily {
                 symbol: symbol("AAA"),
                 interval: BarInterval::OneMinute,
             })
@@ -634,7 +491,7 @@ mod tests {
                 &[bar("AAA", session(5, 2), 1), bar("AAA", session(5, 2), 2)],
                 session(6, 13)
             ),
-            Err(UniverseRefusal::RepeatedBar {
+            Err(RankingRefusal::RepeatedBar {
                 symbol: symbol("AAA"),
                 bar_session: session(5, 2),
             })
@@ -644,22 +501,20 @@ mod tests {
             details("AAA", Some(SecurityType::Fund)),
         ];
         assert_eq!(
-            universe(
+            rank_session(
                 session(6, 16),
                 &[bar("AAA", session(5, 2), 1)],
                 &DetailsSnapshot::new(session(6, 13), twice.to_vec()),
-                |_, _| true,
-                size(5),
                 Admission::CommonStocks,
             ),
-            Err(UniverseRefusal::RepeatedDetails {
+            Err(RankingRefusal::RepeatedDetails {
                 symbol: symbol("AAA"),
             })
         );
         assert_eq!(
             build(&[bar("BBB", session(5, 2), 1)], session(6, 13)),
-            Err(UniverseRefusal::Empty {
-                screened: Screened::new(1, 1, 0, 0).unwrap(),
+            Err(RankingRefusal::Empty {
+                screened: Screened::new(1, 1, 0).unwrap(),
             })
         );
     }
@@ -669,30 +524,30 @@ mod tests {
     #[test]
     fn test_screened_counts_never_outnumber_the_names_traded() {
         assert_eq!(
-            Screened::new(3, 1, 2, 1),
+            Screened::new(3, 1, 3),
             Err(ScreenedOutnumbersTraded {
                 traded: 3,
                 screened_out: 4,
             })
         );
         assert_eq!(
-            Screened::new(u32::MAX, u32::MAX, u32::MAX, 0),
+            Screened::new(u32::MAX, u32::MAX, u32::MAX),
             Err(ScreenedOutnumbersTraded {
                 traded: 4_294_967_295,
                 screened_out: 8_589_934_590,
             })
         );
-        assert_eq!(Screened::new(4, 1, 2, 1).unwrap().passed(), 0);
-        assert_eq!(Screened::new(9, 1, 2, 1).unwrap().passed(), 5);
+        assert_eq!(Screened::new(4, 1, 3).unwrap().passed(), 0);
+        assert_eq!(Screened::new(9, 1, 3).unwrap().passed(), 5);
     }
 
     const NAMES: [&str; 8] = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"];
 
-    /// Bars for eight names over May, with each name a common stock or not and held or not.
-    fn market() -> impl Strategy<Value = (Vec<TradeBar>, Vec<SecurityDetails>, BTreeSet<String>)> {
+    /// Bars for eight names over May, with each name a common stock or not.
+    fn market() -> impl Strategy<Value = (Vec<TradeBar>, Vec<SecurityDetails>)> {
         (
             prop::collection::vec((0..NAMES.len(), 1..31u32, 1..1000u32), 0..40),
-            prop::collection::vec((any::<bool>(), any::<bool>()), NAMES.len()),
+            prop::collection::vec(any::<bool>(), NAMES.len()),
         )
             .prop_map(|(trades, kinds)| {
                 let bars = trades
@@ -705,7 +560,7 @@ mod tests {
                 let described = NAMES
                     .iter()
                     .zip(&kinds)
-                    .map(|(name, (common, _))| {
+                    .map(|(name, common)| {
                         let kind = match common {
                             true => SecurityType::CommonStock,
                             false => SecurityType::PreferredStock,
@@ -713,52 +568,34 @@ mod tests {
                         details(name, Some(kind))
                     })
                     .collect();
-                let held = NAMES
-                    .iter()
-                    .zip(&kinds)
-                    .filter(|(_, (_, held))| *held)
-                    .map(|(name, _)| name.to_string())
-                    .collect();
-                (bars, described, held)
+                (bars, described)
             })
     }
 
     proptest! {
-        /// The order bars arrive in changes nothing, a smaller universe is the larger one's head, ranks count from one
-        /// with dollar volume never rising, every member is a held common stock, and every name traded is ranked or
-        /// counted by its cause.
+        /// The order bars arrive in changes nothing, ranks count from one with dollar volume never rising, every
+        /// member is an admitted common stock, and every name traded is ranked or counted by its cause.
         #[test]
-        fn test_a_universe_is_an_ordered_prefix_of_the_held_common_stocks(
-            (bars, described, held) in market(),
-            names in 1..8u16,
+        fn test_rank_session_orders_every_admitted_common_stock(
+            (bars, described) in market(),
         ) {
-            let held_by = |_: TickProvider, symbol: &Symbol| held.contains(symbol.as_str());
             let snapshot = DetailsSnapshot::new(session(6, 1), described);
-            let build = |bars: &[TradeBar], names: u16| {
-                universe(session(6, 16), bars, &snapshot, held_by, size(names), Admission::CommonStocks)
+            let build = |bars: &[TradeBar]| {
+                rank_session(session(6, 16), bars, &snapshot, Admission::CommonStocks)
             };
             let mut reversed = bars.clone();
             reversed.reverse();
-            prop_assert_eq!(build(&bars, names), build(&reversed, names));
-            let every = match build(&bars, 8) {
+            prop_assert_eq!(build(&bars), build(&reversed));
+            let every = match build(&bars) {
                 Ok(every) => every,
-                Err(UniverseRefusal::Empty { screened }) => {
-                    prop_assert_eq!(screened.traded(), screened.not_admitted() + screened.unheld());
+                Err(RankingRefusal::Empty { screened }) => {
+                    prop_assert_eq!(screened.traded(), screened.not_admitted());
                     return Ok(());
                 }
                 Err(refusal) => return Err(TestCaseError::fail(format!("{refusal}"))),
             };
-            let smaller = build(&bars, names).unwrap();
-            prop_assert!(every.members().starts_with(smaller.members()));
-            prop_assert_eq!(smaller.members().len(), every.members().len().min(usize::from(names)));
-            prop_assert_eq!(every.beyond_size(), 0);
-            prop_assert_eq!(
-                usize::try_from(smaller.beyond_size()).unwrap(),
-                every.members().len() - smaller.members().len()
-            );
             for (index, member) in every.members().iter().enumerate() {
                 prop_assert_eq!(usize::from(member.rank().get()), index + 1);
-                prop_assert!(held.contains(member.symbol().as_str()));
                 prop_assert!(snapshot.details().iter().any(|detail| detail.symbol() == member.symbol()
                     && detail.security_type() == Some(SecurityType::CommonStock)));
             }
@@ -766,7 +603,7 @@ mod tests {
             let screened = every.screened();
             prop_assert_eq!(
                 screened.traded(),
-                screened.undescribed() + screened.not_admitted() + screened.unheld()
+                screened.undescribed() + screened.not_admitted()
                     + u32::try_from(every.members().len()).unwrap()
             );
             prop_assert_eq!(usize::try_from(screened.passed()).unwrap(), every.members().len());

@@ -60,6 +60,12 @@ impl TradingSession {
             super::eastern_instant(self.date.date(), self.close),
         )
     }
+
+    /// Where a fold with no journaled run keeps pre-open pauses from: the session's midnight, so every pause of the
+    /// day is kept; a replay of a run the trader journaled reads `journal::pause_window_start` instead.
+    pub fn unjournaled_pause_window_start(&self) -> DateTime<Utc> {
+        self.date.midnight()
+    }
 }
 
 /// Where an instant falls relative to the published session on its Eastern date.

@@ -14,7 +14,7 @@ use crate::common::cost::model::CostModel;
 use crate::common::drift::ForecastNoise;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::EntryWindow;
-use crate::common::journal::Observation;
+use crate::common::journal::{Observation, Subscription};
 use crate::common::market::aggregate::roll_up;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
@@ -48,7 +48,7 @@ mod resume;
 pub use minute::{MinuteTape, MinuteUnread, MinuteWait, MinuteWaitRefusal};
 pub use resume::{coverage, coverage_from_fills, last_closes, resumed, warm};
 
-use decide::StaleWarnings;
+use decide::{DeferredFillRead, StaleWarnings};
 use live::{LiveFold, Streamed};
 use minute::Recheck;
 
@@ -263,6 +263,10 @@ pub struct Session<D: Decide> {
     released: Vec<Read>,
     /// Each read name's forecasts this run, which journal a repeated decision once its forecast moves past its noise.
     forecasts: BTreeMap<Symbol, ForecastNoise>,
+    /// Subscription instants received from the stream task, awaiting journaling.
+    subscriptions: Vec<(DateTime<Utc>, Observation)>,
+    /// Orders whose markout-time fill read came back short or unread, held for one bounded read at close.
+    deferred_fills: Vec<DeferredFillRead>,
 }
 
 /// A halt on a journal write refused with `error`.
@@ -332,6 +336,8 @@ impl<D: Decide> Session<D> {
             stale_warnings: StaleWarnings::default(),
             released: Vec::new(),
             forecasts: BTreeMap::new(),
+            subscriptions: Vec::new(),
+            deferred_fills: Vec::new(),
         }
     }
 
@@ -381,6 +387,31 @@ impl<D: Decide> Session<D> {
         Ok(())
     }
 
+    /// Journals any arrival lag observed since the last call.
+    pub fn journal_arrival_lag(
+        &mut self,
+        now: DateTime<Utc>,
+        journal: &mut Journal,
+    ) -> std::io::Result<()> {
+        if let Some(lag) = self.live.take_arrival_lag() {
+            journal.append(now, Observation::ArrivalLagRead(lag))?;
+        }
+        Ok(())
+    }
+
+    /// Subscriptions received since the last call, each with the instant to journal it at.
+    pub fn take_subscriptions(&mut self) -> Vec<(DateTime<Utc>, Observation)> {
+        std::mem::take(&mut self.subscriptions)
+    }
+
+    /// The oldest instant the session may still read from the streamed tape (the earlier of `built_through` and the
+    /// oldest pending recheck), so prints strictly before it can be released.
+    pub fn retain_from(&self) -> DateTime<Utc> {
+        self.rechecks.front().map_or(self.built_through, |recheck| {
+            recheck.start().min(self.built_through)
+        })
+    }
+
     pub fn standing(&self) -> &Standing {
         &self.standing
     }
@@ -398,6 +429,15 @@ impl<D: Decide> Session<D> {
     ) -> Vec<Read> {
         for sent in streamed {
             match sent {
+                Streamed::Subscribed { at } => {
+                    self.live.subscribed(at);
+                    self.subscriptions
+                        .push((at, Observation::StreamSubscribed(Subscription::new(at))));
+                }
+                Streamed::Resubscribed { at } => {
+                    self.subscriptions
+                        .push((at, Observation::StreamResubscribed(Subscription::new(at))));
+                }
                 Streamed::Events(events) => self.live.hold(events),
                 Streamed::Lost { at } => self.live.lost(at),
             }
@@ -761,6 +801,10 @@ mod tests {
         last: Mutex<Option<BrokerOrder>>,
         /// How many times every position was asked closed.
         closes: Mutex<u32>,
+        /// How many times `fills_after` was asked of this broker.
+        fill_reads: Mutex<u32>,
+        /// How long each fill read takes to answer.
+        fills_take: Mutex<Duration>,
         /// How long each submission takes to answer.
         submit_takes: Duration,
         /// The names the account reports listed but not open to orders.
@@ -778,6 +822,8 @@ mod tests {
                 book: Mutex::new(book),
                 last: Mutex::new(None),
                 closes: Mutex::new(0),
+                fill_reads: Mutex::new(0),
+                fills_take: Mutex::new(Duration::ZERO),
                 submit_takes: Duration::ZERO,
                 untradable: BTreeSet::new(),
             }
@@ -887,6 +933,9 @@ mod tests {
             &self,
             _: DateTime<Utc>,
         ) -> Result<Vec<crate::broker::BrokerFill>, BrokerError> {
+            *self.fill_reads.lock().unwrap() += 1;
+            let takes = *self.fills_take.lock().unwrap();
+            tokio::time::sleep(takes).await;
             Ok(self.reported.lock().unwrap().clone())
         }
     }
@@ -1640,6 +1689,38 @@ mod tests {
         assert_eq!(session.next_wake(), Some(at("14:10:00.500")));
     }
 
+    /// The stream's first subscription sets the fold's pause window and a resubscription after a loss leaves it, while
+    /// both are journaled under their own names at their instants.
+    #[test]
+    fn test_a_resubscription_leaves_the_pause_window_at_the_first_subscription() {
+        let mut session = session_reading(OneShare);
+        session.receive(
+            at("13:20:00"),
+            [Streamed::Subscribed { at: at("13:20:00") }],
+        );
+        assert_eq!(session.live().fold().pause_window_start(), at("13:20:00"));
+        session.receive(
+            at("14:05:00"),
+            [
+                Streamed::Lost { at: at("14:04:00") },
+                Streamed::Resubscribed { at: at("14:05:00") },
+            ],
+        );
+        assert_eq!(session.live().fold().pause_window_start(), at("13:20:00"));
+        let journaled: Vec<_> = session
+            .take_subscriptions()
+            .into_iter()
+            .map(|(instant, observation)| (instant, observation.event_type()))
+            .collect();
+        assert_eq!(
+            journaled,
+            [
+                (at("13:20:00"), "stream_subscribed"),
+                (at("14:05:00"), "stream_resubscribed"),
+            ]
+        );
+    }
+
     /// Three reads deciding the same target journal the first decision alone, the other two only tallied, and the
     /// tally journals with both reads and the slowest step among them, which a paused clock holds at zero.
     #[tokio::test(start_paused = true)]
@@ -1933,7 +2014,6 @@ mod tests {
                 "order_submitted",
                 "order_acknowledged",
                 "order_closed",
-                "order_filled",
                 "book_reconciled"
             ]
         );
@@ -1947,12 +2027,17 @@ mod tests {
             .advance_unstreamed(&|| at("14:09:00"), &tape, &broker, &mut journal)
             .await
             .unwrap();
-        assert_eq!(journaled(&directory).len(), 10);
+        assert_eq!(journaled(&directory).len(), 9);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// A session holding the fill of `SPY` at 14:05:02, with its journal's directory.
-    async fn filled_session() -> (Session<Exercised<OneShare>>, std::path::PathBuf) {
+    /// A session holding the fill of `SPY` at 14:05:02, with its broker, journal, and journal directory.
+    async fn filled_session() -> (
+        Session<Exercised<OneShare>>,
+        Filling,
+        Journal,
+        std::path::PathBuf,
+    ) {
         let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
         let broker = Filling::new(701_000_000, funded.clone());
         let mut session = session(TimeDelta::minutes(5), funded);
@@ -1967,7 +2052,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(session.book.position(&spy()).units(), 1_000_000);
-        (session, directory)
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 0);
+        (session, broker, journal, directory)
     }
 
     /// A strategy wanting one SPY share whose horizon moves from two minutes to ten once it has decided, as a playbook
@@ -2041,6 +2127,10 @@ mod tests {
         }
         assert_eq!(session.book.position(&spy()).units(), 1_000_000);
         session.tick(at("14:07:10"));
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(
             session
                 .markouts()
@@ -2105,6 +2195,10 @@ mod tests {
             .unwrap();
         assert_eq!(session.standing(), &Standing::Halted(HaltCause::Diverged));
         session.tick(at("14:10:10"));
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(
             session
                 .markouts()
@@ -2119,20 +2213,32 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// A bar strategy's fill waits for its markout until the fold passes its decision interval after it, five minutes
-    /// here, since a bar's decision stands until the next bar, and is then read once.
+    /// A bar strategy's fill waits on the fold's clock until its decision interval passes, five minutes here, then
+    /// reads fills from the broker once and marks out against the captured touch.
     #[tokio::test(start_paused = true)]
     async fn test_a_fill_is_marked_out_once_the_fold_passes_its_horizon() {
-        let (mut session, directory) = filled_session().await;
+        let (mut session, broker, mut journal, directory) = filled_session().await;
         assert_eq!(session.markouts(), []);
         session.tick(at("14:10:00"));
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 0);
         assert_eq!(session.markouts(), []);
         session.tick(at("14:10:30"));
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
         let markouts = session.markouts();
         assert_eq!(markouts.len(), 1);
         assert_eq!(markouts[0].horizon(), MarkoutHorizon::from_seconds(300));
         assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
         assert_eq!(session.markouts(), []);
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
         assert_eq!(
             session.end_markouts(at("14:10:00"), SessionEnding::ToTheClose),
             []
@@ -2140,11 +2246,13 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// A fill still waiting when the run stops folding is marked out as ended where the fold stopped, here at the quote
-    /// it was warmed with, naming how the run ended.
+    /// A fill still waiting when the run stops folding is read in one bounded close read and marked out as ended where
+    /// the fold stopped, here at the quote it was warmed with, naming how the run ended.
     #[tokio::test(start_paused = true)]
     async fn test_a_fill_still_waiting_at_the_end_is_marked_out_ended() {
-        let (mut session, directory) = filled_session().await;
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
         let ended = session.end_markouts(at("14:05:10"), SessionEnding::StoppedTrading);
         assert_eq!(
             ended.iter().map(MarkoutRead::marked).collect::<Vec<_>>(),
@@ -2156,6 +2264,279 @@ mod tests {
         assert_eq!(
             session.end_markouts(at("14:05:11"), SessionEnding::StoppedTrading),
             []
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A refused fill record halts the session and keeps the order for the close read, which journals the fill and
+    /// marks it out at the touch captured over its span.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_refused_fill_record_halts_and_the_close_read_journals_it() {
+        let (mut refusing, gone) = journal();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        session.tick(at("14:10:30"));
+        let refused = session
+            .read_due_fills(&|| at("14:10:30"), &broker, &mut refusing)
+            .await;
+        assert!(matches!(refused, Err(SessionError::Journal(_))));
+        assert!(matches!(
+            session.standing(),
+            Standing::Halted(HaltCause::JournalRefused { .. })
+        ));
+        assert_eq!(session.markouts(), []);
+        assert!(!journaled(&directory).contains(&"order_filled"));
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 2);
+        assert!(journaled(&directory).contains(&"order_filled"));
+        let markouts = session.markouts();
+        assert_eq!(markouts.len(), 1);
+        assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Replaces the broker's one reported fill of the session's order with `shares` units under each of `ids`.
+    fn report_fills(broker: &Filling, ids: &[(&str, u64)]) {
+        let mut reported = broker.reported.lock().unwrap();
+        let whole = reported.pop().expect("the session's order filled");
+        reported.extend(ids.iter().map(|(id, units)| {
+            crate::broker::BrokerFill::new(
+                crate::common::order::FillId::new((*id).to_string()),
+                whole.order().clone(),
+                Fill::new(
+                    whole.fill().filled_against(),
+                    whole.fill().symbol().clone(),
+                    whole.fill().side(),
+                    Shares::from_units(*units),
+                    whole.fill().price(),
+                    DollarVolume::default(),
+                )
+                .unwrap(),
+            )
+        }));
+    }
+
+    /// Every journaled `order_filled` record's fill id, in the order written.
+    fn journaled_fill_ids(directory: &std::path::Path) -> Vec<String> {
+        records(directory)
+            .iter()
+            .filter(|record| record.observation().event_type() == "order_filled")
+            .map(|record| {
+                serde_json::to_value(record.observation()).unwrap()["payload"]["fill_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A fill record refused after the order's first fill was journaled defers the order with that fill seen, so the
+    /// close read journals only the second and each fill is marked out once.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_refused_after_the_first_defers_only_the_rest() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        report_fills(&broker, &[("fill-a", 500_000), ("fill-b", 500_000)]);
+        session.tick(at("14:10:30"));
+        let written = u64::try_from(journaled(&directory).len()).unwrap();
+        journal.refuse_only(written + 2);
+        let refused = session
+            .read_due_fills(&|| at("14:10:30"), &broker, &mut journal)
+            .await;
+        assert!(matches!(refused, Err(SessionError::Journal(_))));
+        assert_eq!(journaled_fill_ids(&directory), ["fill-a"]);
+        let mut markouts = session.markouts();
+        session.flush_pending_fills(&broker, &mut journal).await;
+        markouts.extend(session.markouts());
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 2);
+        assert_eq!(journaled_fill_ids(&directory), ["fill-a", "fill-b"]);
+        assert_eq!(
+            markouts
+                .iter()
+                .map(|markout| markout.fill_id().clone())
+                .collect::<Vec<_>>(),
+            ["fill-a", "fill-b"].map(|id| crate::common::order::FillId::new(id.to_string()))
+        );
+        assert!(
+            markouts
+                .iter()
+                .all(|markout| matches!(markout.marked(), Marked::Read { .. }))
+        );
+        assert!(!journaled(&directory).contains(&"order_fills_unmatched"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Fills read past the order's execution are journaled unmatched before the close and defer nothing to it.
+    #[tokio::test(start_paused = true)]
+    async fn test_fills_read_past_the_execution_are_unmatched_at_once() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        report_fills(&broker, &[("fill-a", 1_000_000), ("fill-b", 1_000_000)]);
+        session.tick(at("14:10:30"));
+        session
+            .read_due_fills(&|| at("14:10:30"), &broker, &mut journal)
+            .await
+            .unwrap();
+        let unmatched: Vec<_> = payloads(&directory)
+            .into_iter()
+            .filter(|payload| payload.get("cause").is_some() && payload.get("executed").is_some())
+            .map(|payload| payload["cause"].clone())
+            .collect();
+        assert_eq!(
+            unmatched,
+            [serde_json::json!({"over": {"read": 2_000_000, "reads": 1}})]
+        );
+        assert_eq!(journaled_fill_ids(&directory), ["fill-a", "fill-b"]);
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
+        assert_eq!(
+            journaled(&directory)
+                .iter()
+                .filter(|event| **event == "order_fills_unmatched")
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A close read the broker does not answer within its timeout journals each order it covered unread, which the
+    /// next session's refit tail reads, rather than holding the close open.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_close_read_unanswered_in_time_journals_its_orders_unread() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        *broker.fills_take.lock().unwrap() = Duration::from_secs(3_600);
+        let started = tokio::time::Instant::now();
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        assert_eq!(journaled_fill_ids(&directory), Vec::<String>::new());
+        let causes: Vec<_> = records(&directory)
+            .into_iter()
+            .filter(|record| record.observation().event_type() == "order_fills_unmatched")
+            .map(|record| {
+                serde_json::to_value(record.observation()).unwrap()["payload"]["cause"].clone()
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            [serde_json::json!({"unread": {"unanswered": {
+                "cause": "no answer before the close fill read's timeout"
+            }}})]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A fill read still waiting on the broker at the backstop, or dropped by a stop, leaves its order queued, so the
+    /// close read still reads and marks it out.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_read_cut_off_keeps_its_order_for_the_close() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        *broker.fills_take.lock().unwrap() = Duration::from_secs(3_600);
+        session.tick(at("14:10:30"));
+        let started = tokio::time::Instant::now();
+        session
+            .read_due_fills(&|| at("19:57:59"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        let dropped = tokio::time::timeout(
+            Duration::from_secs(1),
+            session.read_due_fills(&|| at("14:10:30"), &broker, &mut journal),
+        )
+        .await;
+        assert!(dropped.is_err());
+        assert_eq!(session.markouts(), []);
+        *broker.fills_take.lock().unwrap() = Duration::ZERO;
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 3);
+        assert!(journaled(&directory).contains(&"order_filled"));
+        assert_eq!(session.markouts().len(), 1);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A fill not yet reported when the fold crosses its markout instant is deferred without polling again before
+    /// close, then matched in the single bounded close read and marked out against the touch captured at the markout
+    /// instant rather than a later quote.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_slow_fill_is_deferred_and_matched_at_close_with_its_captured_touch() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        let held = std::mem::take(&mut *broker.reported.lock().unwrap());
+        let at_markout = Quote::new(
+            spy(),
+            at("14:10:00"),
+            Price::from_ticks(702_000_000).unwrap(),
+            Price::from_ticks(702_020_000).unwrap(),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap();
+        let after_markout = Quote::new(
+            spy(),
+            at("14:10:05"),
+            Price::from_ticks(705_000_000).unwrap(),
+            Price::from_ticks(705_020_000).unwrap(),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap();
+        session.stream_quote(&at_markout);
+        session.stream_quote(&after_markout);
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
+        assert_eq!(session.markouts(), []);
+        assert!(!journaled(&directory).contains(&"order_fills_unmatched"));
+
+        // Subsequent ticks do not re-poll the broker before the close fallback.
+        session.tick(at("14:15:00"));
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
+
+        // At close the broker has settled the fill; one bounded read matches it and marks out at 14:10:00's touch.
+        *broker.reported.lock().unwrap() = held;
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 2);
+        let markouts = session.markouts();
+        assert_eq!(markouts.len(), 1);
+        match markouts[0].marked() {
+            Marked::Read {
+                quote: DecisionQuote::Quoted(touch),
+            } => {
+                assert_eq!(touch.quoted_at(), at("14:10:00"));
+                assert_eq!(touch.bid(), Price::from_ticks(702_000_000).unwrap());
+            }
+            other @ (Marked::Read { .. } | Marked::Missed { .. } | Marked::Ended { .. }) => {
+                panic!("expected markout read at captured 14:10:00 touch, got {other:?}")
+            }
+        }
+        assert!(journaled(&directory).contains(&"order_filled"));
+        assert!(!journaled(&directory).contains(&"order_fills_unmatched"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// An order still short on the close fallback journals `order_fills_unmatched` once with both reads counted.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_still_short_at_close_journals_unmatched_after_two_reads() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        broker.reported.lock().unwrap().clear();
+        session.tick(at("14:10:30"));
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert!(!journaled(&directory).contains(&"order_fills_unmatched"));
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 2);
+        let unmatched = records(&directory)
+            .into_iter()
+            .find(|record| record.observation().event_type() == "order_fills_unmatched")
+            .expect("short order is journaled unmatched at close");
+        let payload = serde_json::to_value(unmatched.observation()).unwrap()["payload"].clone();
+        assert_eq!(
+            payload["cause"],
+            serde_json::json!({"short": {"read": 0, "reads": 2}})
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -2268,10 +2649,11 @@ mod tests {
         for stamp in ["14:00:30", "14:00:40"] {
             rest.file(print(stamp, 700_000_000));
         }
-        let streamed = live::StreamedTape::new(TimeDelta::minutes(15), at("13:58:00"));
+        let streamed = live::StreamedTape::new(at("13:58:00"));
         streamed.subscribed(at("13:58:00"));
         streamed.push(None, print("14:00:40", 700_000_000));
         streamed.push(None, print("14:16:00", 701_000_000));
+        streamed.release_before(at("14:01:00"), at("14:16:00"));
         streamed.delivered(at("14:16:00"));
         let minutes = live::GapFilled::new(&streamed, &rest);
         let trades = minutes
@@ -3356,7 +3738,7 @@ mod tests {
 
     /// A streamed tape up since before the session, holding the SPY prints stamped at each of `stamps`.
     fn streamed_spy(stamps: &[&str]) -> live::StreamedTape {
-        let streamed = live::StreamedTape::new(TimeDelta::minutes(15), at("13:58:00"));
+        let streamed = live::StreamedTape::new(at("13:58:00"));
         streamed.subscribed(at("13:58:00"));
         for stamp in stamps {
             streamed.push(
@@ -3467,7 +3849,7 @@ mod tests {
         ] {
             rest.file(print(stamp, price));
         }
-        let streamed = live::StreamedTape::new(TimeDelta::minutes(15), at("13:58:00"));
+        let streamed = live::StreamedTape::new(at("13:58:00"));
         streamed.subscribed(at("13:58:00"));
         for (stamp, price) in [("14:00:30", 700_000_000), ("14:01:10", 701_000_000)] {
             streamed.push(None, print(stamp, price));
@@ -3502,10 +3884,11 @@ mod tests {
     /// it go, not for a down span the stream never had.
     #[tokio::test]
     async fn test_a_discarded_minute_unfilled_names_when_the_tape_let_it_go() {
-        let streamed = live::StreamedTape::new(TimeDelta::minutes(1), at("13:58:00"));
+        let streamed = live::StreamedTape::new(at("13:58:00"));
         streamed.subscribed(at("13:58:00"));
         streamed.push(None, print("14:01:05", 700_000_000));
         streamed.push(None, print("14:02:30", 700_000_000));
+        streamed.release_before(at("14:02:00"), at("14:02:30"));
         streamed.delivered(at("14:03:00"));
         let rest = Scripted::default();
         rest.failing.lock().unwrap().insert(at("14:01:00"));
@@ -4900,7 +5283,7 @@ mod tests {
             trading.hours().0,
         );
         // Kept long enough that no trade of the tape, which spans at most 105 minutes, is let go for age.
-        let streamed_tape = StreamedTape::new(TimeDelta::hours(2), at("14:00:00"));
+        let streamed_tape = StreamedTape::new(at("14:00:00"));
         let mut undecoded: Tally<Undecoded> = Tally::default();
         let stamp =
             |tick: &Tick| at("14:00:00") + TimeDelta::nanoseconds(tick.nanoseconds_after_14);
@@ -4982,6 +5365,7 @@ mod tests {
             stored(trade_batch(&trades)),
             TickProvider::Alpaca,
             &trading,
+            trading.unjournaled_pause_window_start(),
             &members,
             &TapeConditions::new(conditions, quote_letters()),
         )

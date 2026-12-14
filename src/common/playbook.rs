@@ -2,7 +2,7 @@
 //! the strategy that plays it, rolling from one stretch's target into the next over a declared window.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use chrono::{NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ use crate::common::cost::model::CostModel;
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
+use crate::common::fold::halt::{FoldHalts, HaltRule, HaltRuleRefusal};
+use crate::common::fold::market::MarketUniverseSize;
 use crate::common::fold::timing::{ForecastTiming, Horizon, ReadDelay};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
@@ -69,7 +71,44 @@ pub struct ForecastChoice {
     calibration_slope: CalibrationSlope,
     horizon: Horizon,
     read_delay: ReadDelay,
+    halt_rule: HaltRule,
+    market_universe_size: MarketUniverseSize,
     sizing: Sizing,
+}
+
+/// What every forecast entry was trained under, or `Unforecast` when no entry forecasts, so timing, halt rule and
+/// market set cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForecastFold {
+    Under {
+        timing: ForecastTiming,
+        halts: HaltRule,
+        market: MarketUniverseSize,
+    },
+    Unforecast,
+}
+
+impl ForecastFold {
+    pub fn timing(self) -> ForecastTiming {
+        match self {
+            Self::Under { timing, .. } => timing,
+            Self::Unforecast => ForecastTiming::Unforecast,
+        }
+    }
+
+    pub fn halts(self) -> FoldHalts {
+        match self {
+            Self::Under { halts, .. } => FoldHalts::Declared(halts),
+            Self::Unforecast => FoldHalts::Unforecast,
+        }
+    }
+
+    pub fn market(self) -> Option<MarketUniverseSize> {
+        match self {
+            Self::Under { market, .. } => Some(market),
+            Self::Unforecast => None,
+        }
+    }
 }
 
 /// The longest read delay a forecast entry may declare, a minute.
@@ -90,6 +129,8 @@ enum ChoiceFields {
         calibration_slope: f64,
         horizon_seconds: NonZeroU32,
         read_delay_milliseconds: u32,
+        halt_rule: String,
+        market_universe_size: NonZeroU16,
         notional_dollars: NonZeroU64,
         depth_cap: DepthCap,
     },
@@ -179,6 +220,30 @@ pub enum PlaybookRefusal {
         from: NaiveTime,
         first: ReadDelay,
         second: ReadDelay,
+    },
+    /// A forecast entry spells a halt rule that cannot be parsed.
+    #[error("the entry from {from} has an invalid halt rule: {refusal}")]
+    InvalidHaltRule {
+        from: NaiveTime,
+        refusal: HaltRuleRefusal,
+    },
+    /// Two forecast entries declare different halt rules, which the one fold the trader runs cannot both honor.
+    #[error("the entry from {from} reads halts under {second}, another under {first}")]
+    ConflictingHaltRule {
+        from: NaiveTime,
+        first: HaltRule,
+        second: HaltRule,
+    },
+    /// Two forecast entries declare different market sets, which the one fold the trader runs cannot both honor.
+    #[error(
+        "the entry from {from} reads market flow over {} names, another over {}",
+        .second.names(),
+        .first.names()
+    )]
+    ConflictingMarketUniverseSize {
+        from: NaiveTime,
+        first: MarketUniverseSize,
+        second: MarketUniverseSize,
     },
     #[error("the entry from {from} was refused: {refusal}")]
     InvalidSlope {
@@ -281,6 +346,8 @@ impl Playbook {
         }
         let mut scorers: BTreeMap<&ModelName, ScorerKind> = BTreeMap::new();
         let mut read_delay: Option<ReadDelay> = None;
+        let mut halt_rule: Option<HaltRule> = None;
+        let mut market_universe_size: Option<MarketUniverseSize> = None;
         for entry in &entries {
             let Choice::Forecast(forecast) = &entry.choice else {
                 continue;
@@ -291,6 +358,26 @@ impl Playbook {
                         from: entry.from,
                         first,
                         second: forecast.read_delay,
+                    });
+                }
+                Some(_) | None => {}
+            }
+            match halt_rule.replace(forecast.halt_rule) {
+                Some(first) if first != forecast.halt_rule => {
+                    return Err(PlaybookRefusal::ConflictingHaltRule {
+                        from: entry.from,
+                        first,
+                        second: forecast.halt_rule,
+                    });
+                }
+                Some(_) | None => {}
+            }
+            match market_universe_size.replace(forecast.market_universe_size) {
+                Some(first) if first != forecast.market_universe_size => {
+                    return Err(PlaybookRefusal::ConflictingMarketUniverseSize {
+                        from: entry.from,
+                        first,
+                        second: forecast.market_universe_size,
                     });
                 }
                 Some(_) | None => {}
@@ -390,23 +477,40 @@ impl Playbook {
         })
     }
 
-    /// What every forecast entry was read under and held for: the one read delay parsing holds them to and the
-    /// longest horizon any holds for, from which the entry window's end is derived; `Unforecast` when none forecasts.
-    pub fn forecast_timing(&self) -> ForecastTiming {
+    /// What every forecast entry was trained under: the one read delay, halt rule and market set parsing holds them
+    /// to, and the longest horizon any holds for; `Unforecast` when none forecasts.
+    pub fn forecast_fold(&self) -> ForecastFold {
         self.entries
             .iter()
             .filter_map(|entry| match &entry.choice {
-                Choice::Forecast(forecast) => Some((forecast.read_delay, forecast.horizon)),
+                Choice::Forecast(forecast) => Some((
+                    forecast.read_delay,
+                    forecast.horizon,
+                    forecast.halt_rule,
+                    forecast.market_universe_size,
+                )),
                 Choice::Flat | Choice::Noise { .. } => None,
             })
-            .reduce(|(read_delay, longest), (_, horizon)| (read_delay, longest.max(horizon)))
+            .reduce(|(read_delay, longest, halts, market), (_, horizon, _, _)| {
+                (read_delay, longest.max(horizon), halts, market)
+            })
             .map_or(
-                ForecastTiming::Unforecast,
-                |(read_delay, longest_horizon)| ForecastTiming::Under {
-                    read_delay,
-                    longest_horizon,
+                ForecastFold::Unforecast,
+                |(read_delay, longest_horizon, halts, market)| ForecastFold::Under {
+                    timing: ForecastTiming::Under {
+                        read_delay,
+                        longest_horizon,
+                    },
+                    halts,
+                    market,
                 },
             )
+    }
+
+    /// What every forecast entry was read under and held for: the one read delay parsing holds them to and the
+    /// longest horizon any holds for, from which the entry window's end is derived; `Unforecast` when none forecasts.
+    pub fn forecast_timing(&self) -> ForecastTiming {
+        self.forecast_fold().timing()
     }
 
     /// Whether an entry trades a forecast, which reads the live fold.
@@ -500,6 +604,8 @@ impl TryFrom<EntryFields> for Entry {
                 calibration_slope,
                 horizon_seconds,
                 read_delay_milliseconds,
+                halt_rule,
+                market_universe_size,
                 notional_dollars,
                 depth_cap,
             } => {
@@ -512,6 +618,9 @@ impl TryFrom<EntryFields> for Entry {
                         milliseconds: read_delay_milliseconds,
                     });
                 }
+                let halt_rule: HaltRule = halt_rule
+                    .parse()
+                    .map_err(|refusal| PlaybookRefusal::InvalidHaltRule { from, refusal })?;
                 // A dollar is `PRICE_SCALE` ticks over `SHARE_SCALE` share units.
                 let units = u128::from(notional_dollars.get())
                     * u128::from(PRICE_SCALE.unsigned_abs())
@@ -525,6 +634,8 @@ impl TryFrom<EntryFields> for Entry {
                         .map_err(|refusal| PlaybookRefusal::InvalidSlope { from, refusal })?,
                     horizon: Horizon::After(horizon_seconds),
                     read_delay: ReadDelay::from_milliseconds(read_delay_milliseconds),
+                    halt_rule,
+                    market_universe_size: MarketUniverseSize::new(market_universe_size),
                     sizing,
                 })
             }
@@ -1207,7 +1318,7 @@ note = "Exercise the afternoon on paper"
         assert_eq!(horizons, [Some(two_minutes), Some(two_minutes), None]);
     }
 
-    const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
+    const FORECAST: &str = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }"#;
 
     fn pin(name: &str) -> String {
         format!(
@@ -1244,8 +1355,8 @@ note = "Exercise the afternoon on paper"
     /// holds for none.
     #[test]
     fn test_the_longest_horizon_is_the_longest_any_forecast_holds_for() {
-        let short = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
-        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let short = r#"{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 120, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }"#;
         let text = format!(
             "{}{}{}",
             written(&[
@@ -1273,21 +1384,31 @@ note = "Exercise the afternoon on paper"
     /// with no forecast reads at none.
     #[test]
     fn test_the_read_delay_is_the_one_every_forecast_was_read_under() {
-        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }"#;
         let agreeing = format!(
             "{}{}{}",
             written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", long)]),
             pin("short_ridge"),
             pin("long_ridge"),
         );
+        let parsed = Playbook::parse(&agreeing).unwrap();
         assert_eq!(
-            Playbook::parse(&agreeing).unwrap().forecast_timing(),
-            ForecastTiming::Under {
-                read_delay: ReadDelay::from_milliseconds(1_000),
-                longest_horizon: Horizon::After(NonZeroU32::new(900).unwrap()),
+            parsed.forecast_fold(),
+            ForecastFold::Under {
+                timing: ForecastTiming::Under {
+                    read_delay: ReadDelay::from_milliseconds(1_000),
+                    longest_horizon: Horizon::After(NonZeroU32::new(900).unwrap()),
+                },
+                halts: "conditions_unresumed_pause_milliseconds=60000"
+                    .parse()
+                    .unwrap(),
+                market: MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
             }
         );
-        let slower = long.replace("= 1000", "= 2500");
+        let slower = long.replace(
+            "read_delay_milliseconds = 1000",
+            "read_delay_milliseconds = 2500",
+        );
         let disagreeing = format!(
             "{}{}{}",
             written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", &slower)]),
@@ -1307,9 +1428,62 @@ note = "Exercise the afternoon on paper"
             refusal.to_string(),
             "the entry from 12:00:00 reads 2500 ms after an event, another 1000 ms"
         );
+        let other_halt = long.replace(
+            "conditions_unresumed_pause_milliseconds=60000",
+            "conditions_and_quote_gap_milliseconds=30000",
+        );
+        let conflicting_halt = format!(
+            "{}{}{}",
+            written(&[
+                ("09:30", "12:00", FORECAST),
+                ("12:00", "16:00", &other_halt)
+            ]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
         assert_eq!(
-            Playbook::parse(TWO_ENTRIES).unwrap().forecast_timing(),
-            ForecastTiming::Unforecast
+            Playbook::parse(&conflicting_halt).unwrap_err(),
+            PlaybookRefusal::ConflictingHaltRule {
+                from: time(12, 0),
+                first: "conditions_unresumed_pause_milliseconds=60000"
+                    .parse()
+                    .unwrap(),
+                second: "conditions_and_quote_gap_milliseconds=30000"
+                    .parse()
+                    .unwrap(),
+            }
+        );
+        let other_market =
+            long.replace("market_universe_size = 500", "market_universe_size = 1000");
+        let conflicting_market = format!(
+            "{}{}{}",
+            written(&[
+                ("09:30", "12:00", FORECAST),
+                ("12:00", "16:00", &other_market)
+            ]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        assert_eq!(
+            Playbook::parse(&conflicting_market).unwrap_err(),
+            PlaybookRefusal::ConflictingMarketUniverseSize {
+                from: time(12, 0),
+                first: MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
+                second: MarketUniverseSize::new(NonZeroU16::new(1_000).unwrap()),
+            }
+        );
+        let bad_halt = FORECAST.replace("conditions_unresumed_pause_milliseconds=60000", "bogus=1");
+        assert!(matches!(
+            Playbook::parse(&format!(
+                "{}{}",
+                written(&[("09:30", "16:00", &bad_halt)]),
+                pin("short_ridge")
+            )),
+            Err(PlaybookRefusal::InvalidHaltRule { from, .. }) if from == time(9, 30)
+        ));
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().forecast_fold(),
+            ForecastFold::Unforecast
         );
     }
 

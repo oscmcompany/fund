@@ -11,10 +11,8 @@ use std::time::Duration;
 use chrono::TimeDelta;
 
 use crate::common::book::Cash;
-use crate::common::fold::halt::HaltRule;
 use crate::common::fold::timing::{ForecastTiming, KnownAtSource, PointInTime};
 use crate::common::journal::ConfigurationResolved;
-use crate::common::laboratory::universe::UniverseSize;
 use crate::common::market::state::{Staleness, StalenessRefusal};
 use crate::common::market::{Dollars, Symbol, SymbolRefusal};
 use crate::common::parameter::{Parameter, ParameterRefusal, record, record_required};
@@ -136,18 +134,6 @@ impl From<OpeningSettleMinutes> for TimeDelta {
     }
 }
 
-/// How many names, by prior-month dollar volume, market flow sums the prints of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MarketSize(NonZeroU16);
-
-impl FromStr for MarketSize {
-    type Err = CountRefusal;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        positive_count(raw, u16::MAX).map(Self)
-    }
-}
-
 /// Seconds a price may age before the trader treats its symbol as unpriced, at most an hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StaleAfter(u16);
@@ -231,7 +217,6 @@ macro_rules! display_count {
 }
 
 display_count!(
-    MarketSize,
     FlatBeforeClose,
     OpeningSettleMinutes,
     StaleAfter,
@@ -263,30 +248,11 @@ impl From<ParameterRefusal> for ParametersRefusal {
     }
 }
 
-/// What the live fold is declared under beside its playbook and session settings: the halt rule and the market set's
-/// size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FoldSettings {
-    halts: HaltRule,
-    market: UniverseSize,
-}
-
-impl FoldSettings {
-    pub fn halts(&self) -> HaltRule {
-        self.halts
-    }
-
-    pub fn market(&self) -> UniverseSize {
-        self.market
-    }
-}
-
 /// The trader's settings.
 #[derive(Debug, Clone)]
 pub struct Parameters {
     universe: Universe,
     settings: SessionSettings,
-    fold: FoldSettings,
     account: Account,
     directories: Directories,
 }
@@ -351,15 +317,6 @@ impl Parameters {
             DEFAULT_OPENING_SETTLE,
             &mut resolved,
         )?;
-        // The halt rule and the market set are what a model is read under, so a trader states each deliberately; the
-        // read delay and the longest horizon are the playbook's.
-        let halts: HaltRule = record_required(read(Parameter::HaltRule)?, &mut resolved)?;
-        let market: MarketSize =
-            record_required(read(Parameter::MarketUniverseSize)?, &mut resolved)?;
-        let fold = FoldSettings {
-            halts,
-            market: UniverseSize::new(market.0),
-        };
         let account = record(
             read(Parameter::TradingAccount)?,
             DEFAULT_TRADING_ACCOUNT,
@@ -384,7 +341,6 @@ impl Parameters {
         let parameters = Self {
             universe,
             settings,
-            fold,
             account,
             directories: Directories::resolved(supplied, &mut resolved)?,
         };
@@ -397,10 +353,6 @@ impl Parameters {
 
     pub fn settings(&self) -> SessionSettings {
         self.settings
-    }
-
-    pub fn fold(&self) -> FoldSettings {
-        self.fold
     }
 
     /// The instants a decision reads, under the playbook's `forecast_timing` and within the entry window the session's
@@ -437,18 +389,13 @@ mod tests {
     use crate::common::fold::timing::{EntryWindow, Horizon, ReadDelay};
     use crate::common::journal::ParameterSource;
 
-    const REQUIRED: [(Parameter, &str); 8] = [
+    const REQUIRED: [(Parameter, &str); 6] = [
         (Parameter::Universe, "SPY, QQQ"),
         (Parameter::GrossLimit, "1000"),
         (Parameter::PerNameLimit, "500.5"),
         (Parameter::DailyLossLimit, "50"),
         (Parameter::PerNameLossLimit, "20"),
         (Parameter::FlatBeforeCloseMinutes, "15"),
-        (
-            Parameter::HaltRule,
-            "conditions_and_quote_gap_milliseconds=30000",
-        ),
-        (Parameter::MarketUniverseSize, "1000"),
     ];
 
     /// The required values with `parameter`'s replaced by `value`.
@@ -503,17 +450,10 @@ mod tests {
                 ("order_poll_milliseconds", "500", ParameterSource::Default),
                 ("order_open_seconds", "30", ParameterSource::Default),
                 ("opening_settle_minutes", "10", ParameterSource::Default),
-                ("market_universe_size", "1000", ParameterSource::Environment),
-                (
-                    "halt_rule",
-                    "conditions_and_quote_gap_milliseconds=30000",
-                    ParameterSource::Environment
-                ),
                 ("trading_account", "paper", ParameterSource::Default),
             ]
         );
         assert_eq!(parameters.account(), Account::Paper);
-        let fold = parameters.fold();
         assert_eq!(
             parameters.point_in_time(ForecastTiming::Under {
                 read_delay: ReadDelay::from_milliseconds(1_000),
@@ -525,14 +465,6 @@ mod tests {
                 Horizon::After(NonZeroU32::new(120).unwrap()),
                 KnownAtSource::SipStamp,
             )
-        );
-        assert_eq!(
-            fold.market(),
-            UniverseSize::new(NonZeroU16::new(1_000).unwrap())
-        );
-        assert_eq!(
-            fold.halts().to_string(),
-            "conditions_and_quote_gap_milliseconds=30000"
         );
     }
 

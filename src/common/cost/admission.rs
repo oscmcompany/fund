@@ -373,8 +373,9 @@ mod tests {
         .unwrap()
     }
 
-    /// A forecast of 5,000 over a 2,000-wide touch and a cost of 1,000 nets 3,000, clearing a floor of 300 and a bar of
-    /// 59 hundredths of a basis point at a mid of 50, but not 60; at the floor itself it is refused with both numbers.
+    /// A forecast of 5,000 over a 2,000-wide touch and a cost of 1,000 nets 3,000, clearing a floor of 307 (26 fills at
+    /// SE 300 scaled by t(df=25)) and a bar of 59 hundredths of a basis point at a mid of 50, but not 60; at the floor
+    /// itself it is refused with both numbers.
     #[test]
     fn test_an_admitted_candidate_carries_its_net_and_the_tightest_bar_it_clears() {
         let admitted = expected(5_000, 49_999_000, 50_001_000, 1_000, 300)
@@ -382,14 +383,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             (admitted.net(), admitted.floor(), admitted.side()),
-            (per_share(3_000), per_share(300), Side::Buy)
+            (per_share(3_000), per_share(307), Side::Buy)
         );
         assert_eq!(admitted.bar(), Threshold(59));
         assert_eq!(
-            expected(2_300, 49_999_000, 50_001_000, 1_000, 300).admit(),
+            expected(2_307, 49_999_000, 50_001_000, 1_000, 300).admit(),
             Err(AdmissionRefusal::InsideFloor {
-                net: per_share(300),
-                floor: per_share(300)
+                net: per_share(307),
+                floor: per_share(307)
             })
         );
     }
@@ -398,7 +399,7 @@ mod tests {
     /// is refused with both sums; a delta of no legs adds nothing worth a licence.
     #[test]
     fn test_a_delta_is_admitted_whole_or_not_at_all() {
-        // Each nets its forecast less a half spread of 1,000 and a cost of 1,000, over a floor of 300.
+        // Each nets its forecast less a half spread of 1,000 and a cost of 1,000, over a floor of 307.
         let strong = expected(5_000, 49_999_000, 50_001_000, 1_000, 300);
         let weak = expected_in("BBB", 2_200, 49_999_000, 50_001_000, 1_000, 300);
         assert!(weak.clone().admit().is_err());
@@ -408,7 +409,7 @@ mod tests {
             (both.net(), both.floor()),
             (
                 Cash::from_units(32_000_000_000),
-                Cash::from_units(6_000_000_000)
+                Cash::from_units(6_140_000_000)
             )
         );
         assert_eq!(
@@ -419,7 +420,7 @@ mod tests {
             admit_delta([(shares, &weak)]),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::from_units(2_000_000_000),
-                floor: Cash::from_units(3_000_000_000)
+                floor: Cash::from_units(3_070_000_000)
             })
         );
         assert_eq!(

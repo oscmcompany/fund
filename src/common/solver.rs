@@ -10,11 +10,11 @@ use crate::common::energy::{Couplings, Energy, Pull, Temperature};
 use crate::common::guard::Shortability;
 use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Symbol};
 use crate::common::problem::{Problem, Trading};
-use crate::common::risk::{Cut, Risk, SCALE_GRID, Uncoupled};
+use crate::common::risk::{Cut, Risk, SCALE_GRID, SinceSchema, Uncoupled};
 use crate::common::strategy::{Holding, Target, capped_to};
 
-/// The proximal-gradient steps a priced solve takes, fixed so a replay takes the same ones.
-const ITERATIONS: u32 = 256;
+/// The most proximal-gradient steps a priced solve takes before stopping even without an integer fixed point.
+const MAXIMUM_ITERATIONS: u32 = 256;
 
 /// One way to solve a problem.
 #[derive(
@@ -36,23 +36,42 @@ pub enum Solver {
     /// Each name at its own energy's least within the room its hard cuts leave, then the whole target cut to the net
     /// and gross limits.
     Clip,
-    /// The book of least energy within each name's room, its couplings relaxed by fixed proximal-gradient steps in
-    /// integer worth, then cut as `Clip` cuts.
+    /// The book of least energy within each name's room, its couplings relaxed by proximal-gradient steps in integer
+    /// worth until an integer fixed point or `MAXIMUM_ITERATIONS`, then cut as `Clip` cuts.
     Quadratic,
 }
 
-/// A solver's target, with every cut that lowered it from the objective in the order they applied, and the risk it was
-/// held to.
+/// How a solve's relaxation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relaxation {
+    /// No relaxation ran: the solver relaxes nothing, the couplings are declared or unpriced, or they bind no name.
+    Skipped,
+    /// The sweep that changed no name's worth, an integer fixed point.
+    Converged { sweeps: u32 },
+    /// Every sweep up to the cap still moved a name, so the worth kept is the last sweep's and not a fixed point.
+    Capped { sweeps: u32 },
+}
+
+/// A solver's target, with every cut that lowered it from the objective in the order they applied, the risk it was
+/// held to, and how its relaxation ended.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Solution {
     target: Target,
     cuts: Vec<Cut>,
     risk: Risk,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    relaxation: SinceSchema<Relaxation>,
 }
 
 impl Solution {
-    fn new(target: Target, cuts: Vec<Cut>, risk: Risk) -> Self {
-        Self { target, cuts, risk }
+    fn new(target: Target, cuts: Vec<Cut>, risk: Risk, relaxation: Relaxation) -> Self {
+        Self {
+            target,
+            cuts,
+            risk,
+            relaxation: SinceSchema::Recorded(relaxation),
+        }
     }
 
     pub fn target(&self) -> &Target {
@@ -61,6 +80,11 @@ impl Solution {
 
     pub fn cuts(&self) -> &[Cut] {
         &self.cuts
+    }
+
+    /// How the solve's relaxation ended; `Predated` on a solution journaled before it was.
+    pub fn relaxation(&self) -> SinceSchema<Relaxation> {
+        self.relaxation
     }
 }
 
@@ -231,7 +255,7 @@ fn flat(problem: &Problem, risk: Risk, cause: Cut) -> Solution {
         })
         .collect::<BTreeMap<_, _>>();
     whole_shares(problem, &mut placed, &mut cuts);
-    Solution::new(target_of(placed), cuts, risk)
+    Solution::new(target_of(placed), cuts, risk, Relaxation::Skipped)
 }
 
 fn placed_at(room: Room) -> Placed {
@@ -285,7 +309,14 @@ fn clip(problem: &Problem) -> Solution {
             let mut cuts = Vec::new();
             let rooms = rooms(problem, &constraints, &energy.wanted(), &mut cuts);
             let placed = uncoupled(problem, &energy, &rooms);
-            finish(problem, &constraints, placed, cuts, risk)
+            finish(
+                problem,
+                &constraints,
+                placed,
+                cuts,
+                risk,
+                Relaxation::Skipped,
+            )
         }
     }
 }
@@ -300,6 +331,7 @@ fn quadratic(problem: &Problem) -> Solution {
             let mut cuts = Vec::new();
             let rooms = rooms(problem, &constraints, &energy.wanted(), &mut cuts);
             let mut placed = uncoupled(problem, &energy, &rooms);
+            let mut relaxation = Relaxation::Skipped;
             match energy.couplings() {
                 Couplings::Declared => {}
                 Couplings::Priced {
@@ -315,7 +347,8 @@ fn quadratic(problem: &Problem) -> Solution {
                     };
                     match coupled.relax(&rooms, &placed) {
                         Ok(relaxed) => {
-                            for (symbol, wanted, kept) in relaxed {
+                            relaxation = relaxed.relaxation;
+                            for (symbol, wanted, kept) in relaxed.moves {
                                 cuts.push(Cut::Coupled {
                                     symbol: symbol.clone(),
                                     wanted,
@@ -340,7 +373,7 @@ fn quadratic(problem: &Problem) -> Solution {
                     }
                 }
             }
-            finish(problem, &constraints, placed, cuts, risk)
+            finish(problem, &constraints, placed, cuts, risk, relaxation)
         }
     }
 }
@@ -374,8 +407,11 @@ struct Coupled<'a> {
     temperature: Temperature,
 }
 
-/// Each name a relax moved: its symbol, where it stood alone and where it was kept.
-type Relaxed = Vec<(Symbol, Holding, Holding)>;
+/// Each name a relax moved: its symbol, where it stood alone and where it was kept, and how the sweeps ended.
+struct Relaxed {
+    moves: Vec<(Symbol, Holding, Holding)>,
+    relaxation: Relaxation,
+}
 
 impl Coupled<'_> {
     /// Lowers each name a priced field pulls by its priced risk: proximal-gradient steps on worth along each name's
@@ -429,7 +465,10 @@ impl Coupled<'_> {
             bound = bound.max(sum);
         }
         if bound == 0 {
-            return Ok(Vec::new());
+            return Ok(Relaxed {
+                moves: Vec::new(),
+                relaxation: Relaxation::Skipped,
+            });
         }
         let numerator =
             i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
@@ -459,7 +498,10 @@ impl Coupled<'_> {
             .iter()
             .map(|variable| worth(variable.start, variable.price).abs())
             .collect();
-        for _ in 0..ITERATIONS {
+        let mut relaxation = Relaxation::Capped {
+            sweeps: MAXIMUM_ITERATIONS,
+        };
+        for sweep in 1..=MAXIMUM_ITERATIONS {
             let signed: Vec<(usize, i128)> = variables
                 .iter()
                 .zip(&along)
@@ -492,9 +534,13 @@ impl Coupled<'_> {
                 };
                 next.push(proximal.clamp(0, variable.extreme));
             }
+            if next == along {
+                relaxation = Relaxation::Converged { sweeps: sweep };
+                break;
+            }
             along = next;
         }
-        let mut relaxed = Vec::new();
+        let mut moves = Vec::new();
         for (variable, along) in variables.iter().zip(along) {
             let kept = match (along == variable.extreme, along == variable.booked) {
                 (true, true | false) => variable.most,
@@ -507,10 +553,10 @@ impl Coupled<'_> {
                 }
             };
             if kept != variable.start {
-                relaxed.push((variable.symbol.clone(), variable.start, kept));
+                moves.push((variable.symbol.clone(), variable.start, kept));
             }
         }
-        Ok(relaxed)
+        Ok(Relaxed { moves, relaxation })
     }
 
     /// `symbol`'s terms, its room ending at `most` and starting at `start` with a field worth `value` per share; none
@@ -700,6 +746,7 @@ fn finish(
     mut placed: BTreeMap<Symbol, Placed>,
     mut cuts: Vec<Cut>,
     risk: Risk,
+    relaxation: Relaxation,
 ) -> Solution {
     let worths = Worths::of(problem, &placed);
     match constraints.net() {
@@ -749,7 +796,7 @@ fn finish(
             let reached = Worths::of(problem, &alike);
             if reached.long().abs_diff(reached.short()) <= band {
                 whole_shares(problem, &mut alike, &mut cuts);
-                return Solution::new(target_of(alike), cuts, risk);
+                return Solution::new(target_of(alike), cuts, risk, relaxation);
             }
             let (long, short) = budgets(worths, band, constraints.gross());
             // Shorts first, as they truncate to whole shares, then the longs against the shorts they reached.
@@ -766,7 +813,7 @@ fn finish(
         }
     }
     whole_shares(problem, &mut placed, &mut cuts);
-    Solution::new(target_of(placed), cuts, risk)
+    Solution::new(target_of(placed), cuts, risk, relaxation)
 }
 
 /// Each movable whole-shares name's trade cut toward flat to whole shares, each cut journaled.
@@ -1282,6 +1329,73 @@ mod tests {
         assert_eq!(alike.cuts().len(), 2);
         let declared = held(Couplings::Declared, whole(100));
         assert_eq!(units(&declared, "AAA"), 100_000_000);
+        assert_eq!(
+            declared.relaxation(),
+            SinceSchema::Recorded(Relaxation::Skipped)
+        );
+        assert_eq!(
+            alike.relaxation(),
+            SinceSchema::Recorded(Relaxation::Converged { sweeps: 2 })
+        );
+        assert_eq!(
+            hedged.relaxation(),
+            SinceSchema::Recorded(Relaxation::Converged { sweeps: 1 })
+        );
+        let mut legacy = serde_json::to_value(&alike).unwrap();
+        legacy.as_object_mut().unwrap().remove("relaxation");
+        let read: Solution = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(read.relaxation(), SinceSchema::Predated);
+        assert_eq!(serde_json::to_value(&read).unwrap(), legacy);
+    }
+
+    /// A hedged pair priced at a temperature high enough to hold both names inside their rooms contracts toward its
+    /// fixed point by under a twentieth a sweep, so the relaxation stops at the cap and journals it as capped.
+    #[test]
+    fn test_a_relaxation_stopped_by_the_cap_is_journaled_capped() {
+        let couplings = Couplings::Priced {
+            covariance: covariance(90),
+            temperature: Temperature::derived(2_000, Cash::from_units(20_000 * DOLLAR)).unwrap(),
+            net: DollarLimit::new(Cash::from_units(100_000 * DOLLAR)).unwrap(),
+        };
+        let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
+        let energy = energy(
+            &[("AAA", whole(100), 10_000, 0), ("BBB", short, 10_000, 0)],
+            couplings,
+        );
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &funded(),
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(
+            solution.relaxation(),
+            SinceSchema::Recorded(Relaxation::Capped { sweeps: 256 })
+        );
+    }
+
+    /// Each way a relaxation ends, pinned so a rename shows up as a changed wire format, and read back as written.
+    #[test]
+    fn test_relaxation_encodes_to_its_wire_format() {
+        let encodings = [
+            (Relaxation::Skipped, r#""skipped""#),
+            (
+                Relaxation::Converged { sweeps: 2 },
+                r#"{"converged":{"sweeps":2}}"#,
+            ),
+            (
+                Relaxation::Capped { sweeps: 256 },
+                r#"{"capped":{"sweeps":256}}"#,
+            ),
+        ];
+        for (relaxation, encoded) in encodings {
+            assert_eq!(serde_json::to_string(&relaxation).unwrap(), encoded);
+            assert_eq!(
+                serde_json::from_str::<SinceSchema<Relaxation>>(encoded).unwrap(),
+                SinceSchema::Recorded(relaxation)
+            );
+        }
     }
 
     /// A name the session cannot trade is held where the book holds it, a short is held to the book's when its borrow

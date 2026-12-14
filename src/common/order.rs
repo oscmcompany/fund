@@ -774,6 +774,64 @@ impl OrderFilled {
     }
 }
 
+/// An order followed to its close having executed `executed`, whose fills are read on the fold's clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Executed {
+    id: ClientOrderId,
+    order: BrokerOrderId,
+    symbol: Symbol,
+    /// When the order was sent, on this host's clock.
+    sent_at: DateTime<Utc>,
+    /// When the broker reported the order closed, on its own clock, so nothing orders it after `sent_at`; the markout
+    /// span closes a horizon after it, and a fill stamped later is marked out on the fold's clock.
+    closed_at: DateTime<Utc>,
+    executed: Shares,
+}
+
+impl Executed {
+    pub fn new(
+        id: ClientOrderId,
+        order: BrokerOrderId,
+        symbol: Symbol,
+        sent_at: DateTime<Utc>,
+        closed_at: DateTime<Utc>,
+        executed: Shares,
+    ) -> Self {
+        Self {
+            id,
+            order,
+            symbol,
+            sent_at,
+            closed_at,
+            executed,
+        }
+    }
+
+    pub fn id(&self) -> ClientOrderId {
+        self.id
+    }
+
+    pub fn order(&self) -> &BrokerOrderId {
+        &self.order
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn sent_at(&self) -> DateTime<Utc> {
+        self.sent_at
+    }
+
+    pub fn closed_at(&self) -> DateTime<Utc> {
+        self.closed_at
+    }
+
+    pub fn executed(&self) -> Shares {
+        self.executed
+    }
+}
+
 /// An order that executed `executed` whose fills could not all be read, with why; the fills that were read are
 /// journaled beside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,6 +852,10 @@ impl OrderFillsUnmatched {
             executed,
             cause,
         }
+    }
+
+    pub fn cause(&self) -> &FillsUnmatchedCause {
+        &self.cause
     }
 }
 
@@ -831,6 +893,10 @@ impl OrderClosed {
             executed: state.executed(),
             closed_at,
         })
+    }
+
+    pub fn closed_at(&self) -> DateTime<Utc> {
+        self.closed_at
     }
 }
 

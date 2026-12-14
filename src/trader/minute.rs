@@ -133,6 +133,12 @@ pub(super) struct Recheck {
     rows: usize,
 }
 
+impl Recheck {
+    pub(super) fn start(self) -> DateTime<Utc> {
+        self.start
+    }
+}
+
 impl<D: Decide> Session<D> {
     /// How long the minute starting at `start` waits after it ends before it is first read. The closing minute waits no
     /// longer than any other, since no decision reads it, so its bar may lack closing auction prints REST serves later.

@@ -15,11 +15,11 @@ use tokio::io::AsyncBufRead;
 use self::decode::{ChannelGap, RecordRefusal, channel_gap, event_end, order_event};
 use self::instruments::Instruments;
 use self::write::DepthWriter;
-use crate::common::laboratory::universe::Universe;
 use crate::common::market::Symbol;
 use crate::common::market::order_book::{
     BookRefusal, DepthGrid, DepthLevels, InstrumentId, VenueBooks,
 };
+use crate::common::market::ranking::Ranking;
 use crate::common::storage::{Dataset, DepthKey, ObjectKey, SeriesPrefix, StorageClass};
 use crate::common::time::SessionDate;
 use crate::storage::{Bucket, BucketError, interrupted};
@@ -160,7 +160,7 @@ impl ObjectKey for Delivered {
 pub async fn write_depth(
     bucket: &Bucket,
     dataset: &Dataset,
-    universe: &Universe,
+    universe: &Ranking,
     grid: DepthGrid,
     levels: DepthLevels,
 ) -> Result<DepthWritten, DepthRefusal> {

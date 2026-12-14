@@ -7,20 +7,6 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::market::quote_conditions::Halt;
 
-/// How long before the open a pause or resumption is taken, live and replayed alike, so a name opens in the halt state
-/// the same events set whenever the stream subscribed; one stamped earlier is ignored.
-pub const PRE_OPEN_HALT_WINDOW: TimeDelta = TimeDelta::minutes(60);
-
-/// The instant the pre-open halt window opens for a session opening at `open`.
-pub fn halt_window_opens(open: DateTime<Utc>) -> DateTime<Utc> {
-    open - PRE_OPEN_HALT_WINDOW
-}
-
-/// Whether a pause or resumption known at `known_at` is taken for a session opening at `open`.
-pub fn within_halt_window(known_at: DateTime<Utc>, open: DateTime<Utc>) -> bool {
-    known_at >= halt_window_opens(open)
-}
-
 /// What tells a name is halted: its quote conditions alone, or those and a silence of a quote gap, for tapes whose
 /// quotes carry no halt codes and pauses a vendor marks only by withdrawing its quotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +59,36 @@ enum HaltRuleName {
     Conditions,
     #[strum(serialize = "conditions_and_quote_gap_milliseconds")]
     QuoteGap,
+}
+
+/// How an event fold reads halts: under a model's declared `HaltRule`, or under quote conditions alone when no
+/// forecast entry declares one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldHalts {
+    Declared(HaltRule),
+    Unforecast,
+}
+
+impl From<HaltRule> for FoldHalts {
+    fn from(rule: HaltRule) -> Self {
+        Self::Declared(rule)
+    }
+}
+
+impl FoldHalts {
+    fn unresumed_pause(self) -> Option<TimeDelta> {
+        match self {
+            Self::Declared(rule) => Some(rule.unresumed_pause()),
+            Self::Unforecast => None,
+        }
+    }
+
+    fn silent(self, last_seen: DateTime<Utc>, until: DateTime<Utc>) -> bool {
+        match self {
+            Self::Declared(rule) => rule.silent(last_seen, until),
+            Self::Unforecast => false,
+        }
+    }
 }
 
 impl HaltRule {
@@ -200,10 +216,16 @@ impl CodeHalt {
 
     /// Whether a firm quote at `known_at` ends the halt: after a resumption, or after a print or `unresumed_pause`
     /// into a pause no resumption code closed.
-    fn ended_by_firm_quote(self, known_at: DateTime<Utc>, unresumed_pause: TimeDelta) -> bool {
+    fn ended_by_firm_quote(
+        self,
+        known_at: DateTime<Utc>,
+        unresumed_pause: Option<TimeDelta>,
+    ) -> bool {
         match self {
             Self::Resumed { .. } => true,
-            Self::Paused { since, printed } => printed || known_at - since >= unresumed_pause,
+            Self::Paused { since, printed } => {
+                printed || unresumed_pause.is_some_and(|span| known_at - since >= span)
+            }
         }
     }
 }
@@ -251,7 +273,8 @@ pub struct NameHalt {
 
 impl NameHalt {
     /// A firm quote at `known_at`: it ends a code halt it closes under `rule` and the silence before it, then is seen.
-    pub fn firm_quote(&mut self, known_at: DateTime<Utc>, rule: HaltRule) -> Ended {
+    pub fn firm_quote(&mut self, known_at: DateTime<Utc>, rule: impl Into<FoldHalts>) -> Ended {
+        let rule = rule.into();
         let code = self
             .code
             .filter(|code| code.ended_by_firm_quote(known_at, rule.unresumed_pause()))
@@ -266,12 +289,12 @@ impl NameHalt {
     }
 
     /// A print at `known_at`, which marks a pause as printed through and ends the silence before it.
-    pub fn printed(&mut self, known_at: DateTime<Utc>, rule: HaltRule) -> Option<Span> {
+    pub fn printed(&mut self, known_at: DateTime<Utc>, rule: impl Into<FoldHalts>) -> Option<Span> {
         match &mut self.code {
             Some(CodeHalt::Paused { printed, .. }) => *printed = true,
             Some(CodeHalt::Resumed { .. }) | None => {}
         }
-        self.seen(known_at, rule)
+        self.seen(known_at, rule.into())
     }
 
     /// A pause or resumption at `known_at`, one before the session's `open` counted from the open, so a pause carried
@@ -297,7 +320,8 @@ impl NameHalt {
 
     /// Whether the name is halted at `at` under `rule`, and what says so: a quote condition holds it, or the rule
     /// reads its silence since its last firm quote or print as one.
-    pub fn at(&self, at: DateTime<Utc>, rule: HaltRule) -> HaltState {
+    pub fn at(&self, at: DateTime<Utc>, rule: impl Into<FoldHalts>) -> HaltState {
+        let rule = rule.into();
         match (self.code, self.last_seen) {
             (Some(_), _) => HaltState::Halted(HaltSignal::Condition),
             (None, Some(last)) if rule.silent(last, at) => HaltState::Halted(HaltSignal::QuoteGap),
@@ -314,7 +338,7 @@ impl NameHalt {
     }
 
     /// Marks the name seen at `known_at`, returning the silence that ends where the rule reads one.
-    fn seen(&mut self, known_at: DateTime<Utc>, rule: HaltRule) -> Option<Span> {
+    fn seen(&mut self, known_at: DateTime<Utc>, rule: FoldHalts) -> Option<Span> {
         let silence = self
             .last_seen
             .filter(|last| rule.silent(*last, known_at))
@@ -466,6 +490,35 @@ mod tests {
             Some(Span::new(instant(0), instant(40)))
         );
         assert_eq!(halt.printed(instant(41), rule), None);
+    }
+
+    /// With no declared rule a pause no resumption code closes holds through a firm quote ten minutes into it, a
+    /// five-minute silence reads as trading, and a declared rule folds as itself.
+    #[test]
+    fn test_an_unforecast_fold_holds_an_unresumed_pause_and_reads_no_silence() {
+        let mut paused = NameHalt::default();
+        paused.halt(instant(0), instant(0), Halt::Paused);
+        assert_eq!(
+            paused.firm_quote(instant(600), FoldHalts::Unforecast).code,
+            None
+        );
+        assert_eq!(
+            paused.at(instant(600), FoldHalts::Unforecast),
+            HaltState::Halted(HaltSignal::Condition)
+        );
+        let mut quiet = NameHalt::default();
+        quiet.printed(instant(0), FoldHalts::Unforecast);
+        assert_eq!(
+            quiet.at(instant(300), FoldHalts::Unforecast),
+            HaltState::Trading
+        );
+        assert_eq!(
+            quiet
+                .firm_quote(instant(300), FoldHalts::Unforecast)
+                .silence,
+            None
+        );
+        assert_eq!(FoldHalts::from(gap(30)), FoldHalts::Declared(gap(30)));
     }
 
     #[test]
