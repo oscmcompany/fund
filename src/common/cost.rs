@@ -6,6 +6,7 @@ pub mod fees;
 pub mod lineage;
 pub mod model;
 pub mod refit;
+pub mod store;
 
 use std::num::NonZeroU32;
 

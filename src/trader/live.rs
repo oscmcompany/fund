@@ -2,12 +2,15 @@
 //! a clock releasing each read due; and the streamed trades kept for the minute bars as REST labels them, the minutes
 //! the stream missed read back from REST.
 
+mod markout;
+
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
+use self::markout::MarkoutQueue;
 use crate::common::decision::read_trailing_spread;
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::order::TapeKey;
@@ -20,14 +23,15 @@ use crate::common::market::trade_bars::{Correction, MinuteLost, Print, TradeCond
 use crate::common::market::{Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::order::{
-    DecisionQuote, DecisionQuotes, EntrySpread, FillId, Marked, MarkoutHorizon, MarkoutRead,
-    OrderFilled, QuoteAbsence,
+    DecisionQuote, DecisionQuotes, EntrySpread, MarkoutHorizon, MarkoutRead, OrderFilled,
+    QuoteAbsence,
 };
 use crate::common::standing::SessionEnding;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
-use super::{DecisionInterval, MINUTE, MinuteTape, MinuteUnread, decision_before, first_print};
+use super::minute::{MINUTE, MinuteTape, MinuteUnread, first_print};
+use super::{DecisionInterval, decision_before};
 
 /// A decoded event with its place in the tape's order.
 #[derive(Debug, Clone, PartialEq)]
@@ -303,14 +307,6 @@ pub enum Late {
     Misplaced,
 }
 
-/// A fill waiting for the instant its markout reads the touch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Pending {
-    symbol: Symbol,
-    filled: OrderFilled,
-    horizon: MarkoutHorizon,
-}
-
 /// The session's fold fed by the stream: events held for half the read delay so one late within it still folds in the
 /// tape's order, a clock released behind them, the instant the stream was last lost, and fills waiting for their
 /// markouts, each read at its instant between the events either side of it.
@@ -325,8 +321,7 @@ pub struct LiveFold {
     late: Tally<Late>,
     /// The place of the latest event folded, behind which one of the same instant folds misplaced.
     folded: Option<TapeKey>,
-    pending: BTreeMap<(DateTime<Utc>, FillId), Pending>,
-    marked: Vec<MarkoutRead>,
+    markouts: MarkoutQueue,
 }
 
 impl LiveFold {
@@ -342,56 +337,34 @@ impl LiveFold {
             losses: BTreeSet::new(),
             late: Tally::default(),
             folded: None,
-            pending: BTreeMap::new(),
-            marked: Vec::new(),
+            markouts: MarkoutQueue::default(),
         }
     }
 
     /// Waits to read `filled`'s touch of `symbol` `horizon` after the fill, or marks it missed when the fold has
     /// already passed that instant.
     pub fn mark(&mut self, symbol: Symbol, filled: OrderFilled, horizon: MarkoutHorizon) {
-        let due = horizon.after(filled.filled_at());
-        match self.fold.folded_through() {
-            Some(folded_through) if due < folded_through => {
-                let marked = Marked::Missed { folded_through };
-                self.marked.push(MarkoutRead::new(&filled, horizon, marked));
-            }
-            Some(_) | None => {
-                let key = (due, filled.fill_id().clone());
-                let pending = Pending {
-                    symbol,
-                    filled,
-                    horizon,
-                };
-                self.pending.insert(key, pending);
-            }
-        }
+        self.markouts
+            .push(symbol, filled, horizon, self.fold.folded_through());
     }
 
     /// Reads the touch for every markout due at or before `through`, which no event stamped after it has changed, under
     /// only the stream's losses before its own instant.
     fn read_markouts(&mut self, through: DateTime<Utc>) {
-        while let Some(entry) = self.pending.first_entry()
-            && entry.key().0 <= through
-        {
-            let due = entry.key().0;
-            let pending = entry.remove();
+        let fold = &self.fold;
+        let losses = &self.losses;
+        self.markouts.read_due(through, |due, symbol| {
             let quotes = FoldQuotes {
-                fold: &self.fold,
-                lost: self.losses.range(..due).next_back().copied(),
+                fold,
+                lost: losses.range(..due).next_back().copied(),
             };
-            let quote = quotes.decision_quote(&pending.symbol);
-            self.marked.push(MarkoutRead::new(
-                &pending.filled,
-                pending.horizon,
-                Marked::Read { quote },
-            ));
-        }
+            quotes.decision_quote(symbol)
+        });
     }
 
     /// The markouts read since the last call, in the order they were read.
     pub fn markouts(&mut self) -> Vec<MarkoutRead> {
-        std::mem::take(&mut self.marked)
+        self.markouts.take_marked()
     }
 
     /// Every markout read or missed and every one still waiting, which the run's stop, ending its session as `ending`,
@@ -401,16 +374,8 @@ impl LiveFold {
         stopped: DateTime<Utc>,
         ending: SessionEnding,
     ) -> Vec<MarkoutRead> {
-        let mut marked = self.markouts();
-        let pending = std::mem::take(&mut self.pending);
         let ended_at = self.fold.folded_through().unwrap_or(stopped);
-        let ended = Marked::Ended { ended_at, ending };
-        marked.extend(
-            pending
-                .into_values()
-                .map(|pending| MarkoutRead::new(&pending.filled, pending.horizon, ended)),
-        );
-        marked
+        self.markouts.end(ended_at, ending)
     }
 
     /// Holds `events` and then folds, as `tick` does at `now`.
@@ -485,7 +450,7 @@ impl LiveFold {
             .held
             .peek()
             .map(|Reverse(held)| held.keyed.key.known_at());
-        let markout = self.pending.keys().next().map(|(due, _)| *due);
+        let markout = self.markouts.next_due();
         held.into_iter()
             .chain(self.fold.next_due())
             .chain(markout)
@@ -1074,6 +1039,7 @@ mod tests {
     };
     use crate::common::market::Price;
     use crate::common::market::industry::Industry;
+    use crate::common::order::{FillId, Marked};
     use crate::common::time::SessionDate;
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::{TradingCalendar, TradingSession};

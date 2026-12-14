@@ -890,6 +890,22 @@ impl Unread<'_> {
     }
 }
 
+/// Reads each line of `lines` once, passing every typed observation to `visit` and returning the lines that did not
+/// parse or type, in order.
+pub fn observations<'a>(
+    lines: &'a [ReadLine],
+    mut visit: impl FnMut(&'a Line, Observation),
+) -> Vec<Unread<'a>> {
+    let mut skipped = Vec::new();
+    for line in lines {
+        match line.observation() {
+            Ok((line, observation)) => visit(line, observation),
+            Err(unread) => skipped.push(unread),
+        }
+    }
+    skipped
+}
+
 /// Why a line's envelope did not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnreadableCause {
@@ -959,6 +975,62 @@ pub fn merge(held: Vec<ReadLine>, adding: Vec<ReadLine>) -> Vec<ReadLine> {
             .filter(|line| seen.insert(identity(line))),
     );
     merged
+}
+
+/// The session of each journal key among `paths`, every other path left out.
+pub fn listed_sessions(paths: &[String]) -> BTreeSet<SessionDate> {
+    paths
+        .iter()
+        .filter_map(|path| match path.parse::<Key>() {
+            Ok(Key::Journal(key)) => Some(key.session()),
+            Ok(
+                Key::Quotes(_)
+                | Key::Trades(_)
+                | Key::Reference(_)
+                | Key::RawQuotes { .. }
+                | Key::RawTrades { .. }
+                | Key::RawReference(_)
+                | Key::Ticks(_)
+                | Key::Logs(_),
+            )
+            | Err(_) => None,
+        })
+        .collect()
+}
+
+/// A session's journal lines, or that neither this host nor the shipped copies hold any.
+/// Always non-empty when present.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionLines(Option<Vec<ReadLine>>);
+
+impl SessionLines {
+    /// The shipped copy's lines with each of `local`'s it lacks after them, a record known by its run and sequence;
+    /// absent when neither holds a line.
+    pub fn of(local: Vec<ReadLine>, shipped: Option<Vec<ReadLine>>) -> Self {
+        let lines = match shipped {
+            Some(shipped) => merge(shipped, local),
+            None => local,
+        };
+        match lines.is_empty() {
+            true => Self(None),
+            false => Self(Some(lines)),
+        }
+    }
+
+    /// True when neither this host nor the shipped copies hold a line for the session.
+    pub fn is_absent(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The non-empty lines found, or `None` when absent.
+    pub fn into_lines(self) -> Option<Vec<ReadLine>> {
+        self.0
+    }
+
+    /// The lines found, none when absent.
+    pub fn lines(self) -> Vec<ReadLine> {
+        self.0.unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -1041,6 +1113,145 @@ mod tests {
             merge(held, adding),
             [line(1, 1), line(1, 2), line(0, 7), line(2, 1), line(0, 8)]
         );
+    }
+
+    #[test]
+    fn test_listed_sessions_keeps_only_journal_keys() {
+        use crate::common::storage::{Host, JournalKey, Provider, TradesKey};
+        let day =
+            |day| SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 10, day).unwrap());
+        let paths = [
+            Key::from(JournalKey::new(Host::Trader, day(6))).path(),
+            Key::from(JournalKey::new(Host::Trader, day(8))).path(),
+            Key::from(TradesKey::new(
+                Provider::Alpaca,
+                BarInterval::OneMinute,
+                day(7),
+            ))
+            .path(),
+            "records/journal/producer=trader/year=2026/month=10/day=09/data.parquet.metadata"
+                .to_string(),
+            "not/a/key".to_string(),
+        ];
+        assert_eq!(listed_sessions(&paths), BTreeSet::from([day(6), day(8)]));
+    }
+
+    #[test]
+    fn test_session_lines_merges_local_and_shipped_and_marks_neither_absent() {
+        let absent = SessionLines::of(Vec::new(), None);
+        assert!(absent.is_absent());
+        assert_eq!(absent.clone().into_lines(), None);
+        assert_eq!(absent.lines(), Vec::new());
+
+        let local = vec![line(1, 1), line(1, 2)];
+        let local_only = SessionLines::of(local.clone(), None);
+        assert!(!local_only.is_absent());
+        assert_eq!(local_only.clone().into_lines(), Some(local.clone()));
+        assert_eq!(local_only.lines(), local);
+
+        let shipped = vec![line(1, 1), line(1, 2)];
+        let extra = vec![line(1, 2), line(2, 1)];
+        assert_eq!(
+            SessionLines::of(extra, Some(shipped)).into_lines(),
+            Some(vec![line(1, 1), line(1, 2), line(2, 1)])
+        );
+    }
+
+    #[test]
+    fn test_session_lines_marks_empty_shipped_copy_absent() {
+        let empty_shipped = SessionLines::of(Vec::new(), Some(Vec::new()));
+        assert!(empty_shipped.is_absent());
+        assert_eq!(empty_shipped.clone().into_lines(), None);
+        assert_eq!(empty_shipped.lines(), Vec::new());
+
+        let shipped = vec![line(1, 1)];
+        let shipped_only = SessionLines::of(Vec::new(), Some(shipped.clone()));
+        assert!(!shipped_only.is_absent());
+        assert_eq!(shipped_only.into_lines(), Some(shipped));
+    }
+
+    #[test]
+    fn test_observations_visits_typed_records_and_returns_unread_in_order() {
+        let run = RunId::new(Uuid::from_u128(1));
+        let day = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 10, 6).unwrap());
+        let first_record = Record::new(
+            run,
+            NonZeroU64::new(1).unwrap(),
+            "2026-10-06T14:00:00Z".parse().unwrap(),
+            None,
+            Observation::ConfigurationResolved(ConfigurationResolved::new(BTreeMap::new())),
+        )
+        .encode();
+        let second_record = Record::new(
+            run,
+            NonZeroU64::new(2).unwrap(),
+            "2026-10-06T20:00:00Z".parse().unwrap(),
+            None,
+            Observation::SessionClosed(SessionClosed::new(
+                day,
+                crate::common::standing::SessionEnding::ToTheClose,
+            )),
+        )
+        .encode();
+        let untyped = serde_json::json!({
+            "schema_version": 1,
+            "run_id": run,
+            "sequence": 3,
+            "timestamp": "2026-10-06T14:02:00Z",
+            "event_type": "order_filled",
+            "payload": {"unexpected": true},
+        })
+        .to_string();
+        let mixed = read(
+            &[
+                first_record,
+                "not json".to_string(),
+                r#"{"event_type":"order_filled"}"#.to_string(),
+                second_record,
+                r#"{"schema_version":1,"event_type":"order_acknowledged"}"#.to_string(),
+                untyped,
+            ]
+            .join("\n"),
+        );
+
+        let mut visited = Vec::new();
+        let unread = observations(&mixed, |line, observation| {
+            visited.push((line.sequence(), observation.event_type()));
+        });
+        assert_eq!(
+            visited,
+            [(1, "configuration_resolved"), (2, "session_closed")]
+        );
+        assert_eq!(unread.len(), 4);
+        assert!(matches!(
+            unread[0],
+            Unread::Torn {
+                cause: UnreadableCause::NotJson { .. }
+            }
+        ));
+        assert_eq!(unread[0].event_type(), None);
+        assert_eq!(
+            unread[1],
+            Unread::Torn {
+                cause: &UnreadableCause::NoVersion
+            }
+        );
+        assert_eq!(unread[1].event_type(), None);
+        assert!(matches!(
+            unread[2],
+            Unread::Torn {
+                cause: UnreadableCause::Malformed {
+                    event_type: Some(event),
+                    ..
+                }
+            } if event == "order_acknowledged"
+        ));
+        assert_eq!(unread[2].event_type(), Some("order_acknowledged"));
+        assert!(matches!(
+            unread[3],
+            Unread::Untyped { line } if line.sequence() == 3 && line.event_type() == "order_filled"
+        ));
+        assert_eq!(unread[3].event_type(), Some("order_filled"));
     }
 
     #[test]

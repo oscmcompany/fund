@@ -1,7 +1,8 @@
-//! Starts a run's log file, journal and lock, and ships a host's local journal and log files to its profile bucket.
+//! Starts a run's log file, journal and lock, and ships or reads a host's journal and log files in its profile bucket.
 //! Recent sessions ship again on every run: a journal merges into its session's object, so another host's records of
 //! the session stay, and a log replaces its object whole.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,10 @@ use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
-use crate::common::journal::{ConfigurationResolved, Observation, RunId, merge, read};
-use crate::common::storage::{Host, JournalKey, Key, LogsKey, Service};
+use crate::common::journal::{
+    ConfigurationResolved, Observation, ReadLine, RunId, SessionLines, listed_sessions, merge, read,
+};
+use crate::common::storage::{Host, JournalKey, Key, LogsKey, SeriesPrefix, Service};
 use crate::common::time::SessionDate;
 use crate::journal::{Journal, UNKNOWN_COMMIT, built_commit, lock};
 use crate::parameter::log_directory_from_environment;
@@ -325,6 +328,70 @@ pub async fn merge_into(profile: &Bucket, key: JournalKey, text: &str) -> Result
     })
 }
 
+/// Why a session's journal did not read from this host or the shipped copies.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionJournalRefusal {
+    #[error("{0}")]
+    Local(std::io::Error),
+    #[error("{0}")]
+    Bucket(BucketError),
+    #[error("the journal of {session} was listed but is gone")]
+    ListedButGone { session: SessionDate },
+    #[error("{0:?}")]
+    Decode(storage::journal::DecodeRefusal),
+}
+
+/// The sessions whose journal `host` shipped to the profile bucket, listed rather than probed, since a read of a
+/// session never shipped is refused under a host's grant rather than answered absent.
+pub async fn shipped_sessions(
+    profile: &Bucket,
+    host: Host,
+) -> Result<BTreeSet<SessionDate>, BucketError> {
+    let listed = profile.list(&SeriesPrefix::journals(host)).await?;
+    Ok(listed_sessions(&listed))
+}
+
+/// `session`'s journal as this host's own file and `host`'s shipped copy together hold it, the shipped copy read only
+/// when `shipped` lists it.
+pub async fn session_journal(
+    profile: &Bucket,
+    host: Host,
+    journal: &Journal,
+    shipped: &BTreeSet<SessionDate>,
+    session: SessionDate,
+) -> Result<SessionLines, SessionJournalRefusal> {
+    let local = journal
+        .session_lines(session)
+        .map_err(SessionJournalRefusal::Local)?;
+    let fetch = async |session| {
+        let key = JournalKey::new(host, session);
+        match profile.get(&Key::from(key)).await {
+            Ok(Some(bytes)) => {
+                storage::journal::decode(&key, bytes).map_err(SessionJournalRefusal::Decode)
+            }
+            Ok(None) => Err(SessionJournalRefusal::ListedButGone { session }),
+            Err(error) => Err(SessionJournalRefusal::Bucket(error)),
+        }
+    };
+    session_lines(local, shipped, session, fetch).await
+}
+
+/// `session`'s lines from `local`, this host's own, merged with the shipped copy `fetch` reads, which is asked for only
+/// when `shipped` lists the session, so a host replacing another within a session still reads the records the earlier
+/// one shipped; a failed read of a listed session is an error, never absence.
+async fn session_lines(
+    local: Vec<ReadLine>,
+    shipped: &BTreeSet<SessionDate>,
+    session: SessionDate,
+    fetch: impl AsyncFnOnce(SessionDate) -> Result<Vec<ReadLine>, SessionJournalRefusal>,
+) -> Result<SessionLines, SessionJournalRefusal> {
+    let shipped = match shipped.contains(&session) {
+        true => Some(fetch(session).await?),
+        false => None,
+    };
+    Ok(SessionLines::of(local, shipped))
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
@@ -444,5 +511,108 @@ mod tests {
         assert_eq!(shipped.len(), 1);
         assert!(matches!(&shipped[0], Shipment::Journal(_, Err(_))));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A journal line of run `run` at `sequence`.
+    fn record_line(run: u128, sequence: u64) -> ReadLine {
+        let record = crate::common::journal::Record::new(
+            RunId::new(Uuid::from_u128(run)),
+            std::num::NonZeroU64::new(sequence).unwrap(),
+            "2026-10-06T15:00:00Z".parse().unwrap(),
+            None,
+            Observation::ConfigurationResolved(ConfigurationResolved::new(
+                std::collections::BTreeMap::new(),
+            )),
+        );
+        read(&record.encode()).remove(0)
+    }
+
+    /// A host started within a session another host shipped reads both hosts' records, each once, and its own alone
+    /// when nothing was shipped.
+    #[tokio::test]
+    async fn test_a_sessions_lines_merge_this_hosts_with_the_shipped_copy() {
+        let session = date("2026-10-06");
+        let listed = BTreeSet::from([session]);
+        let shipped = async |_| Ok(vec![record_line(1, 1), record_line(1, 2)]);
+        assert_eq!(
+            session_lines(vec![record_line(2, 1)], &listed, session, shipped)
+                .await
+                .unwrap(),
+            SessionLines::of(
+                vec![record_line(1, 1), record_line(1, 2), record_line(2, 1)],
+                None
+            )
+        );
+        let local = vec![record_line(1, 1), record_line(1, 2), record_line(1, 3)];
+        assert_eq!(
+            session_lines(local.clone(), &listed, session, shipped)
+                .await
+                .unwrap(),
+            SessionLines::of(local.clone(), None)
+        );
+        assert_eq!(
+            session_lines(local.clone(), &BTreeSet::new(), session, shipped)
+                .await
+                .unwrap(),
+            SessionLines::of(local, None)
+        );
+        assert!(
+            session_lines(Vec::new(), &BTreeSet::new(), session, shipped)
+                .await
+                .unwrap()
+                .is_absent()
+        );
+    }
+
+    /// A session the listing does not name is absent without a read, since the trader's grant answers such a read 403;
+    /// a listed session is read, and a refused read of it is an error rather than absence.
+    #[tokio::test]
+    async fn test_only_a_listed_session_is_read_from_the_shipped_copies() {
+        let listed = listed_sessions(&[
+            Key::from(JournalKey::new(Host::Trader, date("2026-10-06"))).path(),
+            "records/journal/producer=trader/year=2026/month=10/day=07/data.parquet.metadata"
+                .to_string(),
+        ]);
+        assert_eq!(listed, BTreeSet::from([date("2026-10-06")]));
+        assert_eq!(
+            SeriesPrefix::journals(Host::Trader).as_str(),
+            "records/journal/producer=trader/"
+        );
+        let refused = async |_| {
+            Err::<Vec<ReadLine>, _>(SessionJournalRefusal::Bucket(BucketError::Get {
+                path: "records/journal".to_string(),
+                reason: "refused with 403".to_string(),
+            }))
+        };
+        assert!(
+            session_lines(Vec::new(), &listed, date("2026-10-10"), refused)
+                .await
+                .unwrap()
+                .is_absent()
+        );
+        let error = session_lines(Vec::new(), &listed, date("2026-10-06"), refused)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "reading records/journal failed: refused with 403"
+        );
+        let fetched = async |fetched_session| {
+            assert_eq!(fetched_session, date("2026-10-06"));
+            Ok(read("shipped"))
+        };
+        assert_eq!(
+            session_lines(Vec::new(), &listed, date("2026-10-06"), fetched)
+                .await
+                .unwrap(),
+            SessionLines::of(read("shipped"), None)
+        );
+        assert_eq!(
+            SessionJournalRefusal::ListedButGone {
+                session: date("2026-10-06"),
+            }
+            .to_string(),
+            "the journal of 2026-10-06 was listed but is gone"
+        );
     }
 }

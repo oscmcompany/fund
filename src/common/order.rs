@@ -1,7 +1,11 @@
 //! An order's life at the broker: the identifier it is sent under, the reports read back about it, and the state
 //! those reports fold into, which ends at most once and yields the fill the book takes.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod markout;
+mod unfollowed;
+
+pub use markout::{Marked, MarkoutHorizon, MarkoutRead};
+pub use unfollowed::{FillUncosted, LinesUnread, UncostedCause, unfollowed};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,12 +14,11 @@ use uuid::Uuid;
 use crate::common::book::{Fill, Side};
 use crate::common::cost::admission::Admitted;
 use crate::common::drift::Priced;
-use crate::common::journal::{Observation, ReadLine, RunId};
+use crate::common::journal::RunId;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
 use crate::common::risk::SinceSchema;
-use crate::common::standing::SessionEnding;
 use crate::common::strategy::{Leg, Order};
 
 /// Alpaca's limit, measured against the paper account on 2026-09-25: 128 characters accepted, 129 refused.
@@ -712,9 +715,7 @@ impl OrderAcknowledged {
             acknowledgement,
         }
     }
-}
 
-impl OrderAcknowledged {
     pub fn client_order_id(&self) -> ClientOrderId {
         self.client_order_id
     }
@@ -722,168 +723,6 @@ impl OrderAcknowledged {
     pub fn broker_order_id(&self) -> &BrokerOrderId {
         &self.broker_order_id
     }
-}
-
-/// Why a fill the account reports is journaled without a cost.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    strum::Display,
-    strum::EnumString,
-    strum::IntoStaticStr,
-    strum::EnumIter,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum UncostedCause {
-    /// Its order is none a run of the sessions read acknowledged, as the backstop's close of every position is, so no
-    /// decision quote prices it.
-    Unacknowledged,
-}
-
-/// A fill no run followed from a decision, as the account reported it, and why it carries no cost.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FillUncosted {
-    fill_id: FillId,
-    broker_order_id: BrokerOrderId,
-    symbol: Symbol,
-    side: Side,
-    filled_at: DateTime<Utc>,
-    shares: Shares,
-    price: Price,
-    cause: UncostedCause,
-    /// The session's lines that did not read when it was sorted, any of which may have been its order's
-    /// acknowledgement.
-    unread: Vec<LinesUnread>,
-}
-
-/// How many of a session's journal lines naming `event_type` did not read, `None` for lines that name none.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinesUnread {
-    event_type: Option<String>,
-    lines: u64,
-}
-
-impl FillUncosted {
-    pub fn new(fill: &BrokerFill, cause: UncostedCause, unread: Vec<LinesUnread>) -> Self {
-        Self {
-            fill_id: fill.id().clone(),
-            broker_order_id: fill.order().clone(),
-            symbol: fill.fill().symbol().clone(),
-            side: fill.fill().side(),
-            filled_at: fill.fill().filled_against(),
-            shares: fill.fill().shares(),
-            price: fill.fill().price(),
-            cause,
-            unread,
-        }
-    }
-
-    pub fn cause(&self) -> UncostedCause {
-        self.cause
-    }
-}
-
-/// What the journal `lines` of the sessions read, from every run, leave out of the account's `fills`: a fill of an
-/// order a run acknowledged, read after its order's fill reads, as `order_filled` under that order's client id, so the
-/// refit costs it against its decision, and any other as `fill_uncosted` beside the count of lines that did not read,
-/// by event type; a fill already journaled either way is left out.
-pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> {
-    let mut journaled: BTreeSet<FillId> = BTreeSet::new();
-    let mut acknowledged: BTreeMap<BrokerOrderId, ClientOrderId> = BTreeMap::new();
-    let mut unread: BTreeMap<Option<String>, u64> = BTreeMap::new();
-    for line in lines {
-        let observation = line
-            .observation()
-            .map(|(_, observation)| observation)
-            .map_err(|unread| unread.event_type().map(str::to_string));
-        match observation {
-            Ok(Observation::OrderAcknowledged(order)) => {
-                acknowledged.insert(order.broker_order_id().clone(), order.client_order_id());
-            }
-            Ok(Observation::OrderFilled(filled)) => {
-                journaled.insert(filled.fill_id().clone());
-            }
-            Ok(Observation::FillUncosted(uncosted)) => {
-                journaled.insert(uncosted.fill_id);
-            }
-            Ok(Observation::ConfigurationResolved(_))
-            | Ok(Observation::PartitionWritten(_))
-            | Ok(Observation::PartitionFailed(_))
-            | Ok(Observation::ConditionsWritten(_))
-            | Ok(Observation::TicksCopied(_))
-            | Ok(Observation::TicksFound(_))
-            | Ok(Observation::TicksDeleted(_))
-            | Ok(Observation::HealFinished(_))
-            | Ok(Observation::ArchiveSurveyed(_))
-            | Ok(Observation::ViewsChecked(_))
-            | Ok(Observation::DatasetRead(_))
-            | Ok(Observation::ExperimentRan(_))
-            | Ok(Observation::QuestionDeclared(_))
-            | Ok(Observation::VerdictReached(_))
-            | Ok(Observation::OrderSubmitted(_))
-            | Ok(Observation::OrderClosed(_))
-            | Ok(Observation::OrderFillsUnmatched(_))
-            | Ok(Observation::OrderRefused(_))
-            | Ok(Observation::OrderUnresolved(_))
-            | Ok(Observation::OrderGuarded(_))
-            | Ok(Observation::TradabilityRead(_))
-            | Ok(Observation::TradabilityUnread(_))
-            | Ok(Observation::BookReconciled(_))
-            | Ok(Observation::TargetDecided(_))
-            | Ok(Observation::DecisionSkipped(_))
-            | Ok(Observation::SessionOpened(_))
-            | Ok(Observation::NamesWatched(_))
-            | Ok(Observation::BarBuilt(_))
-            | Ok(Observation::MinuteAbandoned(_))
-            | Ok(Observation::PlaybookRead(_))
-            | Ok(Observation::PlaybookUploaded(_))
-            | Ok(Observation::ModelUploaded(_))
-            | Ok(Observation::CostModelUploaded(_))
-            | Ok(Observation::CostModelRefitted(_))
-            | Ok(Observation::CostModelRefitRefused(_))
-            | Ok(Observation::CostModelFollowed(_))
-            | Ok(Observation::SessionHalted(_))
-            | Ok(Observation::BookFlattened(_))
-            | Ok(Observation::ViabilityRead(_))
-            | Ok(Observation::ReadsTallied(_))
-            | Ok(Observation::MarkoutRead(_))
-            | Ok(Observation::DriftRead(_))
-            | Ok(Observation::EquityObserved(_))
-            | Ok(Observation::CapitalFlowsRead(_))
-            | Ok(Observation::LedgerFolded(_))
-            | Ok(Observation::LedgerRefused(_))
-            | Ok(Observation::SessionClosed(_)) => {}
-            Err(event_type) => *unread.entry(event_type).or_default() += 1,
-        }
-    }
-    let unread: Vec<LinesUnread> = unread
-        .into_iter()
-        .map(|(event_type, lines)| LinesUnread { event_type, lines })
-        .collect();
-    fills
-        .iter()
-        .filter(|fill| !journaled.contains(fill.id()))
-        .map(|fill| match acknowledged.get(fill.order()) {
-            Some(client_order_id) => Observation::OrderFilled(OrderFilled::new(
-                *client_order_id,
-                fill.id().clone(),
-                fill.fill().filled_against(),
-                fill.fill().shares(),
-                fill.fill().price(),
-            )),
-            None => Observation::FillUncosted(FillUncosted::new(
-                fill,
-                UncostedCause::Unacknowledged,
-                unread.clone(),
-            )),
-        })
-        .collect()
 }
 
 /// One fill of an order as the broker stamped it; the order's `order_submitted` record holds its symbol, side and
@@ -932,72 +771,6 @@ impl OrderFilled {
 
     pub fn price(&self) -> Price {
         self.price
-    }
-}
-
-/// How long after a fill its markout reads the touch, in whole seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MarkoutHorizon(u32);
-
-impl MarkoutHorizon {
-    pub const fn from_seconds(seconds: u32) -> Self {
-        Self(seconds)
-    }
-
-    /// The instant this horizon after `filled_at`.
-    pub fn after(self, filled_at: DateTime<Utc>) -> DateTime<Utc> {
-        filled_at + chrono::TimeDelta::seconds(i64::from(self.0))
-    }
-}
-
-/// The touch a horizon after a fill, or why it was not read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "marked", rename_all = "snake_case")]
-pub enum Marked {
-    /// The quote in force at the instant, as a decision would have held it, so a markout's mid is the decision's mid.
-    Read { quote: DecisionQuote },
-    /// The fill was learned after the session's fold had passed the instant, at `folded_through`.
-    Missed { folded_through: DateTime<Utc> },
-    /// The run stopped folding at `ended_at`, before the instant, ending its session as `ending`.
-    Ended {
-        ended_at: DateTime<Utc>,
-        ending: SessionEnding,
-    },
-}
-
-/// One fill's markout: the touch `horizon` after it was filled, keyed to its order and fill.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarkoutRead {
-    client_order_id: ClientOrderId,
-    fill_id: FillId,
-    filled_at: DateTime<Utc>,
-    horizon: MarkoutHorizon,
-    #[serde(flatten)]
-    marked: Marked,
-}
-
-impl MarkoutRead {
-    pub fn new(filled: &OrderFilled, horizon: MarkoutHorizon, marked: Marked) -> Self {
-        Self {
-            client_order_id: filled.client_order_id,
-            fill_id: filled.fill_id.clone(),
-            filled_at: filled.filled_at,
-            horizon,
-            marked,
-        }
-    }
-
-    pub fn marked(&self) -> Marked {
-        self.marked
-    }
-
-    pub fn horizon(&self) -> MarkoutHorizon {
-        self.horizon
-    }
-
-    pub fn fill_id(&self) -> &FillId {
-        &self.fill_id
     }
 }
 
@@ -1313,6 +1086,7 @@ mod tests {
     use crate::common::book::{Book, Cash, Position, Side};
     use crate::common::market::Symbol;
     use crate::common::monoid::Monoid;
+    use crate::common::standing::SessionEnding;
     use crate::common::strategy::{Target, orders};
 
     /// An order's life after its submission is written in these shapes, each keyed to the order, and reads back whole.
@@ -1438,148 +1212,6 @@ mod tests {
                 &serde_json::from_str::<Observation>(payload).unwrap(),
                 observation
             );
-        }
-    }
-
-    /// A fill the account reports and no run journaled is journaled once: as `order_filled` under its order's client id
-    /// when a run acknowledged the order, so a fill read after its order's reads is costed, and otherwise, as the
-    /// backstop's close of every position, as `fill_uncosted` with why.
-    #[test]
-    fn test_a_fill_no_run_journaled_is_journaled_once_by_its_order() {
-        use crate::common::journal::{Record, read};
-        use std::num::NonZeroU64;
-        let run = RunId::new(uuid::Uuid::from_u128(2));
-        let id = ClientOrderId::new(run, 7);
-        let at = |text: &str| -> DateTime<Utc> { format!("2026-10-06T{text}Z").parse().unwrap() };
-        let fill = |fill: &str, order: &str, side: Side| {
-            BrokerFill::new(
-                FillId::new(fill.to_string()),
-                BrokerOrderId::new(order.to_string()),
-                Fill::new(
-                    at("14:00:01"),
-                    Symbol::new("AAA").unwrap(),
-                    side,
-                    Shares::whole(1).unwrap(),
-                    Price::from_ticks(10_000_000).unwrap(),
-                    DollarVolume::default(),
-                )
-                .unwrap(),
-            )
-        };
-        let followed = fill("followed", "broker-1", Side::Buy);
-        let late = fill("late", "broker-1", Side::Buy);
-        let closing = fill("closing", "broker-close", Side::Sell);
-        let observations = [
-            Observation::OrderAcknowledged(OrderAcknowledged::new(
-                id,
-                BrokerOrderId::new("broker-1".to_string()),
-                at("14:00:00"),
-                250_000,
-                Acknowledgement::Answered,
-            )),
-            Observation::OrderFilled(OrderFilled::new(
-                id,
-                FillId::new("followed".to_string()),
-                at("14:00:01"),
-                Shares::whole(1).unwrap(),
-                Price::from_ticks(10_000_000).unwrap(),
-            )),
-        ];
-        let mut lines: Vec<String> = observations
-            .into_iter()
-            .enumerate()
-            .map(|(index, observation)| {
-                let sequence = NonZeroU64::new(index as u64 + 1).unwrap();
-                Record::new(run, sequence, at("14:00:02"), None, observation).encode()
-            })
-            .collect();
-        let fills = [followed, late, closing.clone()];
-        let journaled = unfollowed(&read(&lines.join("\n")), &fills);
-        assert_eq!(
-            journaled,
-            [
-                Observation::OrderFilled(OrderFilled::new(
-                    id,
-                    FillId::new("late".to_string()),
-                    at("14:00:01"),
-                    Shares::whole(1).unwrap(),
-                    Price::from_ticks(10_000_000).unwrap(),
-                )),
-                Observation::FillUncosted(FillUncosted::new(
-                    &closing,
-                    UncostedCause::Unacknowledged,
-                    Vec::new()
-                )),
-            ]
-        );
-        let payload = serde_json::to_value(&journaled[1]).unwrap()["payload"].clone();
-        assert_eq!(
-            (
-                payload["broker_order_id"].as_str(),
-                payload["side"].as_str(),
-                payload["cause"].as_str()
-            ),
-            (Some("broker-close"), Some("sell"), Some("unacknowledged"))
-        );
-        for (index, observation) in journaled.into_iter().enumerate() {
-            let sequence = NonZeroU64::new(index as u64 + 10).unwrap();
-            lines.push(Record::new(run, sequence, at("16:01:00"), None, observation).encode());
-        }
-        assert_eq!(unfollowed(&read(&lines.join("\n")), &fills), []);
-    }
-
-    /// An uncosted fill journals beside it how many of the session's lines did not read, by the event type each names,
-    /// so an acknowledgement in a schema this build does not read is visible rather than silently uncosted.
-    #[test]
-    fn test_an_uncosted_fill_counts_the_lines_that_did_not_read() {
-        use crate::common::journal::read;
-        let at = |text: &str| -> DateTime<Utc> { format!("2026-10-06T{text}Z").parse().unwrap() };
-        let fill = BrokerFill::new(
-            FillId::new("late".to_string()),
-            BrokerOrderId::new("broker-1".to_string()),
-            Fill::new(
-                at("14:00:01"),
-                Symbol::new("AAA").unwrap(),
-                Side::Buy,
-                Shares::whole(1).unwrap(),
-                Price::from_ticks(10_000_000).unwrap(),
-                DollarVolume::default(),
-            )
-            .unwrap(),
-        );
-        let older = |sequence: u64| {
-            serde_json::json!({
-                "schema_version": 1,
-                "run_id": RunId::new(uuid::Uuid::from_u128(2)),
-                "sequence": sequence,
-                "timestamp": "2026-10-06T14:00:00Z",
-                "event_type": "order_acknowledged",
-                "payload": {"broker_order_id": "broker-1"},
-            })
-            .to_string()
-        };
-        let lines = [older(1), older(2), "not json".to_string()].join("\n");
-        let journaled = unfollowed(&read(&lines), &[fill]);
-        assert_eq!(journaled.len(), 1);
-        let payload = serde_json::to_value(&journaled[0]).unwrap()["payload"].clone();
-        assert_eq!(payload["cause"].as_str(), Some("unacknowledged"));
-        assert_eq!(
-            payload["unread"],
-            serde_json::json!([
-                {"event_type": null, "lines": 1},
-                {"event_type": "order_acknowledged", "lines": 2},
-            ])
-        );
-    }
-
-    /// Each uncosted cause's name is the one serde journals.
-    #[test]
-    fn test_uncosted_cause_names_agree_with_their_journaled_form() {
-        use strum::IntoEnumIterator;
-        for cause in UncostedCause::iter() {
-            let journaled = serde_json::to_value(cause).unwrap();
-            assert_eq!(journaled.as_str(), Some(cause.to_string().as_str()));
-            assert_eq!(cause.to_string().parse::<UncostedCause>(), Ok(cause));
         }
     }
 

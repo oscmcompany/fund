@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 use super::model::{CostKey, CostModel, CostPin, Folding, KeyedEstimate, Origin};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
-use crate::common::journal::{Observation, ReadLine, RunId, Unread};
+use crate::common::journal::{self, Observation, ReadLine, RunId, Unread};
 use crate::common::learning::registry::ModelName;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::{Price, Symbol};
@@ -211,118 +211,119 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
     let mut runs: BTreeMap<SessionDate, BTreeSet<RunId>> = BTreeMap::new();
     let mut fills = Vec::new();
     let mut uncosted = Tally::empty();
-    let read = sessions
-        .iter()
-        .flat_map(|(session, lines)| lines.iter().map(move |line| (*session, line.observation())));
     let mut entering_session = None;
-    for (session, read) in read {
+    for &(session, ref lines) in sessions {
+        if lines.is_empty() {
+            continue;
+        }
         // The book is flat at every close, so no admission of an earlier session entered a position held in this one.
         if entering_session.replace(session) != Some(session) {
             entered.clear();
         }
-        let (line, observation) = match read {
-            Ok(read) => read,
-            Err(Unread::Torn { .. }) => {
-                uncosted.add(Uncosted::Torn);
-                continue;
-            }
-            Err(Unread::Untyped { line }) => {
-                if !folded.contains(&line.run_id()) {
-                    uncosted.add(Uncosted::Unreadable);
+        let unread_lines = journal::observations(lines, |line, observation| {
+            let unfolded = !folded.contains(&line.run_id());
+            match observation {
+                Observation::OrderSubmitted(submitted) => {
+                    let exit = match submitted.leg() {
+                        Some(Leg::Increasing) => {
+                            let keyed = match submitted.entry_spread() {
+                                SinceSchema::Recorded(EntrySpread::Admitted(entry)) => {
+                                    Ok(entry.spread())
+                                }
+                                SinceSchema::Recorded(EntrySpread::Exercised(spread)) => {
+                                    Ok(*spread)
+                                }
+                                SinceSchema::Recorded(EntrySpread::Unmeasured) => {
+                                    Err(Uncosted::UnmeasuredSpread)
+                                }
+                                SinceSchema::Recorded(
+                                    EntrySpread::Unpriced | EntrySpread::Reducing,
+                                )
+                                | SinceSchema::Predated => Err(Uncosted::NoAdmittedSpread),
+                            };
+                            entered.insert(submitted.symbol().clone(), keyed);
+                            Err(Uncosted::Increasing)
+                        }
+                        Some(Leg::Reducing) => entered
+                            .get(submitted.symbol())
+                            .copied()
+                            .unwrap_or(Err(Uncosted::NoAdmittedSpread)),
+                        None => Err(Uncosted::NoLegRecorded),
+                    };
+                    orders.insert(submitted.client_order_id(), Submitted { submitted, exit });
                 }
-                continue;
-            }
-        };
-        let unfolded = !folded.contains(&line.run_id());
-        match observation {
-            Observation::OrderSubmitted(submitted) => {
-                let exit = match submitted.leg() {
-                    Some(Leg::Increasing) => {
-                        let keyed = match submitted.entry_spread() {
-                            SinceSchema::Recorded(EntrySpread::Admitted(entry)) => {
-                                Ok(entry.spread())
-                            }
-                            SinceSchema::Recorded(EntrySpread::Exercised(spread)) => Ok(*spread),
-                            SinceSchema::Recorded(EntrySpread::Unmeasured) => {
-                                Err(Uncosted::UnmeasuredSpread)
-                            }
-                            SinceSchema::Recorded(
-                                EntrySpread::Unpriced | EntrySpread::Reducing,
-                            )
-                            | SinceSchema::Predated => Err(Uncosted::NoAdmittedSpread),
-                        };
-                        entered.insert(submitted.symbol().clone(), keyed);
-                        Err(Uncosted::Increasing)
+                Observation::OrderFilled(_) | Observation::FillUncosted(_) if !unfolded => {}
+                Observation::OrderFilled(filled) => {
+                    runs.entry(session).or_default().insert(line.run_id());
+                    match cost(&orders, &filled) {
+                        Ok(costed) => fills.push(costed),
+                        Err(cause) => uncosted.add(cause),
                     }
-                    Some(Leg::Reducing) => entered
-                        .get(submitted.symbol())
-                        .copied()
-                        .unwrap_or(Err(Uncosted::NoAdmittedSpread)),
-                    None => Err(Uncosted::NoLegRecorded),
-                };
-                orders.insert(submitted.client_order_id(), Submitted { submitted, exit });
+                }
+                Observation::FillUncosted(fill) => {
+                    runs.entry(session).or_default().insert(line.run_id());
+                    uncosted.add(match fill.cause() {
+                        UncostedCause::Unacknowledged => Uncosted::Unacknowledged,
+                    });
+                }
+                Observation::ConfigurationResolved(_)
+                | Observation::PartitionWritten(_)
+                | Observation::PartitionFailed(_)
+                | Observation::ConditionsWritten(_)
+                | Observation::TicksCopied(_)
+                | Observation::TicksFound(_)
+                | Observation::TicksDeleted(_)
+                | Observation::HealFinished(_)
+                | Observation::ArchiveSurveyed(_)
+                | Observation::ViewsChecked(_)
+                | Observation::DatasetRead(_)
+                | Observation::ExperimentRan(_)
+                | Observation::QuestionDeclared(_)
+                | Observation::VerdictReached(_)
+                | Observation::OrderAcknowledged(_)
+                | Observation::OrderClosed(_)
+                | Observation::OrderFillsUnmatched(_)
+                | Observation::OrderRefused(_)
+                | Observation::OrderUnresolved(_)
+                | Observation::OrderGuarded(_)
+                | Observation::TradabilityRead(_)
+                | Observation::TradabilityUnread(_)
+                | Observation::BookReconciled(_)
+                | Observation::TargetDecided(_)
+                | Observation::DecisionSkipped(_)
+                | Observation::SessionOpened(_)
+                | Observation::NamesWatched(_)
+                | Observation::BarBuilt(_)
+                | Observation::MinuteAbandoned(_)
+                | Observation::PlaybookRead(_)
+                | Observation::PlaybookUploaded(_)
+                | Observation::ModelUploaded(_)
+                | Observation::CostModelUploaded(_)
+                | Observation::CostModelRefitted(_)
+                | Observation::CostModelRefitRefused(_)
+                | Observation::CostModelFollowed(_)
+                | Observation::SessionHalted(_)
+                | Observation::BookFlattened(_)
+                | Observation::ViabilityRead(_)
+                | Observation::ReadsTallied(_)
+                | Observation::MarkoutRead(_)
+                | Observation::DriftRead(_)
+                | Observation::EquityObserved(_)
+                | Observation::CapitalFlowsRead(_)
+                | Observation::LedgerFolded(_)
+                | Observation::LedgerRefused(_)
+                | Observation::SessionClosed(_) => {}
             }
-            Observation::OrderFilled(_) | Observation::FillUncosted(_) if !unfolded => {}
-            Observation::OrderFilled(filled) => {
-                runs.entry(session).or_default().insert(line.run_id());
-                match cost(&orders, &filled) {
-                    Ok(costed) => fills.push(costed),
-                    Err(cause) => uncosted.add(cause),
+        });
+        for unread in unread_lines {
+            match unread {
+                Unread::Torn { .. } => uncosted.add(Uncosted::Torn),
+                Unread::Untyped { line } => {
+                    if !folded.contains(&line.run_id()) {
+                        uncosted.add(Uncosted::Unreadable);
+                    }
                 }
             }
-            Observation::FillUncosted(fill) => {
-                runs.entry(session).or_default().insert(line.run_id());
-                uncosted.add(match fill.cause() {
-                    UncostedCause::Unacknowledged => Uncosted::Unacknowledged,
-                });
-            }
-            Observation::ConfigurationResolved(_)
-            | Observation::PartitionWritten(_)
-            | Observation::PartitionFailed(_)
-            | Observation::ConditionsWritten(_)
-            | Observation::TicksCopied(_)
-            | Observation::TicksFound(_)
-            | Observation::TicksDeleted(_)
-            | Observation::HealFinished(_)
-            | Observation::ArchiveSurveyed(_)
-            | Observation::ViewsChecked(_)
-            | Observation::DatasetRead(_)
-            | Observation::ExperimentRan(_)
-            | Observation::QuestionDeclared(_)
-            | Observation::VerdictReached(_)
-            | Observation::OrderAcknowledged(_)
-            | Observation::OrderClosed(_)
-            | Observation::OrderFillsUnmatched(_)
-            | Observation::OrderRefused(_)
-            | Observation::OrderUnresolved(_)
-            | Observation::OrderGuarded(_)
-            | Observation::TradabilityRead(_)
-            | Observation::TradabilityUnread(_)
-            | Observation::BookReconciled(_)
-            | Observation::TargetDecided(_)
-            | Observation::DecisionSkipped(_)
-            | Observation::SessionOpened(_)
-            | Observation::NamesWatched(_)
-            | Observation::BarBuilt(_)
-            | Observation::MinuteAbandoned(_)
-            | Observation::PlaybookRead(_)
-            | Observation::PlaybookUploaded(_)
-            | Observation::ModelUploaded(_)
-            | Observation::CostModelUploaded(_)
-            | Observation::CostModelRefitted(_)
-            | Observation::CostModelRefitRefused(_)
-            | Observation::CostModelFollowed(_)
-            | Observation::SessionHalted(_)
-            | Observation::BookFlattened(_)
-            | Observation::ViabilityRead(_)
-            | Observation::ReadsTallied(_)
-            | Observation::MarkoutRead(_)
-            | Observation::DriftRead(_)
-            | Observation::EquityObserved(_)
-            | Observation::CapitalFlowsRead(_)
-            | Observation::LedgerFolded(_)
-            | Observation::LedgerRefused(_)
-            | Observation::SessionClosed(_) => {}
         }
     }
     Costed {
@@ -1807,6 +1808,63 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CostModelRefitted>(journaled).unwrap(),
             refitted
+        );
+    }
+
+    /// An untyped line of an already-folded run is not counted unreadable while a torn line still is, and an empty
+    /// intervening session slice leaves the current session's admitted entries intact.
+    #[test]
+    fn test_costed_ignores_folded_untyped_lines_and_preserves_entries_across_empty_slices() {
+        let untyped = serde_json::json!({
+            "schema_version": 1,
+            "run_id": run(1),
+            "sequence": 2,
+            "timestamp": "2026-10-04T14:00:00Z",
+            "event_type": "order_filled",
+            "payload": {"unexpected": true},
+        })
+        .to_string();
+        let first_slice = read(&[entry("AAA"), untyped, "not json".to_string()].join("\n"));
+        let exit_slice = read(
+            &[
+                line(run(2), 1, submitted(run(2), 0, "AAA", touch())),
+                line(run(2), 2, filled(run(2), 0, "fill-0", 50_011_000)),
+            ]
+            .join("\n"),
+        );
+        let sessions = [
+            (day(4), first_slice),
+            (day(5), Vec::new()),
+            (day(4), exit_slice),
+        ];
+
+        let expected_fill = [CostedFill::new(
+            symbol("AAA"),
+            Spread::from_ticks(20_000),
+            per_share(1_000),
+        )];
+        let folded_read = costed(&sessions, &BTreeSet::from([run(1)]));
+        assert_eq!(folded_read.fills(), expected_fill);
+        assert_eq!(
+            folded_read
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(Uncosted::Torn, 1)]
+        );
+
+        let unfolded_read = costed(&sessions, &BTreeSet::new());
+        assert_eq!(unfolded_read.fills(), expected_fill);
+        assert_eq!(
+            unfolded_read
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(Uncosted::Unreadable, 1), (Uncosted::Torn, 1)]
         );
     }
 }

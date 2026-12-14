@@ -9,90 +9,48 @@ use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use tokio::time::Instant;
 
 use crate::broker::Broker;
-use crate::common::book::{Book, Cash, Fill, ValuationRefusal};
+use crate::common::book::{Book, Cash, Fill};
 use crate::common::cost::model::CostModel;
-use crate::common::decision::read_trailing_spread;
-use crate::common::drift::{ForecastJournaled, ForecastNoise, ForecastRead};
-use crate::common::energy::Energy;
+use crate::common::drift::ForecastNoise;
 use crate::common::fold::read::Read;
-use crate::common::fold::timing::{EntryWindow, Horizon};
-use crate::common::guard::{OrderGuarded, TradabilityRead, guard};
-use crate::common::journal::{Observation, ObservationKind, ReadLine, RunId};
+use crate::common::fold::timing::EntryWindow;
+use crate::common::journal::Observation;
 use crate::common::market::aggregate::roll_up;
-use crate::common::market::quote_bars::Spread;
 use crate::common::market::record::BarInterval;
 use crate::common::market::state::{MarketEvent, MarketState, Staleness};
-use crate::common::market::trade_bars::{
-    BarBuilt, Incomplete, MinuteAbandoned, MinuteLost, TradeBar, TradeConditions, TradeFold,
-};
-use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Shares, StampedPrice, Symbol};
-use crate::common::monoid::{Monoid, Tally, concatenate};
-use crate::common::order::{
-    BrokerFailure, DecisionQuote, DecisionQuotes, EntrySpread, MarkoutHorizon, MarkoutRead,
-    OrderSequence, ReadQuotes,
-};
+use crate::common::market::trade_bars::{TradeBar, TradeConditions, TradeFold};
+use crate::common::market::{DollarVolume, Price, Symbol};
+use crate::common::monoid::Monoid;
+use crate::common::order::{MarkoutRead, OrderSequence};
 use crate::common::playbook::Played;
-use crate::common::problem::{Objective, Venue, formulate};
-use crate::common::reconcile::rounding_allowance;
-use crate::common::risk::{
-    DecideLatency, DecisionSkip, DecisionSkipped, DecisionTrigger, Limits, NameLosses,
-    ReadsTallied, TargetDecided,
-};
-use crate::common::solver::Solver;
+use crate::common::risk::{Limits, NameLosses, ReadsTallied, TargetDecided};
 pub use crate::common::standing::Standing;
 use crate::common::standing::{
     BookFlattened, HaltCause, SessionEnding, SessionHalted, backstop_at, backstop_due,
 };
-use crate::common::strategy::{Decide, Decided, Decision, Trigger, Want, orders, solve_licensed};
+use crate::common::strategy::Decide;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
-    Coverage, CoverageRead, Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead,
-    ViabilityTally,
+    CoverageRead, Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
 };
-use crate::execution::{
-    CachedTradability, JournalFailure, OrderOutcome, Patience, ReconcileFailure, Reconciliation,
-    execute, flatten, reconcile_and_close,
-};
-use crate::ingest::FetchError;
-use crate::ingest::alpaca::{Alpaca, AlpacaTradeOutcome};
+use crate::execution::{CachedTradability, JournalFailure, Patience, ReconcileFailure, flatten};
 use crate::journal::Journal;
-use live::{FoldQuotes, LiveFold, Streamed};
 
-/// How long after a minute's first read falls due it is read once more, to measure what that read missed.
-const RECHECK_AFTER: TimeDelta = TimeDelta::minutes(2);
+pub mod cost;
+pub mod live;
+pub mod parameters;
 
-/// How long after the session's first minute ends it waits before being built, since REST serves the opening auction's
-/// burst late; no decision runs before it ends, nor before the first bar ending after the settings' opening settle.
-const OPENING_WAIT: TimeDelta = RECHECK_AFTER;
+mod decide;
+mod minute;
+mod resume;
 
-const MINUTE: TimeDelta = TimeDelta::minutes(1);
+pub use minute::{MinuteTape, MinuteUnread, MinuteWait, MinuteWaitRefusal};
+pub use resume::{coverage, coverage_from_fills, last_closes, resumed, warm};
 
-/// How long past its first read a minute the stream was down across is read back from REST before it is journaled
-/// incomplete and built no bars.
-const READ_BACK_PATIENCE: TimeDelta = TimeDelta::minutes(2);
-
-/// How long after warning of a name's stale read the next one of it warns again.
-const STALE_WARNING_INTERVAL: TimeDelta = TimeDelta::minutes(1);
-
-/// When each name's stale read was last warned of.
-#[derive(Debug, Default)]
-struct StaleWarnings(BTreeMap<Symbol, DateTime<Utc>>);
-
-impl StaleWarnings {
-    /// Whether a stale read of `symbol` at `now` is warned of: a name's first at once, then at most one per
-    /// `STALE_WARNING_INTERVAL`; a warning due is recorded as given.
-    fn due(&mut self, symbol: &Symbol, now: DateTime<Utc>) -> bool {
-        let due = self
-            .0
-            .get(symbol)
-            .is_none_or(|last| now - *last >= STALE_WARNING_INTERVAL);
-        if due {
-            self.0.insert(symbol.clone(), now);
-        }
-        due
-    }
-}
+use decide::StaleWarnings;
+use live::{LiveFold, Streamed};
+use minute::Recheck;
 
 /// Quote arrival to order acknowledgement as measured on 2026-11-18.
 pub const DECISION_LATENCY_BUDGET: LatencyBudget = LatencyBudget {
@@ -106,9 +64,6 @@ pub struct LatencyBudget {
     pub median: Duration,
     pub ninety_ninth: Duration,
 }
-
-pub mod live;
-pub mod parameters;
 
 /// How often a session decides: the bars it decides at the end of, always within the day.
 #[derive(
@@ -136,41 +91,21 @@ impl DecisionInterval {
         }
     }
 
+    /// `minutes` rolled up into `self` bars, as the archive rolls a session's minutes; none when the minutes are the
+    /// decision bars already. Panics on a daily bar under five-minute decisions.
+    fn roll_up(self, minutes: &[TradeBar]) -> Vec<TradeBar> {
+        match self {
+            Self::OneMinute => Vec::new(),
+            Self::FiveMinute => roll_up(minutes, BarInterval::FiveMinute)
+                .expect("one-minute bars roll up to five minutes"),
+        }
+    }
+
     fn bar_interval(self) -> BarInterval {
         match self {
             Self::OneMinute => BarInterval::OneMinute,
             Self::FiveMinute => BarInterval::FiveMinute,
         }
-    }
-}
-
-/// How long after a minute ends a session waits before reading its trades: whole seconds, from one to sixty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MinuteWait(TimeDelta);
-
-/// Why a minute wait was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum MinuteWaitRefusal {
-    #[error("a wait of {wait} is not between one and sixty seconds")]
-    OutOfRange { wait: TimeDelta },
-    #[error("a wait of {wait} is not whole seconds")]
-    Fractional { wait: TimeDelta },
-}
-
-impl MinuteWait {
-    pub fn new(wait: TimeDelta) -> Result<Self, MinuteWaitRefusal> {
-        match (
-            wait < TimeDelta::seconds(1) || wait > TimeDelta::seconds(60),
-            wait.subsec_nanos() != 0,
-        ) {
-            (true, _) => Err(MinuteWaitRefusal::OutOfRange { wait }),
-            (false, true) => Err(MinuteWaitRefusal::Fractional { wait }),
-            (false, false) => Ok(Self(wait)),
-        }
-    }
-
-    pub fn get(self) -> TimeDelta {
-        self.0
     }
 }
 
@@ -243,72 +178,6 @@ impl SessionSettings {
             minutes(self.limits.flat_before_close()),
         )
     }
-}
-
-/// Why a range of minutes was not read whole.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum MinuteUnread {
-    /// The tape refused the read; the minute is read again at the next step.
-    #[error("the tape refused: {0}")]
-    Fetch(FetchError),
-    /// The stream has delivered nothing stamped at or past `end`, so the range's trades may still arrive.
-    #[error("the stream has delivered through {delivered:?}, short of {end}")]
-    Undelivered {
-        delivered: Option<DateTime<Utc>>,
-        end: DateTime<Utc>,
-    },
-    /// The stream lost some of the range's trades, and reading it back from REST failed.
-    #[error("{lost} and the read back failed: {error}")]
-    Unfilled { lost: MinuteLost, error: FetchError },
-}
-
-/// Where a session reads each ended minute's trades.
-pub trait MinuteTape: Sync {
-    /// Every trade of `symbols` stamped in `[start, end)`, or why the range cannot be served whole.
-    fn trades_between(
-        &self,
-        symbols: &[Symbol],
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> impl Future<Output = Result<Vec<AlpacaTradeOutcome>, MinuteUnread>> + Send;
-
-    /// The earliest print of `symbols` stamped in `[start, end)` among what the tape serves of it so far.
-    fn first_print_between(
-        &self,
-        symbols: &[Symbol],
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> impl Future<Output = Result<Option<DateTime<Utc>>, MinuteUnread>> + Send {
-        async move {
-            self.trades_between(symbols, start, end)
-                .await
-                .map(|trades| first_print(&trades))
-        }
-    }
-}
-
-impl MinuteTape for Alpaca {
-    async fn trades_between(
-        &self,
-        symbols: &[Symbol],
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> Result<Vec<AlpacaTradeOutcome>, MinuteUnread> {
-        Alpaca::trades_between(self, symbols, start, end)
-            .await
-            .map_err(MinuteUnread::Fetch)
-    }
-}
-
-/// The earliest print among `trades`, ignoring refused rows.
-fn first_print(trades: &[AlpacaTradeOutcome]) -> Option<DateTime<Utc>> {
-    trades
-        .iter()
-        .filter_map(|outcome| match outcome {
-            AlpacaTradeOutcome::Print { print, .. } => Some(print.timestamp()),
-            AlpacaTradeOutcome::Refused(_) => None,
-        })
-        .min()
 }
 
 /// Why a session's viability could not be read, with the refusal beneath.
@@ -396,80 +265,10 @@ pub struct Session<D: Decide> {
     forecasts: BTreeMap<Symbol, ForecastNoise>,
 }
 
-/// A built minute starting at `start` and the rows its first read returned.
-#[derive(Debug, Clone, Copy)]
-struct Recheck {
-    start: DateTime<Utc>,
-    rows: usize,
-}
-
 /// A halt on a journal write refused with `error`.
 fn journal_refused(error: &std::io::Error) -> HaltCause {
     HaltCause::JournalRefused {
         error: error.to_string(),
-    }
-}
-
-/// How much of the session `this_run`, started at `started`, covers: resumed when the day's journal `lines` hold
-/// another run's opening or decision.
-pub fn coverage(lines: &[ReadLine], this_run: RunId, started: DateTime<Utc>) -> Coverage {
-    let other_run = lines.iter().any(|line| match line {
-        ReadLine::Read(line) => {
-            [
-                <&str>::from(ObservationKind::SessionOpened),
-                <&str>::from(ObservationKind::TargetDecided),
-            ]
-            .contains(&line.event_type())
-                && line.run_id() != this_run
-        }
-        ReadLine::Unreadable { .. } => false,
-    });
-    match other_run {
-        true => Coverage::ResumedAt(started),
-        false => Coverage::Session,
-    }
-}
-
-/// `coverage` when the day's journal does not read: resumed when a fill since the open came before `started`.
-pub fn coverage_from_fills(fills: &[Fill], started: DateTime<Utc>) -> Coverage {
-    match fills.iter().any(|fill| fill.filled_against() < started) {
-        true => Coverage::ResumedAt(started),
-        false => Coverage::Session,
-    }
-}
-
-/// Where a session stands as a run starts: the book it opened with (the broker's book `now` less every fill since the
-/// open), that book's worth at `close`, and each name's gain since the open. Refused for a position with no close.
-pub fn resumed(
-    now: &Book,
-    fills: &[Fill],
-    close: impl Fn(&Symbol) -> Option<Price>,
-) -> Result<(Book, Cash, NameLosses), ValuationRefusal> {
-    let opened = fills.iter().fold(now.clone(), |book, fill| {
-        book.combine(Book::of(fill).negated())
-    });
-    let opening = opened.value(&close)?;
-    let mut losses = NameLosses::open(&opened, close)?;
-    for fill in fills {
-        losses.take(fill);
-    }
-    Ok((opened, opening, losses))
-}
-
-/// The horizon a fill at `filled_at` is marked out at: its decision's `forecast` horizon, the time left to `close` for
-/// one forecasting to the close, and, for a strategy that forecasts nothing, its `decision` interval, since a bar's
-/// decision stands until the next bar.
-fn markout_horizon(
-    forecast: Option<Horizon>,
-    decision: DecisionInterval,
-    close: DateTime<Utc>,
-    filled_at: DateTime<Utc>,
-) -> MarkoutHorizon {
-    let seconds = |delta: TimeDelta| u32::try_from(delta.num_seconds().max(0)).unwrap_or(u32::MAX);
-    match forecast {
-        Some(Horizon::After(seconds)) => MarkoutHorizon::from_seconds(seconds.get()),
-        Some(Horizon::Close) => MarkoutHorizon::from_seconds(seconds(close - filled_at)),
-        None => MarkoutHorizon::from_seconds(seconds(decision.length())),
     }
 }
 
@@ -729,599 +528,6 @@ impl<D: Decide> Session<D> {
         self.flattened = Some(flatten(broker, journal, clock, cause, patience, left).await);
     }
 
-    /// How long the minute starting at `start` waits after it ends before it is first read. The closing minute waits no
-    /// longer than any other, since no decision reads it, so its bar may lack closing auction prints REST serves later.
-    fn wait(&self, start: DateTime<Utc>) -> TimeDelta {
-        match start == self.open {
-            true => OPENING_WAIT,
-            false => self.settings.minute_wait.get(),
-        }
-    }
-
-    /// Reads and folds in each minute in turn whose wait has passed by `now`, journaling its bars as built; a minute
-    /// that cannot be read, or that no name printed in with no print served after it, stops the building until the next
-    /// call retries it, save a minute the stream was down across whose read back still fails `READ_BACK_PATIENCE` past
-    /// its first read, which is journaled abandoned and builds no bars.
-    async fn build(
-        &mut self,
-        now: DateTime<Utc>,
-        tape: &impl MinuteTape,
-        journal: &mut Journal,
-    ) -> Result<(), SessionError> {
-        // The first print a probe found, which shows every silent minute ending by it was silent rather than unserved.
-        let mut served_from: Option<DateTime<Utc>> = None;
-        while self.built_through < self.close
-            && self.built_through + MINUTE + self.wait(self.built_through) <= now
-        {
-            let (start, end) = (self.built_through, self.built_through + MINUTE);
-            let trades = match tape.trades_between(&self.symbols, start, end).await {
-                Ok(trades) => Some(trades),
-                Err(MinuteUnread::Unfilled { lost, error })
-                    if end + self.wait(start) + READ_BACK_PATIENCE <= now =>
-                {
-                    tracing::warn!(minute = %start, %lost, %error, "Minute abandoned");
-                    let abandoned = MinuteAbandoned::new(start, lost, Incomplete::from(error));
-                    if let Err(error) = journal.append(now, Observation::MinuteAbandoned(abandoned))
-                    {
-                        self.halt(journal, journal_refused(&error));
-                        return Err(SessionError::Journal(JournalFailure::before_any_order(
-                            error,
-                        )));
-                    }
-                    self.abandoned.insert(start);
-                    None
-                }
-                Err(
-                    cause @ (MinuteUnread::Fetch(_)
-                    | MinuteUnread::Undelivered { .. }
-                    | MinuteUnread::Unfilled { .. }),
-                ) => {
-                    tracing::warn!(minute = %start, %cause, "Minute not read");
-                    return Ok(());
-                }
-            };
-            // A minute no name printed in is held unless the tape serves a print after it, as a halt would leave it.
-            let silent = trades
-                .as_deref()
-                .is_some_and(|trades| first_print(trades).is_none());
-            if silent && served_from.is_none_or(|first| first < end) {
-                match tape.first_print_between(&self.symbols, end, now).await {
-                    Ok(Some(first)) => served_from = Some(first),
-                    Ok(None) => {
-                        tracing::warn!(minute = %start, "Minute read empty");
-                        return Ok(());
-                    }
-                    Err(cause) => {
-                        tracing::warn!(minute = %start, %cause, "Minute read empty, nothing after it read");
-                        return Ok(());
-                    }
-                }
-            }
-            let mut refused = Tally::default();
-            for outcome in trades.iter().flatten() {
-                match outcome {
-                    AlpacaTradeOutcome::Print {
-                        print,
-                        tape,
-                        letters,
-                        correction,
-                        ..
-                    } => self.fold.push_lettered(print, *tape, letters, *correction),
-                    AlpacaTradeOutcome::Refused(row) => refused.add(row.cause().kind()),
-                }
-            }
-            if refused.total() > 0 {
-                tracing::warn!(minute = %start, %refused, "Minute rows refused");
-            }
-            let minutes = self.fold.drain_through(end);
-            let decision = self.settings.decision;
-            let rolled = match decision {
-                DecisionInterval::OneMinute => Vec::new(),
-                DecisionInterval::FiveMinute => {
-                    self.unrolled.extend(minutes.iter().cloned());
-                    match decision_before(end, decision) == end {
-                        true => {
-                            let unrolled = std::mem::take(&mut self.unrolled);
-                            match self.abandoned_in(end) {
-                                None => rolled_up(&unrolled, decision),
-                                Some(minute) => {
-                                    tracing::warn!(%minute, "Decision bar not rolled up, a minute in it incomplete");
-                                    Vec::new()
-                                }
-                            }
-                        }
-                        false => Vec::new(),
-                    }
-                }
-            };
-            for bar in minutes.into_iter().chain(rolled) {
-                self.record(now, bar, journal)?;
-            }
-            self.built_through = end;
-            if let Some(trades) = trades {
-                self.rechecks.push_back(Recheck {
-                    start,
-                    rows: trades.len(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// The first minute journaled abandoned in the decision bar ending at `end`, which leaves that bar unmeasured.
-    fn abandoned_in(&self, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let start = end - self.settings.decision.length();
-        self.abandoned.range(start..end).next().copied()
-    }
-
-    /// Journals `bar` as built and folds it in, halting when the journal refuses it.
-    fn record(
-        &mut self,
-        now: DateTime<Utc>,
-        bar: TradeBar,
-        journal: &mut Journal,
-    ) -> Result<(), SessionError> {
-        if let Err(error) = journal.append(now, Observation::BarBuilt(BarBuilt::of(&bar))) {
-            self.halt(journal, journal_refused(&error));
-            return Err(SessionError::Journal(JournalFailure::before_any_order(
-                error,
-            )));
-        }
-        self.fold_in(MarketEvent::Trades(bar));
-        Ok(())
-    }
-
-    /// Reads once more the oldest built minute whose first read fell due at least `RECHECK_AFTER` before `now`, logging
-    /// both row counts, so the logs show whether the wait let a minute be built before all its trades were served. One
-    /// per call, so a run started late does not stall building behind a recheck of every minute it caught up on.
-    async fn recheck(&mut self, now: DateTime<Utc>, tape: &impl MinuteTape) {
-        if let Some(recheck) = self.rechecks.front().copied().filter(|recheck| {
-            recheck.start + MINUTE + self.wait(recheck.start) + RECHECK_AFTER <= now
-        }) {
-            self.rechecks.pop_front();
-            let (start, first) = (recheck.start, recheck.rows);
-            match tape
-                .trades_between(&self.symbols, start, start + MINUTE)
-                .await
-            {
-                Ok(trades) if trades.len() > first => {
-                    tracing::warn!(minute = %start, first, later = trades.len(), "Minute rechecked");
-                }
-                Ok(trades) => {
-                    tracing::info!(minute = %start, first, later = trades.len(), "Minute rechecked");
-                }
-                Err(cause) => tracing::warn!(minute = %start, %cause, "Minute not rechecked"),
-            }
-        }
-    }
-
-    /// Once a decision bar before the close is built, trades the book toward the strategy's target and reconciles it.
-    async fn decide(
-        &mut self,
-        now: DateTime<Utc>,
-        broker: &impl Broker,
-        journal: &mut Journal,
-    ) -> Result<(), SessionError> {
-        match (&self.standing, &self.flattened) {
-            (Standing::Trading, None) => {}
-            (Standing::Halted(_), _) | (Standing::Trading, Some(_)) => return Ok(()),
-        }
-        if self.built_through < self.next_decision {
-            return Ok(());
-        }
-        let bar = decision_before(self.built_through, self.settings.decision);
-        self.next_decision = decision_after(self.built_through, self.settings.decision);
-        // Orders placed past the close would rest until the next session, so a bar built late decides nothing.
-        match (bar >= self.close, now >= self.close) {
-            (true, _) => return Ok(()),
-            (false, true) => {
-                tracing::warn!(%bar, "Decision skipped, its bar was built after the close");
-                return Ok(());
-            }
-            (false, false) => {}
-        }
-        // Journaled at each bar holding reads, not only at the close or a halt, so a crash loses at most one bar's tally.
-        if self.tallied != ReadsTallied::default()
-            && let Err(error) = self.journal_reads_tallied(now, journal)
-        {
-            self.halt(journal, journal_refused(&error));
-            return Err(SessionError::Journal(JournalFailure::before_any_order(
-                error,
-            )));
-        }
-        if let Some(minute) = self.abandoned_in(bar) {
-            tracing::warn!(%bar, %minute, "Decision skipped, a minute in its bar abandoned");
-            let skipped = DecisionSkipped::new(bar, DecisionSkip::MinuteAbandoned { minute });
-            if let Err(error) = journal.append(now, Observation::DecisionSkipped(skipped)) {
-                self.halt(journal, journal_refused(&error));
-                return Err(SessionError::Journal(JournalFailure::before_any_order(
-                    error,
-                )));
-            }
-            return Ok(());
-        }
-        self.act(now, Trigger::Bar { end: bar }, broker, journal)
-            .await
-    }
-
-    /// Decides on `read`, released by the live fold, as a bar decides, under the same backstop: a backstop due runs
-    /// first and after, and a decision still running when it falls due is dropped so it cannot hold the book past the
-    /// close.
-    pub async fn on_read(
-        &mut self,
-        clock: &impl Fn() -> DateTime<Utc>,
-        read: &Read,
-        broker: &CachedTradability<impl Broker + Sync>,
-        journal: &mut Journal,
-    ) -> Result<(), SessionError> {
-        let started = clock();
-        self.backstop(clock, broker, journal).await;
-        let decided = match self.backstop_deadline(started) {
-            Some(deadline) => tokio::select! {
-                biased;
-                decided = self.decide_read(started, read, broker, journal) => decided,
-                () = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!("Read decision left for the backstop");
-                    Ok(())
-                }
-            },
-            None => self.decide_read(started, read, broker, journal).await,
-        };
-        self.backstop(clock, broker, journal).await;
-        decided
-    }
-
-    /// Decides on `read` with the clock at `now`, while the session trades and before its close; a read released later
-    /// than the fold's `stale_after` its instant is tallied and warned of, not decided.
-    async fn decide_read(
-        &mut self,
-        now: DateTime<Utc>,
-        read: &Read,
-        broker: &impl Broker,
-        journal: &mut Journal,
-    ) -> Result<(), SessionError> {
-        match (&self.standing, &self.flattened, now < self.close) {
-            (Standing::Trading, None, true) => {}
-            (Standing::Halted(_), _, _) | (Standing::Trading, Some(_), _) | (_, _, false) => {
-                return Ok(());
-            }
-        }
-        let (lag, bound) = (now - read.at(), self.live.stale_after());
-        if lag > bound {
-            self.tallied.add_stale(read.symbol(), read.at(), lag);
-            if self.stale_warnings.due(read.symbol(), now) {
-                tracing::warn!(
-                    symbol = %read.symbol(),
-                    lag_milliseconds = lag.num_milliseconds(),
-                    bound_milliseconds = bound.num_milliseconds(),
-                    "Stale read skipped"
-                );
-            }
-            return Ok(());
-        }
-        self.fold_in(MarketEvent::Clock(now));
-        self.act(now, Trigger::Read(read), broker, journal).await
-    }
-
-    /// Takes the strategy's decision at `trigger` through the joint solve, the whole-delta licence, the guard's check
-    /// and the broker, then reconciles, journaling the decision with its ground state, its licence, its trigger and
-    /// the decide step's latency unless a read repeats the last one journaled.
-    async fn act(
-        &mut self,
-        now: DateTime<Utc>,
-        trigger: Trigger<'_>,
-        broker: &impl Broker,
-        journal: &mut Journal,
-    ) -> Result<(), SessionError> {
-        let started = Instant::now();
-        // Read before deciding, so its fills mark out at the horizon this decision forecast over.
-        let forecast = self.strategy.horizon(&self.state);
-        let decided = self.strategy.decide(
-            Decision {
-                state: &self.state,
-                book: &self.book,
-                trigger,
-            },
-            &self.cost,
-        );
-        self.viability = self.viability.combine(decided.tally());
-        let scored = decided.forecast();
-        let wanted = decided.target();
-        let live = &self.live;
-        let admitted = entry_spreads(&decided, |symbol| {
-            decision_trailing(trigger, symbol, || {
-                live.trailing_spread(symbol, trigger.at())
-            })
-        });
-        let phase = self.calendar.phase_at(now);
-        let mut losses = std::mem::take(&mut self.losses);
-        let barred = losses.bar(&self.settings.limits, |symbol| {
-            self.fresh_price(symbol, now)
-        });
-        self.losses = losses;
-        for name in &barred {
-            tracing::warn!(?name, "Name barred for its loss");
-        }
-        // Each name's tradability and borrow, read once a session and cached, and its halt now are hard cuts in the
-        // solve; an unread name is held where the book holds it.
-        let named: Vec<Symbol> = wanted
-            .holdings()
-            .keys()
-            .chain(self.book.positions().keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let tradability = match broker.tradability(&named).await {
-            Ok(read) => read,
-            Err(error) => {
-                tracing::warn!(%error, "Tradability unread, every name held where the book holds it");
-                TradabilityRead::default()
-            }
-        };
-        let halted = self.live.fold().halted(now);
-        let solver = Solver::Quadratic;
-        let solved = formulate(
-            &self.settings.limits,
-            phase,
-            self.opening,
-            &self.book,
-            Ok(&self.losses),
-            |symbol| self.fresh_price(symbol, now),
-            Objective::Joint(Energy::of(&decided)),
-            &Venue::Read {
-                tradability: &tradability,
-                halted: &halted,
-            },
-        )
-        .map(|problem| solve_licensed(solver, &problem, &self.book, &decided));
-        let solution = solved
-            .as_ref()
-            .map(|(solution, _)| solution.clone())
-            .map_err(Clone::clone);
-        let licensed = solved.ok().map(|(_, licensed)| licensed);
-        let stretch = self.strategy.stretch_at(&self.state);
-        let step = started.elapsed();
-        if step > DECISION_LATENCY_BUDGET.ninety_ninth {
-            tracing::warn!(?step, "Decide step past the latency budget");
-        }
-        let (journaled, lag) = match trigger {
-            Trigger::Bar { .. } => (DecisionTrigger::Bar, None),
-            Trigger::Read(read) => (
-                DecisionTrigger::Read {
-                    symbol: read.symbol().clone(),
-                    quote: read.quote(),
-                    touch: read.touch(),
-                },
-                Some((now - read.at()).num_microseconds().unwrap_or(i64::MAX)),
-            ),
-        };
-        let latency = DecideLatency::new(u64::try_from(step.as_micros()).unwrap_or(u64::MAX), lag);
-        let record = TargetDecided::new(
-            trigger.at(),
-            journaled,
-            latency,
-            stretch,
-            wanted,
-            barred,
-            solver,
-            solution.clone(),
-        );
-        let record = match &licensed {
-            Some(licensed) => record.licensed(licensed.record()),
-            None => record,
-        };
-        let repeated = self
-            .last_journaled
-            .as_ref()
-            .is_some_and(|last| record.repeats(last));
-        // A read repeating the last decision is only tallied, since a liquid name's every quote is a read, unless its
-        // forecast moved past its own noise; it still trades below, as an unchanged target against a moved book may.
-        let journaled_forecast = match (trigger, scored) {
-            (Trigger::Read(read), Some(scored)) => {
-                let noise = self.forecasts.entry(read.symbol().clone()).or_default();
-                match (repeated, noise.observe(scored.forecast())) {
-                    (false, _) => Some(ForecastRead::new(scored, ForecastJournaled::Decided)),
-                    (true, Some(journaled)) => Some(ForecastRead::new(scored, journaled)),
-                    (true, None) => None,
-                }
-            }
-            (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => None,
-        };
-        match (trigger, repeated, journaled_forecast) {
-            (Trigger::Read(read), true, None) => {
-                self.tallied.add_repeated(read.symbol(), read.at(), latency)
-            }
-            (Trigger::Read(_), true | false, Some(_))
-            | (Trigger::Read(_), false, None)
-            | (Trigger::Bar { .. }, _, _) => {
-                let record = match journaled_forecast {
-                    Some(forecast) => record.with_forecast(forecast),
-                    None => record,
-                };
-                if let Err(error) = journal.append(now, Observation::TargetDecided(record.clone()))
-                {
-                    self.halt(journal, journal_refused(&error));
-                    return Err(SessionError::Journal(JournalFailure::before_any_order(
-                        error,
-                    )));
-                }
-                match (trigger, journaled_forecast) {
-                    (Trigger::Read(read), Some(forecast)) => self
-                        .forecasts
-                        .entry(read.symbol().clone())
-                        .or_default()
-                        .journaled(forecast.forecast().forecast()),
-                    (Trigger::Read(_), None) | (Trigger::Bar { .. }, _) => {}
-                }
-                self.last_journaled = Some(record);
-            }
-        }
-        let licensed = match licensed {
-            Some(licensed) => licensed,
-            // An unpriced holding leaves the loss unread, so the book is left as it stands; the refusal is journaled above.
-            None => return Ok(()),
-        };
-        // A read that changes nothing sends nothing and reconciles nothing; bars and waves reconcile the book.
-        match (trigger, orders(&self.book, licensed.target()).is_empty()) {
-            (Trigger::Read(_), true) => return Ok(()),
-            (Trigger::Read(_), false) | (Trigger::Bar { .. }, true | false) => {}
-        }
-        let prices: BTreeMap<Symbol, Price> = self
-            .book
-            .positions()
-            .keys()
-            .chain(licensed.target().holdings().keys())
-            .filter_map(|symbol| Some((symbol.clone(), self.fresh_price(symbol, now)?)))
-            .collect();
-        // The solve cut everything the read bars, so the guard only checks; an order it would hold for the read is the
-        // solve's failure, and the session halts rather than trade a book no one chose.
-        let price = |symbol: &Symbol| prices.get(symbol).copied();
-        let checked = guard(
-            &self.book,
-            licensed.target(),
-            &tradability,
-            self.settings.limits.per_name(),
-            price,
-        );
-        // A target holds a short in whole shares, so a name the book holds at a fractional short and the solve held is
-        // targeted at the whole shares toward flat; the order for the fraction left is the book's, not the solve's.
-        let frozen_fraction = |held: &OrderGuarded| {
-            let position = self.book.position(held.symbol()).units();
-            position < 0
-                && position % i128::from(SHARE_SCALE) != 0
-                && held.shares() < Shares::whole(1).expect("one share is a count")
-        };
-        if let Some(order) = checked
-            .held()
-            .iter()
-            .find(|held| held.cause().read_bars() && !frozen_fraction(held))
-        {
-            tracing::error!(?order, "Licensed target names a barred order");
-            self.halt(
-                journal,
-                HaltCause::Misguided {
-                    order: order.clone(),
-                },
-            );
-            return Ok(());
-        }
-        let executed = execute(
-            broker,
-            journal,
-            &mut self.sequence,
-            &self.book,
-            licensed.target(),
-            &prices,
-            &Quotes::of(self.live.quotes(), trigger, admitted),
-            self.settings.limits.per_name(),
-            self.settings.patience,
-        )
-        .await;
-        let outcomes = match executed {
-            Ok(outcomes) => outcomes,
-            Err(failed) => {
-                // The orders already followed are real, so their fills reach the book before the session halts.
-                self.take(failed.outcomes(), journal);
-                self.mark(failed.outcomes(), forecast);
-                self.halt(journal, journal_refused(failed.error()));
-                return Err(SessionError::Journal(failed));
-            }
-        };
-        self.take(&outcomes, journal);
-        self.mark(&outcomes, forecast);
-        let reconciliation = match reconcile_and_close(
-            broker,
-            journal,
-            &mut self.sequence,
-            &self.book,
-            rounding_allowance(&self.fills),
-            &prices,
-            &Quotes::of(self.live.quotes(), trigger, BTreeMap::new()),
-            self.settings.limits.per_name(),
-            self.settings.patience,
-        )
-        .await
-        {
-            Ok(reconciliation) => reconciliation,
-            Err(failed) => {
-                let cause = match &failed {
-                    ReconcileFailure::Unread(error) => {
-                        HaltCause::ReconcileUnread(BrokerFailure::from(error))
-                    }
-                    ReconcileFailure::Journal(failed) => journal_refused(failed.error()),
-                };
-                self.halt(journal, cause);
-                return Err(SessionError::Reconcile(failed));
-            }
-        };
-        self.fills.clear();
-        match reconciliation {
-            Reconciliation::Agreed { book } => self.book = book,
-            Reconciliation::Diverged { book, closing, .. } => {
-                self.mark(&closing, None);
-                self.book = book;
-                self.halt(journal, HaltCause::Diverged);
-            }
-        }
-        Ok(())
-    }
-
-    /// Folds each closed order's fill into the book, halting on an order left unresolved, which may still be open at
-    /// the broker and would overlap the next decision's orders.
-    fn take(&mut self, outcomes: &[OrderOutcome], journal: &mut Journal) {
-        for outcome in outcomes {
-            match outcome {
-                OrderOutcome::Closed {
-                    fill: Some(fill), ..
-                } => {
-                    self.book = std::mem::take(&mut self.book).combine(Book::of(fill));
-                    self.losses.take(fill);
-                    self.fills.push(fill.clone());
-                }
-                OrderOutcome::Unresolved {
-                    client_order_id, ..
-                } => self.halt(
-                    journal,
-                    HaltCause::Unresolved {
-                        client_order_id: *client_order_id,
-                    },
-                ),
-                OrderOutcome::Closed { fill: None, .. }
-                | OrderOutcome::Guarded(_)
-                | OrderOutcome::Refused => {}
-            }
-        }
-    }
-
-    /// Waits for each fill of the closed orders to be marked out at `forecast`, the horizon of the decision that sent
-    /// them; a reconciliation's closes, which no forecast sent, pass none and mark out at the decision interval.
-    fn mark(&mut self, outcomes: &[OrderOutcome], forecast: Option<Horizon>) {
-        for outcome in outcomes {
-            match outcome {
-                OrderOutcome::Closed {
-                    fill: Some(fill),
-                    executions,
-                } => {
-                    for filled in executions {
-                        let horizon = markout_horizon(
-                            forecast,
-                            self.settings.decision,
-                            self.close,
-                            filled.filled_at(),
-                        );
-                        self.live
-                            .mark(fill.symbol().clone(), filled.clone(), horizon);
-                    }
-                }
-                OrderOutcome::Closed { fill: None, .. }
-                | OrderOutcome::Guarded(_)
-                | OrderOutcome::Refused
-                | OrderOutcome::Unresolved { .. } => {}
-            }
-        }
-    }
-
     /// The fills' markouts read since the last call.
     pub fn markouts(&mut self) -> Vec<MarkoutRead> {
         self.live.markouts()
@@ -1335,6 +541,12 @@ impl<D: Decide> Session<D> {
         ending: SessionEnding,
     ) -> Vec<MarkoutRead> {
         self.live.end_markouts(stopped, ending)
+    }
+
+    /// Halts the session for a refused journal write before any order was sent and returns the session error.
+    fn refuse_write(&mut self, journal: &mut Journal, error: std::io::Error) -> SessionError {
+        self.halt(journal, journal_refused(&error));
+        SessionError::Journal(JournalFailure::before_any_order(error))
     }
 
     /// Halts the session for `cause` unless it has halted already, journaling the halt best effort at the wall clock,
@@ -1365,137 +577,6 @@ impl<D: Decide> Session<D> {
             self.settings.stale_after,
         )
     }
-}
-
-/// The spread each entry `decided` wants keys its exit by: the one its admission priced, or for an entry on the paper
-/// account's licence the one `measured` reads at the decision, or that it measured none.
-fn entry_spreads(
-    decided: &Decided,
-    measured: impl Fn(&Symbol) -> Option<Spread>,
-) -> BTreeMap<Symbol, EntrySpread> {
-    decided
-        .wants()
-        .iter()
-        .filter_map(|(symbol, want)| {
-            let spread = match want {
-                Want::Enter { admitted, .. } => EntrySpread::admitted(admitted),
-                Want::Exercise { .. } => {
-                    measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
-                }
-                Want::Keep(_) => return None,
-            };
-            Some((symbol.clone(), spread))
-        })
-        .collect()
-}
-
-/// The trailing spread a decision at `trigger` measures for `symbol`, the value `assess` would price an exit at: the
-/// triggering read's for its own name, and otherwise the one `off_trigger` reads; none when unmeasured.
-fn decision_trailing(
-    trigger: Trigger<'_>,
-    symbol: &Symbol,
-    off_trigger: impl FnOnce() -> Option<Spread>,
-) -> Option<Spread> {
-    match trigger {
-        Trigger::Read(read) if read.symbol() == symbol => {
-            read_trailing_spread(read, &read.touch().standing()?)
-        }
-        Trigger::Read(_) | Trigger::Bar { .. } => off_trigger(),
-    }
-}
-
-/// The quotes a decision's orders journal: the fold's, with the read's touch for its own name when a read triggered it,
-/// and the spread each entry the decision wants keys its exit by.
-struct Quotes<'a> {
-    touches: Touches<'a>,
-    entries: BTreeMap<Symbol, EntrySpread>,
-}
-
-/// Where a decision's touches are read.
-enum Touches<'a> {
-    Fold(FoldQuotes<'a>),
-    Read(ReadQuotes<'a, FoldQuotes<'a>>),
-}
-
-impl<'a> Quotes<'a> {
-    fn of(
-        fold: FoldQuotes<'a>,
-        trigger: Trigger<'a>,
-        entries: BTreeMap<Symbol, EntrySpread>,
-    ) -> Self {
-        let touches = match trigger {
-            Trigger::Bar { .. } => Touches::Fold(fold),
-            Trigger::Read(read) => Touches::Read(ReadQuotes::new(
-                fold,
-                read.symbol(),
-                fold.after_loss(read.touch()),
-            )),
-        };
-        Self { touches, entries }
-    }
-}
-
-impl DecisionQuotes for Quotes<'_> {
-    fn decision_quote(&self, symbol: &Symbol) -> DecisionQuote {
-        match &self.touches {
-            Touches::Fold(fold) => fold.decision_quote(symbol),
-            Touches::Read(read) => read.decision_quote(symbol),
-        }
-    }
-
-    fn entry_spread(&self, symbol: &Symbol) -> EntrySpread {
-        self.entries
-            .get(symbol)
-            .copied()
-            .unwrap_or(EntrySpread::Unpriced)
-    }
-}
-
-/// The state a session deciding on `decision` bars starts from: the one-minute bars of `symbols` folded in beside their
-/// decision bars, so each series holds its latest. On five-minute decisions it panics on a daily bar.
-pub fn warm(
-    minutes: impl IntoIterator<Item = TradeBar>,
-    symbols: &BTreeSet<Symbol>,
-    decision: DecisionInterval,
-) -> MarketState {
-    let minutes: Vec<TradeBar> = minutes
-        .into_iter()
-        .filter(|bar| symbols.contains(bar.symbol()))
-        .collect();
-    let rolled = rolled_up(&minutes, decision);
-    concatenate(
-        minutes
-            .into_iter()
-            .chain(rolled)
-            .map(|bar| MarketState::of(MarketEvent::Trades(bar))),
-    )
-}
-
-/// `minutes` rolled up into `decision` bars, as the archive rolls a session's minutes; none when the minutes are the
-/// decision bars already. Panics on a daily bar under five-minute decisions.
-fn rolled_up(minutes: &[TradeBar], decision: DecisionInterval) -> Vec<TradeBar> {
-    match decision {
-        DecisionInterval::OneMinute => Vec::new(),
-        DecisionInterval::FiveMinute => roll_up(minutes, BarInterval::FiveMinute)
-            .expect("one-minute bars roll up to five minutes"),
-    }
-}
-
-/// Each symbol's latest close among `bars`, however many bars without one follow it.
-pub fn last_closes(bars: &[TradeBar]) -> BTreeMap<Symbol, Price> {
-    let mut closes = BTreeMap::new();
-    for bar in bars {
-        if let Some(close) = bar.sums().open_close().map(|prices| prices.close()) {
-            closes
-                .entry(bar.symbol().clone())
-                .and_modify(|latest: &mut StampedPrice| *latest = (*latest).max(close))
-                .or_insert(close);
-        }
-    }
-    closes
-        .into_iter()
-        .map(|(symbol, close)| (symbol, close.price()))
-        .collect()
 }
 
 /// The end of the latest decision bar ended by `instant`, which is at or before it.
@@ -1533,45 +614,28 @@ mod tests {
     use crate::common::cost::{BasisPoints, FillStyle};
     use crate::common::decision::fixtures::cost;
     use crate::common::drift::Forecast;
+    use crate::common::fold::timing::Horizon;
     use crate::common::guard::{Shortability, Tradability, TradabilityRead};
     use crate::common::journal::{ReadLine, Record, RunId, read};
     use crate::common::market::aggregate::{TradeTotals, session_bars};
     use crate::common::market::record::{Partition, Quote, Trade};
     use crate::common::market::trade_bars::{
-        ConditionLetter, Correction, OpenClose, Print, Tape, TradeSums,
+        BarBuilt, ConditionLetter, Correction, MinuteLost, OpenClose, Print, Tape, TradeSums,
     };
-    use crate::common::market::{DollarVolume, Shares};
+    use crate::common::market::{DollarVolume, Shares, StampedPrice};
     use crate::common::order::{
-        ClientOrderId, Marked, MarkoutHorizon, OrderEnding, OrderExecution, OrderReport,
-        OrderRequest, OrderStatus,
+        BrokerFailure, ClientOrderId, DecisionQuote, DecisionQuotes, Marked, MarkoutHorizon,
+        OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
-    use crate::common::strategy::Decided;
-    use crate::common::strategy::{Exercised, Paper, Strategy, Target};
+    use crate::common::strategy::{Decided, Decision, Exercised, Paper, Strategy, Target, Trigger};
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
-    use crate::ingest::alpaca::trade_page;
-    use crate::ingest::{PrintOrigin, RefusedRow, RowRefusal};
+    use crate::common::viability::Coverage;
+    use crate::ingest::alpaca::{AlpacaTradeOutcome, trade_page};
+    use crate::ingest::{FetchError, PrintOrigin, RefusedRow, RowRefusal};
 
     const DOLLAR: i128 = 1_000_000_000_000;
-
-    /// A name's first stale read warns at once and the next a minute after it, while one in between does not and
-    /// another name's first warns on its own.
-    #[test]
-    fn test_a_stale_read_warns_at_once_then_once_a_minute_per_name() {
-        let mut warnings = StaleWarnings::default();
-        let (aaa, bbb) = (Symbol::new("AAA").unwrap(), Symbol::new("BBB").unwrap());
-        let due = [
-            warnings.due(&aaa, at("14:00:00")),
-            warnings.due(&aaa, at("14:00:01")),
-            warnings.due(&bbb, at("14:00:30")),
-            warnings.due(&aaa, at("14:00:59")),
-            warnings.due(&aaa, at("14:01:00")),
-            warnings.due(&aaa, at("14:01:30")),
-            warnings.due(&bbb, at("14:01:30")),
-        ];
-        assert_eq!(due, [true, false, true, false, true, false, true]);
-    }
 
     impl<D: Decide> Session<D> {
         /// `advance`, named as the tests that stream nothing call it.
@@ -2906,29 +1970,6 @@ mod tests {
         (session, directory)
     }
 
-    /// A forecast's fill is marked out at the forecast's horizon, one forecasting to the close at the close, and a
-    /// bar strategy's at its decision interval.
-    #[test]
-    fn test_a_fill_is_marked_out_at_its_decisions_horizon() {
-        let horizon = |forecast| {
-            markout_horizon(
-                forecast,
-                DecisionInterval::OneMinute,
-                at("20:00:00"),
-                at("19:58:30"),
-            )
-        };
-        let after = Horizon::After(std::num::NonZeroU32::new(120).unwrap());
-        assert_eq!(
-            [
-                horizon(Some(after)),
-                horizon(Some(Horizon::Close)),
-                horizon(None)
-            ],
-            [120, 90, 60].map(MarkoutHorizon::from_seconds)
-        );
-    }
-
     /// A strategy wanting one SPY share whose horizon moves from two minutes to ten once it has decided, as a playbook
     /// rolling to its next stretch between a decision and its order's close would move it.
     struct Rolling {
@@ -3076,184 +2117,6 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    /// The write half of the refit's seam: an entry's order journals the trailing spread its admission priced the exit
-    /// at, 30 basis points here, not its touch's 20.
-    #[test]
-    fn test_an_entry_journals_the_trailing_spread_its_admission_priced() {
-        use crate::common::decision::{assess, fixtures};
-        use crate::common::fold::event::EventNumber;
-        use crate::common::fold::read::{Feature, Features, Unmeasured};
-        use crate::common::market::state::LastQuote;
-        use crate::common::order::{OrderSubmitted, Pricing};
-        let name = fixtures::symbol("AAA");
-        let quote = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
-        let read = Read::new(
-            name.clone(),
-            EventNumber::FIRST,
-            fixtures::instant(1),
-            quote,
-            Features::measure(|feature| {
-                [
-                    (Feature::QuoteImbalance, 1.0),
-                    (Feature::ScreenTrailingSpread, 30.0),
-                ]
-                .into_iter()
-                .find(|(measured, _)| *measured == feature)
-                .map(|(_, value)| value)
-                .ok_or(Unmeasured::BeforeFirstLookback)
-            }),
-            crate::common::fold::halt::HaltState::Trading,
-        );
-        let admitted = assess(&fixtures::model(), &cost(), &read, &mut Vec::new()).unwrap();
-        let entry = EntrySpread::Admitted(crate::common::order::AdmittedEntry::new(
-            Spread::from_ticks(30_000),
-            crate::common::drift::Priced::of(admitted.expected()),
-        ));
-        let decided = Decided::flat()
-            .enter(
-                &Book::default(),
-                name.clone(),
-                Shares::whole(1).unwrap(),
-                admitted,
-            )
-            .unwrap();
-        let admitted = entry_spreads(&decided, |_| None);
-        assert_eq!(admitted, BTreeMap::from([(name.clone(), entry)]));
-        let order = orders(&Book::default(), &decided.target()).remove(0);
-        let request = OrderRequest::priced(
-            order.clone(),
-            ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
-            Pricing::of(&order, quote).unwrap(),
-        );
-        let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
-        assert_eq!(
-            submitted.entry_spread(),
-            &crate::common::risk::SinceSchema::Recorded(entry)
-        );
-    }
-
-    /// A paper entry journals the trailing spread read at its decision, 30 basis points here, so the refit folds its exit
-    /// at that spread, while a name whose spread is unmeasured journals that it was, and its exit is counted so.
-    #[test]
-    fn test_a_paper_exit_is_folded_at_its_entrys_trailing_spread() {
-        use crate::common::cost::refit::{Uncosted, costed};
-        use crate::common::decision::fixtures;
-        use crate::common::fold::event::EventNumber;
-        use crate::common::fold::read::{Feature, Features, Unmeasured};
-        use crate::common::market::state::LastQuote;
-        use crate::common::order::{OrderFilled, OrderSubmitted, Pricing};
-        let (name, unmeasured) = (fixtures::symbol("AAA"), fixtures::symbol("BBB"));
-        let quote = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
-        let decision = Read::new(
-            name.clone(),
-            EventNumber::FIRST,
-            fixtures::instant(1),
-            quote,
-            Features::measure(|feature| match feature == Feature::ScreenTrailingSpread {
-                true => Ok(30.0),
-                false => Err(Unmeasured::BeforeFirstLookback),
-            }),
-            crate::common::fold::halt::HaltState::Trading,
-        );
-        let target = Target::new(BTreeMap::from([
-            (name.clone(), Shares::whole(1).unwrap()),
-            (unmeasured.clone(), Shares::whole(1).unwrap()),
-        ]));
-        let decided = Decided::exercised(&target, Paper::attested());
-        let admitted = entry_spreads(&decided, |symbol| {
-            decision_trailing(Trigger::Read(&decision), symbol, || None)
-        });
-        assert_eq!(
-            admitted,
-            BTreeMap::from([
-                (
-                    name.clone(),
-                    EntrySpread::Exercised(Spread::from_ticks(30_000))
-                ),
-                (unmeasured.clone(), EntrySpread::Unmeasured),
-            ])
-        );
-        let run = RunId::new(Uuid::from_u128(1));
-        let submitted = |sequence: u32, order: &crate::common::strategy::Order| {
-            let request = OrderRequest::priced(
-                order.clone(),
-                ClientOrderId::new(run, sequence),
-                Pricing::of(order, quote).unwrap(),
-            );
-            Observation::OrderSubmitted(OrderSubmitted::of(
-                &request,
-                quote,
-                admitted[order.symbol()],
-            ))
-        };
-        let filled = |sequence: u32, fill: &str| {
-            Observation::OrderFilled(OrderFilled::new(
-                ClientOrderId::new(run, sequence),
-                crate::common::order::FillId::new(fill.to_string()),
-                fixtures::instant(2),
-                Shares::whole(1).unwrap(),
-                Price::from_ticks(fixtures::touch().bid().ticks()).unwrap(),
-            ))
-        };
-        let entries = orders(&Book::default(), &target);
-        let held = entries.iter().fold(Book::default(), |book, order| {
-            book.combine(Book::of(
-                &Fill::new(
-                    fixtures::instant(1),
-                    order.symbol().clone(),
-                    order.side(),
-                    order.shares(),
-                    fixtures::touch().ask(),
-                    DollarVolume::default(),
-                )
-                .unwrap(),
-            ))
-        });
-        let exits = orders(&held, &Target::new(BTreeMap::<Symbol, Shares>::new()));
-        let mut observations = Vec::new();
-        for (sequence, order) in entries.iter().enumerate() {
-            observations.push(submitted(sequence as u32, order));
-        }
-        for (index, order) in exits.iter().enumerate() {
-            let sequence = 10 + index as u32;
-            observations.push(submitted(sequence, order));
-            observations.push(filled(sequence, &format!("exit-{index}")));
-        }
-        let lines: Vec<String> = observations
-            .into_iter()
-            .enumerate()
-            .map(|(index, observation)| {
-                Record::new(
-                    run,
-                    std::num::NonZeroU64::new(index as u64 + 1).unwrap(),
-                    fixtures::instant(2),
-                    None,
-                    observation,
-                )
-                .encode()
-            })
-            .collect();
-        let session = SessionDate::at(fixtures::instant(2));
-        let costed = costed(&[(session, read(&lines.join("\n")))], &BTreeSet::new());
-        assert_eq!(
-            costed
-                .fills()
-                .iter()
-                .map(|fill| (fill.symbol().clone(), fill.spread()))
-                .collect::<Vec<_>>(),
-            [(name, Spread::from_ticks(30_000))]
-        );
-        assert_eq!(
-            costed
-                .uncosted()
-                .counts()
-                .iter()
-                .map(|(cause, count)| (*cause, count.get()))
-                .collect::<Vec<_>>(),
-            [(Uncosted::UnmeasuredSpread, 1)]
-        );
     }
 
     /// A bar strategy's fill waits for its markout until the fold passes its decision interval after it, five minutes
