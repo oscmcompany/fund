@@ -829,7 +829,9 @@ async fn trade(
                     }
                 }
             }
-            session.read_due_fills(&broker, journal).await;
+            if let Err(error) = session.read_due_fills(&Utc::now, &broker, journal).await {
+                return Err(Stopped::Trading(TradingStop::Session(error)));
+            }
             journal_markouts(session.markouts(), journal);
         }
         journal_viability(

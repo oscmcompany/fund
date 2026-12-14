@@ -37,7 +37,7 @@ use crate::execution::{
 };
 use crate::journal::Journal;
 
-use super::live::{CapturedFillRead, FoldQuotes, PendingFillRead};
+use super::live::{CapturedFillRead, FoldQuotes};
 use super::{
     DECISION_LATENCY_BUDGET, DecisionInterval, Session, SessionError, Standing, decision_after,
     decision_before, journal_refused,
@@ -484,9 +484,9 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Queues each executed closed order on the fold's clock so its broker fills are read and marked out together at
-    /// `forecast`, the horizon of the decision that sent them; a reconciliation's closes pass none and mark out at the
-    /// decision interval.
+    /// Queues each executed closed order on the fold's clock so its broker fills are read and marked out at `forecast`,
+    /// the horizon of the decision that sent them; a reconciliation's closes pass none and mark out at the decision
+    /// interval.
     fn mark(&mut self, now: DateTime<Utc>, outcomes: &[OrderOutcome], forecast: Option<Horizon>) {
         for outcome in outcomes {
             match outcome {
@@ -497,8 +497,12 @@ impl<D: Decide> Session<D> {
                     let anchor = now.min(fill.filled_against());
                     let horizon =
                         markout_horizon(forecast, self.settings.decision, self.close, anchor);
-                    let due = horizon.after(anchor);
-                    self.live.queue_fill_read(executed.clone(), horizon, due);
+                    // No fill of the order is stamped after the broker reported it closed.
+                    let span = (
+                        horizon.after(anchor),
+                        horizon.after(executed.closed_at().max(anchor)),
+                    );
+                    self.live.queue_fill_read(executed.clone(), horizon, span);
                 }
                 OrderOutcome::Closed {
                     fill: None,
@@ -515,37 +519,69 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Reads broker fills in one call for every executed order whose markout instant has passed on the fold's clock,
-    /// journaling each newly seen fill, recording its markout against the captured touch, and deferring short or unread
-    /// orders to the single bounded read at session end.
-    pub async fn read_due_fills(&mut self, broker: &impl Broker, journal: &mut Journal) {
-        let ready = self.live.take_ready_fill_reads();
-        if ready.is_empty() {
-            return;
+    /// Reads broker fills in one call for every executed order whose markout span the fold has crossed, journaling each
+    /// newly seen fill and marking it out at its own instant, and deferring short or unread orders to the close read.
+    /// The orders stay queued until the read returns, so one dropped at the backstop or a stop is read at the close; a
+    /// refused fill record halts the session, its order deferred to the close read.
+    pub async fn read_due_fills(
+        &mut self,
+        clock: &impl Fn() -> DateTime<Utc>,
+        broker: &impl Broker,
+        journal: &mut Journal,
+    ) -> Result<(), SessionError> {
+        if self.live.ready_fill_reads().is_empty() {
+            return Ok(());
         }
-        let queries: Vec<_> = ready
+        let deadline = self.backstop_deadline(clock());
+        let queries: Vec<_> = self
+            .live
+            .ready_fill_reads()
             .iter()
-            .map(|item| (item.executed(), &[][..], 0_u32))
+            .map(|read| (read.executed(), &[][..], 0_u32))
             .collect();
-        let mut outcomes = read_fills_once(broker, &queries).await;
-        for item in ready {
-            let Some(outcome) = outcomes.remove(&item.executed().id()) else {
+        let read = read_fills_once(broker, &queries);
+        let mut outcomes = match deadline {
+            Some(deadline) => tokio::select! {
+                biased;
+                outcomes = read => outcomes,
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!("Fill read left for the backstop");
+                    return Ok(());
+                }
+            },
+            None => read.await,
+        };
+        let mut ready = self.live.take_ready_fill_reads().into_iter();
+        while let Some(read) = ready.next() {
+            let Some(outcome) = outcomes.remove(&read.executed().id()) else {
                 continue;
             };
             let (added, unmatched) = outcome.into_parts();
-            for filled in &added {
+            for (index, filled) in added.iter().enumerate() {
                 if let Err(error) =
                     journal.append(Utc::now(), Observation::OrderFilled(filled.clone()))
                 {
-                    tracing::error!(%error, "Fill was not journaled");
+                    let seen = added[..index].to_vec();
+                    self.deferred_fills.push(DeferredFillRead {
+                        captured: read,
+                        seen,
+                        reads: 1,
+                    });
+                    self.deferred_fills
+                        .extend(ready.map(|captured| DeferredFillRead {
+                            captured,
+                            seen: Vec::new(),
+                            reads: 1,
+                        }));
+                    return Err(self.refuse_write(journal, error));
                 }
-                self.mark_captured(&item, filled);
+                self.mark_captured(&read, filled);
             }
             if let Some(unmatched) = unmatched {
                 match unmatched.cause() {
                     FillsUnmatchedCause::Short { .. } | FillsUnmatchedCause::Unread(_) => {
                         self.deferred_fills.push(DeferredFillRead {
-                            captured: item,
+                            captured: read,
                             seen: added,
                             reads: 1,
                         });
@@ -560,59 +596,37 @@ impl<D: Decide> Session<D> {
                 }
             }
         }
+        Ok(())
     }
 
-    /// One bounded broker fill read at session end for every executed order still awaiting its markout instant or
-    /// deferred after an earlier short or unread check, journaling newly seen fills and any remaining mismatch.
+    /// One bounded broker fill read at session end for every executed order deferred after an earlier short or unread
+    /// read or not yet read, journaling newly seen fills and any remaining mismatch; a fill the session did not journal
+    /// is the next session's refit tail to journal.
     pub async fn flush_pending_fills(&mut self, broker: &impl Broker, journal: &mut Journal) {
-        enum Entry {
-            Captured(DeferredFillRead),
-            Pending(PendingFillRead),
-        }
-
-        let mut entries: Vec<Entry> = std::mem::take(&mut self.deferred_fills)
-            .into_iter()
-            .map(Entry::Captured)
-            .collect();
-        entries.extend(
-            self.live
-                .take_ready_fill_reads()
-                .into_iter()
-                .map(|captured| {
-                    Entry::Captured(DeferredFillRead {
-                        captured,
-                        seen: Vec::new(),
-                        reads: 0,
-                    })
-                }),
-        );
-        entries.extend(
-            self.live
-                .take_pending_fill_reads()
-                .into_iter()
-                .map(Entry::Pending),
-        );
+        let unread = |captured| DeferredFillRead {
+            captured,
+            seen: Vec::new(),
+            reads: 0,
+        };
+        let mut entries = std::mem::take(&mut self.deferred_fills);
+        entries.extend(self.live.take_ready_fill_reads().into_iter().map(unread));
+        entries.extend(self.live.take_pending_fill_reads().into_iter().map(unread));
         if entries.is_empty() {
             return;
         }
         let queries: Vec<_> = entries
             .iter()
-            .map(|entry| match entry {
-                Entry::Captured(deferred) => (
-                    deferred.captured.executed(),
-                    deferred.seen.as_slice(),
-                    deferred.reads,
-                ),
-                Entry::Pending(pending) => (pending.executed(), &[][..], 0_u32),
+            .map(|entry| {
+                (
+                    entry.captured.executed(),
+                    entry.seen.as_slice(),
+                    entry.reads,
+                )
             })
             .collect();
         let mut outcomes = read_fills_once(broker, &queries).await;
         for entry in entries {
-            let id = match &entry {
-                Entry::Captured(deferred) => deferred.captured.executed().id(),
-                Entry::Pending(pending) => pending.executed().id(),
-            };
-            let Some(outcome) = outcomes.remove(&id) else {
+            let Some(outcome) = outcomes.remove(&entry.captured.executed().id()) else {
                 continue;
             };
             let (added, unmatched) = outcome.into_parts();
@@ -622,16 +636,7 @@ impl<D: Decide> Session<D> {
                 {
                     tracing::error!(%error, "Fill was not journaled");
                 }
-                match &entry {
-                    Entry::Captured(deferred) => self.mark_captured(&deferred.captured, filled),
-                    Entry::Pending(pending) => {
-                        self.live.mark(
-                            pending.executed().symbol().clone(),
-                            filled.clone(),
-                            pending.horizon(),
-                        );
-                    }
-                }
+                self.mark_captured(&entry.captured, filled);
             }
             if let Some(unmatched) = unmatched
                 && let Err(error) =
@@ -642,21 +647,16 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Marks `filled` out against the touch `read` captured at its due instant, or, for a fill whose own markout
-    /// instant falls after it, waits on the fold's clock for that instant's touch.
+    /// Marks `filled` out at its own instant from what `read` captured, or, past what it captured, on the fold's clock.
     fn mark_captured(&mut self, read: &CapturedFillRead, filled: &OrderFilled) {
-        if read.horizon().after(filled.filled_at()) > read.due() {
-            self.live.mark(
-                read.executed().symbol().clone(),
-                filled.clone(),
-                read.horizon(),
-            );
-        } else {
-            self.live.record_markout(MarkoutRead::new(
-                filled,
-                read.horizon(),
-                read.captured().into_marked(),
-            ));
+        let horizon = read.horizon();
+        match read.marked_at(horizon.after(filled.filled_at())) {
+            Some(marked) => self
+                .live
+                .record_markout(MarkoutRead::new(filled, horizon, marked)),
+            None => self
+                .live
+                .mark(read.executed().symbol().clone(), filled.clone(), horizon),
         }
     }
 }

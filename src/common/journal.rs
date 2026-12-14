@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -358,6 +358,28 @@ impl StreamSubscribed {
     pub fn first(self) -> bool {
         self.first
     }
+}
+
+/// How long before the open a run journaled before `stream_subscribed` kept pre-open pauses.
+pub const PREDATED_PRE_OPEN_HALT_WINDOW: TimeDelta = TimeDelta::minutes(60);
+
+/// Where a replay of one run keeps pre-open pauses from, as that run's live fold did: its first subscription's
+/// instant, or for a run journaled before subscriptions were, `PREDATED_PRE_OPEN_HALT_WINDOW` before `open`.
+pub fn pause_window_start<'a>(
+    run: impl IntoIterator<Item = &'a Observation>,
+    open: DateTime<Utc>,
+) -> DateTime<Utc> {
+    run.into_iter()
+        .find_map(|observation| {
+            if let Observation::StreamSubscribed(subscribed) = observation
+                && subscribed.first()
+            {
+                Some(subscribed.at())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)
 }
 
 /// One leg's session written to the archive and read back as `rows` rows, with every symbol and row that was refused.
@@ -2772,5 +2794,21 @@ mod tests {
             };
             prop_assert_eq!(read.record(), record);
         }
+    }
+
+    /// A replayed run keeps pauses from its first subscription, a resubscription moving nothing, and a run journaled
+    /// before subscriptions were keeps the hour before the open it ran under.
+    #[test]
+    fn test_a_replay_keeps_pauses_from_the_runs_first_subscription() {
+        let at = |text: &str| -> DateTime<Utc> { format!("2026-10-06T{text}Z").parse().unwrap() };
+        let open = at("13:30:00");
+        let run = [
+            Observation::StreamSubscribed(StreamSubscribed::new(at("13:45:00"), false)),
+            Observation::StreamSubscribed(StreamSubscribed::new(at("13:52:10"), true)),
+            Observation::StreamSubscribed(StreamSubscribed::new(at("14:20:00"), false)),
+        ];
+        assert_eq!(pause_window_start(&run, open), at("13:52:10"));
+        assert_eq!(pause_window_start(&run[..1], open), at("12:30:00"));
+        assert_eq!(pause_window_start(&[], open), at("12:30:00"));
     }
 }

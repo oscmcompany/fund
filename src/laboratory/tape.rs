@@ -483,11 +483,23 @@ impl SessionFiles {
         members: &Members,
         conditions: &TapeConditions,
     ) -> Result<SessionTape, TapeRefusal> {
-        merged_tape(
+        self.tape_from(members, conditions, self.session.date().midnight())
+    }
+
+    /// As `tape`, keeping pre-open pauses from `pause_window_start`, which `journal::pause_window_start` reads from a
+    /// run the trader journaled so the replay folds the pauses that run's live fold kept.
+    pub fn tape_from(
+        &self,
+        members: &Members,
+        conditions: &TapeConditions,
+        pause_window_start: DateTime<Utc>,
+    ) -> Result<SessionTape, TapeRefusal> {
+        merged_tape_from(
             self.quotes.clone(),
             self.trades.clone(),
             self.provider,
             &self.session,
+            pause_window_start,
             members,
             conditions,
         )

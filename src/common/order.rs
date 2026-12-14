@@ -836,6 +836,10 @@ impl OrderClosed {
             closed_at,
         })
     }
+
+    pub fn closed_at(&self) -> DateTime<Utc> {
+        self.closed_at
+    }
 }
 
 /// An order the broker refused outright, with its status and the body it sent.

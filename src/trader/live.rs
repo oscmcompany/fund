@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-pub use self::markout::{CapturedFillRead, CapturedMarkout, PendingFillRead};
+pub use self::markout::CapturedFillRead;
 use self::markout::{FillReadQueue, MarkoutQueue};
 use crate::common::decision::read_trailing_spread;
 pub use crate::common::fold::arrival::LateKind as Late;
@@ -395,24 +395,30 @@ impl LiveFold {
             .push(symbol, filled, horizon, self.fold.folded_through());
     }
 
-    /// Queues an executed order to capture its touch and trigger a broker fill read once the fold reaches `due`.
+    /// Queues an executed order to capture its touches over `span`, the instants its fills can be marked out at, and
+    /// to read its fills once the fold has crossed it.
     pub fn queue_fill_read(
         &mut self,
         executed: Executed,
         horizon: MarkoutHorizon,
-        due: DateTime<Utc>,
+        span: (DateTime<Utc>, DateTime<Utc>),
     ) {
         self.fill_reads
-            .push(executed, horizon, due, self.fold.folded_through());
+            .push(executed, horizon, span, self.fold.folded_through());
     }
 
-    /// Drains orders whose markout instant has passed and whose touch was captured for a broker fill read.
+    /// Orders whose span the fold has crossed, held until a broker read takes them.
+    pub fn ready_fill_reads(&self) -> &[CapturedFillRead] {
+        self.fill_reads.ready()
+    }
+
+    /// Drains orders whose span the fold has crossed.
     pub fn take_ready_fill_reads(&mut self) -> Vec<CapturedFillRead> {
         self.fill_reads.take_ready()
     }
 
-    /// Drains orders still waiting for their markout instant for the single bounded close fill read.
-    pub fn take_pending_fill_reads(&mut self) -> Vec<PendingFillRead> {
+    /// Drains orders whose span the fold had not crossed, with what they captured, for the close read.
+    pub fn take_pending_fill_reads(&mut self) -> Vec<CapturedFillRead> {
         self.fill_reads.take_pending()
     }
 
@@ -435,17 +441,26 @@ impl LiveFold {
         });
     }
 
-    /// Captures the touch for every pending fill read due at or before `through`, before any later event folds.
+    /// Captures the touch at `through` of every queued order whose span has opened, before any later event folds, split
+    /// at each loss of the stream inside it, since the instants after a loss read it lost.
     fn capture_fill_reads(&mut self, through: DateTime<Utc>) {
         let fold = &self.fold;
         let losses = &self.losses;
-        self.fill_reads.capture_due(through, |due, symbol| {
-            let quotes = FoldQuotes {
-                fold,
-                lost: losses.range(..due).next_back().copied(),
-            };
-            quotes.decision_quote(symbol)
-        });
+        let splits: Vec<_> = self
+            .fill_reads
+            .capturing_from()
+            .filter(|from| *from < through)
+            .map(|from| losses.range(from..through).copied().collect())
+            .unwrap_or_default();
+        for split in splits.into_iter().chain([through]) {
+            self.fill_reads.capture_due(split, |from, symbol| {
+                let quotes = FoldQuotes {
+                    fold,
+                    lost: losses.range(..from).next_back().copied(),
+                };
+                quotes.decision_quote(symbol)
+            });
+        }
     }
 
     /// The markouts read since the last call, in the order they were read.
@@ -1554,6 +1569,50 @@ mod tests {
                     }
                 }
             }
+        );
+    }
+
+    /// A loss inside a fill read's span splits its touch there: an instant through the loss reads the touch in force,
+    /// one after it the name unquoted, even when one tick crosses the loss and the whole span.
+    #[test]
+    fn test_a_loss_inside_a_fill_reads_span_unquotes_the_instants_after_it() {
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![quote("AAA", at("14:00:00"), 1000)],
+            at("14:00:01"),
+            |_| {},
+        );
+        let executed = Executed::new(
+            crate::common::order::ClientOrderId::new(
+                crate::common::journal::RunId::new(uuid::Uuid::from_u128(1)),
+                0,
+            ),
+            crate::common::order::BrokerOrderId::new("broker-1".to_string()),
+            symbol("AAA"),
+            (at("14:00:01"), at("14:00:04")),
+            Shares::whole(1).unwrap(),
+        );
+        let horizon = MarkoutHorizon::from_seconds(2);
+        live.queue_fill_read(executed, horizon, (at("14:00:03"), at("14:00:06")));
+        live.lost(at("14:00:04"));
+        live.receive(Vec::new(), at("14:00:08"), |_| {});
+        let ready = live.take_ready_fill_reads();
+        assert_eq!(ready.len(), 1);
+        let quoted = |instant| match ready[0].marked_at(at(instant)) {
+            Some(Marked::Read { quote }) => quoted_at(quote),
+            other => panic!("{other:?} at {instant}"),
+        };
+        assert_eq!(quoted("14:00:03"), Some(at("14:00:00")));
+        assert_eq!(quoted("14:00:04"), Some(at("14:00:00")));
+        assert_eq!(
+            ready[0].marked_at(at("14:00:05")),
+            Some(Marked::Read {
+                quote: DecisionQuote::Unquoted {
+                    cause: QuoteAbsence::StreamLost {
+                        since: at("14:00:04")
+                    }
+                }
+            })
         );
     }
 

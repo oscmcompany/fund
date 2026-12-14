@@ -798,6 +798,8 @@ mod tests {
         closes: Mutex<u32>,
         /// How many times `fills_after` was asked of this broker.
         fill_reads: Mutex<u32>,
+        /// How long each fill read takes to answer.
+        fills_take: Mutex<Duration>,
         /// How long each submission takes to answer.
         submit_takes: Duration,
         /// The names the account reports listed but not open to orders.
@@ -816,6 +818,7 @@ mod tests {
                 last: Mutex::new(None),
                 closes: Mutex::new(0),
                 fill_reads: Mutex::new(0),
+                fills_take: Mutex::new(Duration::ZERO),
                 submit_takes: Duration::ZERO,
                 untradable: BTreeSet::new(),
             }
@@ -926,6 +929,8 @@ mod tests {
             _: DateTime<Utc>,
         ) -> Result<Vec<crate::broker::BrokerFill>, BrokerError> {
             *self.fill_reads.lock().unwrap() += 1;
+            let takes = *self.fills_take.lock().unwrap();
+            tokio::time::sleep(takes).await;
             Ok(self.reported.lock().unwrap().clone())
         }
     }
@@ -2086,7 +2091,10 @@ mod tests {
         }
         assert_eq!(session.book.position(&spy()).units(), 1_000_000);
         session.tick(at("14:07:10"));
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(
             session
                 .markouts()
@@ -2151,7 +2159,10 @@ mod tests {
             .unwrap();
         assert_eq!(session.standing(), &Standing::Halted(HaltCause::Diverged));
         session.tick(at("14:10:10"));
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(
             session
                 .markouts()
@@ -2173,11 +2184,17 @@ mod tests {
         let (mut session, broker, mut journal, directory) = filled_session().await;
         assert_eq!(session.markouts(), []);
         session.tick(at("14:10:00"));
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(*broker.fill_reads.lock().unwrap(), 0);
         assert_eq!(session.markouts(), []);
         session.tick(at("14:10:30"));
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
         let markouts = session.markouts();
         assert_eq!(markouts.len(), 1);
@@ -2215,6 +2232,61 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// A refused fill record halts the session and keeps the order for the close read, which journals the fill and
+    /// marks it out at the touch captured over its span.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_refused_fill_record_halts_and_the_close_read_journals_it() {
+        let (mut refusing, gone) = journal();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        session.tick(at("14:10:30"));
+        let refused = session
+            .read_due_fills(&|| at("14:10:30"), &broker, &mut refusing)
+            .await;
+        assert!(matches!(refused, Err(SessionError::Journal(_))));
+        assert!(matches!(
+            session.standing(),
+            Standing::Halted(HaltCause::JournalRefused { .. })
+        ));
+        assert_eq!(session.markouts(), []);
+        assert!(!journaled(&directory).contains(&"order_filled"));
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 2);
+        assert!(journaled(&directory).contains(&"order_filled"));
+        let markouts = session.markouts();
+        assert_eq!(markouts.len(), 1);
+        assert!(matches!(markouts[0].marked(), Marked::Read { .. }));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A fill read still waiting on the broker at the backstop, or dropped by a stop, leaves its order queued, so the
+    /// close read still reads and marks it out.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_fill_read_cut_off_keeps_its_order_for_the_close() {
+        let (mut session, broker, mut journal, directory) = filled_session().await;
+        *broker.fills_take.lock().unwrap() = Duration::from_secs(3_600);
+        session.tick(at("14:10:30"));
+        let started = tokio::time::Instant::now();
+        session
+            .read_due_fills(&|| at("19:57:59"), &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        let dropped = tokio::time::timeout(
+            Duration::from_secs(1),
+            session.read_due_fills(&|| at("14:10:30"), &broker, &mut journal),
+        )
+        .await;
+        assert!(dropped.is_err());
+        assert_eq!(session.markouts(), []);
+        *broker.fills_take.lock().unwrap() = Duration::ZERO;
+        session.flush_pending_fills(&broker, &mut journal).await;
+        assert_eq!(*broker.fill_reads.lock().unwrap(), 3);
+        assert!(journaled(&directory).contains(&"order_filled"));
+        assert_eq!(session.markouts().len(), 1);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// A fill not yet reported when the fold crosses its markout instant is deferred without polling again before
     /// close, then matched in the single bounded close read and marked out against the touch captured at the markout
     /// instant rather than a later quote.
@@ -2242,14 +2314,20 @@ mod tests {
         .unwrap();
         session.stream_quote(&at_markout);
         session.stream_quote(&after_markout);
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
         assert_eq!(session.markouts(), []);
         assert!(!journaled(&directory).contains(&"order_fills_unmatched"));
 
         // Subsequent ticks do not re-poll the broker before the close fallback.
         session.tick(at("14:15:00"));
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert_eq!(*broker.fill_reads.lock().unwrap(), 1);
 
         // At close the broker has settled the fill; one bounded read matches it and marks out at 14:10:00's touch.
@@ -2280,7 +2358,10 @@ mod tests {
         let (mut session, broker, mut journal, directory) = filled_session().await;
         broker.reported.lock().unwrap().clear();
         session.tick(at("14:10:30"));
-        session.read_due_fills(&broker, &mut journal).await;
+        session
+            .read_due_fills(&|| at("14:00:00"), &broker, &mut journal)
+            .await
+            .unwrap();
         assert!(!journaled(&directory).contains(&"order_fills_unmatched"));
         session.flush_pending_fills(&broker, &mut journal).await;
         assert_eq!(*broker.fill_reads.lock().unwrap(), 2);

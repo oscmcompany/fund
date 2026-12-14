@@ -18,6 +18,8 @@ pub struct Executed {
     order: BrokerOrderId,
     symbol: Symbol,
     sent_at: DateTime<Utc>,
+    /// When the broker reported the order closed, so no fill of it is stamped later.
+    closed_at: DateTime<Utc>,
     executed: Shares,
 }
 
@@ -26,7 +28,7 @@ impl Executed {
         id: ClientOrderId,
         order: BrokerOrderId,
         symbol: Symbol,
-        sent_at: DateTime<Utc>,
+        (sent_at, closed_at): (DateTime<Utc>, DateTime<Utc>),
         executed: Shares,
     ) -> Self {
         Self {
@@ -34,6 +36,7 @@ impl Executed {
             order,
             symbol,
             sent_at,
+            closed_at,
             executed,
         }
     }
@@ -52,6 +55,10 @@ impl Executed {
 
     pub fn sent_at(&self) -> DateTime<Utc> {
         self.sent_at
+    }
+
+    pub fn closed_at(&self) -> DateTime<Utc> {
+        self.closed_at
     }
 
     pub fn executed(&self) -> Shares {

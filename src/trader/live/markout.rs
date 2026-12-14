@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::market::Symbol;
 use crate::common::order::{
@@ -107,54 +107,26 @@ impl MarkoutQueue {
     }
 }
 
-/// An executed order waiting on the fold's clock for its markout instant so its broker fills are read and marked out
-/// together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingFillRead {
-    executed: Executed,
-    horizon: MarkoutHorizon,
-    due: DateTime<Utc>,
-}
-
-impl PendingFillRead {
-    pub fn executed(&self) -> &Executed {
-        &self.executed
-    }
-
-    pub fn horizon(&self) -> MarkoutHorizon {
-        self.horizon
-    }
-
-    pub fn due(&self) -> DateTime<Utc> {
-        self.due
-    }
-}
-
-/// The touch captured on the fold's clock when a pending fill read reached its markout instant, or that the fold had
-/// already passed that instant when the order was queued.
+/// The touch of an order's name from `from` until the next touch's `from`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapturedMarkout {
-    Read { quote: DecisionQuote },
-    Missed { folded_through: DateTime<Utc> },
+struct Touch {
+    from: DateTime<Utc>,
+    quote: DecisionQuote,
 }
 
-impl CapturedMarkout {
-    pub fn into_marked(self) -> Marked {
-        match self {
-            Self::Read { quote } => Marked::Read { quote },
-            Self::Missed { folded_through } => Marked::Missed { folded_through },
-        }
-    }
-}
-
-/// A fill read whose markout instant has been crossed on the fold's clock, carrying the touch captured at that instant
-/// for each fill whose own markout instant falls at or before it; a later fill waits on the fold for its own.
+/// An executed order's touches over every instant one of its fills can be marked out at: from `opens`, the horizon
+/// after the earliest instant it could fill, to `closes`, the horizon after the broker reported it closed, so each
+/// fill read later is marked out at its own instant on the fold's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedFillRead {
     executed: Executed,
     horizon: MarkoutHorizon,
-    due: DateTime<Utc>,
-    captured: CapturedMarkout,
+    opens: DateTime<Utc>,
+    closes: DateTime<Utc>,
+    /// Where the fold already stood when the order was queued, if past `opens`; an instant before it is missed.
+    missed_before: Option<DateTime<Utc>>,
+    touches: Vec<Touch>,
+    captured_through: Option<DateTime<Utc>>,
 }
 
 impl CapturedFillRead {
@@ -166,88 +138,148 @@ impl CapturedFillRead {
         self.horizon
     }
 
-    pub fn due(&self) -> DateTime<Utc> {
-        self.due
+    /// The first instant whose touch is captured: `opens`, or where the fold stood if it had passed it.
+    fn starts(&self) -> DateTime<Utc> {
+        self.missed_before
+            .map_or(self.opens, |missed| missed.max(self.opens))
     }
 
-    pub fn captured(&self) -> CapturedMarkout {
-        self.captured
+    /// Captures `quote`, the touch the fold holds through `through`, which no event since the last capture changed; a
+    /// `through` already captured, as before a second event at one instant or a late one, captures nothing.
+    fn capture(&mut self, through: DateTime<Utc>, quote: DecisionQuote) {
+        let from = self.next_from();
+        if through < from {
+            return;
+        }
+        match self.touches.last() {
+            Some(last) if last.quote == quote => {}
+            Some(_) | None => self.touches.push(Touch { from, quote }),
+        }
+        self.captured_through = Some(through);
+    }
+
+    /// The instant the next touch would be captured from, which `quote_at` reads the stream's losses before.
+    fn next_from(&self) -> DateTime<Utc> {
+        match self.captured_through {
+            Some(captured) => captured + TimeDelta::nanoseconds(1),
+            None => self.starts(),
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.captured_through
+            .is_some_and(|captured| captured >= self.closes)
+            || self
+                .missed_before
+                .is_some_and(|missed| missed > self.closes)
+    }
+
+    /// The markout at `instant`: missed when the fold had passed it before the order was queued, the touch captured
+    /// there, or `None` past what was captured, for the fold to read on its own clock.
+    pub fn marked_at(&self, instant: DateTime<Utc>) -> Option<Marked> {
+        match self.missed_before {
+            Some(folded_through) if instant < folded_through => {
+                return Some(Marked::Missed { folded_through });
+            }
+            Some(_) | None => {}
+        }
+        match self.captured_through {
+            Some(captured) if instant <= captured => {}
+            Some(_) | None => return None,
+        }
+        // An instant before `opens` is the broker's clock behind the fold's, read at the first touch.
+        self.touches
+            .iter()
+            .rev()
+            .find(|touch| touch.from <= instant)
+            .or(self.touches.first())
+            .map(|touch| Marked::Read { quote: touch.quote })
     }
 }
 
-/// Executed orders queued by their markout instant and those whose touch has been captured and are ready for a single
-/// broker fill read.
+/// Executed orders whose markout span the fold is still crossing, and those it has crossed, ready for one broker fill
+/// read.
 #[derive(Debug, Clone, Default)]
 pub(super) struct FillReadQueue {
-    pending: BTreeMap<(DateTime<Utc>, ClientOrderId), PendingFillRead>,
+    pending: BTreeMap<(DateTime<Utc>, ClientOrderId), CapturedFillRead>,
     ready: Vec<CapturedFillRead>,
 }
 
 impl FillReadQueue {
-    /// Queues `executed` to capture its touch and read its fills at `due`, or marks it ready immediately with a missed
-    /// markout when `folded_through` has already passed `due`.
+    /// Queues `executed` to capture its touches from `opens` through `closes`; when `folded_through` has already
+    /// passed `opens`, the instants before it are missed, and past `closes` the order is ready at once.
     pub(super) fn push(
         &mut self,
         executed: Executed,
         horizon: MarkoutHorizon,
-        due: DateTime<Utc>,
+        (opens, closes): (DateTime<Utc>, DateTime<Utc>),
         folded_through: Option<DateTime<Utc>>,
     ) {
-        match folded_through {
-            Some(folded_through) if due < folded_through => {
-                self.ready.push(CapturedFillRead {
-                    executed,
-                    horizon,
-                    due,
-                    captured: CapturedMarkout::Missed { folded_through },
-                });
-            }
-            Some(_) | None => {
-                let key = (due, executed.id());
-                self.pending.insert(
-                    key,
-                    PendingFillRead {
-                        executed,
-                        horizon,
-                        due,
-                    },
-                );
+        let read = CapturedFillRead {
+            executed,
+            horizon,
+            opens,
+            closes,
+            missed_before: folded_through.filter(|folded_through| opens < *folded_through),
+            touches: Vec::new(),
+            captured_through: None,
+        };
+        match read.complete() {
+            true => self.ready.push(read),
+            false => {
+                self.pending.insert((opens, read.executed.id()), read);
             }
         }
     }
 
-    /// Captures the touch through `quote_at` for every pending fill read due at or before `through`, in due order.
+    /// Captures through `quote_at` the touch at `through` of every pending order whose span has opened, then readies
+    /// each whose span `through` has crossed, in the order they opened.
     pub(super) fn capture_due(
         &mut self,
         through: DateTime<Utc>,
         mut quote_at: impl FnMut(DateTime<Utc>, &Symbol) -> DecisionQuote,
     ) {
-        while let Some(entry) = self.pending.first_entry()
-            && entry.key().0 <= through
-        {
-            let pending = entry.remove();
-            let quote = quote_at(pending.due, pending.executed.symbol());
-            self.ready.push(CapturedFillRead {
-                executed: pending.executed,
-                horizon: pending.horizon,
-                due: pending.due,
-                captured: CapturedMarkout::Read { quote },
-            });
+        for read in self.pending.values_mut() {
+            if read.starts() <= through {
+                let quote = quote_at(read.next_from(), read.executed.symbol());
+                read.capture(through, quote);
+            }
+        }
+        let crossed: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, read)| read.complete())
+            .map(|(key, _)| *key)
+            .collect();
+        for key in crossed {
+            if let Some(read) = self.pending.remove(&key) {
+                self.ready.push(read);
+            }
         }
     }
 
-    /// The earliest instant a pending fill read falls due, if any.
-    pub(super) fn next_due(&self) -> Option<DateTime<Utc>> {
-        self.pending.keys().next().map(|(due, _)| *due)
+    /// The earliest instant a pending order captures its next touch from, if any.
+    pub(super) fn capturing_from(&self) -> Option<DateTime<Utc>> {
+        self.pending.values().map(CapturedFillRead::next_from).min()
     }
 
-    /// Orders whose markout instant has passed and whose touch was captured since the last call.
+    /// The earliest instant a pending order's span closes, if any.
+    pub(super) fn next_due(&self) -> Option<DateTime<Utc>> {
+        self.pending.values().map(|read| read.closes).min()
+    }
+
+    /// Orders whose span the fold has crossed, still held until a broker read takes them.
+    pub(super) fn ready(&self) -> &[CapturedFillRead] {
+        &self.ready
+    }
+
+    /// Orders whose span the fold has crossed since the last call.
     pub(super) fn take_ready(&mut self) -> Vec<CapturedFillRead> {
         std::mem::take(&mut self.ready)
     }
 
-    /// Every order still waiting for its markout instant, drained for a single bounded close read.
-    pub(super) fn take_pending(&mut self) -> Vec<PendingFillRead> {
+    /// Every order whose span the fold had not crossed, with the touches it did capture, for the close read.
+    pub(super) fn take_pending(&mut self) -> Vec<CapturedFillRead> {
         std::mem::take(&mut self.pending).into_values().collect()
     }
 }
@@ -259,7 +291,7 @@ mod tests {
     use super::*;
     use crate::common::journal::RunId;
     use crate::common::market::{Price, Shares};
-    use crate::common::order::{ClientOrderId, QuoteAbsence};
+    use crate::common::order::{BrokerOrderId, ClientOrderId, QuoteAbsence};
 
     fn at(text: &str) -> DateTime<Utc> {
         format!("2026-10-06T{text}Z").parse().unwrap()
@@ -378,5 +410,137 @@ mod tests {
         );
         assert_eq!(queue.next_due(), None);
         assert_eq!(queue.take_marked(), Vec::new());
+    }
+
+    fn executed(sent_at: &str, closed_at: &str) -> Executed {
+        Executed::new(
+            ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),
+            BrokerOrderId::new("broker-1".to_string()),
+            symbol("AAA"),
+            (at(sent_at), at(closed_at)),
+            Shares::whole(2).unwrap(),
+        )
+    }
+
+    /// One tick crossing two fills' markout instants marks each out at the touch at its own instant, instants the
+    /// fold had passed when the order was queued are missed, and an instant past the span is left to the fold.
+    #[test]
+    fn test_fill_read_span_marks_each_fill_at_its_own_instant() {
+        let first = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::NoneFolded,
+        };
+        let second = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::StreamLost {
+                since: at("14:01:00.3"),
+            },
+        };
+        let span = (at("14:01:00"), at("14:01:00.5"));
+        let mut queue = FillReadQueue::default();
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            span,
+            Some(at("14:00:30")),
+        );
+        assert_eq!(queue.next_due(), Some(at("14:01:00.5")));
+        queue.capture_due(at("14:00:59"), |_, _| panic!("no span is open"));
+        let mut asked = Vec::new();
+        queue.capture_due(at("14:01:00.299999999"), |from, _| {
+            asked.push(from);
+            first
+        });
+        assert!(queue.ready().is_empty());
+        queue.capture_due(at("14:01:01"), |from, _| {
+            asked.push(from);
+            second
+        });
+        assert_eq!(asked, [at("14:01:00"), at("14:01:00.3")]);
+        let ready = queue.take_ready();
+        assert_eq!(ready.len(), 1);
+        let read = &ready[0];
+        assert_eq!(
+            read.marked_at(at("14:01:00.1")),
+            Some(Marked::Read { quote: first })
+        );
+        assert_eq!(
+            read.marked_at(at("14:01:00.299999999")),
+            Some(Marked::Read { quote: first })
+        );
+        assert_eq!(
+            read.marked_at(at("14:01:00.3")),
+            Some(Marked::Read { quote: second })
+        );
+        assert_eq!(
+            read.marked_at(at("14:01:00.5")),
+            Some(Marked::Read { quote: second })
+        );
+        assert_eq!(read.marked_at(at("14:01:02")), None);
+
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            span,
+            Some(at("14:01:00.2")),
+        );
+        queue.capture_due(at("14:01:01"), |_, _| second);
+        let ready = queue.take_ready();
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.1")),
+            Some(Marked::Missed {
+                folded_through: at("14:01:00.2")
+            })
+        );
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.4")),
+            Some(Marked::Read { quote: second })
+        );
+
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            span,
+            Some(at("14:01:01")),
+        );
+        let ready = queue.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.4")),
+            Some(Marked::Missed {
+                folded_through: at("14:01:01")
+            })
+        );
+        assert_eq!(queue.take_pending(), []);
+    }
+    /// A capture behind what was already captured, as before a late event, takes nothing, so a later touch never
+    /// reaches back over instants an earlier one held.
+    #[test]
+    fn test_a_capture_behind_the_span_takes_nothing() {
+        let touch = |cause| DecisionQuote::Unquoted { cause };
+        let held = touch(QuoteAbsence::NoneFolded);
+        let late = touch(QuoteAbsence::StreamLost {
+            since: at("14:00:00"),
+        });
+        let after = touch(QuoteAbsence::StreamLost {
+            since: at("14:00:01"),
+        });
+        let mut queue = FillReadQueue::default();
+        queue.push(
+            executed("14:00:00", "14:00:00.5"),
+            horizon(60),
+            (at("14:01:00"), at("14:01:00.5")),
+            None,
+        );
+        queue.capture_due(at("14:01:00.4"), |_, _| held);
+        queue.capture_due(at("14:01:00.2"), |_, _| late);
+        queue.capture_due(at("14:01:00.6"), |_, _| after);
+        let ready = queue.take_ready();
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.3")),
+            Some(Marked::Read { quote: held })
+        );
+        assert_eq!(
+            ready[0].marked_at(at("14:01:00.45")),
+            Some(Marked::Read { quote: after })
+        );
     }
 }

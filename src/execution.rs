@@ -679,13 +679,14 @@ async fn follow(
         }
     }
     let closed = OrderClosed::of(id, state).expect("the loop leaves only a closed order");
+    let closed_at = closed.closed_at();
     observations.push(Observation::OrderClosed(closed));
     let executed = state.executed().map(|execution| {
         Executed::new(
             id,
             submitted.id().clone(),
             order.symbol().clone(),
-            sent_at,
+            (sent_at, closed_at),
             execution.shares(),
         )
     });
