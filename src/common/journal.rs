@@ -13,6 +13,7 @@ use crate::common::capital::{CapitalFlowsRead, EquityObserved, LedgerFolded, Led
 use crate::common::cost::lineage::CostModelFollowed;
 use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
 use crate::common::drift::DriftRead;
+use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag};
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
     Coverage, Leg, Owed, PartitionFailureKind, SessionOutcome, Unrecognized, Window,
@@ -255,6 +256,9 @@ pub enum Observation {
     DecisionSkipped(DecisionSkipped),
     SessionOpened(SessionOpened),
     NamesWatched(NamesWatched),
+    StreamSubscribed(StreamSubscribed),
+    ArrivalBounds(ArrivalBounds),
+    ArrivalLagRead(ArrivalLag),
     BarBuilt(BarBuilt),
     MinuteAbandoned(MinuteAbandoned),
     PlaybookRead(PlaybookRead),
@@ -331,6 +335,28 @@ pub struct NamesWatched {
 impl NamesWatched {
     pub fn new(names: BTreeSet<Symbol>) -> Self {
         Self { names }
+    }
+}
+
+/// The instant the live stream subscribed, journaled so replay filters pre-open pauses from the exact instant the
+/// trader began observing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSubscribed {
+    at: DateTime<Utc>,
+    first: bool,
+}
+
+impl StreamSubscribed {
+    pub fn new(at: DateTime<Utc>, first: bool) -> Self {
+        Self { at, first }
+    }
+
+    pub fn at(self) -> DateTime<Utc> {
+        self.at
+    }
+
+    pub fn first(self) -> bool {
+        self.first
     }
 }
 
@@ -1694,6 +1720,20 @@ mod tests {
                 Symbol::new("AAPL").unwrap(),
                 Symbol::new("MSFT").unwrap(),
             ]))),
+            Observation::StreamSubscribed(StreamSubscribed::new(
+                "2026-10-07T13:20:00Z".parse().unwrap(),
+                true,
+            )),
+            Observation::ArrivalBounds(ArrivalBounds::cold_start(
+                crate::common::fold::timing::ModelReadDelay::Under(
+                    crate::common::fold::timing::ReadDelay::from_milliseconds(1_000),
+                ),
+            )),
+            Observation::ArrivalLagRead({
+                let mut lag = ArrivalLag::default();
+                lag.record(chrono::TimeDelta::milliseconds(40));
+                lag
+            }),
             Observation::ReadsTallied({
                 let mut tallied = crate::common::risk::ReadsTallied::default();
                 let symbol = Symbol::new("SPY").unwrap();
@@ -1776,10 +1816,13 @@ mod tests {
                 r#"{"event_type":"tradability_read","payload":{"readings":{"VWDRY":"whole_shares_only"},"shortability":{"VWDRY":"easy_to_borrow"},"read_at":{"VWDRY":"2026-10-07T14:04:59Z"}}}"#.to_string(),
                 r#"{"event_type":"tradability_unread","payload":{"cause":{"exhausted":{"attempts":3,"last":"timed out"}}}}"#.to_string(),
                 r#"{"event_type":"book_reconciled","payload":{"expected_cash":"1000","reported_cash":"-5","allowance":"0","gaps":[{"symbol":"SPY","expected":"0","reported":"-2000000"}]}}"#.to_string(),
-                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}}}}}"#.to_string(),
+                r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:00Z","trigger":{"kind":"bar"},"latency":{"step_microseconds":1200,"read_lag_microseconds":null},"stretch":{"from":"12:00:00","progress":500000},"wanted":{"SPY":5000000},"solver":"clip","solution":{"target":{},"cuts":[{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}],"risk":{"flat":{"outside_trading_window":{"phase":{"before_open":{"until_open":300000000000}}}}},"iterations":0}}}"#.to_string(),
                 r#"{"event_type":"target_decided","payload":{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"touch":{"unquoted":{"cause":"none_folded"}}},"latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}}"#.to_string(),
                 r#"{"event_type":"session_opened","payload":{"session":"2026-10-07","cash":"-7","positions":{"SPY":"2000000"},"opening":"9"}}"#.to_string(),
                 r#"{"event_type":"names_watched","payload":{"names":["AAPL","MSFT"]}}"#.to_string(),
+                r#"{"event_type":"stream_subscribed","payload":{"at":"2026-10-07T13:20:00Z","first":true}}"#.to_string(),
+                r#"{"event_type":"arrival_bounds","payload":{"window_microseconds":500000,"stale_after_microseconds":1500000,"source":"cold_start"}}"#.to_string(),
+                r#"{"event_type":"arrival_lag_read","payload":{"count":1,"min_microseconds":40000,"max_microseconds":40000,"buckets":{"50000":1},"late":{}}}"#.to_string(),
                 r#"{"event_type":"reads_tallied","payload":{"repeated":{"SPY":{"reads":2,"largest_step_microseconds":1200}},"stale":{"SPY":{"reads":1,"largest_lag_microseconds":2500000}},"between":{"first":"2026-10-07T14:04:01Z","last":"2026-10-07T14:04:30Z"}}}"#.to_string(),
                 r#"{"event_type":"decision_skipped","payload":{"bar_end":"2026-10-07T14:05:00Z","cause":{"minute_abandoned":{"minute":"2026-10-07T14:03:00Z"}}}}"#.to_string(),
                 r#"{"event_type":"minute_abandoned","payload":{"start":"2026-10-07T14:03:00Z","lost":{"discarded":{"at":"2026-10-07T14:04:31Z"}},"cause":{"read_back":{"exhausted":{"attempts":3,"last":"timed out"}}}}}"#.to_string(),
@@ -2614,6 +2657,50 @@ mod tests {
                     ))
                 }),
             any_bar_built().prop_map(Observation::BarBuilt),
+            (0_i64..4_000_000_000, any::<bool>()).prop_map(|(seconds, first)| {
+                Observation::StreamSubscribed(StreamSubscribed::new(
+                    DateTime::from_timestamp(seconds, 0).unwrap(),
+                    first,
+                ))
+            }),
+            (
+                prop::option::of(1_u32..5_000),
+                prop::collection::vec(0_i64..2_000_000, 0..10),
+                0_u32..25,
+            )
+                .prop_map(|(delay_milliseconds, lags, sessions)| {
+                    use crate::common::fold::timing::{ModelReadDelay, ReadDelay};
+                    let read_delay = match delay_milliseconds {
+                        Some(milliseconds) => {
+                            ModelReadDelay::Under(ReadDelay::from_milliseconds(milliseconds))
+                        }
+                        None => ModelReadDelay::Unforecast,
+                    };
+                    let mut prior = ArrivalLag::default();
+                    for lag in lags {
+                        prior.record(chrono::TimeDelta::microseconds(lag));
+                    }
+                    Observation::ArrivalBounds(ArrivalBounds::derive(read_delay, &prior, sessions))
+                }),
+            (
+                prop::collection::vec(-5_000_i64..20_000_000, 0..10),
+                prop::collection::vec(
+                    prop::sample::select(
+                        crate::common::fold::arrival::LateKind::iter().collect::<Vec<_>>(),
+                    ),
+                    0..5,
+                ),
+            )
+                .prop_map(|(microseconds, late_kinds)| {
+                    let mut lag = ArrivalLag::default();
+                    for value in microseconds {
+                        lag.record(chrono::TimeDelta::microseconds(value));
+                    }
+                    for kind in late_kinds {
+                        lag.record_late(kind);
+                    }
+                    Observation::ArrivalLagRead(lag)
+                }),
         ]
     }
 

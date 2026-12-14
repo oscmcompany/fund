@@ -795,6 +795,10 @@ impl OrderFillsUnmatched {
             cause,
         }
     }
+
+    pub fn cause(&self) -> &FillsUnmatchedCause {
+        &self.cause
+    }
 }
 
 /// Why an order's fills did not account for its execution.

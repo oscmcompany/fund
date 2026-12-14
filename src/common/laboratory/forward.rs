@@ -535,6 +535,8 @@ pub struct Labeler {
     rule: HaltRule,
     /// The session's open, from which a halt known before it counts.
     open: DateTime<Utc>,
+    /// Pre-open pauses stamped before this instant are ignored; defaults to session midnight, or live subscribe time.
+    pause_window_start: DateTime<Utc>,
     /// Per name, the horizon probes waiting on its next event.
     waiting: BTreeMap<Symbol, Vec<Waiting>>,
 }
@@ -550,6 +552,7 @@ impl Labeler {
         let (open, close) = session.hours();
         Self {
             open,
+            pause_window_start: session.date().midnight(),
             resting,
             last_read: last_read(close),
             index: IndexName::Spy.symbol(),
@@ -644,6 +647,12 @@ impl Labeler {
         Ok(awaiting)
     }
 
+    /// Sets the start of the pre-open pause window (such as a live stream's journaled subscribe instant).
+    pub fn with_pause_window(mut self, pause_window_start: DateTime<Utc>) -> Self {
+        self.pause_window_start = pause_window_start;
+        self
+    }
+
     /// Resolves every probe falling before the event's `known_at` (or, for a `Clock`, at or before its instant),
     /// emitting each label as it resolves, then takes a quote, or fills what an eligible print reaches; an event the
     /// fold refuses as before the open is ignored.
@@ -651,7 +660,7 @@ impl Labeler {
         match event {
             FoldEvent::Quote(update) => {
                 let known_at = update.known_at();
-                if refused_before_open(event, known_at, self.open) {
+                if refused_before_open(event, known_at, self.open, self.pause_window_start) {
                     return;
                 }
                 self.resolve(|instant| instant < known_at, &mut emit);
@@ -684,7 +693,7 @@ impl Labeler {
             }
             FoldEvent::Print(print) => {
                 let known_at = print.known_at();
-                if refused_before_open(event, known_at, self.open) {
+                if refused_before_open(event, known_at, self.open, self.pause_window_start) {
                     return;
                 }
                 self.resolve(|instant| instant < known_at, &mut emit);
@@ -702,7 +711,7 @@ impl Labeler {
             }
             FoldEvent::Halt(update) => {
                 let known_at = update.known_at();
-                if refused_before_open(event, known_at, self.open) {
+                if refused_before_open(event, known_at, self.open, self.pause_window_start) {
                     return;
                 }
                 self.resolve(|instant| instant < known_at, &mut emit);

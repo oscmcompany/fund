@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::num::NonZeroU16;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,27 +22,30 @@ use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::{CostModelRefitRefused, RefitRefusal};
 use fund::common::drift::drift;
+use fund::common::fold::arrival::{ArrivalBounds, ArrivalLag};
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
-use fund::common::fold::halt::halt_window_opens;
-use fund::common::fold::market::{MarketSet, MarketSetRefusal};
+use fund::common::fold::market::MarketSet;
 use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
-use fund::common::journal::{NamesWatched, Observation, SessionLines, SessionOpened};
-use fund::common::laboratory::universe::{Admission, UniverseRefusal, UniverseSize, rank_session};
+use fund::common::journal::{
+    NamesWatched, Observation, SessionLines, SessionOpened, StreamSubscribed, observations,
+};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
 use fund::common::learning::ridge::Ridge;
 use fund::common::market::quote_conditions::{LettersRefusal, QuoteLetters};
+use fund::common::market::ranking::{Admission, UniverseRefusal, rank_session};
 use fund::common::market::record::BarInterval;
 use fund::common::market::state::MarketState;
 use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
-use fund::common::monoid::Tally;
+use fund::common::monoid::{Monoid, Tally};
 use fund::common::order::MarkoutRead;
 use fund::common::playbook::{
-    OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played, ScorerKind,
+    ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
+    ScorerKind,
 };
 use fund::common::standing::{HaltCause, SessionClosed, SessionEnding};
 use fund::common::storage::{
@@ -72,7 +74,7 @@ use fund::trader::live::{
     Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, crosses_warning, mounting,
     send_events,
 };
-use fund::trader::parameters::{FoldSettings, Parameters};
+use fund::trader::parameters::Parameters;
 use fund::trader::{
     DecisionInterval, Session, SessionError, Standing, coverage, coverage_from_fills, last_closes,
     resumed, warm,
@@ -82,8 +84,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const SERVICE: &str = "trader";
 /// Calendar days read back for the daily lookback's sessions and the previous session, past holidays and weekends.
 const CALENDAR_DAYS_BACK: i64 = 120;
-/// How long the streamed trades are kept for the minute bars, past the latest minute's recheck.
-const TRADES_KEPT: TimeDelta = TimeDelta::minutes(15);
+/// Most recent prior sessions whose journaled arrival lag derives today's reorder window and stale bound.
+const ARRIVAL_LAG_LOOKBACK_SESSIONS: usize = 20;
 /// How long past the close a run waits for the last minutes to be built before it reads the book regardless.
 const CLOSE_GRACE: TimeDelta = TimeDelta::minutes(5);
 const TICK: Duration = Duration::from_secs(1);
@@ -313,8 +315,6 @@ enum DailyRefusal {
     Details(ReferenceRefusal),
     #[error("the universe was refused: {0}")]
     Universe(UniverseRefusal),
-    #[error("the market set was refused: {0}")]
-    MarketSet(MarketSetRefusal),
     #[error("a context was refused: {0}")]
     Context(ContextRefusal),
 }
@@ -454,7 +454,7 @@ async fn open_fold(
     configured: &BTreeSet<Symbol>,
     symbols: &BTreeSet<Symbol>,
     point_in_time: PointInTime,
-    settings: FoldSettings,
+    forecast_fold: ForecastFold,
 ) -> Result<EventFold, StartRefusal> {
     let daily = StartRefusal::Daily;
     let lookback = DailyLookback::before(calendar, today);
@@ -493,17 +493,13 @@ async fn open_fold(
         .ok_or(daily(DailyRefusal::DetailsVanished { key: details_key }))?;
     let (details, _) = decode_details_snapshot(&details_key, details_bytes)
         .map_err(|refusal| daily(DailyRefusal::Details(refusal)))?;
-    // Ranked as the laboratory ranks a session's names, so market flow sums the same set live as in a study.
-    let ranked = rank_session(
-        today,
-        bars.iter(),
-        &details,
-        UniverseSize::new(NonZeroU16::MAX),
-        Admission::CommonStocks,
-    )
-    .map_err(|refusal| daily(DailyRefusal::Universe(refusal)))?;
-    let market = MarketSet::of(&ranked, settings.market())
-        .map_err(|refusal| daily(DailyRefusal::MarketSet(refusal)))?;
+    // Ranked by prior-month dollar volume, so market flow sums the same set live as in a study.
+    let ranked = rank_session(today, bars.iter(), &details, Admission::CommonStocks)
+        .map_err(|refusal| daily(DailyRefusal::Universe(refusal)))?;
+    let market = match forecast_fold.market() {
+        Some(size) => MarketSet::of(&ranked, size),
+        None => MarketSet::empty(today),
+    };
     let mut closes: BTreeMap<Symbol, BTreeMap<SessionDate, Price>> = BTreeMap::new();
     for bar in &bars {
         if let Some(open_close) = bar.sums().open_close() {
@@ -549,7 +545,8 @@ async fn open_fold(
         .session(today)
         .expect("the fold opens only on a published session");
     let members = Members::new(contexts, market).watching(watched);
-    EventFold::open(session, point_in_time, members, settings.halts()).map_err(StartRefusal::Fold)
+    EventFold::open(session, point_in_time, members, forecast_fold.halts())
+        .map_err(StartRefusal::Fold)
 }
 
 /// Those of the `universe` among the `ranked` names, the only names the fold reads; a name held or filled outside the
@@ -659,14 +656,15 @@ async fn trade(
         .map_err(|refusal| refused(StartRefusal::PreviousSession(refusal)))?;
     let (opened, opening, losses) = resumed(&book, &fills, |symbol| closes.get(symbol).copied())
         .map_err(|refusal| refused(StartRefusal::Opening(refusal)))?;
+    let forecast_fold = playbook.forecast_fold();
     let fold = open_fold(
         archive,
         &calendar,
         today,
         parameters.universe().symbols(),
         &symbols,
-        parameters.point_in_time(playbook.forecast_timing()),
-        parameters.fold(),
+        parameters.point_in_time(forecast_fold.timing()),
+        forecast_fold,
     )
     .await
     .map_err(refused)?;
@@ -719,7 +717,7 @@ async fn trade(
     };
     // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
     // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
-    let tape = Arc::new(StreamedTape::new(TRADES_KEPT, open));
+    let tape = Arc::new(StreamedTape::new(open));
     let (sender, mut receiver) = unbounded_channel();
     let streaming = tokio::spawn(stream_ticks(streaming, decoder, Arc::clone(&tape), sender));
     sleep_until(open).await;
@@ -729,6 +727,12 @@ async fn trade(
     if let Err(error) = fund::broker::Broker::tradability(&broker, &traded).await {
         tracing::warn!(%error, "Tradability not read ahead, read at the first decision");
     }
+    let (prior_lag, lag_sessions) = prior_arrival_lag(profile, journal, today).await;
+    let arrival_bounds =
+        ArrivalBounds::derive(fold.point_in_time().read_delay(), &prior_lag, lag_sessions);
+    journal
+        .append(Utc::now(), Observation::ArrivalBounds(arrival_bounds))
+        .map_err(|error| refused(StartRefusal::Journal(error)))?;
     let forecasts = playbook.forecasts();
     let mut session = Session::new(
         strategy,
@@ -739,7 +743,7 @@ async fn trade(
         conditions,
         symbols.into_iter().collect(),
         previous,
-        LiveFold::new(fold),
+        LiveFold::with_bounds(fold, arrival_bounds),
         book,
         opening,
         losses,
@@ -800,6 +804,7 @@ async fn trade(
                     if session.built_through_close() {
                         break;
                     }
+                    tape.release_before(session.retain_from(), Utc::now());
                     reads
                 }
                 () = sleep_until_wake(wake) => session.receive(Utc::now(), queued(&mut receiver)),
@@ -815,6 +820,7 @@ async fn trade(
                     }
                 },
             };
+            journal_subscriptions(session.take_subscriptions(), journal);
             // Only a forecast reads the fold's reads; a bar strategy decides at its bars alone.
             if forecasts {
                 for read in reads {
@@ -823,6 +829,7 @@ async fn trade(
                     }
                 }
             }
+            session.read_due_fills(&broker, journal).await;
             journal_markouts(session.markouts(), journal);
         }
         journal_viability(
@@ -846,6 +853,11 @@ async fn trade(
     let ran = until_terminated(trading, terminated()).await;
     // Every way out of a session that opened, an error's and a terminate signal's included, ends its markouts and
     // refits, so no stop leaves a fill of this run out of the loop; a refit refused here is the next run's to fold.
+    journal_subscriptions(session.take_subscriptions(), journal);
+    if let Err(error) = session.journal_arrival_lag(Utc::now(), journal) {
+        tracing::error!(%error, "Arrival lag was not journaled");
+    }
+    session.flush_pending_fills(&broker, journal).await;
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
     journal_drift(today, journal);
     *refit_refused = refit_cost(&broker, profile, &chosen, &calendar, today, journal)
@@ -944,6 +956,73 @@ fn journal_drift(today: SessionDate, journal: &mut Journal) {
     if let Err(error) = journal.append(Utc::now(), Observation::DriftRead(read)) {
         tracing::error!(%error, "Drift read was not journaled");
     }
+}
+
+/// Journals each stream subscription instant; a refused write is logged and the session goes on.
+fn journal_subscriptions(subscriptions: Vec<StreamSubscribed>, journal: &mut Journal) {
+    for subscription in subscriptions {
+        if let Err(error) = journal.append(
+            subscription.at(),
+            Observation::StreamSubscribed(subscription),
+        ) {
+            tracing::error!(%error, "Stream subscription was not journaled");
+        }
+    }
+}
+
+/// Folds `ArrivalLagRead` records from up to `ARRIVAL_LAG_LOOKBACK_SESSIONS` prior sessions' journals (shipped and
+/// local) so today's reorder window and stale bound derive from observed arrival lag.
+async fn prior_arrival_lag(
+    profile: &Bucket,
+    journal: &Journal,
+    today: SessionDate,
+) -> (ArrivalLag, u32) {
+    // An unread source narrows the lookback, which the journaled session count shows, rather than stopping the run.
+    let local = journal.sessions().unwrap_or_else(|error| {
+        tracing::warn!(%error, "Local journal sessions were not listed for arrival lag");
+        Vec::new()
+    });
+    let mut sessions: BTreeSet<SessionDate> = local
+        .into_iter()
+        .filter(|session| *session < today)
+        .collect();
+    let shipped = shipped_sessions(profile, Host::Trader)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Shipped journal sessions were not listed for arrival lag");
+            BTreeSet::new()
+        });
+    sessions.extend(shipped.iter().copied().filter(|session| *session < today));
+    let recent: Vec<SessionDate> = sessions
+        .into_iter()
+        .rev()
+        .take(ARRIVAL_LAG_LOOKBACK_SESSIONS)
+        .collect();
+    let mut combined = ArrivalLag::empty();
+    let mut counted = 0_u32;
+    for session in recent {
+        let lines = match session_journal(profile, Host::Trader, journal, &shipped, session).await {
+            Ok(lines) => lines,
+            Err(error) => {
+                tracing::warn!(%error, %session, "Journal was not read for arrival lag");
+                continue;
+            }
+        };
+        let Some(lines) = lines.into_lines() else {
+            continue;
+        };
+        let mut session_lag = ArrivalLag::empty();
+        observations(&lines, |_, observation| {
+            if let Observation::ArrivalLagRead(lag) = observation {
+                session_lag = std::mem::take(&mut session_lag).combine(lag);
+            }
+        });
+        if session_lag.count() > 0 {
+            combined = combined.combine(session_lag);
+            counted = counted.saturating_add(1);
+        }
+    }
+    (combined, counted)
 }
 
 /// Journals each fill's markout; a refused write is logged, which the alarms read, and the session goes on.
@@ -1193,12 +1272,11 @@ async fn previous_bars(
 /// the tape's down span, which the next subscription closes. Undecoded messages are warned of as they mount.
 async fn stream_ticks(
     alpaca: Alpaca,
-    decoder: Decoder,
+    mut decoder: Decoder,
     tape: Arc<StreamedTape>,
     sender: UnboundedSender<Streamed>,
 ) {
     let symbols = decoder.subscribed();
-    let window_opens = halt_window_opens(decoder.open());
     let mut latest: Option<DateTime<Utc>> = None;
     let mut undecoded: Tally<Undecoded> = Tally::default();
     let mut casts = RefusedCasts::default();
@@ -1207,19 +1285,37 @@ async fn stream_ticks(
         match alpaca.stream(&symbols, &symbols).await {
             Ok(mut stream) => {
                 let subscribed = Utc::now();
+                let is_first = std::mem::take(&mut first);
+                if is_first {
+                    decoder.set_pause_window_start(subscribed);
+                }
                 tape.subscribed(subscribed);
-                tracing::info!(symbols = symbols.len(), "Stream subscribed");
-                // Replay reads every pause from the window's start, so a later first subscription may open a name
-                // in a halt state replay would not.
-                if std::mem::take(&mut first) && subscribed > window_opens {
-                    tracing::warn!(%subscribed, %window_opens, "Stream subscribed after the halt window opened");
+                tracing::info!(
+                    symbols = symbols.len(),
+                    %subscribed,
+                    first = is_first,
+                    "Stream subscribed"
+                );
+                if sender
+                    .send(Streamed::Subscribed {
+                        at: subscribed,
+                        first: is_first,
+                    })
+                    .is_err()
+                {
+                    return;
                 }
                 loop {
                     match stream.next().await {
                         Ok(messages) => {
+                            let arrived = Utc::now();
                             let before = mounting(&undecoded);
                             let uncast = casts.is_empty();
-                            let events = decoder.frame(messages, &tape, &mut undecoded, &mut casts);
+                            let events: Vec<_> = decoder
+                                .frame(messages, &tape, &mut undecoded, &mut casts)
+                                .into_iter()
+                                .map(|keyed| keyed.with_arrived(arrived))
+                                .collect();
                             if crosses_warning(before, mounting(&undecoded)) {
                                 tracing::warn!(?undecoded, "Undecoded messages mounting");
                             }

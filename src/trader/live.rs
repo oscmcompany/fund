@@ -10,8 +10,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use self::markout::MarkoutQueue;
+pub use self::markout::{CapturedFillRead, CapturedMarkout, PendingFillRead};
+use self::markout::{FillReadQueue, MarkoutQueue};
 use crate::common::decision::read_trailing_spread;
+pub use crate::common::fold::arrival::LateKind as Late;
+use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag};
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::Read;
@@ -27,17 +30,20 @@ use crate::common::order::{
     QuoteAbsence,
 };
 use crate::common::standing::SessionEnding;
+use crate::common::time::SessionDate;
+use crate::execution::Executed;
 use crate::ingest::alpaca::AlpacaTradeOutcome;
 use crate::ingest::alpaca::stream::{StreamMessage, StreamedCancel, StreamedCorrection};
 
 use super::minute::{MINUTE, MinuteTape, MinuteUnread, first_print};
 use super::{DecisionInterval, decision_before};
 
-/// A decoded event with its place in the tape's order.
+/// A decoded event with its place in the tape's order and, when received live, the wall-clock instant it arrived.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keyed {
     key: TapeKey,
     event: FoldEvent,
+    arrived: Option<DateTime<Utc>>,
 }
 
 impl Keyed {
@@ -47,6 +53,16 @@ impl Keyed {
 
     pub fn known_at(&self) -> DateTime<Utc> {
         self.key.known_at()
+    }
+
+    pub fn arrived(&self) -> Option<DateTime<Utc>> {
+        self.arrived
+    }
+
+    /// Stamps the wall-clock arrival instant of this event.
+    pub fn with_arrived(mut self, arrived: DateTime<Utc>) -> Self {
+        self.arrived = Some(arrived);
+        self
     }
 }
 
@@ -101,9 +117,10 @@ fn warnings_through(count: u64) -> u32 {
     }
 }
 
-/// What the stream sends the session: a frame's events, or the stream's loss at an instant.
+/// What the stream sends the session: a subscription instant, a frame's events, or the stream's loss at an instant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Streamed {
+    Subscribed { at: DateTime<Utc>, first: bool },
     Events(Vec<Keyed>),
     Lost { at: DateTime<Utc> },
 }
@@ -132,6 +149,7 @@ pub struct Decoder {
     letters: QuoteLetters,
     conditions: TradeConditions,
     open: DateTime<Utc>,
+    pause_window_start: DateTime<Utc>,
 }
 
 impl Decoder {
@@ -150,7 +168,13 @@ impl Decoder {
             letters,
             conditions,
             open,
+            pause_window_start: SessionDate::at(open).midnight(),
         }
+    }
+
+    /// Sets the pre-open pause window start once the stream first subscribes.
+    pub fn set_pause_window_start(&mut self, start: DateTime<Utc>) {
+        self.pause_window_start = start;
     }
 
     /// The open of the session the decoder reads for.
@@ -209,6 +233,7 @@ impl Decoder {
                             events.push(Keyed {
                                 key: TapeKey::quote(known_at, symbol, sides, class),
                                 event,
+                                arrived: None,
                             });
                         }
                         Ok(LetteredQuote::Withdrawn(_)) => undecoded.add(Undecoded::Withdrawn),
@@ -232,6 +257,7 @@ impl Decoder {
                         Ok(print) => events.push(Keyed {
                             key: TapeKey::print(&print),
                             event: FoldEvent::Print(print),
+                            arrived: None,
                         }),
                         Err(TickRefusal::NoSipStamp)
                         | Err(TickRefusal::Letters(_))
@@ -256,7 +282,14 @@ impl Decoder {
         }
         // Before the open only what the fold keeps is held, so a stream opened early holds no backlog of quotes.
         let decoded = events.len();
-        events.retain(|keyed| !refused_before_open(&keyed.event, keyed.key.known_at(), self.open));
+        events.retain(|keyed| {
+            !refused_before_open(
+                &keyed.event,
+                keyed.key.known_at(),
+                self.open,
+                self.pause_window_start,
+            )
+        });
         for _ in events.len()..decoded {
             undecoded.add(Undecoded::BeforeOpen);
         }
@@ -291,53 +324,67 @@ impl PartialOrd for Held {
     }
 }
 
-/// Why a streamed event did not fold where it belonged, by kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Late {
-    /// Arrived after the reorder window had passed an event stamped after it, so it was refused.
-    OutOfOrder,
-    /// Folded, but stamped at or before a read already taken, which it would have changed had it come in time.
-    AfterRead,
-    /// Stamped outside the session's hours, or a pause or resumption before the pre-open halt window.
-    OutsideSession,
-    /// Of a name the fold does not hold.
-    NotAMember,
-    /// Folded, but after an event of its own instant that the tape places after it, so its name's state, or the order
-    /// in which the instant's reads are released, is not the tape's.
-    Misplaced,
-}
-
-/// The session's fold fed by the stream: events held for half the read delay so one late within it still folds in the
-/// tape's order, a clock released behind them, the instant the stream was last lost, and fills waiting for their
-/// markouts, each read at its instant between the events either side of it.
+/// The session's fold fed by the stream: events held for the session's reorder window so one late within it still
+/// folds in the tape's order, a clock released behind them, arrival lag tallied per event folded or refused out of
+/// order, the instant the stream was last lost, and fills waiting for their markouts, each read at its instant between
+/// the events either side of it.
 #[derive(Debug, Clone)]
 pub struct LiveFold {
     fold: EventFold,
-    window: TimeDelta,
+    bounds: ArrivalBounds,
     held: BinaryHeap<Reverse<Held>>,
     arrivals: u64,
     /// Every instant the stream was lost at, so a markout reads only the losses before its own instant.
     losses: BTreeSet<DateTime<Utc>>,
     late: Tally<Late>,
+    /// Arrival lag and late counts accumulated since the last `take_arrival_lag`.
+    arrival_lag: ArrivalLag,
     /// The place of the latest event folded, behind which one of the same instant folds misplaced.
     folded: Option<TapeKey>,
     markouts: MarkoutQueue,
+    fill_reads: FillReadQueue,
 }
 
 impl LiveFold {
-    /// The live interpreter of `fold`, holding each event for half the read delay; with none, as when nothing forecasts,
-    /// events fold on arrival and one arriving behind a later stamp is counted late.
+    /// The live interpreter of `fold` under cold-start bounds (`read_delay / 2`, or zero when unforecast).
     pub fn new(fold: EventFold) -> Self {
-        let window = fold.point_in_time().read_delay().duration() / 2;
+        let bounds = ArrivalBounds::cold_start(fold.point_in_time().read_delay());
+        Self::with_bounds(fold, bounds)
+    }
+
+    /// The live interpreter of `fold` under explicit `bounds` (derived from prior arrival lag or replayed from the
+    /// journal).
+    pub fn with_bounds(fold: EventFold, bounds: ArrivalBounds) -> Self {
         Self {
             fold,
-            window,
+            bounds,
             held: BinaryHeap::new(),
             arrivals: 0,
             losses: BTreeSet::new(),
             late: Tally::default(),
+            arrival_lag: ArrivalLag::default(),
             folded: None,
             markouts: MarkoutQueue::default(),
+            fill_reads: FillReadQueue::default(),
+        }
+    }
+
+    pub fn bounds(&self) -> ArrivalBounds {
+        self.bounds
+    }
+
+    /// Records the stream's subscription instant, setting the fold's pre-open pause window on the first subscription.
+    pub fn subscribed(&mut self, at: DateTime<Utc>, first: bool) {
+        if first {
+            self.fold.set_pause_window_start(at);
+        }
+    }
+
+    /// Drains the arrival lag tallied since the last call, returning `None` when nothing was observed.
+    pub fn take_arrival_lag(&mut self) -> Option<ArrivalLag> {
+        match self.arrival_lag.is_empty() {
+            true => None,
+            false => Some(std::mem::take(&mut self.arrival_lag)),
         }
     }
 
@@ -348,12 +395,51 @@ impl LiveFold {
             .push(symbol, filled, horizon, self.fold.folded_through());
     }
 
+    /// Queues an executed order to capture its touch and trigger a broker fill read once the fold reaches `due`.
+    pub fn queue_fill_read(
+        &mut self,
+        executed: Executed,
+        horizon: MarkoutHorizon,
+        due: DateTime<Utc>,
+    ) {
+        self.fill_reads
+            .push(executed, horizon, due, self.fold.folded_through());
+    }
+
+    /// Drains orders whose markout instant has passed and whose touch was captured for a broker fill read.
+    pub fn take_ready_fill_reads(&mut self) -> Vec<CapturedFillRead> {
+        self.fill_reads.take_ready()
+    }
+
+    /// Drains orders still waiting for their markout instant for the single bounded close fill read.
+    pub fn take_pending_fill_reads(&mut self) -> Vec<PendingFillRead> {
+        self.fill_reads.take_pending()
+    }
+
+    /// Records a markout computed from a captured fill-read touch so it drains with `markouts()`.
+    pub fn record_markout(&mut self, markout: MarkoutRead) {
+        self.markouts.record(markout);
+    }
+
     /// Reads the touch for every markout due at or before `through`, which no event stamped after it has changed, under
     /// only the stream's losses before its own instant.
     fn read_markouts(&mut self, through: DateTime<Utc>) {
         let fold = &self.fold;
         let losses = &self.losses;
         self.markouts.read_due(through, |due, symbol| {
+            let quotes = FoldQuotes {
+                fold,
+                lost: losses.range(..due).next_back().copied(),
+            };
+            quotes.decision_quote(symbol)
+        });
+    }
+
+    /// Captures the touch for every pending fill read due at or before `through`, before any later event folds.
+    fn capture_fill_reads(&mut self, through: DateTime<Utc>) {
+        let fold = &self.fold;
+        let losses = &self.losses;
+        self.fill_reads.capture_due(through, |due, symbol| {
             let quotes = FoldQuotes {
                 fold,
                 lost: losses.range(..due).next_back().copied(),
@@ -398,14 +484,15 @@ impl LiveFold {
     /// Folds every held event stamped at least the window before `now`, in the tape's order, then a clock at that
     /// instant, emitting each read released.
     pub fn tick(&mut self, now: DateTime<Utc>, mut emit: impl FnMut(Read)) {
-        let through = now - self.window;
+        let window = self.bounds.window();
+        let through = now - window;
         while let Some(Reverse(held)) = self.held.peek()
             && held.keyed.key.known_at() <= through
         {
             let Some(Reverse(held)) = self.held.pop() else {
                 break;
             };
-            // A markout due before this event reads the touch the event is about to change.
+            // A markout or fill read due before this event reads the touch the event is about to change.
             if let Some(before) = held
                 .keyed
                 .key
@@ -413,6 +500,7 @@ impl LiveFold {
                 .checked_sub_signed(TimeDelta::nanoseconds(1))
             {
                 self.read_markouts(before);
+                self.capture_fill_reads(before);
             }
             let after_read = self
                 .fold
@@ -422,45 +510,67 @@ impl LiveFold {
                 .folded
                 .as_ref()
                 .is_some_and(|folded| held.keyed.key < *folded);
+            let arrived = held.keyed.arrived.unwrap_or(now);
+            let lag = arrived - held.keyed.key.known_at();
             match self.fold.apply(&held.keyed.event, &mut emit) {
                 Ok(_) => {
+                    self.arrival_lag.record(lag);
                     match (after_read, misplaced) {
-                        (true, true | false) => self.late.add(Late::AfterRead),
-                        (false, true) => self.late.add(Late::Misplaced),
+                        (true, true | false) => {
+                            self.late.add(Late::AfterRead);
+                            self.arrival_lag.record_late(Late::AfterRead);
+                        }
+                        (false, true) => {
+                            self.late.add(Late::Misplaced);
+                            self.arrival_lag.record_late(Late::Misplaced);
+                        }
                         (false, false) => {}
                     }
                     self.folded = self.folded.take().max(Some(held.keyed.key));
                 }
-                Err(FoldRefusal::OutOfOrder { .. }) => self.late.add(Late::OutOfOrder),
-                Err(FoldRefusal::OutsideSession { .. } | FoldRefusal::BeforeHaltWindow { .. }) => {
-                    self.late.add(Late::OutsideSession)
+                Err(FoldRefusal::OutOfOrder { .. }) => {
+                    // The window's own refusals are the lag's tail, so leaving them out would shrink the next window.
+                    self.arrival_lag.record(lag);
+                    self.late.add(Late::OutOfOrder);
+                    self.arrival_lag.record_late(Late::OutOfOrder);
                 }
-                Err(FoldRefusal::NotAMember { .. }) => self.late.add(Late::NotAMember),
+                Err(FoldRefusal::OutsideSession { .. } | FoldRefusal::BeforeHaltWindow { .. }) => {
+                    self.late.add(Late::OutsideSession);
+                    self.arrival_lag.record_late(Late::OutsideSession);
+                }
+                Err(FoldRefusal::NotAMember { .. }) => {
+                    self.late.add(Late::NotAMember);
+                    self.arrival_lag.record_late(Late::NotAMember);
+                }
             }
         }
         self.fold
             .apply(&FoldEvent::Clock(through), &mut emit)
             .expect("a clock is never refused");
         self.read_markouts(through);
+        self.capture_fill_reads(through);
     }
 
-    /// When the next held event leaves the window or the next read falls due behind it, whichever is first.
+    /// When the next held event leaves the window or the next read, markout or fill read falls due behind it,
+    /// whichever is first.
     pub fn next_wake(&self) -> Option<DateTime<Utc>> {
         let held = self
             .held
             .peek()
             .map(|Reverse(held)| held.keyed.key.known_at());
         let markout = self.markouts.next_due();
+        let fill_read = self.fill_reads.next_due();
         held.into_iter()
             .chain(self.fold.next_due())
             .chain(markout)
+            .chain(fill_read)
             .min()
-            .map(|instant| instant + self.window)
+            .map(|instant| instant + self.bounds.window())
     }
 
-    /// How long after its instant a read may be released and still be decided: the read delay plus the reorder window.
+    /// How long after its instant a read may be released and still be decided, derived from arrival lag or cold start.
     pub fn stale_after(&self) -> TimeDelta {
-        self.fold.point_in_time().read_delay().duration() + self.window
+        self.bounds.stale_after()
     }
 
     /// Marks the stream lost at `at`: no name has a quote for its orders until one stamped after it folds.
@@ -675,17 +785,16 @@ enum Coverage {
 
 /// The stream's trades of the bars' names served as REST serves a minute's trades, a cancel withdrawing its trade
 /// and a correction withdrawing the original and standing its corrected record at the original's stamp, as REST's
-/// update labels do, beside the spans the stream was down. Trades stamped more than `retain` before the latest are let
-/// go.
+/// update labels do, beside the spans the stream was down. Trades are held until `release_before` lets go of minutes
+/// already built and rechecked.
 #[derive(Debug)]
 pub struct StreamedTape {
     prints: Mutex<Prints>,
-    retain: TimeDelta,
 }
 
 impl StreamedTape {
-    /// A tape keeping `retain` of trades, down from the start of `since`'s minute until the stream first subscribes.
-    pub fn new(retain: TimeDelta, since: DateTime<Utc>) -> Self {
+    /// A tape down from the start of `since`'s minute until the stream first subscribes.
+    pub fn new(since: DateTime<Utc>) -> Self {
         Self {
             prints: Mutex::new(Prints {
                 by_stamp: BTreeMap::new(),
@@ -701,7 +810,24 @@ impl StreamedTape {
                 traded: None,
                 let_go: BTreeMap::new(),
             }),
-            retain,
+        }
+    }
+
+    /// Drops every kept trade stamped strictly before `before`, recording `at` as when those minutes were let go.
+    pub fn release_before(&self, before: DateTime<Utc>, at: DateTime<Utc>) {
+        let mut prints = self.lock();
+        while let Some((oldest, _)) = prints.by_stamp.first_key_value()
+            && oldest.stamp < before
+        {
+            let Some((place, (named, _))) = prints.by_stamp.pop_first() else {
+                break;
+            };
+            prints.let_go.entry(minute_of(place.stamp)).or_insert(at);
+            if let Some(named) = named
+                && prints.by_id.get(&named) == Some(&place)
+            {
+                prints.by_id.remove(&named);
+            }
         }
     }
 
@@ -785,20 +911,6 @@ impl StreamedTape {
         let named = id.map(|id| Named::new(symbol, exchange, id));
         prints.traded = prints.traded.max(Some(stamp));
         Self::keep(&mut prints, stamp, named, outcome);
-        let before = stamp - self.retain;
-        while let Some((oldest, _)) = prints.by_stamp.first_key_value()
-            && oldest.stamp < before
-        {
-            let Some((place, (named, _))) = prints.by_stamp.pop_first() else {
-                break;
-            };
-            prints.let_go.entry(minute_of(place.stamp)).or_insert(stamp);
-            if let Some(named) = named
-                && prints.by_id.get(&named) == Some(&place)
-            {
-                prints.by_id.remove(&named);
-            }
-        }
     }
 
     fn keep(
@@ -1018,7 +1130,11 @@ pub(crate) fn keyed(event: FoldEvent) -> Keyed {
         FoldEvent::Print(print) => TapeKey::print(print),
         FoldEvent::Depth(_) | FoldEvent::Clock(_) => panic!("only quotes and prints stream"),
     };
-    Keyed { key, event }
+    Keyed {
+        key,
+        event,
+        arrived: None,
+    }
 }
 
 #[cfg(test)]
@@ -1503,7 +1619,7 @@ mod tests {
             TradeConditions::new(BTreeMap::new()),
             at("13:30:00"),
         );
-        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
+        let tape = StreamedTape::new(at("13:00:00"));
         let mut undecoded = Tally::default();
         let frame = r#"[
             {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["R"],"z":"C","t":"2026-10-07T14:00:00Z"},
@@ -1567,7 +1683,7 @@ mod tests {
             TradeConditions::new(BTreeMap::new()),
             at("13:30:00"),
         );
-        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:30:00"));
+        let tape = StreamedTape::new(at("13:30:00"));
         let mut undecoded = Tally::default();
         let frame = r#"[
             {"T":"q","S":"AAA","bx":"V","bp":10,"bs":1,"ax":"V","ap":10.01,"as":1,"c":["M"],"z":"C","t":"2026-10-07T13:20:00Z"},
@@ -1611,19 +1727,21 @@ mod tests {
         assert_eq!(live.late().total(), 0);
     }
 
-    /// A pause streamed before the pre-open halt window is dropped and counted, leaving the name's first read free,
-    /// while one at the window's start carries into the session and refuses it, as the walk's tape reads both.
+    /// A pause streamed before the stream subscribed is dropped and counted, leaving the name's first read free,
+    /// while one at or after the subscribe instant carries into the session and refuses it.
     #[test]
     fn test_a_pause_before_the_halt_window_is_ignored() {
+        let subscribed = at("12:30:00");
         let first_read = |paused: &str| {
-            let decoder = Decoder::new(
+            let mut decoder = Decoder::new(
                 BTreeSet::from([symbol("AAA")]),
                 BTreeSet::new(),
                 quote_letters(),
                 TradeConditions::new(BTreeMap::new()),
                 at("13:30:00"),
             );
-            let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:30:00"));
+            decoder.set_pause_window_start(subscribed);
+            let tape = StreamedTape::new(at("13:30:00"));
             let mut undecoded = Tally::default();
             let frame = format!(
                 r#"[
@@ -1638,6 +1756,7 @@ mod tests {
                 &mut RefusedCasts::default(),
             );
             let mut live = LiveFold::new(fold());
+            live.subscribed(subscribed, true);
             let mut reads = Vec::new();
             live.receive(events, at("13:30:10"), |read| reads.push(read));
             let dropped = undecoded
@@ -1713,7 +1832,7 @@ mod tests {
     /// trade may still be in flight from is read back rather than served as streamed.
     #[test]
     fn test_a_loss_opens_at_the_latest_trades_minute() {
-        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
+        let tape = StreamedTape::new(at("13:00:00"));
         tape.subscribed(at("13:59:00"));
         tape.push(Some(1), trade(1, "14:00:50", 1000));
         tape.delivered(at("14:01:10"));
@@ -1731,7 +1850,7 @@ mod tests {
     /// keeps is let go.
     #[test]
     fn test_cancels_and_corrections_withdraw_as_rest_labels_do() {
-        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
+        let tape = StreamedTape::new(at("13:00:00"));
         tape.push(Some(1), trade(1, "14:00:01", 1000));
         tape.push(Some(2), trade(2, "14:00:02", 1001));
         tape.push(Some(3), trade(3, "14:00:03", 1002));
@@ -1776,7 +1895,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(Unmatched::Unheld, 1)]
         );
-        tape.push(Some(5), trade(5, "14:15:03", 1003));
+        tape.release_before(at("14:00:03"), at("14:15:03"));
         assert_eq!(
             served(&tape, "14:00:00", "14:01:00"),
             [(at("14:00:03"), 1002, Correction::Stands)]
@@ -1795,7 +1914,7 @@ mod tests {
     /// Two exchanges may give one name's trades the same id, so a cancel withdraws only the trade on its own exchange.
     #[test]
     fn test_a_cancel_withdraws_only_its_own_exchanges_trade() {
-        let tape = StreamedTape::new(TimeDelta::minutes(15), at("13:00:00"));
+        let tape = StreamedTape::new(at("13:00:00"));
         tape.push(Some(7), trade_on("N", 7, "14:00:01", 1000));
         tape.push(Some(7), trade_on("D", 7, "14:00:02", 1001));
         tape.cancel(&StreamedCancel {
@@ -1831,5 +1950,61 @@ mod tests {
         );
         drop(receiver);
         assert!(send_events(&sender, vec![event]).is_err());
+    }
+
+    /// Folding events stamped with arrival time tallies their arrival lag and late counts, resets on take, and uses
+    /// the supplied arrival bounds for both reorder window and stale cutoffs.
+    #[test]
+    fn test_arrival_lag_tallies_and_derived_bounds_govern_folding() {
+        use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag, BoundsSource, LateKind};
+        use crate::common::fold::timing::{ModelReadDelay, ReadDelay};
+
+        let mut prior = ArrivalLag::default();
+        for _ in 0..100 {
+            prior.record(TimeDelta::milliseconds(45));
+        }
+        let read_delay = ModelReadDelay::Under(ReadDelay::from_milliseconds(500));
+        let bounds = ArrivalBounds::derive(read_delay, &prior, 1);
+        assert_eq!(
+            bounds.source(),
+            BoundsSource::Derived {
+                observations: 100,
+                sessions: 1,
+            }
+        );
+        assert_eq!(bounds.window(), TimeDelta::milliseconds(50));
+        assert_eq!(bounds.stale_after(), TimeDelta::milliseconds(550));
+
+        let mut live = LiveFold::with_bounds(fold(), bounds);
+        live.subscribed(at("13:20:00"), true);
+        assert_eq!(live.bounds(), bounds);
+
+        let first = quote("AAA", at("13:30:01"), 1000)
+            .with_arrived(at("13:30:01") + TimeDelta::milliseconds(40));
+        let out_of_order = quote("AAA", at("13:30:00"), 999)
+            .with_arrived(at("13:30:01") + TimeDelta::milliseconds(40));
+        let non_member = quote("ZZZ", at("13:30:01") + TimeDelta::milliseconds(100), 1001)
+            .with_arrived(at("13:30:02"));
+
+        live.receive(vec![first], at("13:30:01"), |_| {});
+        // Advance past watermark so 13:30:01 folds (watermark = 13:30:01.200 - 50ms = 13:30:01.150).
+        live.tick(at("13:30:01") + TimeDelta::milliseconds(200), |_| {});
+        live.receive(
+            vec![out_of_order, non_member],
+            at("13:30:02") + TimeDelta::milliseconds(100),
+            |_| {},
+        );
+        live.tick(at("13:30:03"), |_| {});
+
+        let tallied = live.take_arrival_lag().unwrap();
+        // The out-of-order event's 1.04 s lag is the tail the next window must see, so it is tallied beside the folded.
+        assert_eq!(tallied.count(), 2);
+        assert_eq!(
+            (tallied.min_microseconds(), tallied.max_microseconds()),
+            (Some(40_000), Some(1_040_000))
+        );
+        assert_eq!(tallied.late().get(&LateKind::OutOfOrder), Some(&1));
+        assert_eq!(tallied.late().get(&LateKind::NotAMember), Some(&1));
+        assert_eq!(live.take_arrival_lag(), None);
     }
 }

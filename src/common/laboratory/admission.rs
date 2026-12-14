@@ -219,7 +219,7 @@ mod tests {
                 long.clone().admit().map(|admitted| admitted.net()),
                 long.priced().floor()
             ),
-            (Ok(per_share(36_400)), per_share(300))
+            (Ok(per_share(36_400)), per_share(307))
         );
         // An odd spread's half rounds up.
         let odd = expected(50_000, &quote(49_990_000, 50_000_001)).unwrap();
@@ -312,10 +312,10 @@ mod tests {
     #[test]
     fn test_a_sweep_admits_nothing_inside_the_cost_floor() {
         let touch = quote(49_990_000, 50_010_000);
-        let rows: Vec<(Expected, Price)> = [13_601, 13_900, 13_901]
+        let rows: Vec<(Expected, Price)> = [13_601, 13_907, 13_908]
             .map(|forecast| (expected(forecast, &touch).unwrap(), price(50_000_000)))
             .into();
-        // Nets of 1, 300 and 301 millionths against the model's floor of 300, all above a bar of zero.
+        // Nets of 1, 307 and 308 millionths against the model's floor of 307, all above a bar of zero.
         let thresholds = Thresholds::new(vec![threshold(0), threshold(-100)]).unwrap();
         let read: Vec<Vec<usize>> = sweep(&thresholds, &rows)
             .iter()

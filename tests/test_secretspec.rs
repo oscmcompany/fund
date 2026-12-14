@@ -53,15 +53,13 @@ fn test_the_named_profiles_read_their_literal_buckets() {
     );
 }
 
-const REQUIRED: [&str; 9] = [
+const REQUIRED: [&str; 7] = [
     "FUND_UNIVERSE",
     "FUND_GROSS_LIMIT",
     "FUND_PER_NAME_LIMIT",
     "FUND_DAILY_LOSS_LIMIT",
     "FUND_PER_NAME_LOSS_LIMIT",
     "FUND_FLAT_BEFORE_CLOSE_MINUTES",
-    "FUND_MARKET_UNIVERSE_SIZE",
-    "FUND_HALT_RULE",
     "FUND_TRADING_ACCOUNT",
 ];
 

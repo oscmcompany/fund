@@ -1,130 +1,152 @@
-//! Reads the account's fills for a wave's executed orders together, keeping fills by id across a bounded number of
-//! polls until each order's fills account for its execution or why they did not is recorded.
+//! Reads the account's fills for a batch of executed orders in one broker call, deduplicating by fill id against fills
+//! already seen and reporting why any order's fills do not yet account for its execution.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::broker::{Broker, BrokerOrderId};
-use crate::common::market::Shares;
+use crate::common::market::{Shares, Symbol};
 use crate::common::order::{
     BrokerFailure, ClientOrderId, FillsUnmatchedCause, OrderFilled, OrderFillsUnmatched,
 };
 
-/// Reads of the account's fills an executed order is given for its fills to account for its execution, a poll apart.
-const FILL_READS: u32 = 3;
-
-/// An order followed to its close having executed `executed`, whose fills are still to be read.
+/// An order followed to its close having executed `executed`, whose fills are read on the fold's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Executed {
+pub struct Executed {
     id: ClientOrderId,
     order: BrokerOrderId,
+    symbol: Symbol,
     sent_at: DateTime<Utc>,
     executed: Shares,
 }
 
 impl Executed {
-    pub(super) fn new(
+    pub fn new(
         id: ClientOrderId,
         order: BrokerOrderId,
+        symbol: Symbol,
         sent_at: DateTime<Utc>,
         executed: Shares,
     ) -> Self {
         Self {
             id,
             order,
+            symbol,
             sent_at,
             executed,
         }
     }
 
-    pub(super) fn id(&self) -> ClientOrderId {
+    pub fn id(&self) -> ClientOrderId {
         self.id
+    }
+
+    pub fn order(&self) -> &BrokerOrderId {
+        &self.order
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    pub fn sent_at(&self) -> DateTime<Utc> {
+        self.sent_at
+    }
+
+    pub fn executed(&self) -> Shares {
+        self.executed
     }
 }
 
-/// One order's fills as read, and why they do not account for its execution when they never do.
-pub(super) type OrderFills = (Vec<OrderFilled>, Option<OrderFillsUnmatched>);
+/// One order's newly read fills from a single broker query and why its cumulative fills still do not account for its
+/// execution, if they do not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillReadOutcome {
+    added: Vec<OrderFilled>,
+    unmatched: Option<OrderFillsUnmatched>,
+}
 
-/// The fills the broker reports for each of `orders`, read for all of them at once from a second before the first was
-/// sent and kept by fill id across reads, an order's fills set once they sum to its execution, until every order's do
-/// or `FILL_READS` reads have passed, with why an order's do not when they never do.
-pub(super) async fn read_fills(
+impl FillReadOutcome {
+    pub fn added(&self) -> &[OrderFilled] {
+        &self.added
+    }
+
+    pub fn into_parts(self) -> (Vec<OrderFilled>, Option<OrderFillsUnmatched>) {
+        (self.added, self.unmatched)
+    }
+
+    pub fn unmatched(&self) -> Option<&OrderFillsUnmatched> {
+        self.unmatched.as_ref()
+    }
+}
+
+/// One broker read of the account's fills for every order in `orders`, starting a second before the earliest order's
+/// `sent_at`, keeping only fills not already in `seen` and comparing `seen + added` against each order's execution.
+pub async fn read_fills_once(
     broker: &impl Broker,
-    orders: &[&Executed],
-    poll: Duration,
-) -> BTreeMap<ClientOrderId, OrderFills> {
-    let mut filled: BTreeMap<ClientOrderId, Vec<OrderFilled>> =
-        orders.iter().map(|order| (order.id, Vec::new())).collect();
-    let mut matched: BTreeMap<ClientOrderId, bool> =
-        orders.iter().map(|order| (order.id, false)).collect();
-    // The broker reads `after` to the whole second, so the read starts a second early and keeps every order's fills.
-    let Some(after) = orders.iter().map(|order| order.sent_at).min() else {
+    orders: &[(&Executed, &[OrderFilled], u32)],
+) -> BTreeMap<ClientOrderId, FillReadOutcome> {
+    // The broker reads `after` to the whole second, so the read starts a second early and covers every order.
+    let Some(after) = orders.iter().map(|(order, _, _)| order.sent_at).min() else {
         return BTreeMap::new();
     };
-    let after = after - TimeDelta::seconds(1);
-    let mut reads = 0;
-    loop {
-        reads += 1;
-        let mut causes: BTreeMap<ClientOrderId, FillsUnmatchedCause> = BTreeMap::new();
-        let read = broker.fills_after(after).await;
-        for order in orders {
-            if matched[&order.id] {
+    let read = broker.fills_after(after - TimeDelta::seconds(1)).await;
+    let mut outcomes = BTreeMap::new();
+    for &(order, seen, prior_reads) in orders {
+        let reads = prior_reads.saturating_add(1);
+        let fills = match &read {
+            Ok(fills) => fills,
+            Err(error) => {
+                outcomes.insert(
+                    order.id,
+                    FillReadOutcome {
+                        added: Vec::new(),
+                        unmatched: Some(OrderFillsUnmatched::new(
+                            order.id,
+                            order.executed,
+                            FillsUnmatchedCause::Unread(BrokerFailure::from(error)),
+                        )),
+                    },
+                );
                 continue;
             }
-            let kept = filled.entry(order.id).or_default();
-            let fills = match &read {
-                Ok(fills) => fills,
-                Err(error) => {
-                    causes.insert(
-                        order.id,
-                        FillsUnmatchedCause::Unread(BrokerFailure::from(error)),
-                    );
-                    continue;
-                }
-            };
-            for fill in fills.iter().filter(|fill| *fill.order() == order.order) {
-                if kept.iter().all(|known| known.fill_id() != fill.id()) {
-                    kept.push(OrderFilled::new(
-                        order.id,
-                        fill.id().clone(),
-                        fill.fill().filled_against(),
-                        fill.fill().shares(),
-                        fill.fill().price(),
-                    ));
-                }
+        };
+        let mut added: Vec<OrderFilled> = Vec::new();
+        for fill in fills.iter().filter(|fill| *fill.order() == order.order) {
+            if seen.iter().all(|known| known.fill_id() != fill.id())
+                && added.iter().all(|known| known.fill_id() != fill.id())
+            {
+                added.push(OrderFilled::new(
+                    order.id,
+                    fill.id().clone(),
+                    fill.fill().filled_against(),
+                    fill.fill().shares(),
+                    fill.fill().price(),
+                ));
             }
-            let summed = kept.iter().try_fold(Shares::default(), |sum, fill| {
+        }
+        let summed = seen
+            .iter()
+            .chain(&added)
+            .try_fold(Shares::default(), |sum, fill| {
                 sum.checked_plus(fill.shares())
             });
-            let cause = match summed {
-                Some(read) => match read.cmp(&order.executed) {
-                    std::cmp::Ordering::Equal => {
-                        matched.insert(order.id, true);
-                        continue;
-                    }
-                    std::cmp::Ordering::Less => FillsUnmatchedCause::Short { read, reads },
-                    std::cmp::Ordering::Greater => FillsUnmatchedCause::Over { read, reads },
-                },
-                None => FillsUnmatchedCause::Overflowed {
-                    fills: kept.len() as u64,
-                },
-            };
-            causes.insert(order.id, cause);
-        }
-        if causes.is_empty() || reads >= FILL_READS {
-            return orders
-                .iter()
-                .map(|order| {
-                    let unmatched = causes
-                        .remove(&order.id)
-                        .map(|cause| OrderFillsUnmatched::new(order.id, order.executed, cause));
-                    let fills = filled.remove(&order.id).unwrap_or_default();
-                    (order.id, (fills, unmatched))
-                })
-                .collect();
-        }
-        tokio::time::sleep(poll).await;
+        let cause = match summed {
+            Some(total) => match total.cmp(&order.executed) {
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Less => Some(FillsUnmatchedCause::Short { read: total, reads }),
+                std::cmp::Ordering::Greater => {
+                    Some(FillsUnmatchedCause::Over { read: total, reads })
+                }
+            },
+            None => Some(FillsUnmatchedCause::Overflowed {
+                fills: (seen.len() + added.len()) as u64,
+            }),
+        };
+        let unmatched =
+            cause.map(|cause| OrderFillsUnmatched::new(order.id, order.executed, cause));
+        outcomes.insert(order.id, FillReadOutcome { added, unmatched });
     }
+    outcomes
 }

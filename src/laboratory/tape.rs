@@ -16,7 +16,6 @@ use parquet::file::statistics::Statistics;
 
 use super::depth::Refusals;
 use crate::common::fold::event::{EventRefusal, HaltUpdate, PrintUpdate, PrintVenue, QuoteUpdate};
-use crate::common::fold::halt::halt_window_opens;
 use crate::common::fold::lettered::{self, LetteredQuote, SizeColumn, TickRefusal, Unlettered};
 use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::FeatureSet;
@@ -822,12 +821,13 @@ fn lettered_class(
     })
 }
 
-/// The members' quotes of one batch stamped inside `hours`, and their pauses and resumptions stamped within the pre-open
-/// halt window, in the batch's order.
+/// The members' quotes of one batch stamped inside `hours`, and their pauses and resumptions stamped from
+/// `pause_window_start` onward, in the batch's order.
 fn quote_rows(
     batch: &RecordBatch,
     provider: TickProvider,
     hours: Hours,
+    pause_window_start: DateTime<Utc>,
     names: &BTreeSet<Symbol>,
     listing: &QuoteLetters,
     noted: &mut Noted,
@@ -842,7 +842,7 @@ fn quote_rows(
     let stamped = stamped_rows(
         batch,
         provider,
-        (halt_window_opens(open), close),
+        (pause_window_start.min(open), close),
         names,
         &mut noted.unstamped,
     )?;
@@ -865,11 +865,22 @@ fn quote_rows(
                 lettered_class(letters, tapes, row, listing)
             }
         };
-        // Before the open only a pause or resumption is kept, the halt state a name opens in, as the fold keeps it; an
-        // unread condition, which may have been one, is refused there as in session.
+        // Before the open only a pause or resumption at or after `pause_window_start` is kept, the halt state a name
+        // opens in, as the fold keeps it; an unread condition, which may have been one, is refused there as in session.
         let class = match (class, stamped.known_at < open) {
-            (Ok(class @ QuoteClass::Halt(_)), true) | (Ok(class), false) => class,
-            (Ok(QuoteClass::Touch | QuoteClass::NotFirm(_) | QuoteClass::Unqualified), true) => {
+            (Ok(class @ QuoteClass::Halt(_)), true) if stamped.known_at >= pause_window_start => {
+                class
+            }
+            (Ok(class), false) => class,
+            (
+                Ok(
+                    QuoteClass::Halt(_)
+                    | QuoteClass::Touch
+                    | QuoteClass::NotFirm(_)
+                    | QuoteClass::Unqualified,
+                ),
+                true,
+            ) => {
                 continue;
             }
             (Err(unread), true | false) => {
@@ -1201,6 +1212,7 @@ fn whole_quotes(
     file: Bytes,
     provider: TickProvider,
     session: &TradingSession,
+    pause_window_start: DateTime<Utc>,
     names: &BTreeSet<Symbol>,
     listing: &QuoteLetters,
     noted: &mut Noted,
@@ -1212,6 +1224,7 @@ fn whole_quotes(
             &batch,
             provider,
             session.hours(),
+            pause_window_start,
             names,
             listing,
             noted,
@@ -1220,8 +1233,8 @@ fn whole_quotes(
     Ok(quote_events(rows, noted))
 }
 
-/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions within the pre-open halt
-/// window, from a cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue
+/// The quotes of `members` stamped inside `session`'s hours, and their pauses and resumptions from session midnight
+/// onward, from a cleaned quotes file in `provider`'s spelling, each known at the SIP's stamp and stamped by the venue
 /// at the participant's where one is kept and usable (else the SIP's), an instant's updates in the tape's order (bid,
 /// ask, bid size, ask size), closed by a `Clock` at the close.
 pub fn quote_tape(
@@ -1236,6 +1249,7 @@ pub fn quote_tape(
         file,
         provider,
         session,
+        session.date().midnight(),
         &spelled(members),
         listing,
         &mut quoted,
@@ -1257,12 +1271,35 @@ pub fn merged_tape(
     members: &Members,
     conditions: &TapeConditions,
 ) -> Result<SessionTape, TapeRefusal> {
+    merged_tape_from(
+        quotes,
+        trades,
+        provider,
+        session,
+        session.date().midnight(),
+        members,
+        conditions,
+    )
+}
+
+/// As `merged_tape`, keeping pre-open pauses from `pause_window_start` onward (such as a live stream's journaled
+/// subscribe instant).
+pub fn merged_tape_from(
+    quotes: Bytes,
+    trades: Bytes,
+    provider: TickProvider,
+    session: &TradingSession,
+    pause_window_start: DateTime<Utc>,
+    members: &Members,
+    conditions: &TapeConditions,
+) -> Result<SessionTape, TapeRefusal> {
     let names = spelled(members);
     let (mut quoted, mut printed) = (Noted::default(), Noted::default());
     let updates = whole_quotes(
         quotes,
         provider,
         session,
+        pause_window_start,
         &names,
         conditions.quotes(),
         &mut quoted,
@@ -1646,9 +1683,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Before the open only a pause or resumption within the pre-open halt window is read, the halt state a name opens
-    /// in: one before the window and a firm quote then are left out, and an unreadable one, which may have been a
-    /// pause, is refused and counted as it is in session.
+    /// Before the open only a pause or resumption from session midnight onward is read, the halt state a name opens
+    /// in: one before midnight and a firm quote before the open are left out, and an unreadable one, which may have
+    /// been a pause, is refused and counted as it is in session.
     #[test]
     fn test_only_halts_are_read_before_the_open() {
         let row = |raw: &'static str, milliseconds: i64| -> Row {
@@ -1660,8 +1697,9 @@ pub(crate) mod tests {
             )
         };
         let rows = [
+            row("BBB", -34_200_001),
+            row("BBB", -34_200_000),
             row("BBB", -3_600_001),
-            row("BBB", -3_600_000),
             row("AAA", -60_000),
             row("AAA", -30_000),
             row("BBB", -20_000),
@@ -1671,6 +1709,7 @@ pub(crate) mod tests {
         let conditions = [
             Some("43"),
             Some("16"),
+            Some("43"),
             Some("43"),
             Some("1"),
             Some("999"),
@@ -1706,7 +1745,8 @@ pub(crate) mod tests {
         assert_eq!(
             shape,
             [
-                ("resumed", "BBB", -3_600_000),
+                ("resumed", "BBB", -34_200_000),
+                ("paused", "BBB", -3_600_001),
                 ("paused", "AAA", -60_000),
                 ("resumed", "BBB", -10_000),
                 ("quote", "AAA", 1_000),
@@ -1722,6 +1762,65 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(tape.refused().count(), 1);
+    }
+
+    /// Replay starting from a live subscription instant excludes pre-open pauses before that instant and keeps those
+    /// at or after it.
+    #[test]
+    fn test_merged_tape_from_respects_pause_window_start() {
+        let row = |raw: &'static str, milliseconds: i64| -> Row {
+            (
+                raw,
+                Some(milliseconds),
+                None,
+                [Some(1000), Some(1001), Some(100), Some(100)],
+            )
+        };
+        let rows = [
+            row("BBB", -120_000),
+            row("AAA", -60_000),
+            row("BBB", -10_000),
+            row("AAA", 1_000),
+        ];
+        let quote_conditions = [Some("43"), Some("43"), Some("16"), Some("1")];
+        let quotes = conditioned_file(TickProvider::Massive, &rows, 2, &quote_conditions);
+        let tape = merged_tape_from(
+            quotes,
+            trades_file(TickProvider::Massive, &[]),
+            TickProvider::Massive,
+            &session(),
+            instant(-60_000),
+            &members(),
+            &conditions(),
+        )
+        .unwrap();
+        let shape: Vec<(&str, &str, i64)> = tape
+            .events()
+            .iter()
+            .map(|event| match event {
+                FoldEvent::Quote(update) => (
+                    "quote",
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Halt(update) => (
+                    <&str>::from(update.halt()),
+                    update.symbol().as_str(),
+                    (update.known_at() - instant(0)).num_milliseconds(),
+                ),
+                FoldEvent::Print(_) | FoldEvent::Depth(_) => ("other", "", 0),
+                FoldEvent::Clock(_) => ("clock", "", 0),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("paused", "AAA", -60_000),
+                ("resumed", "BBB", -10_000),
+                ("quote", "AAA", 1_000),
+                ("clock", "", 0),
+            ]
+        );
     }
 
     /// Rows of one instant and name with equal sides order by class, as the stream's events do, never by the

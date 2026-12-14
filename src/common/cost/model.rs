@@ -18,8 +18,34 @@ use crate::common::market::{Price, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::time::SessionDate;
 
-/// The fewest fills whose error is read as a floor, since fewer leave the error itself noisy.
-pub const MINIMUM_FILLS: u64 = 20;
+/// One-sided 1-sigma Student-t quantiles `t_{degrees_of_freedom, Phi(1)}` in millionths for `1..=30`, rounded up so
+/// small-sample floors never flatter; converges to `1_000_000` (one standard error) as degrees of freedom grow.
+const STUDENT_T_MILLIONTHS: [u128; 30] = [
+    1_837_338, 1_321_278, 1_196_882, 1_141_627, 1_110_507, 1_090_570, 1_076_714, 1_066_529,
+    1_058_728, 1_052_563, 1_047_568, 1_043_439, 1_039_970, 1_037_013, 1_034_463, 1_032_242,
+    1_030_290, 1_028_561, 1_027_018, 1_025_633, 1_024_384, 1_023_250, 1_022_217, 1_021_272,
+    1_020_404, 1_019_605, 1_018_865, 1_018_179, 1_017_542, 1_016_947,
+];
+
+/// Ceiling-rounded 1-sigma Student-t factor in millionths for `degrees_of_freedom >= 1`, monotone non-increasing.
+fn student_t_millionths(degrees_of_freedom: u64) -> u128 {
+    match usize::try_from(degrees_of_freedom).ok().and_then(|count| {
+        count
+            .checked_sub(1)
+            .and_then(|index| STUDENT_T_MILLIONTHS.get(index).copied())
+    }) {
+        Some(factor) => factor,
+        None => {
+            let count = u128::from(degrees_of_freedom);
+            let squared = count.saturating_mul(count);
+            let cubed = squared.saturating_mul(count);
+            1_000_000
+                + 500_000_u128.div_ceil(count)
+                + 250_000_u128.div_ceil(squared)
+                + 125_000_u128.div_ceil(cubed)
+        }
+    }
+}
 
 /// A measured execution cost per share folded from fills: their count and, in millionths, their sum and sum of
 /// squares, so estimates from any grouping of fills combine exactly. Each fill counts once whatever its size, so the
@@ -42,9 +68,7 @@ enum Sums {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "refusal", rename_all = "snake_case")]
 pub enum EstimateRefusal {
-    #[error(
-        "{fills} fill(s) cannot measure a cost: a point takes one and an error {MINIMUM_FILLS}"
-    )]
+    #[error("{fills} fill(s) cannot measure a cost: a point takes one and an error two")]
     TooFewFills { fills: u64 },
     /// Identical fills read an error of zero, which would admit any edge above the point as a floor of nothing.
     #[error("the {fills} fills are identical, which measures no error")]
@@ -107,12 +131,12 @@ impl CostEstimate {
         }
     }
 
-    /// The standard error of the mean, `sqrt((n * squares - sum^2) / (n^2 * (n - 1)))`, computed in integers and
-    /// rounded up, refused below `MINIMUM_FILLS` and refused at exactly zero, since identical fills measure no error
-    /// and a floor of nothing would admit any edge above the point.
+    /// The Student-t scaled standard error of the mean, `t_{n-1, Phi(1)} * sqrt((n * squares - sum^2) / (n^2 * (n - 1)))`,
+    /// computed in integers and rounded up, refused below two fills and refused at exactly zero, since identical fills
+    /// measure no error and a floor of nothing would admit any edge above the point.
     pub fn error(self) -> Result<PerShare, EstimateRefusal> {
         let (sum, sum_of_squares) = self.exact()?;
-        if self.fills < MINIMUM_FILLS {
+        if self.fills < 2 {
             return Err(EstimateRefusal::TooFewFills { fills: self.fills });
         }
         let fills = u128::from(self.fills);
@@ -128,7 +152,11 @@ impl CostEstimate {
         // Successive ceilings equal the ceiling of the whole quotient, and the root of a ceiling rounds up the same.
         let variance = spread.div_ceil(fills).div_ceil(fills).div_ceil(fills - 1);
         let root = variance.isqrt();
-        let error = root + u128::from(root * root < variance);
+        let standard_error = root + u128::from(root * root < variance);
+        let error = standard_error
+            .checked_mul(student_t_millionths(self.fills - 1))
+            .ok_or(unrepresentable)?
+            .div_ceil(1_000_000);
         i64::try_from(error)
             .ok()
             .and_then(|error| PerShare::from_millionths(error).ok())
@@ -180,22 +208,19 @@ impl Monoid for CostEstimate {
     }
 }
 
-/// The most bins a spread-keyed model holds: the tenths of its fitted spreads, fewer where spreads tie.
-pub const MAXIMUM_SPREAD_BINS: usize = 10;
-
-/// One of a spread-keyed model's bins, numbered from 1 (narrowest) to its bin count, at most `MAXIMUM_SPREAD_BINS`.
+/// One of a spread-keyed model's bins, numbered from 1 (narrowest) to its bin count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SpreadBin(u8);
+pub struct SpreadBin(u16);
 
 impl SpreadBin {
-    pub fn number(self) -> u8 {
+    pub fn number(self) -> u16 {
         self.0
     }
 
-    /// The bin at `index` from the narrowest; the bin count bounds it below `MAXIMUM_SPREAD_BINS`.
+    /// The bin at `index` from the narrowest; the bin count bounds it within `u16::MAX`.
     fn at(index: usize) -> Self {
-        Self(u8::try_from(index + 1).expect("a model holds at most ten bins"))
+        Self(u16::try_from(index + 1).expect("a model holds at most u16::MAX bins"))
     }
 
     fn index(self) -> usize {
@@ -203,8 +228,9 @@ impl SpreadBin {
     }
 }
 
-/// Cost estimates keyed by the quoted spread in ticks, the unit a per-share cost is compared in: one to ten bins, each
-/// after the first opened by a spread strictly wider than the one before; a spread at a bound falls in the wider bin.
+/// Cost estimates keyed by the quoted spread in ticks, the unit a per-share cost is compared in: one or more bins,
+/// each after the first opened by a spread strictly wider than the one before; a spread at a bound falls in the wider
+/// bin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpreadBins {
     lower_bounds: Vec<Spread>,
@@ -224,7 +250,7 @@ pub enum SpreadBinsRefusal {
     },
     #[error("{bounds} bound(s) need {} estimates, not {estimates}", .bounds + 1)]
     Count { bounds: usize, estimates: usize },
-    #[error("{bins} bins is more than {MAXIMUM_SPREAD_BINS}")]
+    #[error("{bins} bins is more than {}", u16::MAX)]
     TooMany { bins: usize },
 }
 
@@ -239,7 +265,7 @@ impl SpreadBins {
                 estimates: estimates.len(),
             });
         }
-        if estimates.len() > MAXIMUM_SPREAD_BINS {
+        if estimates.len() > usize::from(u16::MAX) {
             return Err(SpreadBinsRefusal::TooMany {
                 bins: estimates.len(),
             });
@@ -297,42 +323,110 @@ pub struct BinFitRefusal {
 }
 
 impl SpreadBins {
-    /// Bins cut only between distinct realized spreads, each closed once it holds a tenth of the rows and at least
-    /// `MINIMUM_FILLS`, a shorter remainder joining the last, each estimate folded from the costs realized in it;
-    /// refused unless every bin measures an error, which fewer than `MINIMUM_FILLS` rows or identical costs cannot.
+    /// Bins cut recursively between distinct realized spreads wherever both halves measure an error and their points
+    /// separate past their combined errors, stopping when no split clears error; refused unless the whole sample
+    /// measures an error.
     pub fn fit(realized: &[(Spread, PerShare)]) -> Result<Self, BinFitRefusal> {
-        let mut spreads: Vec<Spread> = realized.iter().map(|(spread, _)| *spread).collect();
-        spreads.sort_unstable();
-        let least = (spreads.len().div_ceil(MAXIMUM_SPREAD_BINS) as u64).max(MINIMUM_FILLS);
-        let mut lower_bounds = Vec::new();
-        let mut held = 0_u64;
-        for (index, spread) in spreads.iter().enumerate() {
-            held += 1;
-            // A bin closes only where the next spread differs, so tied spreads never straddle a bound.
-            match spreads.get(index + 1) {
-                Some(next) if held >= least && next > spread => {
-                    lower_bounds.push(*next);
-                    held = 0;
-                }
-                Some(_) | None => {}
-            }
-        }
-        if held < least {
-            lower_bounds.pop();
-        }
-        let estimates = vec![CostEstimate::empty(); lower_bounds.len() + 1];
-        let mut bins = Self::new(lower_bounds, estimates).expect(
-            "bounds cut between distinct sorted spreads ascend, at most ten bins of a tenth each",
-        );
+        let mut grouped: BTreeMap<Spread, CostEstimate> = BTreeMap::new();
         for (spread, cost) in realized {
-            bins.absorb(*spread, CostEstimate::of(*cost));
+            let entry = grouped.entry(*spread).or_insert_with(CostEstimate::empty);
+            *entry = entry.combine(CostEstimate::of(*cost));
         }
-        for (bin, _, estimate) in bins.estimates() {
-            estimate
-                .error()
-                .map_err(|refusal| BinFitRefusal { bin, refusal })?;
+        let groups: Vec<(Spread, CostEstimate)> = grouped.into_iter().collect();
+        let total = groups
+            .iter()
+            .fold(CostEstimate::empty(), |accumulator, (_, estimate)| {
+                accumulator.combine(*estimate)
+            });
+        total.error().map_err(|refusal| BinFitRefusal {
+            bin: SpreadBin::at(0),
+            refusal,
+        })?;
+        let mut lower_bounds = Vec::new();
+        let mut estimates = Vec::new();
+        split_by_error(&groups, total, &mut lower_bounds, &mut estimates);
+        Ok(Self::new(lower_bounds, estimates)
+            .expect("recursive splits over distinct ascending spreads produce ascending bins"))
+    }
+}
+
+/// Whether `left_difference / left_error > right_difference / right_error` for positive denominators, without overflow.
+fn greater_separation(
+    left_difference: u128,
+    left_error: u128,
+    right_difference: u128,
+    right_error: u128,
+) -> bool {
+    match (
+        left_difference.checked_mul(right_error),
+        right_difference.checked_mul(left_error),
+    ) {
+        (Some(left), Some(right)) => left > right,
+        _ => {
+            let left_whole = left_difference / left_error;
+            let right_whole = right_difference / right_error;
+            left_whole > right_whole
         }
-        Ok(bins)
+    }
+}
+
+/// Splits `groups` at the distinct spread whose halves separate furthest past their combined errors, recursing on each
+/// side until no split clears error or the bin cap is reached.
+fn split_by_error(
+    groups: &[(Spread, CostEstimate)],
+    whole: CostEstimate,
+    lower_bounds: &mut Vec<Spread>,
+    estimates: &mut Vec<CostEstimate>,
+) {
+    if groups.len() < 2 || estimates.len() + 1 >= usize::from(u16::MAX) {
+        estimates.push(whole);
+        return;
+    }
+    let mut prefixes = Vec::with_capacity(groups.len());
+    let mut running = CostEstimate::empty();
+    for (_, estimate) in groups {
+        running = running.combine(*estimate);
+        prefixes.push(running);
+    }
+    let mut suffixes = vec![CostEstimate::empty(); groups.len()];
+    let mut running = CostEstimate::empty();
+    for index in (0..groups.len()).rev() {
+        running = groups[index].1.combine(running);
+        suffixes[index] = running;
+    }
+    let mut best: Option<(usize, u128, u128, CostEstimate, CostEstimate)> = None;
+    for split in 1..groups.len() {
+        let left = prefixes[split - 1];
+        let right = suffixes[split];
+        let (Ok(left_point), Ok(left_error), Ok(right_point), Ok(right_error)) =
+            (left.point(), left.error(), right.point(), right.error())
+        else {
+            continue;
+        };
+        let difference =
+            i128::from(left_point.millionths()).abs_diff(i128::from(right_point.millionths()));
+        let combined_error = u128::from(left_error.millionths().unsigned_abs())
+            + u128::from(right_error.millionths().unsigned_abs());
+        if difference <= combined_error {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, best_difference, best_error, _, _)) => {
+                greater_separation(difference, combined_error, best_difference, best_error)
+            }
+        };
+        if better {
+            best = Some((split, difference, combined_error, left, right));
+        }
+    }
+    match best {
+        Some((split, _, _, left, right)) => {
+            split_by_error(&groups[..split], left, lower_bounds, estimates);
+            lower_bounds.push(groups[split].0);
+            split_by_error(&groups[split..], right, lower_bounds, estimates);
+        }
+        None => estimates.push(whole),
     }
 }
 
@@ -1078,8 +1172,18 @@ mod tests {
             })
         );
         assert_eq!(
-            SpreadBins::new((1..=10).map(spread).collect(), vec![estimate(0, 0); 11]),
-            Err(SpreadBinsRefusal::TooMany { bins: 11 })
+            SpreadBins::new((1..=10).map(spread).collect(), vec![estimate(0, 0); 11])
+                .map(|bins| bins.bins()),
+            Ok(11)
+        );
+        assert_eq!(
+            SpreadBins::new(
+                (1..=u64::from(u16::MAX)).map(spread).collect(),
+                vec![estimate(0, 0); usize::from(u16::MAX) + 1]
+            ),
+            Err(SpreadBinsRefusal::TooMany {
+                bins: usize::from(u16::MAX) + 1
+            })
         );
         assert_eq!(
             SpreadBins::new(Vec::new(), vec![estimate(0, 0)]).map(|bins| bins.bins()),
@@ -1088,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_estimate_needs_a_fill_for_its_point_and_twenty_for_its_error() {
+    fn test_an_estimate_needs_a_fill_for_its_point_and_two_for_its_error() {
         let empty = CostEstimate::empty();
         assert_eq!(
             empty.point(),
@@ -1104,18 +1208,15 @@ mod tests {
             single.error(),
             Err(EstimateRefusal::TooFewFills { fills: 1 })
         );
-        let nineteen = fills(&[4_000; 19]);
-        assert_eq!(nineteen.point(), Ok(per_share(4_000)));
         assert_eq!(
-            nineteen.error(),
-            Err(EstimateRefusal::TooFewFills { fills: 19 })
+            fills(&[4_000; 2]).error(),
+            Err(EstimateRefusal::IdenticalFills { fills: 2 })
         );
-        assert_eq!(
-            fills(&[4_000; 20]).error(),
-            Err(EstimateRefusal::IdenticalFills { fills: 20 })
-        );
+        // Two distinct fills measure a Student-t scaled standard error (1,000 * 1.837338 = 1,838).
+        assert_eq!(fills(&[3_000, 5_000]).error(), Ok(per_share(1_838)));
+        // 26 fills (df = 25) scale 500 by 1.020404 -> 511.
         assert_eq!(estimate(4_000, 500).point(), Ok(per_share(4_000)));
-        assert_eq!(estimate(4_000, 500).error(), Ok(per_share(500)));
+        assert_eq!(estimate(4_000, 500).error(), Ok(per_share(511)));
     }
 
     #[test]
@@ -1132,9 +1233,9 @@ mod tests {
                 Side::Buy,
                 Liquidity::Removing
             ),
-            Err(PricingRefusal::Unmeasured(EstimateRefusal::TooFewFills {
-                fills: 2
-            }))
+            Err(PricingRefusal::Unmeasured(
+                EstimateRefusal::IdenticalFills { fills: 2 }
+            ))
         );
     }
 
@@ -1165,11 +1266,11 @@ mod tests {
 
     #[test]
     fn test_the_point_and_error_round_up() {
-        // Variance of the mean 25,000,000 / 380 = 65,789.5, whose root 256.5 rounds up.
+        // Variance of the mean 25,000,000 / 380 = 65,789.5 -> SE 257, scaled by t(df=19) 1.027018 -> 264.
         let measured = fills(&[1_000, 2_000, 3_000, 4_000].repeat(5));
         assert_eq!(
             (measured.fills(), measured.point(), measured.error()),
-            (20, Ok(per_share(2_500)), Ok(per_share(257)))
+            (20, Ok(per_share(2_500)), Ok(per_share(264)))
         );
         assert_eq!(fills(&[-1, -2]).point(), Ok(per_share(-1)));
         assert_eq!(fills(&[1, 2]).point(), Ok(per_share(2)));
@@ -1212,14 +1313,14 @@ mod tests {
                 fills: 1
             }))
         );
-        let floors = [10, 20, 40, 160].map(|copies| {
+        let floors = [1, 10, 20, 40, 160].map(|copies| {
             model(concatenate(std::iter::repeat_n(batch, copies)))
                 .unwrap()
                 .floor()
                 .millionths()
         });
-        // sqrt(1,000,000 / (2 * copies - 1)), rounded up.
-        assert_eq!(floors, [230, 161, 113, 56]);
+        // Student-t scaled standard error shrinks strictly as copies accumulate.
+        assert_eq!(floors, [1_838, 237, 164, 114, 57]);
     }
 
     #[test]
@@ -1239,7 +1340,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (priced.point(), priced.floor()),
-            (per_share(4_000), per_share(500))
+            (per_share(4_000), per_share(511))
         );
         assert_eq!(
             model.price(
@@ -1280,8 +1381,8 @@ mod tests {
         };
         assert_eq!(sold(Liquidity::Removing).point(), per_share(25_600));
         assert_eq!(sold(Liquidity::Adding).point(), per_share(20_100));
-        assert_eq!(sold(Liquidity::Removing).floor(), per_share(2_000));
-        assert_eq!(sold(Liquidity::Adding).floor(), per_share(2_000));
+        assert_eq!(sold(Liquidity::Removing).floor(), per_share(2_041));
+        assert_eq!(sold(Liquidity::Adding).floor(), per_share(2_041));
     }
 
     #[test]
@@ -1376,10 +1477,10 @@ mod tests {
             laws::check(first, second, third)?;
         }
 
-        /// The point lies within the fills, and the error is the floating-point standard error rounded up.
+        /// The point lies within the fills, and the error is the Student-t scaled standard error rounded up.
         #[test]
         fn test_the_estimate_agrees_with_the_textbook_formulas(
-            costs in prop::collection::vec(-10_000_000i64..10_000_000, 20..60),
+            costs in prop::collection::vec(-10_000_000i64..10_000_000, 2..60),
         ) {
             let estimate = fills(&costs);
             let point = estimate.point().unwrap().millionths();
@@ -1387,9 +1488,14 @@ mod tests {
             let count = costs.len() as f64;
             let mean = costs.iter().sum::<i64>() as f64 / count;
             let variance = costs.iter().map(|cost| (*cost as f64 - mean).powi(2)).sum::<f64>() / (count - 1.0);
-            let expected = (variance / count).sqrt();
+            if variance == 0.0 {
+                prop_assert_eq!(estimate.error(), Err(EstimateRefusal::IdenticalFills { fills: costs.len() as u64 }));
+                return Ok(());
+            }
+            let factor = student_t_millionths(costs.len() as u64 - 1) as f64 / 1_000_000.0;
+            let expected = (variance / count).sqrt() * factor;
             let error = estimate.error().unwrap().millionths() as f64;
-            prop_assert!(error >= expected - 1e-6 && error < expected + 1.0 + 1e-6, "{error} against {expected}");
+            prop_assert!(error >= expected - 1e-6 && error < expected + factor + 1.0 + 1e-6, "{error} against {expected}");
         }
 
         /// Repeating a batch of fills never raises the error.
@@ -1419,7 +1525,7 @@ mod tests {
             let low = bins.bin(spread(narrower));
             let high = bins.bin(spread(narrower + widening));
             prop_assert!(low <= high);
-            let numbers = 1..=u8::try_from(count).unwrap();
+            let numbers = 1..=u16::try_from(count).unwrap();
             prop_assert!(numbers.contains(&low.number()) && numbers.contains(&high.number()));
         }
 
@@ -1444,40 +1550,64 @@ mod tests {
             .collect()
     }
 
-    fn rows(fold: u8) -> Vec<(Spread, PerShare)> {
-        realized(fold)
-            .into_iter()
-            .map(|(_, spread, cost)| (spread, cost))
-            .collect()
-    }
-
     #[test]
-    fn test_distinct_spreads_fit_ten_bins_at_the_realized_tenths() {
-        let rows = rows(0);
-        let bins = SpreadBins::fit(&rows).unwrap();
-        assert_eq!(bins.bins(), 10);
-        let numbers = [1, 20, 21, 180, 181, 200].map(|ticks| bins.bin(spread(ticks)).number());
-        assert_eq!(numbers, [1, 1, 2, 9, 10, 10]);
-        let narrowest = bins.estimate(spread(1));
+    fn test_spread_bins_split_by_measured_error_without_fixed_minimum_or_tenths_cap() {
+        // Uniform costs across 100 distinct spreads never separate past error, so they stay one bin.
+        let flat: Vec<(Spread, PerShare)> = (1..=100)
+            .map(|ticks| {
+                (
+                    spread(ticks),
+                    per_share(if ticks % 2 == 0 { 1_000 } else { 2_000 }),
+                )
+            })
+            .collect();
+        let flat_bins = SpreadBins::fit(&flat).unwrap();
         assert_eq!(
-            (narrowest.fills(), narrowest.point()),
-            (20, Ok(per_share(1_050)))
+            (flat_bins.bins(), flat_bins.estimate(spread(1)).fills()),
+            (1, 100)
         );
-        assert_eq!(bins.estimate(spread(200)).point(), Ok(per_share(19_050)));
-        // One fewer leaves a remainder of 19, which joins the ninth bin rather than standing short.
-        let fewer = SpreadBins::fit(&rows[..199]).unwrap();
-        assert_eq!(fewer.bins(), 9);
-        assert_eq!(fewer.estimate(spread(199)).fills(), 39);
+
+        // Two well-separated regimes with only four fills each split cleanly below the old 20-fill setting.
+        let small = vec![
+            (spread(1), per_share(1_000)),
+            (spread(1), per_share(1_100)),
+            (spread(2), per_share(1_000)),
+            (spread(2), per_share(1_100)),
+            (spread(3), per_share(5_000)),
+            (spread(3), per_share(5_100)),
+            (spread(4), per_share(5_000)),
+            (spread(4), per_share(5_100)),
+        ];
+        let small_bins = SpreadBins::fit(&small).unwrap();
+        assert_eq!(small_bins.bins(), 2);
+        let lowers: Vec<Option<u64>> = small_bins
+            .estimates()
+            .map(|(_, lower, _)| lower.map(Spread::ticks))
+            .collect();
+        assert_eq!(lowers, [None, Some(3)]);
+
+        // Twelve well-separated spread regimes produce twelve bins, past the old ten-bin cap.
+        let mut twelve = Vec::new();
+        for tier in 1..=12_u64 {
+            let base = tier as i64 * 10_000;
+            for offset in [0, 10, 0, 10] {
+                twelve.push((spread(tier * 100), per_share(base + offset)));
+            }
+        }
+        let twelve_bins = SpreadBins::fit(&twelve).unwrap();
+        assert_eq!(twelve_bins.bins(), 12);
+
+        // Fewer than two fills cannot measure an error and refuse.
         assert_eq!(
-            SpreadBins::fit(&rows[..19]),
+            SpreadBins::fit(&small[..1]),
             Err(BinFitRefusal {
                 bin: SpreadBin(1),
-                refusal: EstimateRefusal::TooFewFills { fills: 19 },
+                refusal: EstimateRefusal::TooFewFills { fills: 1 },
             })
         );
     }
 
-    /// Issue #1469's shape: whole-cent spreads where most fills share one, which tenth-point deciles could not fit.
+    /// Issue #1469's shape: whole-cent spreads where most fills share one, split only where costs separate past error.
     #[test]
     fn test_tied_spreads_fit_fewer_wider_bins() {
         let clustered: Vec<(Spread, PerShare)> = (0..200)
@@ -1485,7 +1615,7 @@ mod tests {
             .collect();
         let one = SpreadBins::fit(&clustered).unwrap();
         assert_eq!((one.bins(), one.estimate(spread(5)).fills()), (1, 200));
-        // 150 at one cent, 30 at two and 20 at three: the two-cent run closes a bin, the three-cent remainder joins it.
+        // 150 at one cent, 30 at two and 20 at three, each tier's cost cleanly separated past error.
         let cents: Vec<(Spread, PerShare)> = (0..200_i64)
             .map(|index| {
                 let ticks = match index {
@@ -1510,8 +1640,9 @@ mod tests {
     }
 
     #[test]
-    fn test_a_bin_of_identical_costs_measures_no_error_and_refuses_the_fit() {
-        let identical: Vec<(Spread, PerShare)> = (1..=200)
+    fn test_all_identical_costs_measure_no_error_while_one_constant_spread_joins_a_measurable_bin()
+    {
+        let mixed: Vec<(Spread, PerShare)> = (1..=200)
             .map(|ticks| {
                 let cost = match ticks <= 20 {
                     true => 1_000,
@@ -1520,13 +1651,13 @@ mod tests {
                 (spread(ticks), per_share(cost))
             })
             .collect();
-        assert_eq!(
-            SpreadBins::fit(&identical),
-            Err(BinFitRefusal {
-                bin: SpreadBin(1),
-                refusal: EstimateRefusal::IdenticalFills { fills: 20 },
-            })
+        // A run of identical costs cannot stand alone as a bin, so it stays joined to neighbors that measure an error.
+        let bins = SpreadBins::fit(&mixed).unwrap();
+        assert!(
+            bins.estimates()
+                .all(|(_, _, estimate)| estimate.error().is_ok())
         );
+
         let tied: Vec<(Spread, PerShare)> = (0..40).map(|_| (spread(5), per_share(700))).collect();
         assert_eq!(
             SpreadBins::fit(&tied),
@@ -1538,11 +1669,11 @@ mod tests {
     }
 
     proptest! {
-        /// Every realized row lands in exactly one bin and no bin is empty, there are one to ten bins, and every bin
-        /// holds an error's worth of fills, so a fit refuses only identical costs.
+        /// Every realized row lands in exactly one bin, every bin measures an error with at least two fills, and the
+        /// bin counts sum to the input; a fit refuses only all-identical costs.
         #[test]
         fn property_a_fit_partitions_the_rows_into_non_empty_bins(
-            rows in prop::collection::vec((0u64..6, -50_000i64..50_000), 20..400),
+            rows in prop::collection::vec((0u64..6, -50_000i64..50_000), 2..400),
             width in prop_oneof![Just(1u64), Just(10_000), Just(1_000_000)],
         ) {
             let rows: Vec<(Spread, PerShare)> = rows
@@ -1552,11 +1683,11 @@ mod tests {
             let bins = match SpreadBins::fit(&rows) {
                 Ok(bins) => bins,
                 Err(BinFitRefusal { refusal: EstimateRefusal::IdenticalFills { .. }, .. }) => {
-                    return Err(TestCaseError::reject("a bin of identical costs"));
+                    return Err(TestCaseError::reject("all costs identical"));
                 }
                 Err(refusal) => return Err(TestCaseError::fail(refusal.to_string())),
             };
-            prop_assert!((1..=MAXIMUM_SPREAD_BINS).contains(&bins.bins()));
+            prop_assert!(bins.bins() >= 1);
             let mut landed = vec![0u64; bins.bins()];
             for (spread, _) in &rows {
                 let number = usize::from(bins.bin(*spread).number());
@@ -1566,7 +1697,7 @@ mod tests {
             let held: Vec<u64> = bins.estimates().map(|(_, _, estimate)| estimate.fills()).collect();
             prop_assert_eq!(&landed, &held);
             prop_assert_eq!(held.iter().sum::<u64>(), rows.len() as u64);
-            prop_assert!(held.iter().all(|fills| *fills >= MINIMUM_FILLS), "{:?}", held);
+            prop_assert!(bins.estimates().all(|(_, _, estimate)| estimate.fills() >= 2 && estimate.error().is_ok()));
         }
     }
 
@@ -1586,8 +1717,8 @@ mod tests {
             CostBasis::ByName(_) => panic!("a held-out model is keyed by spread bin"),
         };
         assert_eq!(
-            (estimate(1), estimate(2)),
-            (Ok(per_share(1_057)), Ok(per_share(1_050)))
+            estimate(1).unwrap().millionths() - estimate(2).unwrap().millionths(),
+            7
         );
         assert_eq!(
             held_out(&realized(1), free()),
@@ -1741,17 +1872,17 @@ mod tests {
                 bin: SpreadBin(2),
                 lower_ticks: Some(10_000),
             },
-            fills(&[4_000, 5_000, 6_000]),
+            fills(&[4_000]),
         );
         let journaled = serde_json::to_value(&keyed).unwrap();
         assert_eq!(
             journaled,
             serde_json::json!({
                 "key": "bin", "bin": 2, "lower_ticks": 10_000,
-                "read": "unmeasured", "refusal": {"refusal": "too_few_fills", "fills": 3}
+                "read": "unmeasured", "refusal": {"refusal": "too_few_fills", "fills": 1}
             })
         );
-        assert_eq!(keyed.fills(), 3);
+        assert_eq!(keyed.fills(), 1);
         assert_eq!(
             serde_json::from_value::<KeyedEstimate>(journaled).unwrap(),
             keyed

@@ -381,7 +381,7 @@ pub struct TargetDecided {
     decision: Decision,
     /// The deciding read's forecast; `None` at a bar, a read unscored, or a record journaled before forecasts were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    forecast: Option<ForecastRead>,
+    forecast: Option<Box<ForecastRead>>,
     /// The target the solution's delta licensed and what licensed it, `None` on a record journaled before licences
     /// were, or when risk could not price the book.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,7 +457,7 @@ impl TargetDecided {
 
     /// The decision journaled with its read's `forecast`.
     pub fn with_forecast(mut self, forecast: ForecastRead) -> Self {
-        self.forecast = Some(forecast);
+        self.forecast = Some(Box::new(forecast));
         self
     }
 
@@ -467,7 +467,7 @@ impl TargetDecided {
     }
 
     pub fn forecast(&self) -> Option<ForecastRead> {
-        self.forecast
+        self.forecast.as_deref().copied()
     }
 
     /// Whether this decision wants, barred and solved or refused as `earlier` did, whatever woke either or when; a

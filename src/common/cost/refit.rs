@@ -293,6 +293,9 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
                 | Observation::DecisionSkipped(_)
                 | Observation::SessionOpened(_)
                 | Observation::NamesWatched(_)
+                | Observation::StreamSubscribed(_)
+                | Observation::ArrivalBounds(_)
+                | Observation::ArrivalLagRead(_)
                 | Observation::BarBuilt(_)
                 | Observation::MinuteAbandoned(_)
                 | Observation::PlaybookRead(_)
@@ -1764,10 +1767,10 @@ mod tests {
         );
         let opened = CostModel::open(&pin, &bytes).unwrap();
         assert_eq!(opened, refit);
-        // sqrt(1,000,000 / 19) and sqrt(1,000,000 / 59), rounded up.
+        // Student-t scaled standard error for 20 fills (df = 19) and 60 fills (df = 59), rounded up.
         assert_eq!(
             (floor(&prior).millionths(), floor(&opened).millionths()),
-            (230, 131)
+            (237, 133)
         );
         let prior_pin = prior.pin(CostKey::new(name, NonZeroU32::MIN));
         let reach = Reach::Refitted { session: day(5) };
@@ -1802,7 +1805,7 @@ mod tests {
         assert_eq!(
             journaled["estimates"],
             serde_json::json!([
-                {"key": "name", "symbol": "AAA", "fills": 60, "read": "measured", "point": 2_000, "error": 131}
+                {"key": "name", "symbol": "AAA", "fills": 60, "read": "measured", "point": 2_000, "error": 133}
             ])
         );
         assert_eq!(

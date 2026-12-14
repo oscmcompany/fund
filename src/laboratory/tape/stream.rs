@@ -22,7 +22,6 @@ use super::{
     quote_rows, spelled, stamps, tallied, typed,
 };
 use crate::common::fold::event::PrintUpdate;
-use crate::common::fold::halt::halt_window_opens;
 use crate::common::fold::{FoldEvent, Members};
 use crate::common::market::Symbol;
 use crate::common::storage::{EntityTag, ObjectKey, TickKind, TickProvider, TicksKey};
@@ -113,6 +112,7 @@ trait TickRow: Sized {
         batch: &RecordBatch,
         provider: TickProvider,
         hours: Hours,
+        pause_window_start: DateTime<Utc>,
         names: &BTreeSet<Symbol>,
         conditions: &TapeConditions,
         noted: &mut Noted,
@@ -134,11 +134,20 @@ impl TickRow for QuoteRow {
         batch: &RecordBatch,
         provider: TickProvider,
         hours: Hours,
+        pause_window_start: DateTime<Utc>,
         names: &BTreeSet<Symbol>,
         conditions: &TapeConditions,
         noted: &mut Noted,
     ) -> Result<Vec<Self>, TapeRefusal> {
-        quote_rows(batch, provider, hours, names, conditions.quotes(), noted)
+        quote_rows(
+            batch,
+            provider,
+            hours,
+            pause_window_start,
+            names,
+            conditions.quotes(),
+            noted,
+        )
     }
 }
 
@@ -157,6 +166,7 @@ impl TickRow for PrintUpdate {
         batch: &RecordBatch,
         provider: TickProvider,
         hours: Hours,
+        _pause_window_start: DateTime<Utc>,
         names: &BTreeSet<Symbol>,
         conditions: &TapeConditions,
         noted: &mut Noted,
@@ -390,6 +400,7 @@ impl<R: TickRow> TickCursor<R> {
         fetched: FetchedGroup,
         provider: TickProvider,
         hours: Hours,
+        pause_window_start: DateTime<Utc>,
         names: &BTreeSet<Symbol>,
         conditions: &TapeConditions,
     ) -> Result<(), TapeRefusal> {
@@ -404,6 +415,7 @@ impl<R: TickRow> TickCursor<R> {
                 batch,
                 provider,
                 hours,
+                pause_window_start,
                 names,
                 conditions,
                 &mut self.noted,
@@ -421,6 +433,7 @@ impl<R: TickRow> TickCursor<R> {
         &mut self,
         provider: TickProvider,
         hours: Hours,
+        pause_window_start: DateTime<Utc>,
         names: &BTreeSet<Symbol>,
         conditions: &TapeConditions,
     ) -> Result<(), ChunkRefusal> {
@@ -430,7 +443,14 @@ impl<R: TickRow> TickCursor<R> {
             .map_err(ChunkRefusal::Unfetched)?
         {
             Some(fetched) => self
-                .take(fetched, provider, hours, names, conditions)
+                .take(
+                    fetched,
+                    provider,
+                    hours,
+                    pause_window_start,
+                    names,
+                    conditions,
+                )
                 .map_err(ChunkRefusal::Ended),
             None => Ok(()),
         }
@@ -500,6 +520,7 @@ pub struct TapeStream {
     trades: Option<TickCursor<PrintUpdate>>,
     provider: TickProvider,
     hours: Hours,
+    pause_window_start: DateTime<Utc>,
     names: BTreeSet<Symbol>,
     conditions: TapeConditions,
     progress: Progress,
@@ -535,8 +556,9 @@ impl TapeStream {
         conditions: &TapeConditions,
     ) -> Result<Self, TapeRefusal> {
         let hours = session.hours();
-        // Quote groups in the pre-open halt window are read for the pauses and resumptions `quote_rows` keeps from them.
-        let quoted = (halt_window_opens(hours.0), hours.1);
+        let pause_window_start = session.date().midnight();
+        // Quote groups from session midnight onward are read for the pre-open pauses `quote_rows` keeps from them.
+        let quoted = (pause_window_start.min(hours.0), hours.1);
         let quotes = TickCursor::open(quotes, provider, quoted, &names).await?;
         let trades = match trades {
             Some(trades) => Some(TickCursor::open(trades, provider, hours, &names).await?),
@@ -547,6 +569,7 @@ impl TapeStream {
             trades,
             provider,
             hours,
+            pause_window_start,
             names,
             conditions: conditions.clone(),
             progress: Progress::Streaming,
@@ -636,12 +659,24 @@ impl TapeStream {
                 }
                 (Frontier::Unread | Frontier::Through(_), Some(trades)) if printed < quoted => {
                     trades
-                        .advance(self.provider, self.hours, &self.names, &self.conditions)
+                        .advance(
+                            self.provider,
+                            self.hours,
+                            self.pause_window_start,
+                            &self.names,
+                            &self.conditions,
+                        )
                         .await
                 }
                 (Frontier::Unread | Frontier::Through(_), Some(_) | None) => {
                     self.quotes
-                        .advance(self.provider, self.hours, &self.names, &self.conditions)
+                        .advance(
+                            self.provider,
+                            self.hours,
+                            self.pause_window_start,
+                            &self.names,
+                            &self.conditions,
+                        )
                         .await
                 }
             };

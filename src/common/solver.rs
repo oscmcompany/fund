@@ -10,11 +10,11 @@ use crate::common::energy::{Couplings, Energy, Pull, Temperature};
 use crate::common::guard::Shortability;
 use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Symbol};
 use crate::common::problem::{Problem, Trading};
-use crate::common::risk::{Cut, Risk, SCALE_GRID, Uncoupled};
+use crate::common::risk::{Cut, Risk, SCALE_GRID, SinceSchema, Uncoupled};
 use crate::common::strategy::{Holding, Target, capped_to};
 
-/// The proximal-gradient steps a priced solve takes, fixed so a replay takes the same ones.
-const ITERATIONS: u32 = 256;
+/// The most proximal-gradient steps a priced solve takes before stopping even without an integer fixed point.
+const MAXIMUM_ITERATIONS: u32 = 256;
 
 /// One way to solve a problem.
 #[derive(
@@ -36,23 +36,30 @@ pub enum Solver {
     /// Each name at its own energy's least within the room its hard cuts leave, then the whole target cut to the net
     /// and gross limits.
     Clip,
-    /// The book of least energy within each name's room, its couplings relaxed by fixed proximal-gradient steps in
-    /// integer worth, then cut as `Clip` cuts.
+    /// The book of least energy within each name's room, its couplings relaxed by proximal-gradient steps in integer
+    /// worth until an integer fixed point or `MAXIMUM_ITERATIONS`, then cut as `Clip` cuts.
     Quadratic,
 }
 
-/// A solver's target, with every cut that lowered it from the objective in the order they applied, and the risk it was
-/// held to.
+/// A solver's target, with every cut that lowered it from the objective in the order they applied, the risk it was
+/// held to, and how many relaxation steps the solve took.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Solution {
     target: Target,
     cuts: Vec<Cut>,
     risk: Risk,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    iterations: SinceSchema<u32>,
 }
 
 impl Solution {
-    fn new(target: Target, cuts: Vec<Cut>, risk: Risk) -> Self {
-        Self { target, cuts, risk }
+    fn new(target: Target, cuts: Vec<Cut>, risk: Risk, iterations: u32) -> Self {
+        Self {
+            target,
+            cuts,
+            risk,
+            iterations: SinceSchema::Recorded(iterations),
+        }
     }
 
     pub fn target(&self) -> &Target {
@@ -61,6 +68,12 @@ impl Solution {
 
     pub fn cuts(&self) -> &[Cut] {
         &self.cuts
+    }
+
+    /// How many relaxation sweeps the solve took before reaching an integer fixed point or the cap, zero when no
+    /// relaxation ran; `Predated` on a solution journaled before the count was.
+    pub fn iterations(&self) -> SinceSchema<u32> {
+        self.iterations
     }
 }
 
@@ -231,7 +244,7 @@ fn flat(problem: &Problem, risk: Risk, cause: Cut) -> Solution {
         })
         .collect::<BTreeMap<_, _>>();
     whole_shares(problem, &mut placed, &mut cuts);
-    Solution::new(target_of(placed), cuts, risk)
+    Solution::new(target_of(placed), cuts, risk, 0)
 }
 
 fn placed_at(room: Room) -> Placed {
@@ -285,7 +298,7 @@ fn clip(problem: &Problem) -> Solution {
             let mut cuts = Vec::new();
             let rooms = rooms(problem, &constraints, &energy.wanted(), &mut cuts);
             let placed = uncoupled(problem, &energy, &rooms);
-            finish(problem, &constraints, placed, cuts, risk)
+            finish(problem, &constraints, placed, cuts, risk, 0)
         }
     }
 }
@@ -300,6 +313,7 @@ fn quadratic(problem: &Problem) -> Solution {
             let mut cuts = Vec::new();
             let rooms = rooms(problem, &constraints, &energy.wanted(), &mut cuts);
             let mut placed = uncoupled(problem, &energy, &rooms);
+            let mut iterations = 0;
             match energy.couplings() {
                 Couplings::Declared => {}
                 Couplings::Priced {
@@ -315,7 +329,8 @@ fn quadratic(problem: &Problem) -> Solution {
                     };
                     match coupled.relax(&rooms, &placed) {
                         Ok(relaxed) => {
-                            for (symbol, wanted, kept) in relaxed {
+                            iterations = relaxed.iterations;
+                            for (symbol, wanted, kept) in relaxed.moves {
                                 cuts.push(Cut::Coupled {
                                     symbol: symbol.clone(),
                                     wanted,
@@ -340,7 +355,7 @@ fn quadratic(problem: &Problem) -> Solution {
                     }
                 }
             }
-            finish(problem, &constraints, placed, cuts, risk)
+            finish(problem, &constraints, placed, cuts, risk, iterations)
         }
     }
 }
@@ -374,8 +389,11 @@ struct Coupled<'a> {
     temperature: Temperature,
 }
 
-/// Each name a relax moved: its symbol, where it stood alone and where it was kept.
-type Relaxed = Vec<(Symbol, Holding, Holding)>;
+/// Each name a relax moved: its symbol, where it stood alone and where it was kept, and how many sweeps ran.
+struct Relaxed {
+    moves: Vec<(Symbol, Holding, Holding)>,
+    iterations: u32,
+}
 
 impl Coupled<'_> {
     /// Lowers each name a priced field pulls by its priced risk: proximal-gradient steps on worth along each name's
@@ -429,7 +447,10 @@ impl Coupled<'_> {
             bound = bound.max(sum);
         }
         if bound == 0 {
-            return Ok(Vec::new());
+            return Ok(Relaxed {
+                moves: Vec::new(),
+                iterations: 0,
+            });
         }
         let numerator =
             i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
@@ -459,7 +480,9 @@ impl Coupled<'_> {
             .iter()
             .map(|variable| worth(variable.start, variable.price).abs())
             .collect();
-        for _ in 0..ITERATIONS {
+        let mut iterations = 0_u32;
+        for step in 1..=MAXIMUM_ITERATIONS {
+            iterations = step;
             let signed: Vec<(usize, i128)> = variables
                 .iter()
                 .zip(&along)
@@ -492,9 +515,12 @@ impl Coupled<'_> {
                 };
                 next.push(proximal.clamp(0, variable.extreme));
             }
+            if next == along {
+                break;
+            }
             along = next;
         }
-        let mut relaxed = Vec::new();
+        let mut moves = Vec::new();
         for (variable, along) in variables.iter().zip(along) {
             let kept = match (along == variable.extreme, along == variable.booked) {
                 (true, true | false) => variable.most,
@@ -507,10 +533,10 @@ impl Coupled<'_> {
                 }
             };
             if kept != variable.start {
-                relaxed.push((variable.symbol.clone(), variable.start, kept));
+                moves.push((variable.symbol.clone(), variable.start, kept));
             }
         }
-        Ok(relaxed)
+        Ok(Relaxed { moves, iterations })
     }
 
     /// `symbol`'s terms, its room ending at `most` and starting at `start` with a field worth `value` per share; none
@@ -700,6 +726,7 @@ fn finish(
     mut placed: BTreeMap<Symbol, Placed>,
     mut cuts: Vec<Cut>,
     risk: Risk,
+    iterations: u32,
 ) -> Solution {
     let worths = Worths::of(problem, &placed);
     match constraints.net() {
@@ -749,7 +776,7 @@ fn finish(
             let reached = Worths::of(problem, &alike);
             if reached.long().abs_diff(reached.short()) <= band {
                 whole_shares(problem, &mut alike, &mut cuts);
-                return Solution::new(target_of(alike), cuts, risk);
+                return Solution::new(target_of(alike), cuts, risk, iterations);
             }
             let (long, short) = budgets(worths, band, constraints.gross());
             // Shorts first, as they truncate to whole shares, then the longs against the shorts they reached.
@@ -766,7 +793,7 @@ fn finish(
         }
     }
     whole_shares(problem, &mut placed, &mut cuts);
-    Solution::new(target_of(placed), cuts, risk)
+    Solution::new(target_of(placed), cuts, risk, iterations)
 }
 
 /// Each movable whole-shares name's trade cut toward flat to whole shares, each cut journaled.
@@ -1282,6 +1309,24 @@ mod tests {
         assert_eq!(alike.cuts().len(), 2);
         let declared = held(Couplings::Declared, whole(100));
         assert_eq!(units(&declared, "AAA"), 100_000_000);
+        assert_eq!(declared.iterations(), SinceSchema::Recorded(0));
+        let recorded = |solution: &Solution| match solution.iterations() {
+            SinceSchema::Recorded(iterations) => iterations,
+            SinceSchema::Predated => panic!("a fresh solve records its iterations"),
+        };
+        assert!(
+            (1..MAXIMUM_ITERATIONS).contains(&recorded(&alike)),
+            "{alike:?}"
+        );
+        assert!(
+            (1..MAXIMUM_ITERATIONS).contains(&recorded(&hedged)),
+            "{hedged:?}"
+        );
+        let mut legacy = serde_json::to_value(&alike).unwrap();
+        legacy.as_object_mut().unwrap().remove("iterations");
+        let read: Solution = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(read.iterations(), SinceSchema::Predated);
+        assert_eq!(serde_json::to_value(&read).unwrap(), legacy);
     }
 
     /// A name the session cannot trade is held where the book holds it, a short is held to the book's when its borrow

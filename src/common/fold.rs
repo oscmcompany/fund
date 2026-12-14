@@ -1,6 +1,7 @@
 //! The event fold: one session's members' quote updates, prints and venue books folded in `known_at` order, emitting
 //! each scheduled read with the state as it stood at the read's instant, whichever clocks arrived between the events.
 
+pub mod arrival;
 pub mod context;
 pub mod decay;
 pub mod depth;
@@ -21,7 +22,7 @@ use chrono::{DateTime, Utc};
 
 use self::context::SessionContext;
 use self::event::{DepthUpdate, EventNumber, HaltUpdate, PrintUpdate, QuoteUpdate};
-use self::halt::{HaltRule, HaltSignal, HaltState, halt_window_opens, within_halt_window};
+use self::halt::{FoldHalts, HaltSignal, HaltState};
 use self::market::{MarketFlow, MarketSet};
 use self::name::{InvalidQuote, NameState, Surroundings};
 use self::read::{IndexName, Read};
@@ -113,32 +114,42 @@ impl Opening {
         }
     }
 
-    /// Why an event of this kind known at `known_at` is refused as before a session opening at `open`, if it is.
-    fn refuses(self, known_at: DateTime<Utc>, open: DateTime<Utc>) -> Option<BeforeOpen> {
+    /// Why an event of this kind known at `known_at` is refused as before a session opening at `open`, with pre-open
+    /// pauses kept from `pause_window_start` onward, if it is.
+    fn refuses(
+        self,
+        known_at: DateTime<Utc>,
+        open: DateTime<Utc>,
+        pause_window_start: DateTime<Utc>,
+    ) -> Option<BeforeOpen> {
         match (self, known_at < open) {
             (Self::Kept | Self::HaltWindow | Self::Refused, false) | (Self::Kept, true) => None,
             (Self::HaltWindow, true) => {
-                (!within_halt_window(known_at, open)).then_some(BeforeOpen::BeforeHaltWindow)
+                (known_at < pause_window_start).then_some(BeforeOpen::BeforeHaltWindow)
             }
             (Self::Refused, true) => Some(BeforeOpen::OutsideSession),
         }
     }
 }
 
-/// Why an event before the open is refused: a pause or resumption before the halt window, or a quote or print.
+/// Why an event before the open is refused: a pause or resumption before the pause window, or a quote or print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BeforeOpen {
     BeforeHaltWindow,
     OutsideSession,
 }
 
-/// Whether the fold refuses `event`, known at `known_at`, as before a session opening at `open`.
+/// Whether the fold refuses `event`, known at `known_at`, as before a session opening at `open` whose pre-open pauses
+/// start at `pause_window_start`.
 pub fn refused_before_open(
     event: &FoldEvent,
     known_at: DateTime<Utc>,
     open: DateTime<Utc>,
+    pause_window_start: DateTime<Utc>,
 ) -> bool {
-    Opening::of(event).refuses(known_at, open).is_some()
+    Opening::of(event)
+        .refuses(known_at, open, pause_window_start)
+        .is_some()
 }
 
 /// A read waiting for its instant.
@@ -252,8 +263,10 @@ pub enum ReadRefusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventFold {
     point_in_time: PointInTime,
-    halts: HaltRule,
+    halts: FoldHalts,
     hours: (DateTime<Utc>, DateTime<Utc>),
+    /// Pre-open pauses stamped before this instant are refused; defaults to session midnight, or live subscribe time.
+    pause_window_start: DateTime<Utc>,
     entry_window: (DateTime<Utc>, DateTime<Utc>),
     members: Members,
     names: BTreeMap<Symbol, NameState>,
@@ -266,14 +279,33 @@ pub struct EventFold {
 }
 
 impl EventFold {
-    /// A fold of `session` reading halts under `halts`, refusing an empty entry window on the session, a context built
-    /// for another session, whose daily closes may include this one's, or a market set selected for another session.
+    /// A fold of `session` reading halts under `halts` with every pre-open pause from session midnight onward,
+    /// refusing an empty entry window on the session, a context built for another session, or a market set selected
+    /// for another session.
     pub fn open(
         session: &TradingSession,
         point_in_time: PointInTime,
         members: Members,
-        halts: HaltRule,
+        halts: impl Into<FoldHalts>,
     ) -> Result<Self, OpenRefusal> {
+        Self::open_from(
+            session,
+            point_in_time,
+            members,
+            halts,
+            session.date().midnight(),
+        )
+    }
+
+    /// As `open`, keeping pre-open pauses from `pause_window_start` onward (such as a live stream's subscribe instant).
+    pub fn open_from(
+        session: &TradingSession,
+        point_in_time: PointInTime,
+        members: Members,
+        halts: impl Into<FoldHalts>,
+        pause_window_start: DateTime<Utc>,
+    ) -> Result<Self, OpenRefusal> {
+        let halts = halts.into();
         let (open, close) = session.hours();
         let entry_window = point_in_time.instants(session)?;
         let date = session.date();
@@ -298,6 +330,7 @@ impl EventFold {
             point_in_time,
             halts,
             hours: (open, close),
+            pause_window_start,
             entry_window,
             members,
             names: BTreeMap::new(),
@@ -308,11 +341,20 @@ impl EventFold {
         })
     }
 
+    pub fn pause_window_start(&self) -> DateTime<Utc> {
+        self.pause_window_start
+    }
+
+    /// Sets the start of the pre-open pause window once a live stream subscribes.
+    pub fn set_pause_window_start(&mut self, start: DateTime<Utc>) {
+        self.pause_window_start = start;
+    }
+
     pub fn point_in_time(&self) -> PointInTime {
         self.point_in_time
     }
 
-    pub fn halts(&self) -> HaltRule {
+    pub fn halts(&self) -> FoldHalts {
         self.halts
     }
 
@@ -416,11 +458,11 @@ impl EventFold {
                 symbol: symbol.clone(),
             });
         }
-        match opening.refuses(known_at, open) {
+        match opening.refuses(known_at, open, self.pause_window_start) {
             Some(BeforeOpen::BeforeHaltWindow) => {
                 return Err(FoldRefusal::BeforeHaltWindow {
                     known_at,
-                    opens: halt_window_opens(open),
+                    opens: self.pause_window_start,
                 });
             }
             Some(BeforeOpen::OutsideSession) => {
@@ -635,7 +677,7 @@ mod tests {
     use super::decay::HalfLife;
     use super::depth::{DepthFeature, DepthFlow, DepthWindow};
     use super::event::{PrintVenue, QuoteSides};
-    use super::halt::HaltSignal;
+    use super::halt::{HaltRule, HaltSignal};
     use super::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use super::market::{market_set, market_set_for};
     use super::read::{Feature, FeatureSet, Unmeasured};
@@ -2157,15 +2199,22 @@ mod tests {
                 Horizon::Close,
                 KnownAtSource::SipStamp,
             );
-            let mut fold =
-                EventFold::open(&session(), point_in_time, members(&["AAA", "BBB"], &["AAA", "BBB"]), rule).unwrap();
+            let opens = session().hours().0 - TimeDelta::minutes(60);
+            let mut fold = EventFold::open_from(
+                &session(),
+                point_in_time,
+                members(&["AAA", "BBB"], &["AAA", "BBB"]),
+                rule,
+                opens,
+            )
+            .unwrap();
             let mut labeler = Labeler::new(
                 &ForwardHorizons::from_seconds(BTreeSet::from([std::num::NonZeroU32::new(30).unwrap()])),
                 RestingWindow::from_seconds(std::num::NonZeroU32::new(60).unwrap()),
                 &session(),
                 rule,
-            );
-            let opens = halt_window_opens(session().hours().0);
+            )
+            .with_pause_window(opens);
             for event in &tape {
                 let mut emitted = Vec::new();
                 match fold.apply(event, |read| emitted.push(read)) {

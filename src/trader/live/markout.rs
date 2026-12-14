@@ -6,9 +6,10 @@ use chrono::{DateTime, Utc};
 
 use crate::common::market::Symbol;
 use crate::common::order::{
-    DecisionQuote, FillId, Marked, MarkoutHorizon, MarkoutRead, OrderFilled,
+    ClientOrderId, DecisionQuote, FillId, Marked, MarkoutHorizon, MarkoutRead, OrderFilled,
 };
 use crate::common::standing::SessionEnding;
+use crate::execution::Executed;
 
 /// A fill waiting for the instant its markout reads the touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,11 @@ impl MarkoutQueue {
         self.pending.keys().next().map(|(due, _)| *due)
     }
 
+    /// Records an already-read or missed markout so it drains in order with the queue's own.
+    pub(super) fn record(&mut self, markout: MarkoutRead) {
+        self.marked.push(markout);
+    }
+
     /// The markouts read or missed since the last call, in the order they were recorded.
     pub(super) fn take_marked(&mut self) -> Vec<MarkoutRead> {
         std::mem::take(&mut self.marked)
@@ -98,6 +104,151 @@ impl MarkoutQueue {
                 .map(|pending| MarkoutRead::new(&pending.filled, pending.horizon, ended)),
         );
         marked
+    }
+}
+
+/// An executed order waiting on the fold's clock for its markout instant so its broker fills are read and marked out
+/// together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFillRead {
+    executed: Executed,
+    horizon: MarkoutHorizon,
+    due: DateTime<Utc>,
+}
+
+impl PendingFillRead {
+    pub fn executed(&self) -> &Executed {
+        &self.executed
+    }
+
+    pub fn horizon(&self) -> MarkoutHorizon {
+        self.horizon
+    }
+
+    pub fn due(&self) -> DateTime<Utc> {
+        self.due
+    }
+}
+
+/// The touch captured on the fold's clock when a pending fill read reached its markout instant, or that the fold had
+/// already passed that instant when the order was queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturedMarkout {
+    Read { quote: DecisionQuote },
+    Missed { folded_through: DateTime<Utc> },
+}
+
+impl CapturedMarkout {
+    pub fn into_marked(self) -> Marked {
+        match self {
+            Self::Read { quote } => Marked::Read { quote },
+            Self::Missed { folded_through } => Marked::Missed { folded_through },
+        }
+    }
+}
+
+/// A fill read whose markout instant has been crossed on the fold's clock, carrying the touch captured at that instant
+/// for each fill whose own markout instant falls at or before it; a later fill waits on the fold for its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedFillRead {
+    executed: Executed,
+    horizon: MarkoutHorizon,
+    due: DateTime<Utc>,
+    captured: CapturedMarkout,
+}
+
+impl CapturedFillRead {
+    pub fn executed(&self) -> &Executed {
+        &self.executed
+    }
+
+    pub fn horizon(&self) -> MarkoutHorizon {
+        self.horizon
+    }
+
+    pub fn due(&self) -> DateTime<Utc> {
+        self.due
+    }
+
+    pub fn captured(&self) -> CapturedMarkout {
+        self.captured
+    }
+}
+
+/// Executed orders queued by their markout instant and those whose touch has been captured and are ready for a single
+/// broker fill read.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FillReadQueue {
+    pending: BTreeMap<(DateTime<Utc>, ClientOrderId), PendingFillRead>,
+    ready: Vec<CapturedFillRead>,
+}
+
+impl FillReadQueue {
+    /// Queues `executed` to capture its touch and read its fills at `due`, or marks it ready immediately with a missed
+    /// markout when `folded_through` has already passed `due`.
+    pub(super) fn push(
+        &mut self,
+        executed: Executed,
+        horizon: MarkoutHorizon,
+        due: DateTime<Utc>,
+        folded_through: Option<DateTime<Utc>>,
+    ) {
+        match folded_through {
+            Some(folded_through) if due < folded_through => {
+                self.ready.push(CapturedFillRead {
+                    executed,
+                    horizon,
+                    due,
+                    captured: CapturedMarkout::Missed { folded_through },
+                });
+            }
+            Some(_) | None => {
+                let key = (due, executed.id());
+                self.pending.insert(
+                    key,
+                    PendingFillRead {
+                        executed,
+                        horizon,
+                        due,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Captures the touch through `quote_at` for every pending fill read due at or before `through`, in due order.
+    pub(super) fn capture_due(
+        &mut self,
+        through: DateTime<Utc>,
+        mut quote_at: impl FnMut(DateTime<Utc>, &Symbol) -> DecisionQuote,
+    ) {
+        while let Some(entry) = self.pending.first_entry()
+            && entry.key().0 <= through
+        {
+            let pending = entry.remove();
+            let quote = quote_at(pending.due, pending.executed.symbol());
+            self.ready.push(CapturedFillRead {
+                executed: pending.executed,
+                horizon: pending.horizon,
+                due: pending.due,
+                captured: CapturedMarkout::Read { quote },
+            });
+        }
+    }
+
+    /// The earliest instant a pending fill read falls due, if any.
+    pub(super) fn next_due(&self) -> Option<DateTime<Utc>> {
+        self.pending.keys().next().map(|(due, _)| *due)
+    }
+
+    /// Orders whose markout instant has passed and whose touch was captured since the last call.
+    pub(super) fn take_ready(&mut self) -> Vec<CapturedFillRead> {
+        std::mem::take(&mut self.ready)
+    }
+
+    /// Every order still waiting for its markout instant, drained for a single bounded close read.
+    pub(super) fn take_pending(&mut self) -> Vec<PendingFillRead> {
+        std::mem::take(&mut self.pending).into_values().collect()
     }
 }
 
