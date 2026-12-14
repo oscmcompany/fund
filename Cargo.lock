@@ -1039,9 +1039,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dbn"
-version = "0.76.0"
+version = "0.77.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3b79ca66bac5ce1ef17b87f09ca8b26517278ee4dacd1f3b048d8d76d6baaec"
+checksum = "c35c63e6b111b7470b7f326585a6177625fe2d8d614f6a29930a680ad6605b38"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1060,9 +1060,9 @@ dependencies = [
 
 [[package]]
 name = "dbn-macros"
-version = "0.76.0"
+version = "0.77.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97d4251e740610dc27d2ad9f1276fb399a2b9b76ad12845e796209f6bbb98a9c"
+checksum = "e1d1e84737bb522c94c55636013b91d4b3b4886ac600132777e1c7c811d3cd2e"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
