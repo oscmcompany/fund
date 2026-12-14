@@ -42,9 +42,9 @@ picks the recipient.
 
      List every root thread id, match `totalCount`, and confirm no thread's `comments.totalCount` exceeds the
      fetched count before going on. Check `reviews` and `comments` as well as inline threads for bot findings and
-     walkthroughs. Record every open thread (and actionable review-body item), and for each whether it is valid,
-     already answered by a commit on this or another open pull request, or wrong. If the bots have not reviewed
-     yet, say so in the first line and proceed.
+     walkthroughs. Record every open thread and actionable review-body or pull request comment item, and for each
+     whether it is valid, already answered by a commit on this or another open pull request, or wrong. If the
+     bots have not reviewed yet, say so in the first line and proceed.
    - **Branch, ref, range, or worktree**: when a branch name is known (including a worktree's checked-out branch),
      check `gh pr view <branch> --json number,state,baseRefName`; if `state == "OPEN"`, fetch its pull request
      state and threads as above and default `<base>` to `origin/<baseRefName>` when no range was given. Otherwise
@@ -58,16 +58,20 @@ picks the recipient.
      that pull request. Otherwise ask the user what to review (current branch against `master`, uncommitted
      changes, a branch or worktree, a pull request number, or a description of the work).
 2. **Check out.** Run `git fetch origin` whenever diffing against an `origin/*` base; for a pull request whose
-   `<headRefOid>` is not yet local (such as a fork), also run `git fetch origin pull/<n>/head`. For a pull
-   request (always at `<headRefOid>`) or a ref not already checked out in a worktree, create a unique temporary
-   path with `mktemp -d "${TMPDIR:-/tmp}/review-<slug>.XXXXXX"` (sanitizing characters outside `[A-Za-z0-9._-]`
-   to `-` in `<slug>`) and run `git worktree add --detach <worktree> <target-sha>`. The diff is
-   `git diff <base>...<head>` (using `origin/<baseRefName>` for a pull request so stacked bases isolate the
-   target's own commits). For an existing worktree or uncommitted changes, read the tree in place without
-   modifying it. If the resolved diff (and untracked files, for an uncommitted tree) is empty, report that there
-   is nothing to review and stop. Verify by reading; run a targeted `cargo test` only when reading cannot settle
-   a finding, with `CARGO_TARGET_DIR` set to the absolute path of the main tree's `target`, and never
-   `checks:all` or a full build.
+   `<headRefOid>` is not yet local (such as a fork), also run `git fetch origin pull/<n>/head`. Compute the diff
+   before creating any temporary worktree: for a pull request (when not targeting an existing worktree), use
+   `git diff origin/<baseRefName>...<headRefOid>` so stacked bases isolate the target's own commits; for an
+   existing worktree, combine `git -C <worktree> diff <base>...HEAD`, tracked uncommitted edits
+   (`git -C <worktree> diff HEAD`), and untracked files (`git -C <worktree> status --short`); for an uncommitted
+   working tree, use `git diff HEAD` and `git status --short`; for any other ref or range, use
+   `git diff <base>...<head>`. If that combined diff and untracked file list are empty, report that there is
+   nothing to review and stop. Otherwise, for an existing worktree, a non-pull-request ref already checked out
+   in a clean worktree, or an uncommitted working tree, read the tree in place without modifying it; for a pull
+   request (at `<headRefOid>`) or any other ref or range, create a unique temporary path with `mktemp -d
+   "${TMPDIR:-/tmp}/review-<slug>.XXXXXX"` (sanitizing characters outside `[A-Za-z0-9._-]` to `-` in `<slug>`)
+   and run `git worktree add --detach <worktree> <target-sha>`. Verify by reading; run a targeted `cargo test`
+   only when reading cannot settle a finding, with `CARGO_TARGET_DIR` set to the absolute path of the main tree's
+   `target`, and never `checks:all` or a full build.
 3. **Fan out.** Read-only subagents over the same diff and tree (or run the scopes yourself if the harness lacks
    subagents), each with one scope and told to return findings as `path:line`, the evidence, and the rule or
    invariant broken. Pick the count from the diff: two for a diff under about 300 production lines (correctness
@@ -85,7 +89,7 @@ picks the recipient.
      captured payload, expectations derived from the value under test, vacuous loops over empty results.
    Verify every returned finding yourself in the tree before it is listed; when reviewing a pull request, drop
    any new finding a reviewer or bot already posted (in a thread, review body, or pull request comment, resolved
-   or not) and track open threads separately.
+   or not) and track open threads and actionable review-body or pull request comment items separately.
 4. **Reply** in the shape below and stop. Do not write the handoff yet; the user may have questions that change it.
 5. **Hand off** on the user's word: write `.scratchpad/handoff_<YYYY-MM-DD>_<slug>.md` (using the pull request
    number or sanitized branch/work slug; if that file already exists, append `-2`, `-3`, etc. rather than
@@ -110,10 +114,11 @@ No heading in the reply; the five labels are bold lines.
 - **Fixes**: one bullet per finding, one sentence each, highlighting the relevant functions, types, or modules
   without spelling out `path:~line` (name a file only when needed to disambiguate; exact paths and line numbers
   belong in the handoff, not the conversation reply). Order bugs first, then type and rule violations, then
-  refactors; when reviewing a pull request, list open threads (and actionable review-body items) with one bullet
-  each saying valid, answered by which commit, or wrong, and never repeat in new findings anything a reviewer or
-  bot already posted. Every finding here folds into the active change; when one seems to merit a separate pull
-  request or a plan item instead, say so in the Summary as an option and let the user decide.
+  refactors; when reviewing a pull request, list open threads and actionable review-body or pull request comment
+  items with one bullet each saying valid, answered by which commit, or wrong, and never repeat in new findings
+  anything a reviewer or bot already posted. Every finding here folds into the active change; when one seems to
+  merit a separate pull request or a plan item instead, say so in the Summary as an option and let the user
+  decide.
 - **Summary**: a grade from `ship`, `ship after fixes` or `rework`; the effort as a count of changes and rough
   hours; one sentence of why.
 
@@ -124,10 +129,11 @@ No heading in the reply; the five labels are bold lines.
 
 Agreed with the user <date>. An antagonistic review of <target> <at <sha> over its own commits | over
 uncommitted changes on <branch>>< (<what the diff excludes and which handoff covers it>)>, every finding
-verified in the tree. New findings below do not repeat any reviewer's thread. Land it as **one change on
-<target>**<, after <upstream handoff> is pushed and this branch is rebased onto it>. <When a pull request
-exists: run or do not run `address-feedback` — run only when review threads are still open or checks are
-failing.>
+verified in the tree. <When a pull request exists: new findings below do not repeat any reviewer's thread,
+review body, or pull request comment.> Land it as **one change on <target>**<, after <upstream handoff> is
+pushed and this branch is rebased onto it>. <When a pull request exists: run or do not run `address-feedback`
+— run only when review threads remain open, actionable review-body or pull request comments remain unanswered,
+or checks are failing.>
 
 ## Rules
 
@@ -135,16 +141,17 @@ failing.>
   `checks:all` once before the push; `prove-rust` when the change touches money arithmetic, the ledger or the
   book.
 - `mutate-rust` over this change's diff near a 15-minute cap, survivors in the pull request body, when the change
-  adds logic and the pass holds up only this change; when several pull requests are stacked and waiting on this
-  one, skip it and say so in the pull request body, as a stack-wide exception the user has granted before.
+  adds logic; skip it only if the user explicitly grants an exception for this change (and record that in the
+  pull request body).
 - Each bug gets a test that fails before the fix and passes after; expectations pinned to literals.
 - Record what was fixed in the commit message (and append a "Review round <date>" list to the pull request body
   when a pull request exists); judge a declined finding on its merits and report it back with the reason.
 - Rebase anything stacked on `<branch>` onto the result and handle any downstream pull requests. Never merge.
 - Nothing from a study in a commit, pull request body or fixture.
 
-## Open threads (answer each)
-<one item per open thread: valid and what fixes it, answered by which commit, or wrong and why; omit when none>
+## Open threads and review comments (answer each)
+<one item per open thread or actionable review-body/pull request comment: valid and what fixes it, answered by
+which commit, or wrong and why; omit when none>
 
 ## Bugs (fix, with a reproducing test each)
 <numbered, bold label, the mechanism with `path ~line`, the consequence, the recommended fix>
