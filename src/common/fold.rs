@@ -628,6 +628,12 @@ impl EventFold {
         )
     }
 
+    /// The session's mean relative spread in basis points of any folded name, traded or only watched, or `None`
+    /// before its first valid quote.
+    pub fn mean_spread(&self, symbol: &Symbol) -> Option<f64> {
+        self.names.get(symbol).and_then(NameState::mean_spread)
+    }
+
     /// Each folded name its conditions or silence hold halted at `at`, with what holds it.
     pub fn halted(&self, at: DateTime<Utc>) -> BTreeMap<Symbol, HaltSignal> {
         self.names

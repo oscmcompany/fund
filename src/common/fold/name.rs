@@ -139,6 +139,13 @@ struct QuoteHistory {
     decayed: DecayedState,
 }
 
+impl QuoteHistory {
+    /// The mean relative spread in basis points over every valid quote folded.
+    fn mean_spread(&self) -> f64 {
+        self.spread_sum / self.latest.number.get() as f64
+    }
+}
+
 /// One name's state; the touch is derived from the last valid quote and any invalid quote after it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NameState {
@@ -315,6 +322,12 @@ impl NameState {
         &mut self.halt
     }
 
+    /// The session's mean relative spread in basis points over every valid quote folded, a read's
+    /// `ScreenTrailingSpread`, or `None` before the first.
+    pub fn mean_spread(&self) -> Option<f64> {
+        self.history.as_ref().map(QuoteHistory::mean_spread)
+    }
+
     /// The number of the latest valid update, or `None` before the first.
     pub fn latest(&self) -> Option<EventNumber> {
         self.history.as_ref().map(|history| history.latest.number)
@@ -358,7 +371,7 @@ impl NameState {
             (QuoteWindow::Seconds(_), None) => Ok(QuoteCumulative::ZERO),
             (QuoteWindow::Updates(_), None) => Err(Unmeasured::BeforeFirstLookback),
         };
-        let mean_spread = history.spread_sum / now.number.get() as f64;
+        let mean_spread = history.mean_spread();
         let minutes_since_open = seconds(at - open) / 60.0;
         let sizes = |size: Shares| size.units() as f64;
         let touch_size = sizes(quote.bid_size()) + sizes(quote.ask_size());

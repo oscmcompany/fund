@@ -37,6 +37,10 @@
 - The viability equation's trading half is read in one place, `src/common/viability.rs`: the floor the cost model's
   error sets, the threshold admissions cleared as an output, the admitted trades and the net per session against the
   iso-line, journaled at each close or halt as `viability_read`
+- The viability equation's economics half, the fee stream and the assets it breaks even at, is read from the private
+  economics file in `src/common/economics.rs`; the live record, the Sharpe margin over the index on the sessions kept
+  with its block-error interval, is journaled as `live_record_read` when the books are kept, by `recorded` in
+  `src/common/performance.rs`; and the `report` binary prints both halves with their current values
 - The fill loop closes as each trading run stops: every journaled fill of a reducing order a run submitted, from each
   session since the last an earlier refit ran in, or when none has since the first a run followed the upload in, is
   costed against its order's decision quote, keyed by the spread its entry's admission priced the exit at, and folded

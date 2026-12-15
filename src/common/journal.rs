@@ -31,13 +31,14 @@ use crate::common::order::{
     OrderRefused, OrderSubmitted, OrderUnresolved,
 };
 use crate::common::parameter::Parameter;
-use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
+use crate::common::performance::LiveRecordRead;
+use crate::common::playbook::{HorizonsHeld, PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
-use crate::common::viability::ViabilityRead;
+use crate::common::viability::{ViabilityRead, ViabilityTally};
 
 /// Stamped on every record this build writes.
 const SCHEMA_VERSION: u64 = 1;
@@ -273,6 +274,8 @@ pub enum Observation {
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),
     ReadsTallied(ReadsTallied),
+    HorizonsHeld(HorizonsHeld),
+    ViabilityTallied(ViabilityTally),
     MarkoutRead(MarkoutRead),
     DriftRead(DriftRead),
     SessionClosed(SessionClosed),
@@ -280,6 +283,7 @@ pub enum Observation {
     CapitalFlowsRead(CapitalFlowsRead),
     LedgerFolded(Box<LedgerFolded>),
     LedgerRefused(LedgerRefused),
+    LiveRecordRead(Box<LiveRecordRead>),
 }
 
 impl Observation {
@@ -414,13 +418,16 @@ pub fn pause_window_start<'a>(
             | Observation::BookFlattened(_)
             | Observation::ViabilityRead(_)
             | Observation::ReadsTallied(_)
+            | Observation::HorizonsHeld(_)
+            | Observation::ViabilityTallied(_)
             | Observation::MarkoutRead(_)
             | Observation::DriftRead(_)
             | Observation::SessionClosed(_)
             | Observation::EquityObserved(_)
             | Observation::CapitalFlowsRead(_)
             | Observation::LedgerFolded(_)
-            | Observation::LedgerRefused(_) => None,
+            | Observation::LedgerRefused(_)
+            | Observation::LiveRecordRead(_) => None,
         })
         .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)
 }

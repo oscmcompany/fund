@@ -138,6 +138,16 @@ program() {
   fi
 }
 
+# The command that runs `$2`, the study `$1`, with its output also appended to the study's file of the session it started
+# in under the box's log directory, then ships that study's recent files whatever the run did, ending with the run's
+# status; the file is named as `records::log_file_name` names a service's.
+logged() {
+  local log_directory="\"\${FUND_LOG_DIRECTORY:-/var/log/fund}\""
+  echo "mkdir -p $log_directory; { $2; } 2>&1 | tee -a $log_directory/$1-\$(TZ=America/New_York date +%F).log;
+    status=\${PIPESTATUS[0]}; cargo run -q --profile study -p fund --bin ship_study_log -- $1 ||
+    echo 'Error: the study log was not shipped' >&2; exit \$status"
+}
+
 # The command line that runs `$2` whole in the pushed tree under the profile's secrets, giving `$1` as secretspec's
 # reason; `$2` goes through `bash -c` because a job's `&&` would otherwise end the secretspec command at the build.
 remote() {
@@ -184,7 +194,7 @@ case "$command" in
   push) push ;;
   run)
     push
-    connect -t "$owned && bash -c $(quoted "$(remote "Running the study $1" "$(program "$@")")")"
+    connect -t "$owned && bash -c $(quoted "$(remote "Running the study $1" "$(logged "$1" "$(program "$@")")")")"
     ;;
   detach)
     hours="$1"
@@ -192,7 +202,7 @@ case "$command" in
     push
     # Only the run is backgrounded, so a backstop or directory that fails fails this command rather than the run.
     connect "$owned && sudo shutdown -P +$((hours * 60 + 10)) && mkdir -p ~/runs && { setsid nohup bash -c $(quoted "$(remote "Running the study $1 detached" \
-      "timeout --kill-after=60 ${hours}h bash -c $(quoted "$(program "$@")")"); sudo systemctl poweroff") \
+      "$(logged "$1" "timeout --kill-after=60 ${hours}h bash -c $(quoted "$(program "$@")")")"); sudo systemctl poweroff") \
       > ~/runs/$1.log 2>&1 < /dev/null & }"
     echo "Started $1 for at most $hours h, then power-off; follow it with: researcher log $1"
     ;;

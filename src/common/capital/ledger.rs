@@ -14,16 +14,45 @@ use crate::common::standing::SessionEnding;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
-/// The account's equity observed when a run of the session ended, which may be before the close.
+/// The account's equity for a session: observed when a run of it ended, which may be before the close, or backfilled
+/// by an operator for a session no run observed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquityObserved {
     session: SessionDate,
     equity: Cash,
     observed_at: DateTime<Utc>,
-    ending: SessionEnding,
+    #[serde(rename = "ending")]
+    observer: Observer,
+}
+
+/// Who observed a session's equity: a run, with how it ended, or an operator backfilling the session by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Observer {
+    Run(SessionEnding),
+    Operator(Backfill),
+}
+
+/// Why an operator's backfill of a session's equity was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillRefusal {
+    #[error("{session} had not reached its regular close at {written_at}")]
+    NotClosed {
+        session: SessionDate,
+        written_at: DateTime<Utc>,
+    },
+}
+
+/// The one way an operator observes equity, written where a run writes its ending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backfill {
+    Backfilled,
 }
 
 impl EquityObserved {
+    /// The equity a run read as it ended the way `ending` names.
     pub fn new(
         session: SessionDate,
         equity: Cash,
@@ -34,7 +63,29 @@ impl EquityObserved {
             session,
             equity,
             observed_at,
-            ending,
+            observer: Observer::Run(ending),
+        }
+    }
+
+    /// An operator's statement, written at `written_at`, of `session`'s equity at its regular close, for a session no
+    /// run observed; refused before that close.
+    pub fn backfilled(
+        session: SessionDate,
+        equity: Cash,
+        written_at: DateTime<Utc>,
+    ) -> Result<Self, BackfillRefusal> {
+        let observed_at = session.regular_close();
+        match written_at < observed_at {
+            true => Err(BackfillRefusal::NotClosed {
+                session,
+                written_at,
+            }),
+            false => Ok(Self {
+                session,
+                equity,
+                observed_at,
+                observer: Observer::Operator(Backfill::Backfilled),
+            }),
         }
     }
 
@@ -50,8 +101,8 @@ impl EquityObserved {
         self.observed_at
     }
 
-    pub fn ending(&self) -> SessionEnding {
-        self.ending
+    pub fn observer(&self) -> Observer {
+        self.observer
     }
 }
 

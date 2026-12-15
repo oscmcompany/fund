@@ -41,6 +41,14 @@ pub fn listed_versions(paths: &[String]) -> Vec<CostKey> {
     keys
 }
 
+/// The newest version among `paths` with a root record stored beside it, `None` when none has one.
+pub fn newest_root(paths: &[String]) -> Option<CostKey> {
+    paths
+        .iter()
+        .filter_map(|path| ConfigurationKey::cost_root(path))
+        .max_by_key(|key| key.version())
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
@@ -119,5 +127,25 @@ mod tests {
             listed_versions(&paths),
             vec![cost_key(3), cost_key(2), cost_key(1)]
         );
+    }
+
+    /// Root records list beside the versions, and only the newest is the root, whatever order they list in; versions
+    /// alone hold none.
+    #[test]
+    fn test_newest_root_reads_only_root_records() {
+        let versions = [
+            ConfigurationKey::CostModel(cost_key(1)).path(),
+            ConfigurationKey::CostModel(cost_key(9)).path(),
+        ];
+        assert_eq!(newest_root(&versions), None);
+        let paths = [
+            ConfigurationKey::CostRoot(cost_key(4)).path(),
+            versions[0].clone(),
+            ConfigurationKey::CostRoot(cost_key(7)).path(),
+            versions[1].clone(),
+            ConfigurationKey::CostRoot(cost_key(2)).path(),
+        ];
+        assert_eq!(newest_root(&paths), Some(cost_key(7)));
+        assert_eq!(listed_versions(&paths), vec![cost_key(9), cost_key(1)]);
     }
 }

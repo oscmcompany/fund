@@ -127,9 +127,21 @@ mod tests {
 
     use super::*;
     use crate::common::journal::{Commit, RunId};
-    use crate::common::learning::registry::{ModelKey, ModelName, WeightsRefusal};
+    use crate::common::learning::registry::{ModelKey, ModelName, TrainedUnder, WeightsRefusal};
     use crate::common::learning::ridge::Ridge;
     use crate::common::time::{SessionDate, SessionRange};
+
+    fn trained_under() -> TrainedUnder {
+        TrainedUnder::new(
+            crate::common::fold::timing::ReadDelay::from_milliseconds(1_000),
+            "conditions_unresumed_pause_milliseconds=60000"
+                .parse()
+                .unwrap(),
+            crate::common::fold::market::MarketUniverseSize::new(
+                std::num::NonZeroU16::new(500).unwrap(),
+            ),
+        )
+    }
 
     #[test]
     fn test_a_written_model_opens_by_its_pin_once_and_only_in_its_order() {
@@ -147,6 +159,7 @@ mod tests {
             RunId::new(Uuid::nil()),
             SessionRange::single(session),
             Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
+            trained_under(),
             &weights,
         )
         .unwrap();
@@ -171,6 +184,7 @@ mod tests {
             RunId::new(Uuid::from_u128(1)),
             SessionRange::single(session),
             Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
+            trained_under(),
             &weights,
         )
         .unwrap();

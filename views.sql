@@ -433,8 +433,8 @@ fills AS (
 SELECT * FROM fills
 QUALIFY row_number() OVER (PARTITION BY fill_id ORDER BY journaled_at, run_id) = 1;
 
--- The account's equity as each trader run observed it when it ended, and how it ended; the ledger folds each session's
--- last observation, which a run that halted or stopped took before the close.
+-- The account's equity as each trader run observed it when it ended, and how it ended, or as an operator backfilled a
+-- session no run observed, under the session it backfills, which the ledger reads only while no run observed it.
 CREATE OR REPLACE VIEW equity AS
 SELECT
     timestamp,
@@ -442,10 +442,11 @@ SELECT
     trillionths(payload ->> '$.equity') AS equity,
     CAST(payload ->> '$.observed_at' AS TIMESTAMPTZ) AS observed_at,
     payload ->> '$.ending' AS ending,
+    producer,
     "commit",
     run_id
-FROM sessions('profile_bucket', 'records/journal/producer=trader/')
-WHERE event_type = 'equity_observed';
+FROM sessions('profile_bucket', 'records/journal/producer=*/')
+WHERE event_type = 'equity_observed' AND producer IN ('trader', 'operator');
 
 -- Every external flow Alpaca reported for the account, once per id and amount, with the first instant a run read it.
 CREATE OR REPLACE VIEW capital_flows AS

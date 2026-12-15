@@ -1,22 +1,26 @@
-//! Uploads a playbook, or a model or cost model version it pins, to the profile bucket, where the trader reads them at
-//! startup, and journals the upload under `producer=operator`: `playbook upload <path>`,
-//! `playbook upload-model <ridge|booster> <directory>` or `playbook upload-cost <name> <version> <path>`.
+//! Uploads a playbook, or a model or cost model version it pins, to the profile bucket for the trader, or backfills a
+//! session's equity no run observed, journaling each under `producer=operator`: `playbook upload <path>`, `upload-model
+//! <ridge|booster> <directory>`, `upload-cost <name> <version> <path>` or `backfill-equity <session> <dollars>`.
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+use fund::common::book::Cash;
+use fund::common::capital::EquityObserved;
 use fund::common::cost::model::{CostKey, CostModel, CostPin};
 use fund::common::journal::{Observation, Record, RunId};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{
-    Digest, MANIFEST_FILE, Model, ModelName, ModelPin, WEIGHTS_FILE,
+    Digest, MANIFEST_FILE, ManifestRefusal, Model, ModelName, ModelPin, ModelRefusal,
+    TrainingRefusal, WEIGHTS_FILE,
 };
 use fund::common::learning::ridge::Ridge;
+use fund::common::market::Dollars;
 use fund::common::playbook::{Playbook, PlaybookUploaded, ScorerKind, VersionUploaded};
 use fund::common::storage::{ConfigurationKey, EntityTag, JournalKey, Key, ModelFile, ObjectKey};
 use fund::common::time::SessionDate;
@@ -24,9 +28,9 @@ use fund::journal::built_commit;
 use fund::records::{RefusedToStart, merge_into};
 use fund::storage::Bucket;
 
-const USAGE: &str = "playbook upload <path> | upload-model <ridge|booster> <directory> | upload-cost <name> <version> <path>";
+const USAGE: &str = "playbook upload <path> | upload-model <ridge|booster> <directory> | upload-cost <name> <version> <path> | backfill-equity <yyyy-mm-dd> <dollars>";
 
-/// What the operator asked to upload.
+/// What the operator asked to upload or record.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Playbook(PathBuf),
@@ -38,6 +42,11 @@ enum Command {
         name: ModelName,
         version: NonZeroU32,
         path: PathBuf,
+    },
+    /// The account's equity at `session`'s close, for the ledger to read where no run observed it.
+    Backfill {
+        session: SessionDate,
+        equity: Cash,
     },
 }
 
@@ -53,6 +62,10 @@ fn command(arguments: &[String]) -> Option<Command> {
             name: ModelName::new(name).ok()?,
             version: version.parse().ok()?,
             path: PathBuf::from(path),
+        }),
+        [command, session, equity] if command == "backfill-equity" => Some(Command::Backfill {
+            session: SessionDate::from_date(NaiveDate::parse_from_str(session, "%Y-%m-%d").ok()?),
+            equity: Cash::from(equity.parse::<Dollars>().ok()?),
         }),
         _ => None,
     }
@@ -129,6 +142,18 @@ async fn main() -> ExitCode {
             version,
             path,
         } => upload_cost(&profile, CostKey::new(name, version), &path).await,
+        Command::Backfill { session, equity } => backfill_equity(&profile, session, equity).await,
+    }
+}
+
+/// Journals `equity` as `session`'s, refused before its close; the ledger reads it only while no run observed it.
+async fn backfill_equity(profile: &Bucket, session: SessionDate, equity: Cash) -> ExitCode {
+    match EquityObserved::backfilled(session, equity, Utc::now()) {
+        Ok(backfilled) => journal_upload(profile, Observation::EquityObserved(backfilled)).await,
+        Err(refusal) => {
+            tracing::error!(%refusal, "Backfill refused");
+            RefusedToStart.into()
+        }
     }
 }
 
@@ -216,8 +241,39 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
     })
 }
 
-/// Uploads the model version in `directory`, weights before manifest, refused unless it opens as `scorer`'s family
-/// from its own pin.
+/// Why a model version was refused upload.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum ModelUploadRefusal {
+    #[error("the manifest was refused: {0}")]
+    Manifest(ManifestRefusal),
+    #[error("the model was refused: {0}")]
+    Model(ModelRefusal),
+    #[error("the model was refused: {0}")]
+    Training(TrainingRefusal),
+}
+
+/// The pin of the model `manifest` and `weights` hold, refused unless it opens as `scorer`'s family from that pin and
+/// its manifest records what it was trained under, which the trader refuses a model at play without.
+fn uploadable(
+    scorer: ScorerKind,
+    manifest: &[u8],
+    weights: &[u8],
+) -> Result<ModelPin, ModelUploadRefusal> {
+    let pin = ModelPin::of(manifest).map_err(ModelUploadRefusal::Manifest)?;
+    let trained = match scorer {
+        ScorerKind::Ridge => Model::<Ridge>::open_as_stored(&pin, manifest, weights)
+            .map(|model| model.manifest().trained_under()),
+        ScorerKind::Booster => Model::<Booster>::open_as_stored(&pin, manifest, weights)
+            .map(|model| model.manifest().trained_under()),
+    };
+    match trained {
+        Ok(Ok(_)) => Ok(pin),
+        Ok(Err(refusal)) => Err(ModelUploadRefusal::Training(refusal)),
+        Err(refusal) => Err(ModelUploadRefusal::Model(refusal)),
+    }
+}
+
+/// Uploads the model version in `directory`, weights before manifest, refused as `uploadable` refuses it.
 async fn upload_model(profile: &Bucket, scorer: ScorerKind, directory: &Path) -> ExitCode {
     let (manifest, weights) = match (
         read_bytes(&directory.join(MANIFEST_FILE)),
@@ -226,23 +282,13 @@ async fn upload_model(profile: &Bucket, scorer: ScorerKind, directory: &Path) ->
         (Ok(manifest), Ok(weights)) => (manifest, weights),
         (Err(code), _) | (_, Err(code)) => return code,
     };
-    let pin = match ModelPin::of(&manifest) {
+    let pin = match uploadable(scorer, &manifest, &weights) {
         Ok(pin) => pin,
         Err(refusal) => {
-            tracing::error!(%refusal, "Manifest refused");
+            tracing::error!(%refusal, "Model refused");
             return RefusedToStart.into();
         }
     };
-    let opened = match scorer {
-        ScorerKind::Ridge => Model::<Ridge>::open_as_stored(&pin, &manifest, &weights).map(|_| ()),
-        ScorerKind::Booster => {
-            Model::<Booster>::open_as_stored(&pin, &manifest, &weights).map(|_| ())
-        }
-    };
-    if let Err(refusal) = opened {
-        tracing::error!(%refusal, "Model refused");
-        return RefusedToStart.into();
-    }
     let key = |file| ConfigurationKey::Model {
         key: pin.key().clone(),
         file,
@@ -301,18 +347,18 @@ async fn upload_cost(profile: &Bucket, key: CostKey, path: &Path) -> ExitCode {
     .await
 }
 
-/// Journals `observation` as its own run's only record under the operator's session.
+/// Journals `observation` as its own run's only record under the operator's session it happened in.
 async fn journal_upload(profile: &Bucket, observation: Observation) -> ExitCode {
     let (journal, record) = uploaded(observation, RunId::new(Uuid::new_v4()), Utc::now());
     let journal_path = Key::from(journal).path();
     match merge_into(profile, journal, &record.encode()).await {
         Ok(()) => {
-            tracing::info!(path = journal_path, "Upload journaled");
+            tracing::info!(path = journal_path, "Operator record journaled");
             ExitCode::SUCCESS
         }
-        // The upload is already written, so this fails only the record of it.
+        // An upload is already written, so this fails only the record of it.
         Err(failure) => {
-            tracing::error!(path = journal_path, %failure, "Upload not journaled");
+            tracing::error!(path = journal_path, %failure, "Operator record not journaled");
             ExitCode::FAILURE
         }
     }
@@ -321,6 +367,7 @@ async fn journal_upload(profile: &Bucket, observation: Observation) -> ExitCode 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fund::common::capital::JournaledBooks;
 
     #[test]
     fn test_a_version_is_created_kept_or_refused_but_never_replaced() {
@@ -356,8 +403,19 @@ mod tests {
                 path: PathBuf::from("cost.json"),
             })
         );
+        assert_eq!(
+            command(&arguments(&["backfill-equity", "2026-12-11", "1234.56"])),
+            Some(Command::Backfill {
+                session: SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()),
+                equity: Cash::from_units(1_234_560_000_000_000),
+            })
+        );
         for refused in [
-            &["upload-model", "forest", "models"][..],
+            &["backfill-equity", "2026-12-32", "1234.56"][..],
+            &["backfill-equity", "2026-12-11", "-5"],
+            &["backfill-equity", "2026-12-11", "1,234.56"],
+            &["backfill", "2026-12-11", "1234.56"],
+            &["upload-model", "forest", "models"],
             &["upload-cost", "Spread", "3", "cost.json"],
             &["upload-cost", "spread_deciles", "0", "cost.json"],
             &["upload"],
@@ -405,6 +463,58 @@ mod tests {
                 "roll_off_minutes = 5\n".to_string(),
                 Some(tag)
             ))
+        );
+    }
+
+    /// A backfill is journaled under the operator's session it was written in, naming the session it backfills, and
+    /// the ledger's reader of operator journals reads that session's equity back from the shipped line.
+    #[test]
+    fn test_a_backfill_is_journaled_where_the_ledger_reads_it() {
+        let backfilled = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
+        let at = "2026-12-14T15:00:00Z".parse().unwrap();
+        let equity = Cash::from_units(1_234_560_000_000_000);
+        let observed = EquityObserved::backfilled(backfilled, equity, at).unwrap();
+        let (journal, record) = uploaded(
+            Observation::EquityObserved(observed),
+            RunId::new(Uuid::from_u128(4)),
+            at,
+        );
+        assert_eq!(
+            Key::from(journal).path(),
+            "records/journal/producer=operator/year=2026/month=12/day=14/data.parquet"
+        );
+        let mut books = JournaledBooks::default();
+        books.read_operator(&fund::common::journal::read(&record.encode()));
+        let read: Vec<(SessionDate, Cash)> = books
+            .equity()
+            .values()
+            .map(|observed| (observed.session(), observed.equity()))
+            .collect();
+        assert_eq!(read, [(backfilled, equity)]);
+    }
+
+    /// A model whose manifest records what it was trained under uploads, and the same model's manifest without the
+    /// record is refused, since the trader refuses such a model at play.
+    #[test]
+    fn test_a_model_without_what_it_was_trained_under_is_refused_upload() {
+        let weights = br#"{"inputs":["spread"],"fitted":{"intercept":0.5,"coefficients":[1.0]}}"#;
+        let manifest = |trained_under: &str| {
+            format!(
+                r#"{{"name":"tick_fill","version":1,"architecture":"0123456789abcdef0123456789abcdef01234567","training":"00000000-0000-0000-0000-000000000000","first_session":"2026-03-02","last_session":"2026-03-06","known_at":"2026-03-07T01:00:00Z",{trained_under}"weights_sha256":"{}"}}"#,
+                Digest::of(weights).as_str()
+            )
+            .into_bytes()
+        };
+        let recorded = manifest(
+            r#""trained_under":{"read_delay_milliseconds":1000,"halt_rule":"conditions_unresumed_pause_milliseconds=60000","market_universe_size":500},"#,
+        );
+        assert_eq!(
+            uploadable(ScorerKind::Ridge, &recorded, weights).map(|pin| pin.key().clone()),
+            Ok(ModelPin::of(&recorded).unwrap().key().clone())
+        );
+        assert_eq!(
+            uploadable(ScorerKind::Ridge, &manifest(""), weights),
+            Err(ModelUploadRefusal::Training(TrainingRefusal::Unrecorded))
         );
     }
 }

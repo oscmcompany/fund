@@ -22,17 +22,17 @@ use crate::common::market::trade_bars::{TradeBar, TradeConditions, TradeFold};
 use crate::common::market::{DollarVolume, Price, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::order::{MarkoutRead, OrderSequence};
-use crate::common::playbook::Played;
+use crate::common::playbook::{HorizonsHeld, Played};
 use crate::common::risk::{Limits, NameLosses, ReadsTallied, TargetDecided};
 pub use crate::common::standing::Standing;
 use crate::common::standing::{
     BookFlattened, HaltCause, SessionEnding, SessionHalted, backstop_at, backstop_due,
 };
-use crate::common::strategy::Decide;
+use crate::common::strategy::{Decide, Paper};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 use crate::common::viability::{
-    CoverageRead, Fees, Gross, IsoLine, IsoLineRefusal, ModeledFees, ViabilityRead, ViabilityTally,
+    CoverageRead, Fees, Gross, IsoLine, IsoLineRefusal, ViabilityRead, ViabilityTally,
 };
 use crate::execution::{CachedTradability, JournalFailure, Patience, ReconcileFailure, flatten};
 use crate::journal::Journal;
@@ -46,7 +46,9 @@ mod minute;
 mod resume;
 
 pub use minute::{MinuteTape, MinuteUnread, MinuteWait, MinuteWaitRefusal};
-pub use resume::{coverage, coverage_from_fills, last_closes, resumed, warm};
+pub use resume::{
+    Carried, ResumedMarkout, carried, coverage, coverage_from_fills, last_closes, resumed, warm,
+};
 
 use decide::{DeferredFillRead, StaleWarnings};
 use live::{LiveFold, Streamed};
@@ -251,8 +253,12 @@ pub struct Session<D: Decide> {
     standing: Standing,
     /// The last attempt at closing every position through the broker, once it has run; the session decides nothing after.
     flattened: Option<BookFlattened>,
-    /// What the session's decisions priced and admitted.
+    /// What this run's decisions priced and admitted.
     viability: ViabilityTally,
+    /// What the session's earlier runs priced and admitted, as `resume` carried their journaled tallies in.
+    carried: ViabilityTally,
+    /// What the strategy held to its horizons as last journaled, journaled again only once it changes.
+    held_journaled: HorizonsHeld,
     /// The last decision journaled, which a read's decision is journaled only when it differs from.
     last_journaled: Option<TargetDecided>,
     /// The reads whose decision repeated the last one journaled, and those skipped as stale, since the last tally
@@ -331,6 +337,8 @@ impl<D: Decide> Session<D> {
             standing: Standing::Trading,
             flattened: None,
             viability: ViabilityTally::default(),
+            carried: ViabilityTally::default(),
+            held_journaled: HorizonsHeld::default(),
             last_journaled: None,
             tallied: ReadsTallied::default(),
             stale_warnings: StaleWarnings::default(),
@@ -342,8 +350,9 @@ impl<D: Decide> Session<D> {
     }
 
     /// The session's viability reading from the `opened` book and every fill since the open, one source for both its
-    /// gross, the closing book's worth at fresh prices less the open's or why it is unvalued, and its fees, read against
-    /// the iso-line at the daily target of the open's worth and `trade_size`, or the per-name limit without one.
+    /// gross, the closing book's worth at fresh prices less the open's or why it is unvalued, and its fees, modeled on
+    /// the account `paper` attests and unmeasured on a live one, read against the iso-line at the daily target of the
+    /// open's worth and `trade_size`, or the per-name limit without one. Its tally adds the earlier runs' it carried.
     pub fn viability(
         &self,
         now: DateTime<Utc>,
@@ -351,6 +360,7 @@ impl<D: Decide> Session<D> {
         opened: &Book,
         fills: &[Fill],
         coverage: CoverageRead,
+        paper: Option<Paper>,
     ) -> Result<ViabilityRead, ViabilityUnread> {
         let closing = fills
             .iter()
@@ -366,13 +376,49 @@ impl<D: Decide> Session<D> {
             IsoLine::of_capital(self.opening, trade_size).map_err(ViabilityUnread::IsoLine)?;
         Ok(ViabilityRead::new(
             SessionDate::at(self.open),
-            self.viability,
+            self.carried.combine(self.viability),
             coverage,
             gross,
-            Fees::Modeled(ModeledFees::of_fills(&self.cost.fees(), fills)),
+            Fees::of_account(paper, &self.cost.fees(), fills),
             iso_line,
             None,
         ))
+    }
+
+    /// Carries in what the session's earlier runs left, as `carried` folded it from their records: the strategy keeps
+    /// what they held to its horizons, the viability reading adds their tally, and the fold reads their markouts left
+    /// unread. Assumes the session has folded nothing yet, so each markout is queued ahead of the fold's clock.
+    pub fn resume(&mut self, carried: Carried) {
+        let (horizons, tally, markouts) = carried.into_parts();
+        self.strategy.resume(&horizons);
+        self.held_journaled = horizons;
+        self.carried = tally;
+        for markout in markouts {
+            let (symbol, filled, horizon) = markout.into_parts();
+            self.live.mark(symbol, filled, horizon);
+        }
+    }
+
+    /// Journals this run's own tally of what its decisions priced and admitted, which a later run of the session carries.
+    pub fn journal_viability_tallied(
+        &self,
+        now: DateTime<Utc>,
+        journal: &mut Journal,
+    ) -> std::io::Result<()> {
+        journal.append(now, Observation::ViabilityTallied(self.viability))
+    }
+
+    /// Journals what the strategy holds to its horizons once it differs from what was last journaled; a refused write
+    /// is logged and tried again at the next decision.
+    fn journal_held(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
+        let held = self.strategy.horizons_held();
+        if held == self.held_journaled {
+            return;
+        }
+        match journal.append(now, Observation::HorizonsHeld(held.clone())) {
+            Ok(()) => self.held_journaled = held,
+            Err(error) => tracing::error!(%error, "Horizons held were not journaled"),
+        }
     }
 
     /// Journals the reads whose decision repeated the last one journaled and those skipped as stale since the last
@@ -668,7 +714,7 @@ mod tests {
         OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
-    use crate::common::strategy::{Decided, Decision, Exercised, Paper, Strategy, Target, Trigger};
+    use crate::common::strategy::{Decided, Decision, Exercised, Strategy, Target, Trigger};
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
     use crate::common::viability::Coverage;
@@ -973,12 +1019,47 @@ mod tests {
                     Coverage::Session,
                     crate::common::viability::CoverageSource::Journal,
                 ),
+                Some(Paper::attested()),
             )
             .unwrap();
         assert_eq!(
             reading.gross(),
             &Gross::Valued(Cash::from_units(10 * DOLLAR))
         );
+    }
+
+    /// On a live account the same fills read the same gross, and the fees are unmeasured, so the reading has no net.
+    #[test]
+    fn test_a_live_viability_reading_has_no_net_until_fees_are_read() {
+        use crate::common::book::Side;
+        let bought = spy_fill("14:05:02", Side::Buy, 700_000_000);
+        let session = session(
+            TimeDelta::minutes(1),
+            Book::funded(Cash::from_units(3_000 * DOLLAR)),
+        );
+        let opened = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let fills = [bought, spy_fill("19:58:01", Side::Sell, 701_000_000)];
+        let read = |paper| {
+            session
+                .viability(
+                    at("20:00:00"),
+                    None,
+                    &opened,
+                    &fills,
+                    CoverageRead::new(
+                        Coverage::Session,
+                        crate::common::viability::CoverageSource::Journal,
+                    ),
+                    paper,
+                )
+                .unwrap()
+        };
+        let live = read(None);
+        assert_eq!(
+            (live.gross(), live.net()),
+            (&Gross::Valued(Cash::from_units(10 * DOLLAR)), None)
+        );
+        assert!(read(Some(Paper::attested())).net().is_some());
     }
 
     /// A run resumes the session when the day's journal holds another run's opening, written through the journal;
@@ -1459,6 +1540,140 @@ mod tests {
             session.book.position(&aaa),
             Position::from_units(99_900_099)
         );
+    }
+
+    /// A run restarted within the session carries what the stopped run journaled: it keeps the position that run held
+    /// to its horizon rather than selling it at its first decision, as a run carrying nothing does, adds that run's
+    /// tally to its own, and reads the markout that run ended unread once the fold passes it.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_restart_resumes_an_open_horizon_position_and_a_pending_markout() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::{DecisionQuote, FillId, OrderFilled};
+
+        let aaa = Symbol::new("AAA").unwrap();
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(10_010_000, funded);
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let (mut stopped_journal, stopped_directory) = journal();
+        let mut stopped = forecasting_session(TimeDelta::minutes(15), "14:09:00");
+        stopped
+            .on_read(
+                &|| at("14:10:01"),
+                &fixtures::read_when("AAA", at("14:10:00"), 1.0, touch),
+                &CachedTradability::new(&broker),
+                &mut stopped_journal,
+            )
+            .await
+            .unwrap();
+        stopped
+            .journal_viability_tallied(at("14:10:10"), &mut stopped_journal)
+            .unwrap();
+        // Fills the stopped run read late: one whose markout its stop ended unread before the horizon, one due before
+        // the restart, and one a run between them read after it was ended.
+        let fill = |id: &str, filled_at: &str| {
+            OrderFilled::new(
+                ClientOrderId::new(stopped_journal.run_id(), 0),
+                FillId::new(id.to_string()),
+                at(filled_at),
+                Shares::from_units(33_300_033),
+                Price::from_ticks(10_010_000).unwrap(),
+            )
+        };
+        let markout = |filled: &OrderFilled, marked| {
+            Observation::MarkoutRead(MarkoutRead::new(
+                filled,
+                MarkoutHorizon::from_seconds(60),
+                marked,
+            ))
+        };
+        let ended = Marked::Ended {
+            ended_at: at("14:10:10"),
+            ending: SessionEnding::StoppedTrading,
+        };
+        let (late, early, read) = (
+            fill("late", "14:10:05"),
+            fill("early", "14:09:00"),
+            fill("read", "14:10:05"),
+        );
+        for observation in [
+            Observation::OrderFilled(late.clone()),
+            markout(&late, ended),
+            Observation::OrderFilled(early.clone()),
+            markout(&early, ended),
+            Observation::OrderFilled(read.clone()),
+            markout(&read, ended),
+            markout(&read, Marked::Read { quote: touch }),
+        ] {
+            stopped_journal.append(at("14:10:10"), observation).unwrap();
+        }
+        let held = stopped.book.clone();
+        assert_eq!(held.position(&aaa), Position::from_units(99_900_099));
+        // The order records are journaled at the wall clock, so the stopped run's lines are read from every session.
+        let lines: Vec<ReadLine> = stopped_journal
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .flat_map(|session| stopped_journal.session_lines(session).unwrap())
+            .collect();
+        let restart = |carried: Option<Carried>| {
+            let mut session = forecasting_session(TimeDelta::minutes(15), "14:09:00");
+            session.book = held.clone();
+            if let Some(carried) = carried {
+                session.resume(carried);
+            }
+            session
+        };
+        let started = at("14:10:30");
+        let (restarted_journal, restarted_directory) = journal();
+        let carried = carried(&lines, restarted_journal.run_id(), started);
+        assert_eq!(carried.coverage(), Coverage::Session);
+        assert_eq!(
+            carried
+                .clone()
+                .into_parts()
+                .2
+                .iter()
+                .map(|resumed| (resumed.symbol().clone(), resumed.filled().fill_id().clone()))
+                .collect::<Vec<_>>(),
+            [(aaa.clone(), FillId::new("late".to_string()))]
+        );
+        let decide_after = async |mut session: Session<_>| {
+            let (mut journal, directory) = journal();
+            session
+                .on_read(
+                    &|| at("14:10:41"),
+                    &fixtures::read_when("AAA", at("14:10:40"), 0.0, touch),
+                    &CachedTradability::new(&broker),
+                    &mut journal,
+                )
+                .await
+                .unwrap();
+            let events = journaled(&directory);
+            std::fs::remove_dir_all(&directory).unwrap();
+            (session, events.contains(&"order_submitted"))
+        };
+        let (_, sold_without) = decide_after(restart(None)).await;
+        assert!(sold_without);
+        let (mut resumed, sold) = decide_after(restart(Some(carried))).await;
+        assert!(!sold);
+        assert_eq!(resumed.viability.admitted_count(), 0);
+        assert_eq!(resumed.carried.admitted_count(), 1);
+        assert_eq!(resumed.markouts(), []);
+        resumed.tick(at("14:11:30"));
+        let markouts = resumed.markouts();
+        assert_eq!(
+            markouts
+                .iter()
+                .map(|markout| (
+                    markout.fill_id().clone(),
+                    matches!(markout.marked(), Marked::Read { .. })
+                ))
+                .collect::<Vec<_>>(),
+            [(FillId::new("late".to_string()), true)]
+        );
+        std::fs::remove_dir_all(&stopped_directory).unwrap();
+        std::fs::remove_dir_all(&restarted_directory).ok();
     }
 
     /// A read released in the receive that also took the stream's loss reads its name as unquoted since the loss, not
@@ -2728,6 +2943,129 @@ mod tests {
                         "ask_size": 1_000_000
                     }})
                 ),
+            ]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A strategy buying one AAPL share from flat and selling it once held, as the paper account's noise playbook trades
+    /// a name the fold only watches.
+    struct RoundTrip;
+
+    impl Strategy for RoundTrip {
+        fn decide(&self, _: &MarketState, book: &Book) -> Target {
+            let aapl = Symbol::new("AAPL").unwrap();
+            match book.position(&aapl).units() {
+                0 => Target::new(BTreeMap::from([(aapl, Shares::whole(1).unwrap())])),
+                _ => Target::new(BTreeMap::<Symbol, Shares>::new()),
+            }
+        }
+    }
+
+    /// A paper entry into a name the fold only watches, as every name of the paper universe is since index funds go
+    /// unranked, keys its exit by the trailing spread the fold measured, so the refit costs the exit's fill.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_paper_exit_of_a_watched_name_is_costed_by_the_refit() {
+        let aapl = Symbol::new("AAPL").unwrap();
+        let quoted = |when: &str| {
+            Quote::new(
+                aapl.clone(),
+                at(when),
+                Price::from_ticks(250_000_000).unwrap(),
+                Price::from_ticks(250_020_000).unwrap(),
+                Shares::whole(1).unwrap(),
+                Shares::whole(1).unwrap(),
+            )
+            .unwrap()
+        };
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(250_020_000, funded.clone());
+        let mut session = session_of(
+            RoundTrip,
+            SessionSettings::new(
+                DecisionInterval::FiveMinute,
+                Limits::new(
+                    Cash::from_units(10_000 * DOLLAR),
+                    Cash::from_units(5_000 * DOLLAR),
+                    Cash::from_units(1_000 * DOLLAR),
+                    Cash::from_units(1_000 * DOLLAR),
+                    TimeDelta::minutes(15),
+                )
+                .unwrap(),
+                Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+                Staleness::new(TimeDelta::minutes(5)).unwrap(),
+                MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+                OpeningSettle::new(TimeDelta::zero()).unwrap(),
+            ),
+            vec![aapl.clone()],
+            funded,
+            Cash::from_units(10_000 * DOLLAR),
+            NameLosses::default(),
+            (at("14:00:00"), NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+        );
+        // The fold trades nothing and watches AAPL, as the trader's fold of the paper universe does.
+        let date = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 7).unwrap());
+        session.live = live_fold(&session.calendar, date, &[]);
+        let (mut journal, directory) = journal();
+        let tape = Scripted::default();
+        tape.file(print_of(&aapl, at("14:04:30"), 250_010_000, 1, ' '));
+        tape.file(print_of(&aapl, at("14:09:30"), 250_010_000, 1, ' '));
+        session.stream_quote(&quoted("14:04:40"));
+        session
+            .advance_unstreamed(&|| at("14:05:02"), &tape, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(session.book.position(&aapl).units(), 1_000_000);
+        *broker.ticks.lock().unwrap() = 250_000_000;
+        session.stream_quote(&quoted("14:09:40"));
+        session
+            .advance_unstreamed(&|| at("14:10:02"), &tape, &broker, &mut journal)
+            .await
+            .unwrap();
+        assert_eq!(session.book.position(&aapl).units(), 0);
+        session.flush_pending_fills(&broker, &mut journal).await;
+        let mut lines: Vec<ReadLine> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .flat_map(|path| read(&std::fs::read_to_string(path).unwrap()))
+            .collect();
+        lines.sort_by_key(|line| match line {
+            ReadLine::Read(read) => read.sequence(),
+            ReadLine::Unreadable { line, .. } => panic!("line {line} unreadable"),
+        });
+        let costed = crate::common::cost::refit::costed(&[(date, lines)], &BTreeSet::new());
+        assert_eq!(
+            costed.fills(),
+            [crate::common::cost::refit::CostedFill::new(
+                aapl,
+                crate::common::market::quote_bars::Spread::from_ticks(20_000),
+                PerShare::from_millionths(10_000).unwrap(),
+            )]
+        );
+        assert_eq!(
+            costed
+                .uncosted()
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect::<Vec<_>>(),
+            [(crate::common::cost::refit::Uncosted::Increasing, 1)]
+        );
+        let entries: Vec<serde_json::Value> = journaled(&directory)
+            .iter()
+            .zip(payloads(&directory))
+            .filter(|(kind, _)| **kind == "order_submitted")
+            .map(|(_, payload)| payload["entry_spread"].clone())
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                serde_json::json!({"exercised": 20_000}),
+                serde_json::json!("reducing")
             ]
         );
         std::fs::remove_dir_all(&directory).unwrap();

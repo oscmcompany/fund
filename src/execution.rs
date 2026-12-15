@@ -2866,6 +2866,8 @@ mod tests {
                 | Observation::BookFlattened(_)
                 | Observation::ViabilityRead(_)
                 | Observation::ReadsTallied(_)
+                | Observation::HorizonsHeld(_)
+                | Observation::ViabilityTallied(_)
                 | Observation::NamesWatched(_)
                 | Observation::StreamSubscribed(_)
                 | Observation::StreamResubscribed(_)
@@ -2888,7 +2890,8 @@ mod tests {
                 | Observation::EquityObserved(_)
                 | Observation::CapitalFlowsRead(_)
                 | Observation::LedgerFolded(_)
-                | Observation::LedgerRefused(_) => None,
+                | Observation::LedgerRefused(_)
+                | Observation::LiveRecordRead(_) => None,
             })
             .unwrap();
         assert_eq!(

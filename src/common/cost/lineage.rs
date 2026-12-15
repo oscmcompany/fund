@@ -17,20 +17,24 @@ use super::refit::{
 use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::monoid::Monoid;
+use crate::common::risk::SinceSchema;
 use crate::common::time::SessionDate;
 
 /// How a playbook names the cost model every decision is priced with.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "CostRuleFields")]
+#[serde(try_from = "CostRuleFields")]
 pub enum CostRule {
-    /// Exactly this version, whatever refits store after it.
+    /// Exactly this version, whatever refits store after it: the override that rolls the priced version back.
     Pinned(CostPin),
-    /// The newest version a verified chain of refits reaches from this root; the operator approves the lineage and the
-    /// fit method, never each version.
+    /// The newest version a verified chain of refits reaches from this root: the override that rolls the root back.
     Lineage { root: CostPin },
+    /// The newest version a verified chain of refits reaches from the root derived under `name`, the newer of its
+    /// newest uploaded version and its newest recorded root; the operator approves the lineage and the fit method,
+    /// never each version or root.
+    Derived { name: ModelName },
 }
 
-/// The rule a playbook's `[cost]` table states beside its pin, the exact pin when it states none.
+/// The rule a playbook's `[cost]` table states, the exact pin when it states none.
 #[derive(
     Debug,
     Clone,
@@ -51,36 +55,114 @@ pub enum Follow {
     #[default]
     Pin,
     Lineage,
+    DerivedLineage,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CostRuleFields {
     name: ModelName,
-    version: NonZeroU32,
-    sha256: Digest,
+    version: Option<NonZeroU32>,
+    sha256: Option<Digest>,
     #[serde(default)]
     follow: Follow,
 }
 
-impl From<CostRuleFields> for CostRule {
-    fn from(fields: CostRuleFields) -> Self {
-        let pin = CostPin::new(CostKey::new(fields.name, fields.version), fields.sha256);
-        match fields.follow {
-            Follow::Pin => Self::Pinned(pin),
-            Follow::Lineage => Self::Lineage { root: pin },
+/// Why a `[cost]` table was refused: a rule that names its version without both its number and digest, or a derived
+/// root stated beside a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CostRuleRefusal {
+    #[error("`follow = \"{follow}\"` names its version by both `version` and `sha256`")]
+    Unpinned { follow: Follow },
+    #[error(
+        "`follow = \"{}\"` derives its root, so it states no `version` or `sha256`",
+        Follow::DerivedLineage
+    )]
+    PinnedDerivation,
+}
+
+impl TryFrom<CostRuleFields> for CostRule {
+    type Error = CostRuleRefusal;
+
+    fn try_from(fields: CostRuleFields) -> Result<Self, Self::Error> {
+        let pin =
+            |version, sha256| CostPin::new(CostKey::new(fields.name.clone(), version), sha256);
+        match (fields.follow, fields.version, fields.sha256) {
+            (Follow::Pin, Some(version), Some(sha256)) => Ok(Self::Pinned(pin(version, sha256))),
+            (Follow::Lineage, Some(version), Some(sha256)) => Ok(Self::Lineage {
+                root: pin(version, sha256),
+            }),
+            (Follow::DerivedLineage, None, None) => Ok(Self::Derived { name: fields.name }),
+            (follow @ (Follow::Pin | Follow::Lineage), None, Some(_) | None)
+            | (follow @ (Follow::Pin | Follow::Lineage), Some(_), None) => {
+                Err(CostRuleRefusal::Unpinned { follow })
+            }
+            (Follow::DerivedLineage, Some(_), Some(_) | None)
+            | (Follow::DerivedLineage, None, Some(_)) => Err(CostRuleRefusal::PinnedDerivation),
         }
     }
 }
 
-impl CostRule {
-    /// The version the rule starts from: the pinned version, or the lineage's root, which refits fold forward from.
+/// The verified chain length past which a derived lineage's chosen version is recorded as its root, which bounds the
+/// versions and journals a boot reads to verify the chain.
+pub const REROOTING_LENGTH: u32 = 20;
+
+/// A verified version the trader recorded as the root a derived lineage starts from, with the length of the chain that
+/// verified it; stored beside the version it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CostRooted {
+    root: CostPin,
+    length: NonZeroU32,
+}
+
+/// Why a stored root record was not read, with its cause or the version it names in place of the one it is stored
+/// beside.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RootedRefusal {
+    #[error("the root record is unreadable: {cause}")]
+    Unreadable { cause: String },
+    #[error("the root record stored beside {} names {}", .stored.directory(), .named.directory())]
+    Elsewhere { stored: CostKey, named: CostKey },
+}
+
+impl CostRooted {
     pub fn root(&self) -> &CostPin {
-        match self {
-            Self::Pinned(pin) => pin,
-            Self::Lineage { root } => root,
+        &self.root
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("a root record serializes to JSON")
+    }
+
+    /// Reads the root record stored beside `key`, refused unless it names that version.
+    pub fn decode(key: &CostKey, bytes: &[u8]) -> Result<Self, RootedRefusal> {
+        let rooted: Self =
+            serde_json::from_slice(bytes).map_err(|error| RootedRefusal::Unreadable {
+                cause: error.to_string(),
+            })?;
+        match rooted.root.key() == key {
+            true => Ok(rooted),
+            false => Err(RootedRefusal::Elsewhere {
+                stored: key.clone(),
+                named: rooted.root.key().clone(),
+            }),
         }
     }
+}
+
+/// Whether a run's chosen version was recorded as the root its lineage derives next, or why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Rerooting {
+    /// The playbook states its root or its version, so the trader records none.
+    Stated,
+    /// The verified chain holds no more than `REROOTING_LENGTH` versions, so its root stands.
+    Within,
+    /// The chosen version was recorded as the root.
+    Recorded,
+    /// The chosen version was owed recording as the root and was not.
+    Unrecorded { cause: String },
 }
 
 /// What the session journals hold that a lineage is checked against: every run that journaled a readable line, by the
@@ -174,11 +256,14 @@ fn cost_record(observation: Observation) -> Option<CostRecord> {
         | Observation::ViabilityRead(_)
         | Observation::DriftRead(_)
         | Observation::ReadsTallied(_)
+        | Observation::HorizonsHeld(_)
+        | Observation::ViabilityTallied(_)
         | Observation::MarkoutRead(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_)
+        | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => None,
     }
 }
@@ -288,30 +373,69 @@ pub enum AncestorCause {
 
 /// The newest-first read of a lineage's stored versions: on through the root, then below it through every version
 /// written in the root's session or after, any of which may be an ancestor whose runs the root carries, ending at the
-/// first written before; a root that names no session ends the read there. Assumes versions are numbered in the order
-/// they were written.
+/// first written before; a root that names no session ends the read there. A derived root is the first version read
+/// that was uploaded or recorded as a root. Assumes versions are numbered in the order they were written.
 #[derive(Debug, Clone)]
 pub struct LineageRead {
-    root: CostPin,
+    root: ReadRoot,
     session: Option<SessionDate>,
+}
+
+/// The root a read walks to: stated, or derived from the versions it reads and the newest recorded root, if any.
+#[derive(Debug, Clone)]
+enum ReadRoot {
+    Stated(CostPin),
+    Derived { rooted: Option<CostPin> },
 }
 
 impl LineageRead {
     pub fn new(root: &CostPin) -> Self {
         Self {
-            root: root.clone(),
+            root: ReadRoot::Stated(root.clone()),
             session: None,
+        }
+    }
+
+    /// The read of a lineage whose root is the newer of its newest uploaded version and `rooted`, the newest version
+    /// recorded as a root.
+    pub fn derived(rooted: Option<CostPin>) -> Self {
+        Self {
+            root: ReadRoot::Derived { rooted },
+            session: None,
+        }
+    }
+
+    /// The root the read walks to, `None` while a derived root is not yet read.
+    pub fn root(&self) -> Option<&CostPin> {
+        match &self.root {
+            ReadRoot::Stated(root) => Some(root),
+            ReadRoot::Derived { .. } => None,
         }
     }
 
     /// Takes the next older version, `key` stored as `bytes`.
     pub fn step(&mut self, key: &CostKey, bytes: &[u8]) -> Step {
-        let written = match CostModel::origin(bytes) {
+        let origin = CostModel::origin(bytes);
+        let root = match &self.root {
+            ReadRoot::Stated(root) => root.clone(),
+            ReadRoot::Derived { rooted } => {
+                let derived = match (rooted, &origin) {
+                    (Some(rooted), _) if rooted.key().version() >= key.version() => rooted.clone(),
+                    (Some(_) | None, Ok(Origin::Uploaded)) => CostPin::of(key.clone(), bytes),
+                    (Some(_) | None, Ok(Origin::Refitted(_) | Origin::Unlinked(_)) | Err(_)) => {
+                        return Step::Continue;
+                    }
+                };
+                self.root = ReadRoot::Stated(derived.clone());
+                derived
+            }
+        };
+        let written = match origin {
             Ok(Origin::Refitted(folding)) => Some(folding.session),
             Ok(Origin::Unlinked(folding)) => Some(folding.session),
             Ok(Origin::Uploaded) | Err(_) => None,
         };
-        match key.version().cmp(&self.root.key().version()) {
+        match key.version().cmp(&root.key().version()) {
             std::cmp::Ordering::Greater => Step::Continue,
             std::cmp::Ordering::Equal => {
                 self.session = written;
@@ -435,13 +559,16 @@ impl Walk {
 }
 
 /// The version a run prices with, journaled at its start so a replay opens the same bytes: the rule's root, the version
-/// chosen, how many versions the verified chain holds with the root, and how it was walked.
+/// chosen, how many versions the verified chain holds with the root, how it was walked, and whether the chosen version
+/// was recorded as the next root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostModelFollowed {
     root: CostPin,
     chosen: CostPin,
     length: NonZeroU32,
     chain: Chain,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    rerooting: SinceSchema<Rerooting>,
 }
 
 impl CostModelFollowed {
@@ -452,7 +579,16 @@ impl CostModelFollowed {
             chosen: pin.clone(),
             length: NonZeroU32::MIN,
             chain: Chain::Pinned,
+            rerooting: SinceSchema::Recorded(Rerooting::Stated),
         }
+    }
+
+    pub fn root(&self) -> &CostPin {
+        &self.root
+    }
+
+    pub fn rerooting(&self) -> &SinceSchema<Rerooting> {
+        &self.rerooting
     }
 
     pub fn chosen(&self) -> &CostPin {
@@ -485,6 +621,21 @@ impl Followed {
 
     pub fn model(&self) -> &CostModel {
         &self.model
+    }
+
+    /// The record of the chosen version as the lineage's next root, owed once the verified chain holds more than
+    /// `REROOTING_LENGTH` versions.
+    pub fn rooted(&self) -> Option<CostRooted> {
+        (self.record.length.get() > REROOTING_LENGTH).then(|| CostRooted {
+            root: self.record.chosen.clone(),
+            length: self.record.length,
+        })
+    }
+
+    /// The lineage as followed, journaled with `rerooting`.
+    pub fn rerooted(mut self, rerooting: Rerooting) -> Self {
+        self.record.rerooting = SinceSchema::Recorded(rerooting);
+        self
     }
 
     /// The newest-first walk of the verified chain for a refit in `today`, whose reach is where the refit's reading of
@@ -616,6 +767,7 @@ pub fn follow(
             refusals,
             unreached,
         },
+        rerooting: SinceSchema::Recorded(Rerooting::Stated),
     };
     Ok(Followed {
         record,
@@ -951,6 +1103,7 @@ mod tests {
             assert_eq!(Follow::from_str(&follow.to_string()), Ok(follow));
         }
         assert_eq!(Follow::Lineage.to_string(), "lineage");
+        assert_eq!(Follow::DerivedLineage.to_string(), "derived_lineage");
     }
 
     /// The exact pin reads as it always has; the same table with `follow = "lineage"` names a root, and any other rule
@@ -976,10 +1129,209 @@ mod tests {
         );
         let lineage = table("follow = \"lineage\"").unwrap();
         assert_eq!(lineage, CostRule::Lineage { root: pin.clone() });
-        assert_eq!(lineage.root(), &pin);
-        assert_eq!(CostRule::Pinned(pin.clone()).root(), &pin);
         assert!(table("follow = \"newest\"").is_err());
         assert!(table("follow = \"lineage\"\nwindow = 5").is_err());
+    }
+
+    /// A derived lineage names only the model, and states no version or digest; a pin or a stated root without both is
+    /// refused, and the development playbook's stated root reads as before.
+    #[test]
+    fn test_a_cost_table_derives_its_root_only_when_it_says_so() {
+        #[derive(Debug, Deserialize)]
+        struct Table {
+            cost: CostRule,
+        }
+        let table = |text: &str| {
+            toml::from_str::<Table>(&format!("[cost]\n{text}"))
+                .map(|table| table.cost)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            table("follow = \"derived_lineage\"\nname = \"by_name\""),
+            Ok(CostRule::Derived { name: name() })
+        );
+        let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let stated = table(&format!(
+            "follow = \"lineage\"\nname = \"by_name\"\nversion = 2\nsha256 = \"{digest}\""
+        ));
+        assert_eq!(
+            stated,
+            Ok(CostRule::Lineage {
+                root: CostPin::of(key(2), b"")
+            })
+        );
+        for derived_with_a_pin in [
+            "follow = \"derived_lineage\"\nname = \"by_name\"\nversion = 2".to_string(),
+            format!("follow = \"derived_lineage\"\nname = \"by_name\"\nsha256 = \"{digest}\""),
+        ] {
+            let refused = table(&derived_with_a_pin).unwrap_err();
+            assert!(
+                refused.contains(
+                    "`follow = \"derived_lineage\"` derives its root, so it states no `version` or `sha256`"
+                ),
+                "{refused}"
+            );
+        }
+        for (text, follow) in [
+            ("name = \"by_name\"".to_string(), "pin"),
+            (
+                "follow = \"lineage\"\nname = \"by_name\"\nversion = 2".to_string(),
+                "lineage",
+            ),
+            (
+                format!("follow = \"pin\"\nname = \"by_name\"\nsha256 = \"{digest}\""),
+                "pin",
+            ),
+        ] {
+            let refused = table(&text).unwrap_err();
+            assert!(
+                refused.contains(&format!(
+                    "`follow = \"{follow}\"` names its version by both `version` and `sha256`"
+                )),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A derived read's root is the newest version uploaded or recorded as a root, whichever is newer, and none when
+    /// neither is stored.
+    #[test]
+    fn test_a_derived_read_roots_at_the_newer_of_the_newest_upload_and_root_record() {
+        let written = written(&[vec![vec![50_020_000]], vec![vec![50_016_000]]]);
+        assert_eq!(written.stored().len(), 3);
+        let derive = |rooted: Option<CostPin>, stored: &[(CostKey, Vec<u8>)]| {
+            let mut read = LineageRead::derived(rooted);
+            let steps: Vec<Step> = stored
+                .iter()
+                .rev()
+                .map(|(key, bytes)| read.step(key, bytes))
+                .collect();
+            (read.root().cloned(), steps)
+        };
+        assert_eq!(
+            derive(None, written.stored()),
+            (
+                Some(written.pin(0)),
+                vec![Step::Continue, Step::Continue, Step::End]
+            )
+        );
+        // A recorded root read below names its session, so the read goes on below it as below a stated one.
+        assert_eq!(
+            derive(Some(written.pin(1)), written.stored()),
+            (
+                Some(written.pin(1)),
+                vec![Step::Continue, Step::Continue, Step::Continue]
+            )
+        );
+        let mut uploaded_since = written.stored().to_vec();
+        uploaded_since.push((key(4), b"uploaded since".to_vec()));
+        // Unreadable bytes are no upload, so only a readable one becomes the root.
+        assert_eq!(
+            derive(Some(written.pin(1)), &uploaded_since).0,
+            Some(written.pin(1))
+        );
+        uploaded_since[3].1 = model().encode();
+        let (root, steps) = derive(Some(written.pin(1)), &uploaded_since);
+        assert_eq!(
+            (root, steps[0]),
+            (Some(CostPin::of(key(4), &uploaded_since[3].1)), Step::End)
+        );
+        assert_eq!(derive(None, &written.stored()[1..]).0, None);
+    }
+
+    /// A chain past `REROOTING_LENGTH` versions owes its chosen version as the next root, and following from that root
+    /// chooses the same version, owes nothing, and refits the next session into the same bytes as the whole chain does.
+    #[test]
+    fn test_a_long_chain_reroots_at_its_chosen_version_without_changing_the_refit() {
+        let sessions: Vec<Vec<Vec<i64>>> = (0..21)
+            .map(|day| vec![vec![50_020_000 - 1_000 * day]])
+            .collect();
+        let written = written(&sessions);
+        assert_eq!(written.stored().len(), 22);
+        let whole = follow(&root().1, written.stored(), &written.journaled()).unwrap();
+        assert_eq!(
+            (whole.record().chosen(), whole.record().length().get()),
+            (&written.pin(21), 22)
+        );
+        let through = |versions: usize| {
+            follow(
+                &root().1,
+                &written.stored()[..versions],
+                &written.journaled(),
+            )
+            .unwrap()
+            .rooted()
+            .map(|rooted| rooted.root().clone())
+        };
+        assert_eq!((through(20), through(21)), (None, Some(written.pin(20))));
+        let rooted = whole.rooted().unwrap();
+        let encoded: serde_json::Value = serde_json::from_slice(&rooted.encode()).unwrap();
+        assert_eq!(
+            (&encoded["root"]["version"], &encoded["length"]),
+            (&serde_json::json!(22), &serde_json::json!(22))
+        );
+        assert_eq!(
+            CostRooted::decode(&key(22), &rooted.encode()),
+            Ok(rooted.clone())
+        );
+        assert_eq!(
+            CostRooted::decode(&key(21), &rooted.encode()),
+            Err(RootedRefusal::Elsewhere {
+                stored: key(21),
+                named: key(22)
+            })
+        );
+        let mut read = LineageRead::derived(Some(rooted.root().clone()));
+        for (key, bytes) in written.stored().iter().rev() {
+            match read.step(key, bytes) {
+                Step::Continue => {}
+                Step::End => break,
+            }
+        }
+        assert_eq!(read.root(), Some(&written.pin(21)));
+        let rerooted = follow(&written.pin(21), written.stored(), &written.journaled()).unwrap();
+        assert_eq!(
+            (rerooted.record().chosen(), rerooted.record().length().get()),
+            (&written.pin(21), 1)
+        );
+        assert_eq!(rerooted.rooted(), None);
+        assert_eq!(rerooted.model(), whole.model());
+        let next = run_lines(run(99), &[50_012_000]);
+        let read = vec![journal(21, &written.sessions()[20]), journal(22, &next)];
+        let refit = |followed: &Followed| {
+            let reach = followed.walk(session(22)).reach(&read);
+            wrote(refit_on(followed, written.stored(), reach, &read, 22).unwrap()).bytes
+        };
+        assert_eq!(refit(&rerooted), refit(&whole));
+    }
+
+    /// The rerooting is journaled on the follow record, and a record journaled before it decodes as predating it.
+    #[test]
+    fn test_the_follow_record_journals_its_rerooting() {
+        let written = written(&[vec![vec![50_020_000]]]);
+        let followed = follow(&root().1, written.stored(), &written.journaled())
+            .unwrap()
+            .rerooted(Rerooting::Within);
+        let mut journaled = serde_json::to_value(followed.record()).unwrap();
+        assert_eq!(
+            journaled["rerooting"],
+            serde_json::json!({"outcome": "within"})
+        );
+        journaled.as_object_mut().unwrap().remove("rerooting");
+        assert_eq!(
+            serde_json::from_value::<CostModelFollowed>(journaled)
+                .unwrap()
+                .rerooting(),
+            &SinceSchema::Predated
+        );
+        let unrecorded = serde_json::to_value(Rerooting::Unrecorded {
+            cause: "exists".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            unrecorded,
+            serde_json::json!({"outcome": "unrecorded", "cause": "exists"})
+        );
     }
 
     /// The journals hold every run that journaled a readable line and the pin of each refit they recorded, and
@@ -1207,6 +1559,7 @@ mod tests {
                 chosen: rooted,
                 length: NonZeroU32::MIN,
                 chain: Chain::Pinned,
+                rerooting: SinceSchema::Recorded(Rerooting::Stated),
             }
         );
     }

@@ -66,6 +66,9 @@ enum HaltRuleName {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldHalts {
     Declared(HaltRule),
+    /// A pause no resumption code closes ends at the first firm quote after a print of the name, and at nothing else:
+    /// a paused name reopens with a print, firm quotes can stand through the pause before it, and no model's labels
+    /// declare a span to hold the fold to.
     Unforecast,
 }
 
@@ -492,8 +495,9 @@ mod tests {
         assert_eq!(halt.printed(instant(41), rule), None);
     }
 
-    /// With no declared rule a pause no resumption code closes holds through a firm quote ten minutes into it, a
-    /// five-minute silence reads as trading, and a declared rule folds as itself.
+    /// With no declared rule a pause no resumption code closes holds through a firm quote ten minutes into it and ends
+    /// at the first firm quote after a print, a five-minute silence reads as trading, and a declared rule folds as
+    /// itself.
     #[test]
     fn test_an_unforecast_fold_holds_an_unresumed_pause_and_reads_no_silence() {
         let mut paused = NameHalt::default();
@@ -505,6 +509,22 @@ mod tests {
         assert_eq!(
             paused.at(instant(600), FoldHalts::Unforecast),
             HaltState::Halted(HaltSignal::Condition)
+        );
+        assert_eq!(paused.printed(instant(4_000), FoldHalts::Unforecast), None);
+        assert_eq!(
+            paused.at(instant(4_000), FoldHalts::Unforecast),
+            HaltState::Halted(HaltSignal::Condition)
+        );
+        assert_eq!(
+            paused.firm_quote(instant(4_001), FoldHalts::Unforecast),
+            Ended {
+                code: Some(Span::new(instant(0), instant(4_001))),
+                silence: None
+            }
+        );
+        assert_eq!(
+            paused.at(instant(4_001), FoldHalts::Unforecast),
+            HaltState::Trading
         );
         let mut quiet = NameHalt::default();
         quiet.printed(instant(0), FoldHalts::Unforecast);

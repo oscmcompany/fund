@@ -86,12 +86,18 @@ fn line(run: u128, digit: char, sequence: u64, time: &str, observation: Observat
 
 /// Runs `queries` over Monday's journal of `lines`, exported to parquet as the host ships it, returning each output line.
 fn read(lines: &[ReadLine], queries: &str) -> Vec<String> {
+    read_journals(&[(JournalKey::new(Host::Trader, monday()), lines)], queries)
+}
+
+/// Runs `queries` over each of `journals`, its lines exported to parquet under its key, returning each output line.
+fn read_journals(journals: &[(JournalKey, &[ReadLine])], queries: &str) -> Vec<String> {
     let directory = std::env::temp_dir().join(format!("books-{}", uuid::Uuid::new_v4()));
     let records = directory.join("records");
-    let key = JournalKey::new(Host::Trader, monday());
-    let path = records.join(ObjectKey::path(&Key::from(key)));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, fund::storage::journal::encode(&key, lines).unwrap()).unwrap();
+    for (key, lines) in journals {
+        let path = records.join(ObjectKey::path(&Key::from(*key)));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, fund::storage::journal::encode(key, lines).unwrap()).unwrap();
+    }
     let script = format!("SET TimeZone = 'UTC';\n{}\n{queries}\n", pointed(&records));
     let output = Command::new("duckdb")
         .args(["-csv", "-noheader", "-c", &script])
@@ -275,6 +281,50 @@ fn test_the_books_read_in_dollars_once_per_flow_with_the_price_derived() {
             "2027-01-04,1155.000000000000,21:00,to_the_close",
             "flow-1,journal,2027-01-02,15:00,1050.000000000000,positive,21:00",
             "2027-01-04,2027-01-04,11.550000,1050.000000000000,100.0,11550000,[]",
+        ]
+    );
+}
+
+/// An operator's backfill of a session no run observed reads in the equity view beside a run's observation, each named
+/// by its producer, the backfill under the session it backfills rather than the one it was written in.
+#[test]
+fn test_equity_holds_an_operator_backfill_beside_a_run_observation() {
+    let tuesday = SessionDate::from_date(NaiveDate::from_ymd_opt(2027, 1, 5).unwrap());
+    let observed = EquityObserved::new(
+        tuesday,
+        dollars(1200),
+        "2027-01-05T21:00:00Z".parse().unwrap(),
+        SessionEnding::ToTheClose,
+    );
+    let backfilled = EquityObserved::backfilled(
+        monday(),
+        dollars(1155),
+        "2027-01-05T15:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    let record = |time: &str, observation| {
+        let record = Record::new(
+            RunId::new(uuid::Uuid::from_u128(5)),
+            NonZeroU64::new(1).unwrap(),
+            format!("2027-01-05T{time}Z").parse().unwrap(),
+            None,
+            observation,
+        );
+        vec![read_one(1, &record.encode())]
+    };
+    let trader = record("21:00:00", Observation::EquityObserved(observed));
+    let operator = record("15:00:00", Observation::EquityObserved(backfilled));
+    assert_eq!(
+        read_journals(
+            &[
+                (JournalKey::new(Host::Trader, tuesday), &trader),
+                (JournalKey::operator(tuesday), &operator),
+            ],
+            "SELECT session, equity, strftime(observed_at, '%H:%M'), ending, producer FROM equity ORDER BY session;"
+        ),
+        [
+            "2027-01-04,1155.000000000000,21:00,backfilled,operator",
+            "2027-01-05,1200.000000000000,21:00,to_the_close,trader",
         ]
     );
 }

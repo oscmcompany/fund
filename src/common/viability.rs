@@ -16,6 +16,7 @@ use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind, FeeRegime, Liq
 use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
 use crate::common::market::{DollarVolume, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally};
+use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
 
 /// The least and greatest floor among the candidates a session priced; producer: `PricedCost::floor`, the cost model's
@@ -195,17 +196,38 @@ impl Monoid for ModeledFees {
     }
 }
 
-/// Where a session's fees came from; the paper account charges none, so they are modeled, not charged.
+/// Where a session's fees came from: modeled on the paper account, which charges none, or unmeasured on a live
+/// account until its charges are read off it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fees {
     Modeled(ModeledFees),
+    Unmeasured(FeesUnmeasured),
+}
+
+/// Why a session's fees were not measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum FeesUnmeasured {
+    /// The live account charges fees, and the trader does not yet read them off its activities.
+    LiveChargesUnread,
 }
 
 impl Fees {
-    fn total(&self) -> Cash {
+    /// The fees of `fills` on the account `paper` attests, or a live account's when it attests none: the cost model's
+    /// `regime` modeled on paper, unmeasured on a live account.
+    pub fn of_account(paper: Option<Paper>, regime: &FeeRegime, fills: &[Fill]) -> Self {
+        match paper {
+            Some(_) => Self::Modeled(ModeledFees::of_fills(regime, fills)),
+            None => Self::Unmeasured(FeesUnmeasured::LiveChargesUnread),
+        }
+    }
+
+    /// The fees' total, `None` when they were not measured.
+    fn total(&self) -> Option<Cash> {
         match self {
-            Self::Modeled(modeled) => modeled.total,
+            Self::Modeled(modeled) => Some(modeled.total),
+            Self::Unmeasured(_) => None,
         }
     }
 }
@@ -448,12 +470,14 @@ impl ViabilityRead {
         self.coverage.coverage
     }
 
-    /// The gross less the fees, the net per session the target is read against; `None` when the gross is unvalued.
+    /// The gross less the fees, the net per session the target is read against; `None` when the gross is unvalued or
+    /// the fees unmeasured.
     pub fn net(&self) -> Option<Cash> {
         match &self.gross {
-            Gross::Valued(gross) => {
-                Some(Cash::from_units(gross.units() - self.fees.total().units()))
-            }
+            Gross::Valued(gross) => self
+                .fees
+                .total()
+                .map(|fees| Cash::from_units(gross.units() - fees.units())),
             Gross::Unvalued(_) => None,
         }
     }
@@ -816,5 +840,87 @@ mod tests {
             ],
         );
         assert_eq!(fees.total(), cash(6_000_000));
+    }
+
+    /// The paper account's fees are the regime's model of its fills, and a live account's are unmeasured by cause.
+    #[test]
+    fn test_the_account_states_whether_fees_are_modeled() {
+        use crate::common::market::Price;
+        let regime = FeeRegime::CommissionFree {
+            regulatory: crate::common::cost::fees::RegulatoryFees::new(
+                crate::common::market::Dollars::from_millionths(0),
+                per_share(3),
+            )
+            .unwrap(),
+        };
+        let sold = Fill::new(
+            "2026-03-02T15:00:00Z".parse().unwrap(),
+            Symbol::new("AAA").unwrap(),
+            crate::common::book::Side::Sell,
+            Shares::whole(2).unwrap(),
+            Price::from_ticks(10_000_000).unwrap(),
+            DollarVolume::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            Fees::of_account(
+                Some(Paper::attested()),
+                &regime,
+                std::slice::from_ref(&sold)
+            )
+            .total(),
+            Some(cash(6_000_000))
+        );
+        assert_eq!(
+            Fees::of_account(None, &regime, &[sold]),
+            Fees::Unmeasured(FeesUnmeasured::LiveChargesUnread)
+        );
+    }
+
+    /// A live account's reading keeps its gross and tally but has no net and so no reach, and journals the cause.
+    #[test]
+    fn test_unmeasured_fees_leave_the_net_unmeasured() {
+        let line = IsoLine::new(cash(20), DollarVolume::from_units(100)).unwrap();
+        let two = ViabilityTally {
+            admitted: 2,
+            ..ViabilityTally::default()
+        };
+        let session = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let reading = ViabilityRead::new(
+            session,
+            two,
+            CoverageRead::new(Coverage::Session, CoverageSource::Journal),
+            Gross::Valued(cash(30)),
+            Fees::Unmeasured(FeesUnmeasured::LiveChargesUnread),
+            line,
+            None,
+        );
+        assert_eq!(
+            (reading.gross(), reading.net(), reading.reach()),
+            (&Gross::Valued(cash(30)), None, None)
+        );
+        let written = serde_json::to_value(&reading).unwrap();
+        assert_eq!(
+            (&written["fees"], &written["net"]),
+            (
+                &serde_json::json!({"unmeasured": {"cause": "live_charges_unread"}}),
+                &serde_json::Value::Null
+            )
+        );
+        assert_eq!(
+            serde_json::from_value::<ViabilityRead>(written).unwrap(),
+            reading
+        );
+    }
+
+    /// A reading journaled before fees could be unmeasured still decodes, its modeled fees netted as before.
+    #[test]
+    fn test_a_reading_journaled_with_modeled_fees_still_decodes() {
+        let journaled = r#"{"session":"2026-03-02","tally":{"floor":null,"threshold":null,"admitted":2,"expected":"0"},"coverage":{"coverage":"session","source":"journal"},"gross":{"valued":"30"},"fees":{"modeled":{"total":"6","unpriced":{}}},"net":"24","iso_line":{"target":"20","trade_size":"100"},"reach":{"trades":2},"capacity":null}"#;
+        let reading: ViabilityRead = serde_json::from_str(journaled).unwrap();
+        assert_eq!(
+            (reading.net(), reading.reach()),
+            (Some(cash(24)), Some(Reach::Trades(2)))
+        );
     }
 }

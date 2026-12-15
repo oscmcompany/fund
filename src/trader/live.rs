@@ -12,13 +12,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 pub use self::markout::CapturedFillRead;
 use self::markout::{FillReadQueue, MarkoutQueue};
-use crate::common::decision::read_trailing_spread;
 pub use crate::common::fold::arrival::LateKind as Late;
 use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag};
 use crate::common::fold::lettered::{self, LetteredQuote, TickRefusal};
 use crate::common::fold::order::TapeKey;
 use crate::common::fold::read::Read;
 use crate::common::fold::{EventFold, FoldEvent, FoldRefusal, refused_outside_session_before_open};
+use crate::common::laboratory::entry::trailing_spread;
 use crate::common::market::quote_bars::Spread;
 use crate::common::market::quote_conditions::{QuoteClass, QuoteLetters};
 use crate::common::market::ticks::{Millionths, RefusedCasts};
@@ -592,15 +592,13 @@ impl LiveFold {
         &self.fold
     }
 
-    /// The trailing spread a decision at `at` measures for `symbol` off its trigger, read from the fold as it stands, at
-    /// `at` or the latest instant folded when later; none when unmeasured or the name holds no standing touch.
-    pub fn trailing_spread(&self, symbol: &Symbol, at: DateTime<Utc>) -> Option<Spread> {
-        let at = self
-            .fold
-            .folded_through()
-            .map_or(at, |folded| folded.max(at));
-        let read = self.fold.read(symbol, at).ok()?;
-        read_trailing_spread(&read, &read.touch().standing()?)
+    /// The trailing spread a decision measures for `symbol` off its trigger, the value a read of it would hold, from
+    /// the fold as it stands; measured for a name the fold only watches too, and none before its first valid quote or
+    /// while it holds no standing touch.
+    pub fn trailing_spread(&self, symbol: &Symbol) -> Option<Spread> {
+        let touch = self.fold.touch(symbol).standing()?;
+        let basis_points = self.fold.mean_spread(symbol)?;
+        trailing_spread(basis_points, touch.bid().ticks() + touch.ask().ticks())
     }
 
     /// The quotes a decision's orders journal, the fold's touches with the stream's loss applied.
@@ -1515,8 +1513,8 @@ mod tests {
         );
     }
 
-    /// A name off the decision's trigger reads its trailing spread from the fold as it stands, even at a decision
-    /// instant behind what the fold has folded through, and a name the fold does not trade reads none.
+    /// A name off the decision's trigger reads its trailing spread from the fold as it stands, and a name the fold has
+    /// folded no quote for reads none.
     #[test]
     fn test_a_name_off_the_trigger_reads_its_trailing_spread_from_the_fold() {
         let mut live = LiveFold::new(fold());
@@ -1526,10 +1524,29 @@ mod tests {
             |_| {},
         );
         assert_eq!(
-            live.trailing_spread(&symbol("AAA"), at("13:59:59")),
+            live.trailing_spread(&symbol("AAA")),
             Some(Spread::from_ticks(10_000))
         );
-        assert_eq!(live.trailing_spread(&symbol("ZZZ"), at("13:59:59")), None);
+        assert_eq!(live.trailing_spread(&symbol("ZZZ")), None);
+    }
+
+    /// A name the fold only watches, as an index fund the ranking leaves out, measures its trailing spread from the
+    /// quotes folded for it, though it is never read.
+    #[test]
+    fn test_a_watched_name_measures_its_trailing_spread() {
+        let mut live = LiveFold::new(fold());
+        live.receive(
+            vec![
+                quote("BBB", at("14:00:00"), 1000),
+                quote("BBB", at("14:00:01"), 1000),
+            ],
+            at("14:00:05"),
+            |_| {},
+        );
+        assert_eq!(
+            live.trailing_spread(&symbol("BBB")),
+            Some(Spread::from_ticks(10_000))
+        );
     }
 
     /// A markout due before the stream is lost reads the touch in force at its instant, even when the loss is learned

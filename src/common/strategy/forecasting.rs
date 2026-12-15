@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Position, Side};
 use crate::common::cost::admission::Admitted;
@@ -16,8 +17,9 @@ use crate::common::monoid::Tally;
 use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger};
 
 /// Until when an open position is held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Until {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Until {
     Instant(DateTime<Utc>),
     /// Held to the session's end, where the trader's flatten closes it.
     Close,
@@ -41,14 +43,70 @@ impl Until {
     }
 }
 
-/// One name's open position: the shares entered under the admission that licensed them, until when it is held, and
-/// whether it still tops up to them, which it does only until the name's next read that does not renew it.
+/// One name's open position: the shares entered, until when it is held, and whether it still tops up to them under
+/// the admission that licensed them, which it does only until the name's next read that does not renew it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Opened {
+enum Opened {
+    ToppingUp {
+        shares: Shares,
+        admitted: Admitted,
+        until: Until,
+    },
+    /// Keeping what the book holds on `side`, as after a read that did not renew it or in a run that resumed it.
+    Keeping {
+        shares: Shares,
+        side: Side,
+        until: Until,
+    },
+}
+
+impl Opened {
+    fn shares(&self) -> Shares {
+        match self {
+            Self::ToppingUp { shares, .. } | Self::Keeping { shares, .. } => *shares,
+        }
+    }
+
+    fn side(&self) -> Side {
+        match self {
+            Self::ToppingUp { admitted, .. } => admitted.side(),
+            Self::Keeping { side, .. } => *side,
+        }
+    }
+
+    fn until(&self) -> Until {
+        match self {
+            Self::ToppingUp { until, .. } | Self::Keeping { until, .. } => *until,
+        }
+    }
+
+    /// The position kept rather than topped up.
+    fn keeping(&self) -> Self {
+        Self::Keeping {
+            shares: self.shares(),
+            side: self.side(),
+            until: self.until(),
+        }
+    }
+}
+
+/// One name's position held to its horizon as journaled, so a later run of the session keeps it until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldToHorizon {
+    side: Side,
     shares: Shares,
-    admitted: Admitted,
     until: Until,
-    topping_up: bool,
+}
+
+/// Each name a strategy holds to its horizon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Held(BTreeMap<Symbol, HeldToHorizon>);
+
+impl Held {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Whether `held` is a holding on `side`.
@@ -67,18 +125,23 @@ fn held_want(decided: Decided, book: &Book, symbol: &Symbol, opened: &Opened) ->
         Ok(holding) => decided.keep(book, symbol.clone(), holding),
         Err(_) => decided,
     };
-    match (holds_on(held, opened.admitted.side()), opened.topping_up) {
-        (true, true) => {
+    match (holds_on(held, opened.side()), opened) {
+        (
+            true,
+            Opened::ToppingUp {
+                shares, admitted, ..
+            },
+        ) => {
             match decided
                 .clone()
-                .hold(book, symbol.clone(), opened.shares, opened.admitted.clone())
+                .hold(book, symbol.clone(), *shares, admitted.clone())
             {
                 Ok(holding) => holding,
                 // Unreachable while the side is checked and shorts are whole, but never exit on a refusal.
                 Err(_) => kept(decided),
             }
         }
-        (true, false) => kept(decided),
+        (true, Opened::Keeping { .. }) => kept(decided),
         (false, _) => decided,
     }
 }
@@ -94,8 +157,8 @@ pub enum Unentered {
 }
 
 /// Enters on admission for `horizon`, keeps until then, and lets the name go flat after; a refused read changes
-/// nothing already held. Open positions live only in memory, so every position this strategy did not open is exited
-/// at the next decision: one a resumed session finds, or one a fill made after its entry left `open`, as when an
+/// nothing already held. Every position this strategy neither opened nor resumed is exited at the next decision: one a
+/// resumed session finds that no earlier run's `held` names, or one a fill made after its entry left `open`, as when an
 /// unresolved order fills late.
 #[derive(Debug, Clone)]
 pub struct Forecasting {
@@ -141,7 +204,7 @@ impl Forecasting {
         // A read that does not renew the name stops its top-up, keeping what the book holds until the horizon.
         let decided = match self.open.get_mut(read.symbol()) {
             Some(opened) => {
-                opened.topping_up = false;
+                *opened = opened.keeping();
                 held_want(decided, decision.book, read.symbol(), opened)
             }
             None => decided,
@@ -173,11 +236,13 @@ impl Forecasting {
         // unfilled enters again under it.
         let held_on_side = holds_on(decision.book.position(&symbol), admitted.side());
         match self.open.get_mut(&symbol) {
-            Some(opened) if opened.admitted.side() == admitted.side() && held_on_side => {
+            Some(opened) if opened.side() == admitted.side() && held_on_side => {
                 let floor = admitted.floor();
-                opened.admitted = admitted;
-                opened.until = until;
-                opened.topping_up = true;
+                *opened = Opened::ToppingUp {
+                    shares: opened.shares(),
+                    admitted,
+                    until,
+                };
                 let renewed = held_want(decided, decision.book, &symbol, opened);
                 return renewed.priced(floor);
             }
@@ -212,11 +277,10 @@ impl Forecasting {
             Ok(entered) => {
                 self.open.insert(
                     symbol,
-                    Opened {
+                    Opened::ToppingUp {
                         shares,
                         admitted,
                         until,
-                        topping_up: true,
                     },
                 );
                 entered
@@ -232,7 +296,7 @@ impl Forecasting {
 impl Decide for Forecasting {
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         let now = decision.trigger.at();
-        self.open.retain(|_, opened| !opened.until.passed(now));
+        self.open.retain(|_, opened| !opened.until().passed(now));
         // Each open name the book holds on its side wants the size it entered while topping up, so a roll into it never
         // shrinks it, and what the book holds after; a name no longer open, or never opened, goes flat.
         let kept = self
@@ -255,6 +319,35 @@ impl Decide for Forecasting {
 
     fn horizon(&self, _: &MarketState) -> Option<Horizon> {
         Some(self.horizon)
+    }
+
+    /// Each name open, as a later run of the session resumes it.
+    fn held(&self) -> Held {
+        Held(
+            self.open
+                .iter()
+                .map(|(symbol, opened)| {
+                    let held = HeldToHorizon {
+                        side: opened.side(),
+                        shares: opened.shares(),
+                        until: opened.until(),
+                    };
+                    (symbol.clone(), held)
+                })
+                .collect(),
+        )
+    }
+
+    /// Keeps each name `held` names to its horizon, as an earlier run of the session held it, without topping it up
+    /// until a read renews it; a name already open is left as it is.
+    fn resume(&mut self, held: &Held) {
+        for (symbol, held) in &held.0 {
+            self.open.entry(symbol.clone()).or_insert(Opened::Keeping {
+                shares: held.shares,
+                side: held.side,
+                until: held.until,
+            });
+        }
     }
 }
 
@@ -495,5 +588,48 @@ mod tests {
         assert_eq!(holding, Holding::Long(Shares::from_units(99_900_099)));
         assert_eq!(renewed, fresh);
         assert_ne!(renewed, entered);
+    }
+
+    /// A run resuming the session keeps what an earlier run held to its horizon, at what the book holds and without
+    /// topping it up, until a read renews it or the horizon passes, where a run that resumed nothing exits it at once;
+    /// what is held is journaled as written here.
+    #[test]
+    fn test_a_resumed_run_keeps_what_an_earlier_run_held_to_its_horizon() {
+        let mut earlier = forecasting();
+        on_read(&mut earlier, &book(&[]), "AAA", 0, 1.0);
+        let held = earlier.held();
+        assert_eq!(
+            serde_json::to_value(&held).unwrap(),
+            serde_json::json!({
+                "AAA": {"side": "buy", "shares": 99_900_099, "until": {"instant": "2026-03-02T15:01:00Z"}}
+            })
+        );
+        let partial = book(&[("AAA", 49_950_049)]);
+        let mut resumed = forecasting();
+        resumed.resume(&held);
+        assert_eq!(resumed.held(), held);
+        let kept = Want::Keep(Holding::Long(Shares::from_units(49_950_049)));
+        assert_eq!(
+            on_read(&mut resumed, &partial, "BBB", 30, 0.0).wants()[&symbol("AAA")],
+            kept
+        );
+        let renewed = on_read(&mut resumed, &partial, "AAA", 40, 1.0);
+        assert!(
+            matches!(
+                renewed.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
+            ),
+            "{renewed:?}"
+        );
+        assert!(
+            !on_read(&mut resumed, &partial, "BBB", 101, 0.0)
+                .wants()
+                .contains_key(&symbol("AAA"))
+        );
+        assert!(
+            !on_read(&mut forecasting(), &partial, "BBB", 30, 0.0)
+                .wants()
+                .contains_key(&symbol("AAA"))
+        );
     }
 }

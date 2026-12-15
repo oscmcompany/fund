@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reconciles one host's EC2 instance, IAM and security group for a role and a profile, a scheduled role's start and stop
-# schedules, the archiver's archive bucket lifecycle rules, the researcher's profile bucket lifecycle rules, and the
-# host's alarms on its profile's paging topic.
+# schedules, the archiver's archive bucket lifecycle rules, the researcher's profile bucket lifecycle rules, the trader's
+# read-only daily-check role, and the host's alarms on its profile's paging topic.
 # Dry run unless --apply; a setting that cannot change in place is reported as drift and refused, never adopted.
 set -euo pipefail
 
@@ -93,8 +93,11 @@ NAME="fund-${ROLE}-${SLUG}"
 # One namespace per host, since PutMetricData can be conditioned on the namespace but not on dimensions.
 NAMESPACE="fund/${ROLE}/${PROFILE}"
 PROFILE_BUCKET="oscm-fund-${SLUG}"
-if [[ ${#NAME} -gt 54 ]]; then
-  echo "Error: \"$NAME\" is ${#NAME} characters; ${NAME}-scheduler would exceed IAM's 64" >&2
+# The longest IAM name derived from NAME: the trader's daily-check role, or every other role's scheduler role.
+LONGEST_SUFFIX="-scheduler"
+[[ "$ROLE" == trader ]] && LONGEST_SUFFIX="-daily-check"
+if [[ $((${#NAME} + ${#LONGEST_SUFFIX})) -gt 64 ]]; then
+  echo "Error: \"$NAME\" is ${#NAME} characters; ${NAME}${LONGEST_SUFFIX} would exceed IAM's 64" >&2
   exit 1
 fi
 
@@ -283,8 +286,9 @@ JSON
     ;;
   trader)
     # ListBucket on the profile bucket covers only the cost models, listed for the newest version, the trader's journals,
-    # listed so the refit reads only a shipped session, and the attribution file, listed so its absence reads as absence;
-    # a missing playbook still answers 403. A cost model is written only if absent, as the refit writes it.
+    # listed so the refit reads only a shipped session, the operator's, listed for the ledger's backfills, and the
+    # attribution file, listed so its absence reads as absence; a missing playbook still answers 403. A cost model is
+    # written only if absent, as the refit writes it.
     ROLE_STATEMENTS="$(cat <<JSON
     {"Sid": "ReadArchiveData", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${ARCHIVE_BUCKET}/data/equity/*"},
@@ -309,6 +313,11 @@ JSON
     {"Sid": "ListOwnJournals", "Effect": "Allow", "Action": ["s3:ListBucket"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
      "Condition": {"StringLike": {"s3:prefix": ["records/journal/producer=${ROLE}/*"]}}},
+    {"Sid": "ListOperatorJournals", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["records/journal/producer=operator/*"]}}},
+    {"Sid": "ReadOperatorJournals", "Effect": "Allow", "Action": ["s3:GetObject"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/records/journal/producer=operator/*"},
     {"Sid": "ReadPinnedModels", "Effect": "Allow", "Action": ["s3:GetObject"],
      "Resource": "arn:aws:s3:::${PROFILE_BUCKET}/configuration/models/*"},
     {"Sid": "ReadBackOwnRecords", "Effect": "Allow", "Action": ["s3:GetObject"],
@@ -362,6 +371,63 @@ JSON
 changed "put inline policy $ROLE on $NAME"
 if [[ "$APPLY" == true ]]; then
   aws iam put-role-policy --role-name "$NAME" --policy-name "$ROLE" --policy-document "$ROLE_POLICY"
+fi
+
+# The trader's morning check, `host/daily-check`, run by an operator or a cloud routine of this account that assumes
+# this role: it reads the trader's shipped records, alarms and run metrics, and lists the archive's daily bars for the
+# trading days, and nothing else. GetMetricStatistics takes no resource, and DescribeAlarms is granted alike so a
+# listing by name prefix is not refused.
+if [[ "$ROLE" == trader ]]; then
+  CHECK_ROLE="${NAME}-daily-check"
+  step "IAM role $CHECK_ROLE"
+  CHECK_TRUST="{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::${ACCOUNT_ID}:root\"},\"Action\":\"sts:AssumeRole\"}]}"
+  CHECK_DESCRIPTION="Reads what the $PROFILE trader shipped and its alarms for host/daily-check. Managed by host/provision-host."
+  if aws iam get-role --role-name "$CHECK_ROLE" >/dev/null 2>&1; then
+    CHECK_OWNER="$(aws iam list-role-tags --role-name "$CHECK_ROLE" --query "Tags[?Key=='fund-profile'].Value" --output text)"
+    if [[ -n "$CHECK_OWNER" && "$CHECK_OWNER" != "None" && "$CHECK_OWNER" != "$PROFILE" ]]; then
+      echo "Error: role $CHECK_ROLE belongs to profile $CHECK_OWNER, which shares this profile's slug" >&2
+      exit 1
+    fi
+    unchanged "role exists"
+    if [[ "$CHECK_OWNER" != "$PROFILE" ]]; then
+      changed "tag role with fund-profile=$PROFILE"
+      if [[ "$APPLY" == true ]]; then
+        aws iam tag-role --role-name "$CHECK_ROLE" --tags "Key=fund-profile,Value=$PROFILE"
+      fi
+    fi
+    changed "refresh trust policy and description"
+    if [[ "$APPLY" == true ]]; then
+      aws iam update-assume-role-policy --role-name "$CHECK_ROLE" --policy-document "$CHECK_TRUST"
+      aws iam update-role --role-name "$CHECK_ROLE" --description "$CHECK_DESCRIPTION" >/dev/null
+    fi
+  else
+    changed "create role"
+    if [[ "$APPLY" == true ]]; then
+      aws iam create-role --role-name "$CHECK_ROLE" --assume-role-policy-document "$CHECK_TRUST" \
+        --description "$CHECK_DESCRIPTION" --tags "Key=fund-profile,Value=$PROFILE" >/dev/null
+      aws iam wait role-exists --role-name "$CHECK_ROLE"
+    fi
+  fi
+  CHECK_POLICY="$(cat <<JSON
+{"Version": "2012-10-17", "Statement": [
+    {"Sid": "ReadTraderRecords", "Effect": "Allow", "Action": ["s3:GetObject"],
+     "Resource": ["arn:aws:s3:::${PROFILE_BUCKET}/records/journal/producer=trader/*",
+                  "arn:aws:s3:::${PROFILE_BUCKET}/records/logs/producer=trader/*"]},
+    {"Sid": "ListTraderRecords", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${PROFILE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["records/journal/producer=trader/*", "records/logs/producer=trader/*"]}}},
+    {"Sid": "ListArchivedSessions", "Effect": "Allow", "Action": ["s3:ListBucket"],
+     "Resource": "arn:aws:s3:::${ARCHIVE_BUCKET}",
+     "Condition": {"StringLike": {"s3:prefix": ["data/equity/stage=parsed/trades/provider=alpaca/interval=one_day/*"]}}},
+    {"Sid": "ReadAlarmsAndRunMetrics", "Effect": "Allow",
+     "Action": ["cloudwatch:DescribeAlarms", "cloudwatch:GetMetricStatistics"], "Resource": "*"}
+]}
+JSON
+)"
+  changed "put inline policy daily-check on $CHECK_ROLE"
+  if [[ "$APPLY" == true ]]; then
+    aws iam put-role-policy --role-name "$CHECK_ROLE" --policy-name daily-check --policy-document "$CHECK_POLICY"
+  fi
 fi
 
 # The archiver writes the archive, so its run owns the bucket's rules; raw objects are written in Deep Archive, and the

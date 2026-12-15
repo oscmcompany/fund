@@ -17,12 +17,14 @@ use crate::common::fold::market::MarketUniverseSize;
 use crate::common::fold::timing::{ForecastTiming, Horizon, ReadDelay};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
-use crate::common::learning::registry::{Digest, Model, ModelName, ModelPin};
+use crate::common::learning::registry::{
+    Digest, Manifest, Model, ModelName, ModelPin, TrainedUnder, TrainingRefusal,
+};
 use crate::common::learning::ridge::Ridge;
 use crate::common::market::state::MarketState;
 use crate::common::market::{DollarVolume, PRICE_SCALE, Shares, Symbol};
 use crate::common::storage::EntityTag;
-use crate::common::strategy::forecasting::Forecasting;
+use crate::common::strategy::forecasting::{Forecasting, Held};
 use crate::common::strategy::noise::Noise;
 use crate::common::strategy::{
     Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
@@ -275,6 +277,13 @@ pub enum PlayRefusal {
         name: ModelName,
         refusal: ModelRefusal,
     },
+    /// The entry reads a model under other conditions than its manifest records it was trained under.
+    #[error("the entry from {from} cannot read the model {name}: {refusal}")]
+    Untrained {
+        from: NaiveTime,
+        name: ModelName,
+        refusal: TrainingRefusal,
+    },
 }
 
 /// A pinned model opened from its bytes, by family.
@@ -289,6 +298,13 @@ impl OpenedModel {
         match self {
             Self::Ridge(_) => ScorerKind::Ridge,
             Self::Booster(_) => ScorerKind::Booster,
+        }
+    }
+
+    fn manifest(&self) -> &Manifest {
+        match self {
+            Self::Ridge(model) => model.manifest(),
+            Self::Booster(model) => model.manifest(),
         }
     }
 
@@ -556,6 +572,18 @@ impl Playbook {
                                     read: forecast.scorer,
                                 });
                             }
+                            model
+                                .manifest()
+                                .read_under(TrainedUnder::new(
+                                    forecast.read_delay,
+                                    forecast.halt_rule,
+                                    forecast.market_universe_size,
+                                ))
+                                .map_err(|refusal| PlayRefusal::Untrained {
+                                    from: entry.from,
+                                    name: forecast.model.clone(),
+                                    refusal,
+                                })?;
                             let model =
                                 model
                                     .forecast(forecast.calibration_slope)
@@ -680,6 +708,20 @@ impl Decide for Chosen {
             Self::Forecast(forecasting) => forecasting.horizon(state),
         }
     }
+
+    fn held(&self) -> Held {
+        match self {
+            Self::Flat | Self::Exercise(_) => Held::default(),
+            Self::Forecast(forecasting) => forecasting.held(),
+        }
+    }
+
+    fn resume(&mut self, held: &Held) {
+        match self {
+            Self::Flat | Self::Exercise(_) => {}
+            Self::Forecast(forecasting) => forecasting.resume(held),
+        }
+    }
 }
 
 /// A playbook's strategies by the Eastern time each starts trading.
@@ -687,6 +729,13 @@ impl Decide for Chosen {
 pub struct Played<S = Chosen> {
     roll_off: TimeDelta,
     stretches: Vec<(NaiveTime, S)>,
+}
+
+/// What every stretch of a played playbook held to a horizon after a decision, journaled whenever it changes so a run
+/// restarted within the session keeps those positions to their horizons rather than exiting them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HorizonsHeld {
+    stretches: BTreeMap<NaiveTime, Held>,
 }
 
 /// The stretch deciding at a clock: the Eastern time it starts trading, and how far its roll-off has gone, whole for the
@@ -711,6 +760,34 @@ impl<S> Played<S> {
     /// the last, and before any clock none does.
     pub fn stretch_at(&self, state: &MarketState) -> Option<Stretch> {
         self.indexed_stretch_at(state).map(|(_, stretch)| stretch)
+    }
+
+    /// What each stretch holds to a horizon, keyed by the Eastern time it starts trading, those holding nothing left out.
+    pub fn horizons_held(&self) -> HorizonsHeld
+    where
+        S: Decide,
+    {
+        HorizonsHeld {
+            stretches: self
+                .stretches
+                .iter()
+                .map(|(from, strategy)| (*from, strategy.held()))
+                .filter(|(_, held)| !held.is_empty())
+                .collect(),
+        }
+    }
+
+    /// Resumes what each stretch held as `horizons` journaled it, matched by the time the stretch starts trading, so a
+    /// stretch this playbook no longer holds resumes nothing.
+    pub fn resume(&mut self, horizons: &HorizonsHeld)
+    where
+        S: Decide,
+    {
+        for (from, strategy) in &mut self.stretches {
+            if let Some(held) = horizons.stretches.get(from) {
+                strategy.resume(held);
+            }
+        }
     }
 
     fn indexed_stretch_at(&self, state: &MarketState) -> Option<(usize, Stretch)> {
@@ -1348,6 +1425,78 @@ note = "Exercise the afternoon on paper"
         assert_eq!(
             playbook.play(&universe(), &BTreeMap::new(), Some(Paper::attested())),
             Err(PlayRefusal::Unopened { name })
+        );
+    }
+
+    /// A forecast entry plays its model only when the model's manifest records it was trained under the entry's read
+    /// delay, halt rule and market set; one trained reading 250ms after an event is refused under an entry reading at
+    /// 1000ms.
+    #[test]
+    fn test_a_forecast_entry_refuses_a_model_trained_under_other_conditions() {
+        use std::num::NonZeroU16;
+
+        use crate::common::fold::market::MarketUniverseSize;
+        use crate::common::journal::Commit;
+        use crate::common::learning::registry::{Inputs, ModelKey, Weights};
+        use crate::common::time::{SessionDate, SessionRange};
+
+        let text = format!(
+            "{}{}",
+            written(&[("09:30", "16:00", FORECAST)]),
+            pin("short_ridge")
+        );
+        let playbook = Playbook::parse(&text).unwrap();
+        let name = ModelName::new("short_ridge").unwrap();
+        let opened = |read_delay_milliseconds| {
+            let inputs = Inputs::new(&["quote_imbalance"]).unwrap();
+            let weights = Weights::<Ridge>::decode(
+                br#"{"inputs":["quote_imbalance"],"fitted":{"intercept":0.0,"coefficients":[1.0]}}"#,
+                &inputs,
+            )
+            .unwrap();
+            let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, 6).unwrap());
+            let manifest = Manifest::new(
+                ModelKey::new(name.clone(), NonZeroU32::MIN),
+                Commit::new("0123456789abcdef0123456789abcdef01234567").unwrap(),
+                RunId::new(uuid::Uuid::nil()),
+                SessionRange::single(session),
+                Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
+                TrainedUnder::new(
+                    ReadDelay::from_milliseconds(read_delay_milliseconds),
+                    "conditions_unresumed_pause_milliseconds=60000"
+                        .parse()
+                        .unwrap(),
+                    MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
+                ),
+                &weights,
+            )
+            .unwrap();
+            let model = Model::<Ridge>::open(
+                &manifest.pin(),
+                &inputs,
+                &manifest.encode(),
+                &weights.encode(),
+            )
+            .unwrap();
+            BTreeMap::from([(name.clone(), OpenedModel::Ridge(model))])
+        };
+        assert_eq!(
+            playbook
+                .play(&universe(), &opened(250), Some(Paper::attested()))
+                .err(),
+            Some(PlayRefusal::Untrained {
+                from: time(9, 30),
+                name: name.clone(),
+                refusal: TrainingRefusal::ReadDelay {
+                    trained: ReadDelay::from_milliseconds(250),
+                    entry: ReadDelay::from_milliseconds(1_000),
+                },
+            })
+        );
+        assert!(
+            playbook
+                .play(&universe(), &opened(1_000), Some(Paper::attested()))
+                .is_ok()
         );
     }
 

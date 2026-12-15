@@ -11,7 +11,8 @@ pub struct Series {
     readings: BTreeMap<SessionDate, Option<f64>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum SeriesRefusal {
     /// NaN, or beyond `READING_BOUND`, where sums and squares would stop being finite.
     #[error("the reading for {session} is out of range: {value}")]
