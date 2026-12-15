@@ -17,12 +17,13 @@ pub use ledger::{
     LedgerRow, Observer, UNIT_SCALE, Units, base_unit_value, fold,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::common::journal::{Observation, ReadLine};
 use crate::common::time::SessionDate;
+use crate::common::time::calendar::TradingCalendar;
 
 /// Why a session's books were not kept, as journaled; a run that journals one fails, which raises the host's alarm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -51,6 +52,19 @@ pub enum BooksRefusal {
     CalendarUnread { cause: String },
     #[error("{0}")]
     Ledger(LedgerRefusal),
+    /// No equity read for `session` while `equity_observed` lines did not read, one of which may hold it.
+    #[error("no equity read for {session}, and {} equity_observed lines did not read", .unreadable.len())]
+    EquityUnreadable {
+        session: SessionDate,
+        unreadable: Vec<EquityUnreadable>,
+    },
+}
+
+/// An `equity_observed` line that did not read, as written, and the session it was written in when that reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquityUnreadable {
+    written: Option<SessionDate>,
+    text: String,
 }
 
 /// Every external flow Alpaca reported for the account when read, oldest first.
@@ -66,47 +80,34 @@ pub struct LedgerRefused {
     cause: BooksRefusal,
 }
 
-/// What the ledger folds, read from the journals: each session's equity a run observed, each an operator backfilled,
-/// and every distinct flow a read reported, so two reads disagreeing over one id reach the fold to be refused.
+/// The equity the ledger folds, read from the journals: each session's a run observed and each an operator backfilled,
+/// keyed by the session each names, and every `equity_observed` line that did not read. Flows are never read from the
+/// journals, since only the broker's latest read retracts a cancelled or corrected one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournaledBooks {
     observed: BTreeMap<SessionDate, EquityObserved>,
     backfilled: BTreeMap<SessionDate, EquityObserved>,
-    flows: Vec<CapitalFlow>,
+    unreadable: Vec<EquityUnreadable>,
 }
 
 impl JournaledBooks {
-    /// Reads `session`'s trader journal, oldest line first: a later run's equity replaces an earlier one's, and an
-    /// operator's equity there is not read, since no run writes one.
-    pub fn read_trader(&mut self, session: SessionDate, lines: &[ReadLine]) {
-        for line in lines {
-            match typed(line) {
-                Some(Observation::EquityObserved(observed)) => match observed.observer() {
-                    Observer::Run(_) => {
-                        self.observed.insert(session, observed);
-                    }
-                    Observer::Operator(_) => {}
-                },
-                Some(Observation::CapitalFlowsRead(read)) => {
-                    for flow in read.flows {
-                        if !self.flows.contains(&flow) {
-                            self.flows.push(flow);
-                        }
-                    }
+    /// Reads a trader journal, oldest line first: a later run's equity replaces an earlier one's, and an operator's
+    /// equity there is not read, since no run writes one.
+    pub fn read_trader(&mut self, lines: &[ReadLine]) {
+        for observed in self.equity_lines(lines) {
+            match observed.observer() {
+                Observer::Run(_) => {
+                    self.observed.insert(observed.session(), observed);
                 }
-                Some(_) | None => {}
+                Observer::Operator(_) => {}
             }
         }
     }
 
-    /// Reads an operator's journal, oldest first: each backfill keyed by the session it names, a later replacing an
-    /// earlier; a run's equity there is not read, since no operator observes one.
+    /// Reads an operator's journal, oldest first: a later backfill replacing an earlier; a run's equity there is not
+    /// read, since no operator observes one.
     pub fn read_operator(&mut self, lines: &[ReadLine]) {
-        let equity = lines.iter().filter_map(|line| match typed(line) {
-            Some(Observation::EquityObserved(observed)) => Some(observed),
-            Some(_) | None => None,
-        });
-        for observed in equity {
+        for observed in self.equity_lines(lines) {
             match observed.observer() {
                 Observer::Operator(_) => {
                     self.backfilled.insert(observed.session(), observed);
@@ -116,6 +117,33 @@ impl JournaledBooks {
         }
     }
 
+    /// The equity `lines` hold, in order, each `equity_observed` line that did not read kept as unreadable.
+    fn equity_lines(&mut self, lines: &[ReadLine]) -> Vec<EquityObserved> {
+        let mut equity = Vec::new();
+        for line in lines {
+            match line {
+                ReadLine::Read(read) => match (read.event_type(), read.typed()) {
+                    (_, Ok(Observation::EquityObserved(observed))) => equity.push(observed),
+                    ("equity_observed", Ok(_) | Err(_)) => self.unreadable.push(EquityUnreadable {
+                        written: Some(read.session()),
+                        text: read.payload().to_string(),
+                    }),
+                    (_, Ok(_) | Err(_)) => {}
+                },
+                ReadLine::Unreadable { text, .. } => match line.observation() {
+                    Err(unread) if unread.event_type() == Some("equity_observed") => {
+                        self.unreadable.push(EquityUnreadable {
+                            written: None,
+                            text: text.clone(),
+                        })
+                    }
+                    Ok(_) | Err(_) => {}
+                },
+            }
+        }
+        equity
+    }
+
     /// Each session's equity: the one a run observed, else an operator's backfill, so a backfill never displaces a run.
     pub fn equity(&self) -> BTreeMap<SessionDate, EquityObserved> {
         let mut equity = self.backfilled.clone();
@@ -123,17 +151,72 @@ impl JournaledBooks {
         equity
     }
 
-    /// Every distinct flow read, in the order first read.
-    pub fn flows(&self) -> &[CapitalFlow] {
-        &self.flows
+    /// Refuses a backfill of `session` that a run's observation would displace.
+    pub fn backfillable(&self, session: SessionDate) -> Result<(), BackfillRefusal> {
+        match self.observed.get(&session) {
+            Some(observed) => Err(BackfillRefusal::RunObserved {
+                session,
+                observed_at: observed.observed_at(),
+            }),
+            None => Ok(()),
+        }
     }
-}
 
-/// The observation `line` holds, `None` when it does not read.
-fn typed(line: &ReadLine) -> Option<Observation> {
-    match line {
-        ReadLine::Read(line) => line.typed().ok(),
-        ReadLine::Unreadable { .. } => None,
+    /// Every backfilled session the fold does not read: one a run observed, or one `calendar` does not trade.
+    pub fn ignored_backfills(&self, calendar: &TradingCalendar) -> BTreeSet<SessionDate> {
+        self.backfilled
+            .keys()
+            .filter(|session| {
+                self.observed.contains_key(session) || !calendar.is_trading_day(**session)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// The unit ledger through `through` of `flows`, the broker's latest read, attributed by `attribution` and priced
+    /// by the journaled equity; a session missing equity while an `equity_observed` line did not read names that line.
+    pub fn fold(
+        &self,
+        attribution: &Attribution,
+        flows: &[CapitalFlow],
+        calendar: &TradingCalendar,
+        through: SessionDate,
+    ) -> Result<Ledger, BooksRefusal> {
+        let attributed = attribution
+            .attribute(flows)
+            .map_err(BooksRefusal::Unmatched)?;
+        match fold(
+            &attributed,
+            attribution.inception(),
+            &self.equity(),
+            calendar,
+            through,
+        ) {
+            Ok(ledger) => Ok(ledger),
+            Err(LedgerRefusal::EquityMissing { session }) => {
+                let unreadable: Vec<EquityUnreadable> = self
+                    .unreadable
+                    .iter()
+                    .filter(|line| match line.written {
+                        Some(written) => {
+                            written == session || written == session.plus_calendar_days(1)
+                        }
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                match unreadable.is_empty() {
+                    true => Err(BooksRefusal::Ledger(LedgerRefusal::EquityMissing {
+                        session,
+                    })),
+                    false => Err(BooksRefusal::EquityUnreadable {
+                        session,
+                        unreadable,
+                    }),
+                }
+            }
+            Err(refusal) => Err(BooksRefusal::Ledger(refusal)),
+        }
     }
 }
 
@@ -186,12 +269,21 @@ mod tests {
         TradingCalendar::new(sessions, SessionRange::new(day(1), day(31)).unwrap()).unwrap()
     }
 
-    /// The `sequence`th line of a run's journal holding `observation`.
+    /// The `sequence`th line of a run's journal holding `observation`, written at the 4th's close.
     fn line(sequence: u64, observation: Observation) -> ReadLine {
+        line_at(sequence, day(4).regular_close(), observation)
+    }
+
+    /// The `sequence`th line of a run's journal holding `observation`, written `at`.
+    fn line_at(
+        sequence: u64,
+        at: chrono::DateTime<chrono::Utc>,
+        observation: Observation,
+    ) -> ReadLine {
         let record = Record::new(
             RunId::new(uuid::Uuid::nil()),
             NonZeroU64::new(sequence).unwrap(),
-            day(4).regular_close(),
+            at,
             None,
             observation,
         );
@@ -239,30 +331,38 @@ mod tests {
     #[test]
     fn test_the_equity_is_the_sessions_last_observation() {
         let mut books = JournaledBooks::default();
-        books.read_trader(day(4), &[]);
+        books.read_trader(&[]);
         assert_eq!(equity_of(&books), []);
-        books.read_trader(
-            day(4),
-            &[
-                line(1, observed(day(4), 1000)),
-                line(2, observed(day(4), 1050)),
-            ],
-        );
+        books.read_trader(&[
+            line(1, observed(day(4), 1000)),
+            line(2, observed(day(4), 1050)),
+        ]);
         assert_eq!(equity_of(&books), [(day(4), 1050)]);
+    }
+
+    /// A close kept past Eastern midnight files the session's equity in the next day's journal, where it reads under
+    /// the session it names.
+    #[test]
+    fn test_the_equity_is_keyed_by_the_session_it_names() {
+        let mut books = JournaledBooks::default();
+        books.read_trader(&[line_at(
+            1,
+            day(5).midnight() + chrono::Duration::minutes(5),
+            observed(day(4), 1000),
+        )]);
+        let keys: Vec<SessionDate> = books.equity().keys().copied().collect();
+        assert_eq!(keys, [day(4)]);
     }
 
     /// A backfill fills only a session no run observed, and each producer's journal is read only for what it writes.
     #[test]
     fn test_a_backfill_fills_only_a_session_no_run_observed() {
         let mut books = JournaledBooks::default();
-        books.read_trader(
-            day(4),
-            &[
-                line(1, observed(day(4), 1050)),
-                line(2, backfilled(day(4), 9)),
-            ],
-        );
-        books.read_trader(day(5), &[line(1, backfilled(day(5), 9))]);
+        books.read_trader(&[
+            line(1, observed(day(4), 1050)),
+            line(2, backfilled(day(4), 9)),
+        ]);
+        books.read_trader(&[line(1, backfilled(day(5), 9))]);
         books.read_operator(&[
             line(1, backfilled(day(4), 1000)),
             line(2, backfilled(day(6), 1100)),
@@ -272,26 +372,156 @@ mod tests {
         assert_eq!(equity_of(&books), [(day(4), 1050), (day(6), 1200)]);
     }
 
-    /// Each read lists every flow ever reported, so a flow is folded once however many reads hold it, and two reads
-    /// disagreeing over one id are both kept for the fold to refuse.
+    /// The founders' attribution of each of `flows`, as id and founder, from inception on the 4th.
+    fn attribution(flows: &[(&str, &str)]) -> Attribution {
+        let mut text = "inception = 2027-01-04\n".to_string();
+        for (id, founder) in flows {
+            text.push_str(&format!(
+                "[[flow]]\nid = \"{id}\"\nfounder = \"{founder}\"\n"
+            ));
+        }
+        Attribution::parse(&text).unwrap()
+    }
+
+    /// The ledger folds the broker's latest read alone: `x-9`, journaled on the 4th and cancelled since, is not
+    /// deposited, so an attribution still naming it is refused, and `a-1`, re-reported with a later posting, neither
+    /// refuses as reported twice nor reads twice.
     #[test]
-    fn test_each_distinct_flow_is_kept_once() {
+    fn test_the_ledger_folds_only_the_latest_read_of_the_flows() {
+        let posted = |at: &str| {
+            let id = FlowId::new("a-1".to_string()).unwrap();
+            CapitalFlow::new(
+                id,
+                FlowKind::Deposit,
+                day(1),
+                Some(at.parse().unwrap()),
+                dollars(600),
+            )
+            .unwrap()
+        };
         let mut books = JournaledBooks::default();
-        books.read_trader(day(4), &[line(1, read(&[deposit("a-1", day(1), 600)]))]);
-        books.read_trader(
-            day(5),
-            &[line(
+        books.read_trader(&[
+            line(
                 1,
-                read(&[deposit("a-1", day(1), 600), deposit("b-1", day(5), 400)]),
-            )],
-        );
-        books.read_trader(day(6), &[line(1, read(&[deposit("b-1", day(5), 500)]))]);
-        let flows: Vec<(&str, i128)> = books
-            .flows()
+                read(&[posted("2027-01-01T15:00:00Z"), deposit("x-9", day(1), 50)]),
+            ),
+            line(2, observed(day(4), 1000)),
+        ]);
+        books.read_trader(&[
+            line(1, read(&[posted("2027-01-01T16:00:00Z")])),
+            line(2, observed(day(5), 1010)),
+        ]);
+        let latest = [posted("2027-01-01T16:00:00Z"), deposit("b-1", day(1), 400)];
+        let founders = [("a-1", "founder-a"), ("b-1", "founder-b")];
+        let stale = attribution(&[founders[0], founders[1], ("x-9", "founder-b")]);
+        match books.fold(&stale, &latest, &calendar(), day(5)) {
+            Err(BooksRefusal::Unmatched(unmatched)) => assert_eq!(
+                format!("{unmatched:?}"),
+                r#"Unmatched { unattributed: [], unknown: [FlowId("x-9")] }"#
+            ),
+            other => panic!("{other:?}"),
+        }
+        let ledger = match books.fold(&attribution(&founders), &latest, &calendar(), day(5)) {
+            Ok(Ledger::Folded(ledger)) => ledger,
+            other => panic!("{other:?}"),
+        };
+        let holdings: Vec<(&str, i128)> = ledger
+            .holdings()
             .iter()
-            .map(|flow| (flow.id().as_str(), flow.amount().units() / Cash::PER_DOLLAR))
+            .map(|(founder, units)| (founder.as_str(), units.millionths()))
             .collect();
-        assert_eq!(flows, [("a-1", 600), ("b-1", 400), ("b-1", 500)]);
+        assert_eq!(
+            holdings,
+            [("founder-a", 6_000_000), ("founder-b", 4_000_000)]
+        );
+    }
+
+    /// A session whose only `equity_observed` line does not read refuses the books naming that line, never as missing.
+    #[test]
+    fn test_an_unreadable_equity_line_is_carried_into_the_refusal() {
+        let written = day(5).regular_close();
+        let record = Record::new(
+            RunId::new(uuid::Uuid::nil()),
+            NonZeroU64::MIN,
+            written,
+            None,
+            observed(day(5), 1010),
+        )
+        .encode()
+        .replace(
+            r#""equity":"1010000000000000""#,
+            r#""equity":"newer shape""#,
+        );
+        let mut books = JournaledBooks::default();
+        books.read_trader(&[line(1, observed(day(4), 1000)), read_one(2, &record)]);
+        books.read_trader(&[line(3, observed(day(6), 1020))]);
+        assert_eq!(
+            books.fold(
+                &attribution(&[("a-1", "founder-a")]),
+                &[deposit("a-1", day(1), 600)],
+                &calendar(),
+                day(6)
+            ),
+            Err(BooksRefusal::EquityUnreadable {
+                session: day(5),
+                unreadable: vec![EquityUnreadable {
+                    written: Some(day(5)),
+                    text: r#"{"ending":"to_the_close","equity":"newer shape","observed_at":"2027-01-05T21:00:00Z","session":"2027-01-05"}"#
+                        .to_string(),
+                }],
+            })
+        );
+        let mut readable = JournaledBooks::default();
+        readable.read_trader(&[line(1, observed(day(4), 1000))]);
+        readable.read_trader(&[line(3, observed(day(6), 1020))]);
+        assert_eq!(
+            readable.fold(
+                &attribution(&[("a-1", "founder-a")]),
+                &[deposit("a-1", day(1), 600)],
+                &calendar(),
+                day(6)
+            ),
+            Err(BooksRefusal::Ledger(LedgerRefusal::EquityMissing {
+                session: day(5)
+            }))
+        );
+    }
+
+    /// A backfill of a session a run observed is refused with the run's instant, and one the fold does not read, a
+    /// run's session or a holiday, is named.
+    #[test]
+    fn test_a_backfill_a_run_displaces_is_refused_and_one_ignored_is_named() {
+        let mut books = JournaledBooks::default();
+        books.read_trader(&[line(1, observed(day(4), 1000))]);
+        assert_eq!(
+            books.backfillable(day(4)),
+            Err(BackfillRefusal::RunObserved {
+                session: day(4),
+                observed_at: "2027-01-04T21:00:00Z".parse().unwrap(),
+            })
+        );
+        assert_eq!(books.backfillable(day(5)), Ok(()));
+        books.read_operator(&[
+            line(1, backfilled(day(4), 9)),
+            line(2, backfilled(day(5), 1010)),
+            line(3, backfilled(day(18), 9)),
+        ]);
+        let holiday = {
+            let (open, close) = (
+                NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+            );
+            let sessions = (2..=31)
+                .map(day)
+                .filter(|session| !session.is_weekend() && *session != day(18))
+                .map(|session| TradingSession::new(session, open, close).unwrap())
+                .collect();
+            TradingCalendar::new(sessions, SessionRange::new(day(1), day(31)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            books.ignored_backfills(&holiday),
+            BTreeSet::from([day(4), day(18)])
+        );
     }
 
     /// The backfill's wire form: a run's ending is written as before, an operator's as `backfilled`, and each reads
@@ -337,6 +567,39 @@ mod tests {
                 written_at: early
             })
         );
+        assert_eq!(
+            EquityObserved::backfilled(day(9), dollars(1), day(12).midnight()),
+            Err(BackfillRefusal::Weekend { session: day(9) })
+        );
+        let off_the_close = written[1].replace("21:00:00Z", "20:00:00Z");
+        assert_eq!(
+            serde_json::from_str::<EquityObserved>(&off_the_close)
+                .unwrap_err()
+                .to_string(),
+            "a backfill of 2027-01-05 states 2027-01-05 20:00:00 UTC, not the session's regular close"
+        );
+        let early_run = written[0].replace("21:00:00Z", "20:00:00Z");
+        assert!(serde_json::from_str::<EquityObserved>(&early_run).is_ok());
+    }
+
+    /// The backfill's sources agree between strum and serde, so a later source lands beside today's typed one.
+    #[test]
+    fn test_backfill_names_agree_with_their_journaled_form() {
+        use strum::IntoEnumIterator;
+
+        let names: Vec<&str> = Backfill::iter().map(Into::into).collect();
+        assert_eq!(names, ["backfilled"]);
+        for backfill in Backfill::iter() {
+            assert_eq!(
+                serde_json::to_string(&backfill).unwrap(),
+                format!("\"{backfill}\"")
+            );
+            assert_eq!(backfill.to_string().parse(), Ok(backfill));
+            assert_eq!(
+                serde_json::from_str::<Backfill>(&format!("\"{backfill}\"")).unwrap(),
+                backfill
+            );
+        }
     }
 
     /// A day no run observed refuses the ledger folded from the trader's journals, and an operator's backfill of that
@@ -348,15 +611,9 @@ mod tests {
         let mut later = opening.to_vec();
         later.push(deposit("b-2", day(6), 110));
         let mut books = JournaledBooks::default();
-        books.read_trader(
-            day(4),
-            &[line(1, read(&opening)), line(2, observed(day(4), 1050))],
-        );
-        books.read_trader(day(5), &[]);
-        books.read_trader(
-            day(6),
-            &[line(1, read(&later)), line(2, observed(day(6), 1265))],
-        );
+        books.read_trader(&[line(1, read(&opening)), line(2, observed(day(4), 1050))]);
+        books.read_trader(&[]);
+        books.read_trader(&[line(1, read(&later)), line(2, observed(day(6), 1265))]);
         let attribution = Attribution::parse(
             "inception = 2027-01-04\n\
              [[flow]]\nid = \"a-1\"\nfounder = \"founder-a\"\n\
@@ -364,19 +621,12 @@ mod tests {
              [[flow]]\nid = \"b-2\"\nfounder = \"founder-b\"\n",
         )
         .unwrap();
-        let folded = |books: &JournaledBooks| {
-            let attributed = attribution.attribute(books.flows()).unwrap();
-            fold(
-                &attributed,
-                attribution.inception(),
-                &books.equity(),
-                &calendar(),
-                day(6),
-            )
-        };
+        let folded = |books: &JournaledBooks| books.fold(&attribution, &later, &calendar(), day(6));
         assert_eq!(
             folded(&books),
-            Err(LedgerRefusal::EquityMissing { session: day(5) })
+            Err(BooksRefusal::Ledger(LedgerRefusal::EquityMissing {
+                session: day(5)
+            }))
         );
         books.read_operator(&[line(1, backfilled(day(5), 1155))]);
         let ledger = match folded(&books) {

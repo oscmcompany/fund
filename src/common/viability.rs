@@ -368,11 +368,13 @@ pub enum Coverage {
     ResumedAt(DateTime<Utc>),
 }
 
-/// Where a run read its coverage: the day's journal, or the broker's fills when the journal did not read, with why.
+/// Where a run read its coverage: the day's journal, this host's journal alone when the shipped copies were not
+/// listed, or the broker's fills when no journal read, each with why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageSource {
     Journal,
+    LocalOnly { listing_unread: String },
     Fills { journal_unread: String },
 }
 

@@ -1,5 +1,5 @@
-//! The viability equation's economics half: the fee stream fee terms and capital earn against the costs of running
-//! the fund, and the assets it breaks even at, from a private parameters file whose values live in the launch Doc.
+//! The viability equation's economics half: the fee stream the fee terms earn on a capital against the costs of
+//! running the fund, and the assets it breaks even at, from a private file of those external terms alone.
 
 use std::collections::BTreeMap;
 
@@ -53,7 +53,7 @@ impl AnnualRate {
     }
 }
 
-/// The fund's fee terms, its annual costs by line and the capital the fees are charged on.
+/// The fund's fee terms and its annual costs by line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Economics {
     management_fee: AnnualRate,
@@ -61,13 +61,35 @@ pub struct Economics {
     performance_fee: AnnualRate,
     hurdle: AnnualRate,
     costs: BTreeMap<String, Cash>,
-    capital: Cash,
+}
+
+/// The capital fees are charged on, from nothing to `MAXIMUM_DOLLARS`, so its product with two rates fits an i128.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capital(Cash);
+
+/// A capital below nothing or past `MAXIMUM_DOLLARS`, with the cash read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a capital of {} dollars is outside 0 to {MAXIMUM_DOLLARS}", .cash.dollars())]
+pub struct CapitalRefusal {
+    pub cash: Cash,
+}
+
+impl Capital {
+    pub fn new(cash: Cash) -> Result<Self, CapitalRefusal> {
+        match (0..=i128::from(MAXIMUM_DOLLARS) * Cash::PER_DOLLAR).contains(&cash.units()) {
+            true => Ok(Self(cash)),
+            false => Err(CapitalRefusal { cash }),
+        }
+    }
+
+    pub fn cash(self) -> Cash {
+        self.0
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EconomicsFile {
-    capital_dollars: i64,
     management_fee_basis_points: i64,
     performance_fee_basis_points: i64,
     hurdle_basis_points: i64,
@@ -100,8 +122,8 @@ pub enum EconomicsRefusal {
 }
 
 impl Economics {
-    /// Reads the economics file's TOML: whole-dollar `capital_dollars`, the three rates in basis points and one
-    /// `[[cost]]` per annual cost line; any other key is refused.
+    /// Reads the economics file's TOML: the three rates in basis points and one `[[cost]]` per annual cost line; any
+    /// other key is refused.
     pub fn parse(text: &str) -> Result<Self, EconomicsRefusal> {
         let file: EconomicsFile =
             toml::from_str(text).map_err(|error| EconomicsRefusal::Unreadable {
@@ -139,7 +161,6 @@ impl Economics {
             hurdle: AnnualRate::from_basis_points(file.hurdle_basis_points)
                 .map_err(EconomicsRefusal::Rate)?,
             costs,
-            capital: dollars("capital_dollars", file.capital_dollars)?,
         })
     }
 
@@ -147,18 +168,14 @@ impl Economics {
         &self.costs
     }
 
-    pub fn capital(&self) -> Cash {
-        self.capital
-    }
-
     /// Every cost line's annual amount together.
     pub fn annual_costs(&self) -> Cash {
         Cash::from_units(self.costs.values().map(|cost| cost.units()).sum())
     }
 
-    /// The fees a year of `return_before_fees` on the stated capital earns, beside the year's costs.
-    pub fn fee_stream(&self, return_before_fees: AnnualRate) -> FeeStream {
-        let capital = self.capital.units();
+    /// The fees a year of `return_before_fees` on `capital` earns, beside the year's costs.
+    pub fn fee_stream(&self, capital: Capital, return_before_fees: AnnualRate) -> FeeStream {
+        let capital = capital.0.units();
         FeeStream {
             management: Cash::from_units(capital * self.management_fee.0 / RATE_SCALE),
             performance: Cash::from_units(
@@ -240,9 +257,8 @@ pub enum BreakEvenRefusal {
 mod tests {
     use super::*;
 
-    /// A synthetic file: $1,000,000 of capital, 1% and 10% over a 5% hurdle, and $40,000 and $20,000 of costs.
+    /// A synthetic file: 1% and 10% over a 5% hurdle, and $40,000 and $20,000 of costs.
     const SYNTHETIC: &str = r#"
-capital_dollars = 1000000
 management_fee_basis_points = 100
 performance_fee_basis_points = 1000
 hurdle_basis_points = 500
@@ -270,21 +286,80 @@ annual_dollars = 20000
         let names: Vec<&str> = economics.costs().keys().map(String::as_str).collect();
         assert_eq!(names, ["market data", "salaries"]);
         assert_eq!(economics.annual_costs(), dollars_of(60_000));
-        assert_eq!(economics.capital(), dollars_of(1_000_000));
+    }
+
+    fn capital_of(amount: i128) -> Capital {
+        Capital::new(dollars_of(amount)).unwrap()
     }
 
     /// At 15% a year: 1% of $1,000,000 is $10,000, and 10% of the 10% above the hurdle is another $10,000, so the
     /// fund nets -$40,000 against $60,000 of costs.
     #[test]
     fn test_the_fee_stream_is_management_plus_a_share_above_the_hurdle() {
-        let stream = Economics::parse(SYNTHETIC).unwrap().fee_stream(percent(15));
+        let stream = Economics::parse(SYNTHETIC)
+            .unwrap()
+            .fee_stream(capital_of(1_000_000), percent(15));
         assert_eq!(
             (stream.management(), stream.performance(), stream.costs()),
             (dollars_of(10_000), dollars_of(10_000), dollars_of(60_000))
         );
         assert_eq!(stream.net(), dollars_of(-40_000));
-        let below = Economics::parse(SYNTHETIC).unwrap().fee_stream(percent(3));
+        let below = Economics::parse(SYNTHETIC)
+            .unwrap()
+            .fee_stream(capital_of(1_000_000), percent(3));
         assert_eq!(below.performance(), Cash::default());
+    }
+
+    /// At exactly the 5% hurdle nothing is above it, so only the management fee is earned.
+    #[test]
+    fn test_a_return_at_the_hurdle_earns_no_performance_fee() {
+        let stream = Economics::parse(SYNTHETIC)
+            .unwrap()
+            .fee_stream(capital_of(1_000_000), percent(5));
+        assert_eq!(
+            (stream.management(), stream.performance()),
+            (dollars_of(10_000), Cash::default())
+        );
+        let above = Economics::parse(SYNTHETIC).unwrap().fee_stream(
+            capital_of(1_000_000),
+            AnnualRate::from_basis_points(501).unwrap(),
+        );
+        assert_eq!(above.performance(), dollars_of(10));
+    }
+
+    /// The capital is the ledger's, bounded so its fees stay exact: nothing and `MAXIMUM_DOLLARS` are held, a cent
+    /// below nothing and a dollar past the bound refused.
+    #[test]
+    fn test_a_capital_is_held_within_its_bounds() {
+        assert_eq!(
+            Capital::new(Cash::default()).map(Capital::cash),
+            Ok(Cash::default())
+        );
+        assert_eq!(
+            Capital::new(dollars_of(1_000_000_000_000)).map(Capital::cash),
+            Ok(dollars_of(1_000_000_000_000))
+        );
+        assert_eq!(
+            Capital::new(dollars_of(1_000_000_000_001)),
+            Err(CapitalRefusal {
+                cash: dollars_of(1_000_000_000_001)
+            })
+        );
+        let cent_short = Cash::from_units(-Cash::PER_DOLLAR / 100);
+        assert_eq!(
+            Capital::new(cent_short),
+            Err(CapitalRefusal { cash: cent_short })
+        );
+        let most = Economics::parse(&SYNTHETIC.replace(
+            "performance_fee_basis_points = 1000",
+            "performance_fee_basis_points = 10000",
+        ))
+        .unwrap()
+        .fee_stream(
+            capital_of(1_000_000_000_000),
+            AnnualRate::from_basis_points(1_000_000).unwrap(),
+        );
+        assert_eq!(most.performance(), dollars_of(99_950_000_000_000));
     }
 
     /// $60,000 of costs at 1% breaks even at $6,000,000; at 15% the fees earn 2% and it breaks even at $3,000,000.
@@ -310,7 +385,7 @@ annual_dollars = 20000
     #[test]
     fn test_break_even_rounds_up() {
         let economics = Economics::parse(
-            "capital_dollars = 0\nmanagement_fee_basis_points = 300\nperformance_fee_basis_points = 0\n\
+            "management_fee_basis_points = 300\nperformance_fee_basis_points = 0\n\
              hurdle_basis_points = 0\n[[cost]]\nname = \"hosting\"\nannual_dollars = 100\n",
         )
         .unwrap();
@@ -350,6 +425,82 @@ annual_dollars = 20000
             refused("hurdle_basis_points", "hurdle"),
             Err(EconomicsRefusal::Unreadable { .. })
         ));
+        assert!(matches!(
+            Economics::parse(&format!("capital_dollars = 1000000\n{SYNTHETIC}")),
+            Err(EconomicsRefusal::Unreadable { .. })
+        ));
+    }
+
+    /// A fee share of exactly 10,000 basis points is the whole and held; 10,001 is refused.
+    #[test]
+    fn test_a_fee_share_of_the_whole_is_held() {
+        let economics = Economics::parse(&SYNTHETIC.replace(
+            "performance_fee_basis_points = 1000",
+            "performance_fee_basis_points = 10000",
+        ))
+        .unwrap();
+        let stream = economics.fee_stream(capital_of(1_000_000), percent(15));
+        assert_eq!(stream.performance(), dollars_of(100_000));
+        assert_eq!(
+            Economics::parse(&SYNTHETIC.replace(
+                "management_fee_basis_points = 100",
+                "management_fee_basis_points = 10001",
+            )),
+            Err(EconomicsRefusal::FeeShare {
+                field: "management_fee_basis_points".to_string(),
+                basis_points: 10_001
+            })
+        );
+    }
+
+    /// A cost line at `MAXIMUM_DOLLARS` is held and one dollar past refused; two lines each within it whose total
+    /// passes it are refused at the total.
+    #[test]
+    fn test_cost_dollars_are_bounded_line_by_line_and_in_total() {
+        let lines = |first: i64, second: i64| {
+            format!(
+                "management_fee_basis_points = 100\nperformance_fee_basis_points = 0\nhurdle_basis_points = 0\n\
+                 [[cost]]\nname = \"a\"\nannual_dollars = {first}\n[[cost]]\nname = \"b\"\nannual_dollars = {second}\n"
+            )
+        };
+        assert_eq!(
+            Economics::parse(&lines(1_000_000_000_000, 0))
+                .map(|economics| economics.annual_costs()),
+            Ok(dollars_of(1_000_000_000_000))
+        );
+        assert_eq!(
+            Economics::parse(&lines(1_000_000_000_001, 0)),
+            Err(EconomicsRefusal::Dollars {
+                field: "a".to_string(),
+                dollars: 1_000_000_000_001
+            })
+        );
+        assert_eq!(
+            Economics::parse(&lines(600_000_000_000, 400_000_000_001)),
+            Err(EconomicsRefusal::Dollars {
+                field: "the costs' total".to_string(),
+                dollars: 1_000_000_000_001
+            })
+        );
+    }
+
+    #[test]
+    fn test_a_blank_cost_name_and_a_negative_hurdle_are_read_as_stated() {
+        assert_eq!(
+            Economics::parse(&SYNTHETIC.replace("\"salaries\"", "\"  \"")),
+            Err(EconomicsRefusal::Unnamed)
+        );
+        let negative = Economics::parse(
+            &SYNTHETIC.replace("hurdle_basis_points = 500", "hurdle_basis_points = -100"),
+        )
+        .unwrap();
+        // 10% of a 0% return's 1% above a -1% hurdle is 0.1% of $1,000,000.
+        assert_eq!(
+            negative
+                .fee_stream(capital_of(1_000_000), percent(0))
+                .performance(),
+            dollars_of(1_000)
+        );
     }
 
     /// Eight basis points a session over 252 sessions is 20.16% a year.
@@ -360,5 +511,23 @@ annual_dollars = 20000
             Ok(201_600)
         );
         assert!(AnnualRate::annualized(f64::NAN).is_err());
+    }
+
+    /// 100 a year is the largest rate held; a daily mean whose year passes it is refused with the mean.
+    #[test]
+    fn test_an_annualized_rate_past_the_largest_is_refused() {
+        assert_eq!(
+            AnnualRate::from_basis_points(1_000_000).map(AnnualRate::hundredths_of_basis_points),
+            Ok(100_000_000)
+        );
+        assert_eq!(
+            AnnualRate::from_basis_points(1_000_001),
+            Err(RateRefusal { value: 1_000_001.0 })
+        );
+        assert_eq!(AnnualRate::annualized(0.4), Err(RateRefusal { value: 0.4 }));
+        assert_eq!(
+            AnnualRate::annualized(-0.39).map(AnnualRate::hundredths_of_basis_points),
+            Ok(-98_280_000)
+        );
     }
 }

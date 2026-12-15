@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use fund::common::book::Cash;
-use fund::common::capital::EquityObserved;
+use fund::common::capital::{EquityObserved, JournaledBooks};
 use fund::common::cost::model::{CostKey, CostModel, CostPin};
 use fund::common::journal::{Observation, Record, RunId};
 use fund::common::learning::boosting::ensemble::Booster;
@@ -22,10 +22,12 @@ use fund::common::learning::registry::{
 use fund::common::learning::ridge::Ridge;
 use fund::common::market::Dollars;
 use fund::common::playbook::{Playbook, PlaybookUploaded, ScorerKind, VersionUploaded};
-use fund::common::storage::{ConfigurationKey, EntityTag, JournalKey, Key, ModelFile, ObjectKey};
+use fund::common::storage::{
+    ConfigurationKey, EntityTag, Host, JournalKey, Key, ModelFile, ObjectKey,
+};
 use fund::common::time::SessionDate;
 use fund::journal::built_commit;
-use fund::records::{RefusedToStart, merge_into};
+use fund::records::{RefusedToStart, merge_into, shipped_journal, shipped_sessions};
 use fund::storage::Bucket;
 
 const USAGE: &str = "playbook upload <path> | upload-model <ridge|booster> <directory> | upload-cost <name> <version> <path> | backfill-equity <yyyy-mm-dd> <dollars>";
@@ -146,10 +148,38 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Journals `equity` as `session`'s, refused before its close; the ledger reads it only while no run observed it.
+/// Journals `equity` as `session`'s, refused on a weekend, before its close, or when a run's shipped journal of the
+/// session or the day after holds its equity, which the ledger reads over any backfill.
 async fn backfill_equity(profile: &Bucket, session: SessionDate, equity: Cash) -> ExitCode {
-    match EquityObserved::backfilled(session, equity, Utc::now()) {
-        Ok(backfilled) => journal_upload(profile, Observation::EquityObserved(backfilled)).await,
+    let backfilled = match EquityObserved::backfilled(session, equity, Utc::now()) {
+        Ok(backfilled) => backfilled,
+        Err(refusal) => {
+            tracing::error!(%refusal, "Backfill refused");
+            return RefusedToStart.into();
+        }
+    };
+    let shipped = match shipped_sessions(profile, Host::Trader).await {
+        Ok(shipped) => shipped,
+        Err(error) => {
+            tracing::error!(%error, "Trader journals not listed");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut books = JournaledBooks::default();
+    for day in [session, session.plus_calendar_days(1)] {
+        if !shipped.contains(&day) {
+            continue;
+        }
+        match shipped_journal(profile, JournalKey::new(Host::Trader, day)).await {
+            Ok(lines) => books.read_trader(&lines),
+            Err(refusal) => {
+                tracing::error!(%refusal, %day, "Trader journal not read");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match books.backfillable(session) {
+        Ok(()) => journal_upload(profile, Observation::EquityObserved(backfilled)).await,
         Err(refusal) => {
             tracing::error!(%refusal, "Backfill refused");
             RefusedToStart.into()
@@ -248,7 +278,7 @@ enum ModelUploadRefusal {
     Manifest(ManifestRefusal),
     #[error("the model was refused: {0}")]
     Model(ModelRefusal),
-    #[error("the model was refused: {0}")]
+    #[error("the model's training record was refused: {0}")]
     Training(TrainingRefusal),
 }
 
@@ -367,7 +397,6 @@ async fn journal_upload(profile: &Bucket, observation: Observation) -> ExitCode 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fund::common::capital::JournaledBooks;
 
     #[test]
     fn test_a_version_is_created_kept_or_refused_but_never_replaced() {

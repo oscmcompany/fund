@@ -265,7 +265,10 @@ fn test_the_books_read_in_dollars_once_per_flow_with_the_price_derived() {
             'a',
             3,
             "21:00:02",
-            Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded))),
+            Observation::LedgerFolded(Box::new(LedgerFolded::of(
+                &folded,
+                std::collections::BTreeSet::new(),
+            ))),
         ),
     ];
     assert_eq!(
@@ -286,7 +289,8 @@ fn test_the_books_read_in_dollars_once_per_flow_with_the_price_derived() {
 }
 
 /// An operator's backfill of a session no run observed reads in the equity view beside a run's observation, each named
-/// by its producer, the backfill under the session it backfills rather than the one it was written in.
+/// by its producer, the backfill under the session it backfills rather than the one it was written in; an equity line
+/// a third producer journaled is not the account's and is dropped.
 #[test]
 fn test_equity_holds_an_operator_backfill_beside_a_run_observation() {
     let tuesday = SessionDate::from_date(NaiveDate::from_ymd_opt(2027, 1, 5).unwrap());
@@ -312,13 +316,21 @@ fn test_equity_holds_an_operator_backfill_beside_a_run_observation() {
         );
         vec![read_one(1, &record.encode())]
     };
+    let stray = EquityObserved::new(
+        tuesday,
+        dollars(9),
+        "2027-01-05T20:00:00Z".parse().unwrap(),
+        SessionEnding::ToTheClose,
+    );
     let trader = record("21:00:00", Observation::EquityObserved(observed));
     let operator = record("15:00:00", Observation::EquityObserved(backfilled));
+    let researcher = record("20:00:00", Observation::EquityObserved(stray));
     assert_eq!(
         read_journals(
             &[
                 (JournalKey::new(Host::Trader, tuesday), &trader),
                 (JournalKey::operator(tuesday), &operator),
+                (JournalKey::new(Host::Researcher, tuesday), &researcher),
             ],
             "SELECT session, equity, strftime(observed_at, '%H:%M'), ending, producer FROM equity ORDER BY session;"
         ),

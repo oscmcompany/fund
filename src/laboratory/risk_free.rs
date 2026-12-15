@@ -7,6 +7,7 @@ use std::path::Path;
 
 use chrono::NaiveDate;
 
+use crate::common::laboratory::experiment::SourceDigest;
 use crate::common::laboratory::risk_free::{AnnualYield, daily_rates};
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::time::SessionDate;
@@ -67,6 +68,18 @@ pub async fn risk_free(
     )
 }
 
+/// Writes a yields response `body` into `directory` under its digest, the name every kept response takes, and returns
+/// the digest.
+pub fn keep_response(directory: &Path, body: &[u8]) -> io::Result<SourceDigest> {
+    let digest = digest_of(body);
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(
+        directory.join(format!("{NOTE_PREFIX}{}.json", digest.as_str())),
+        body,
+    )?;
+    Ok(digest)
+}
+
 /// Keeps every body `fetched` received in `notes` under its digest, even when reading it failed, then reads each
 /// session's rate; the digest returned names exactly the bytes kept.
 fn kept(
@@ -76,12 +89,10 @@ fn kept(
 ) -> Result<RiskFree, RiskFreeError> {
     let (yields, bodies) = fetched.into_parts();
     let body = bodies.concat();
-    let digest = digest_of(&body);
-    if !body.is_empty() {
-        std::fs::create_dir_all(notes).map_err(RiskFreeError::Note)?;
-        let note = notes.join(format!("{NOTE_PREFIX}{}.json", digest.as_str()));
-        std::fs::write(note, &body).map_err(RiskFreeError::Note)?;
-    }
+    let digest = match body.is_empty() {
+        true => digest_of(&body),
+        false => keep_response(notes, &body).map_err(RiskFreeError::Note)?,
+    };
     let yields = yields.map_err(RiskFreeError::Fetch)?;
     let rates = daily_rates(&yields, sessions.iter().copied()).map_err(RiskFreeError::Series)?;
     Ok(RiskFree {

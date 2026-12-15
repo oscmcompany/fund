@@ -274,7 +274,11 @@ pub enum Observation {
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),
     ReadsTallied(ReadsTallied),
+    /// A snapshot of what the strategy holds to its horizons, journaled on change, since the decision records cannot
+    /// rebuild it: `target_decided` repeats are deduplicated and the top-up state is never journaled.
     HorizonsHeld(HorizonsHeld),
+    /// A run's cumulative tally, journaled on change, so its latest line is the run's whole; a snapshot because the
+    /// deduplicated `target_decided` stream cannot replay the decisions that priced it.
     ViabilityTallied(ViabilityTally),
     MarkoutRead(MarkoutRead),
     DriftRead(DriftRead),

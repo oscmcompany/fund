@@ -16,7 +16,7 @@ use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::capital::{
     Attribution, BooksRefusal, CapitalFlowsRead, EquityObserved, JournaledBooks, Ledger,
-    LedgerFolded, LedgerRefused, LedgerRow, fold,
+    LedgerFolded, LedgerRefused, LedgerRow,
 };
 use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
@@ -27,13 +27,15 @@ use fund::common::fold::arrival::{
 };
 use fund::common::fold::context::{ContextRefusal, DailyLookback, SessionContext};
 use fund::common::fold::market::MarketSet;
-use fund::common::fold::read::IndexName;
 use fund::common::fold::timing::PointInTime;
 use fund::common::fold::{EventFold, Members, OpenRefusal};
 use fund::common::journal::{NamesWatched, Observation, ReadLine, SessionLines, SessionOpened};
-use fund::common::laboratory::risk_free::{MAXIMUM_YIELD_AGE_DAYS, daily_rates};
+use fund::common::laboratory::experiment::SourceDigest;
+use fund::common::laboratory::risk_free::{AnnualYield, MAXIMUM_YIELD_AGE_DAYS, daily_rates};
 use fund::common::laboratory::series::Series;
-use fund::common::laboratory::sharpe::index_returns;
+use fund::common::laboratory::sharpe::{
+    INDEX, INDEX_PROVIDERS, IndexReadRefusal, index_bars, index_files, index_returns,
+};
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
 use fund::common::learning::ridge::Ridge;
@@ -46,7 +48,9 @@ use fund::common::market::trade_bars::TradeBar;
 use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
 use fund::common::order::MarkoutRead;
-use fund::common::performance::{LiveRecordRead, LiveRecordReading, LiveRecordUnread, recorded};
+use fund::common::performance::{
+    LedgerAccount, LiveRecordRead, LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, recorded,
+};
 use fund::common::playbook::{
     ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
     ScorerKind,
@@ -56,15 +60,16 @@ use fund::common::storage::{
     ConfigurationKey, Host, JournalKey, Key, ModelFile, ObjectKey, Provider, ReferenceKey,
     ReferenceTable, SeriesPrefix, Service, TradesKey,
 };
-use fund::common::strategy::Decide;
+use fund::common::strategy::{Decide, Paper};
 use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
 use fund::common::viability::{CoverageRead, CoverageSource};
 use fund::execution::CachedTradability;
 use fund::ingest::alpaca::Alpaca;
 use fund::ingest::massive::Massive;
-use fund::ingest::{FetchError, VariableRefusal};
+use fund::ingest::{FetchError, Fetched, VariableRefusal};
 use fund::journal::Journal;
+use fund::laboratory::risk_free::keep_response;
 use fund::records::{
     RefusedToStart, SessionJournalRefusal, operator_sessions, resolved, session_journal,
     ship_logged, shipped_journal, shipped_sessions, start,
@@ -520,7 +525,7 @@ async fn open_fold(
         }
     }
     let empty = BTreeMap::new();
-    let index = closes.get(&IndexName::Spy.symbol()).unwrap_or(&empty);
+    let index = closes.get(&INDEX.symbol()).unwrap_or(&empty);
     let read = traded(
         configured,
         ranked.members().iter().map(|member| member.symbol()),
@@ -759,6 +764,10 @@ async fn trade(
         open,
     );
     session.resume(carried);
+    // This run's empty tally, so a run stopped before its first decision still leaves the tally a later run carries.
+    if let Err(error) = session.journal_viability_tallied(Utc::now(), journal) {
+        tracing::error!(%error, "Viability tally was not journaled");
+    }
     let minutes = GapFilled::new(tape.as_ref(), &rest);
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -982,8 +991,8 @@ async fn journal_viability<D: Decide>(
 }
 
 /// What this run, started at `started`, carries into `today` from its earlier runs' records, as `read` merges this
-/// host's journal with the copies `shipped` lists, and where its coverage was read; a listing that failed or a journal
-/// that did not read carries nothing and reads the coverage from the session's `fills`.
+/// host's journal with the copies `shipped` lists, and where its coverage was read; a listing that failed reads this
+/// host's journal alone, and only a journal that did not read carries nothing and reads the coverage from `fills`.
 async fn carry(
     journal: &Journal,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
@@ -996,16 +1005,23 @@ async fn carry(
         SessionDate,
     ) -> Result<SessionLines, SessionJournalRefusal>,
 ) -> (Carried, CoverageRead) {
-    let lines = match shipped {
-        Ok(shipped) => read(journal, &shipped, today)
-            .await
-            .map_err(|refusal| refusal.to_string()),
-        Err(error) => Err(error.to_string()),
+    let (lines, source) = match shipped {
+        Ok(shipped) => (
+            read(journal, &shipped, today).await,
+            CoverageSource::Journal,
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "Shipped journals not listed, this host's journal read alone");
+            let source = CoverageSource::LocalOnly {
+                listing_unread: error.to_string(),
+            };
+            (read(journal, &BTreeSet::new(), today).await, source)
+        }
     };
-    match lines {
+    match lines.map_err(|refusal| refusal.to_string()) {
         Ok(lines) => {
             let carried = carried(&lines.lines(), journal.run_id(), started);
-            let coverage = CoverageRead::new(carried.coverage(), CoverageSource::Journal);
+            let coverage = CoverageRead::new(carried.coverage(), source);
             (carried, coverage)
         }
         Err(journal_unread) => {
@@ -1154,8 +1170,8 @@ async fn keep_books(
     Err(refused)
 }
 
-/// The books `keep_books` keeps, or why they were not kept; the broker is asked only for what it reports now, and the
-/// ledger folds every session from the journals, today's records among them.
+/// The books `keep_books` keeps, or why they were not kept: the ledger folds the flows the broker reports now, its whole
+/// history, priced by every session's equity read from the journals, today's among them.
 async fn fold_books(
     broker: &AlpacaAccount,
     profile: &Bucket,
@@ -1217,148 +1233,234 @@ async fn fold_books(
         async |session| shipped_journal(profile, JournalKey::operator(session)).await,
     )
     .await?;
-    let attributed = attribution
-        .attribute(books.flows())
-        .map_err(BooksRefusal::Unmatched)?;
-    tracing::info!(
-        flows = attributed.len(),
-        ?inception,
-        "Capital flows attributed"
-    );
     let calendar = rest
         .calendar(range)
         .await
         .map_err(|error| BooksRefusal::CalendarUnread {
             cause: error.to_string(),
         })?;
-    match fold(&attributed, inception, &books.equity(), &calendar, today)
-        .map_err(BooksRefusal::Ledger)?
-    {
+    match books.fold(&attribution, &flows, &calendar, today)? {
         Ledger::Folded(folded) => {
+            tracing::info!(flows = flows.len(), ?inception, "Capital flows attributed");
             if !folded.priced_before_close().is_empty() {
                 tracing::warn!(
                     sessions = ?folded.priced_before_close(),
                     "Flows priced against equity observed before the close"
                 );
             }
+            let ignored = books.ignored_backfills(&calendar);
+            if !ignored.is_empty() {
+                tracing::warn!(sessions = ?ignored, "Backfills the ledger did not read");
+            }
             append_books(
                 journal,
-                Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded))),
+                Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded, ignored))),
             )?;
-            journal_live_record(archive, folded.rows(), &calendar, journal).await;
+            journal_live_record(archive, folded.rows(), &calendar, broker.paper(), journal).await;
         }
         Ledger::Listed { .. } => {}
     }
     Ok(())
 }
 
-/// Journals the live record of the ledger's `rows` beside the index's archived daily bars and the 3-month Treasury
-/// rate; an unread record is journaled and warned of but never fails the run, since the record gates nothing.
+/// Journals the live record of the ledger's `rows`, kept on the account `paper` attests, beside the index's archived
+/// daily bars and the 3-month Treasury rate; an unread record is journaled and warned of but never fails the run, since
+/// the record gates nothing.
 async fn journal_live_record(
     archive: &Bucket,
     rows: &[LedgerRow],
     calendar: &TradingCalendar,
+    paper: Option<Paper>,
     journal: &mut Journal,
 ) {
-    let reading = read_live_record(archive, rows, calendar).await;
-    match &reading {
-        LiveRecordReading::Read(record) => tracing::info!(
-            through = %record.through(),
-            sessions = record.sessions(),
-            interval = ?record.interval(),
+    let (reading, yields) = read_live_record(archive, rows, calendar, journal.directory()).await;
+    let record = LiveRecordRead::new(Utc::now(), LedgerAccount::of(paper), yields, reading);
+    append_live_record(journal, record);
+}
+
+/// Logs `record` and journals it, logging rather than failing when the journal refuses it.
+fn append_live_record(journal: &mut Journal, record: LiveRecordRead) {
+    match record.reading() {
+        LiveRecordReading::Read(read) => tracing::info!(
+            through = %read.through(),
+            sessions = read.sessions(),
+            interval = ?read.interval(),
+            account = %record.account(),
+            fees = %record.account().fees(),
             "Live record read"
         ),
         LiveRecordReading::Unread { .. }
         | LiveRecordReading::IndexUnread { .. }
         | LiveRecordReading::RiskFreeUnread { .. } => {
-            tracing::warn!(?reading, "Live record not read");
+            tracing::warn!(reading = ?record.reading(), "Live record not read");
         }
     }
-    let record = LiveRecordRead::new(Utc::now(), reading);
     if let Err(error) = journal.append(Utc::now(), Observation::LiveRecordRead(Box::new(record))) {
         tracing::error!(%error, "Live record was not journaled");
     }
 }
 
-/// The live record of `rows` through the index's newest archived session.
+/// The live record of `rows` through the index's newest archived session, with the digest of the yields response kept
+/// in `records`.
 async fn read_live_record(
     archive: &Bucket,
     rows: &[LedgerRow],
     calendar: &TradingCalendar,
-) -> LiveRecordReading {
+    records: &std::path::Path,
+) -> (LiveRecordReading, Option<SourceDigest>) {
     let sessions: Vec<SessionDate> = rows.iter().map(LedgerRow::session).collect();
-    let (index, rates) = match index_and_rates(archive, &sessions, calendar).await {
-        Ok(read) => read,
-        Err(unread) => return unread,
+    let index = match index_series(archive, &sessions, calendar).await {
+        Ok(index) => index,
+        Err(unread) => return (unread, None),
     };
-    match recorded(rows, &index, &rates) {
-        Ok(record) => LiveRecordReading::Read(Box::new(record)),
-        Err(cause) => LiveRecordReading::Unread { cause },
-    }
+    let (rates, yields) = risk_free_rates(&sessions, records).await;
+    let reading = match rates {
+        Ok(rates) => match recorded(rows, &index, &rates) {
+            Ok(record) => LiveRecordReading::Read(Box::new(record)),
+            Err(cause) => LiveRecordReading::Unread { cause },
+        },
+        Err(cause) => LiveRecordReading::RiskFreeUnread { cause },
+    };
+    (reading, yields)
 }
 
-/// The index's returns over `sessions` from the archive's daily bars, each session archived so far, and each
-/// session's daily rate from the 3-month Treasury yield Massive published before it.
-async fn index_and_rates(
+/// The index's returns over `sessions` from the archive's daily bars: each provider's sessions listed once, since the
+/// trader's grant answers a read of a missing key refused rather than absent, and only listed files read.
+async fn index_series(
     archive: &Bucket,
     sessions: &[SessionDate],
     calendar: &TradingCalendar,
-) -> Result<(Series, Series), LiveRecordReading> {
-    let symbol = IndexName::Spy.symbol();
-    let index_unread = |cause: String| LiveRecordReading::IndexUnread { cause };
+) -> Result<Series, LiveRecordReading> {
+    let unread = |cause: IndexReadRefusal| LiveRecordReading::IndexUnread { cause };
+    let mut listed = Vec::new();
+    for provider in INDEX_PROVIDERS {
+        let series = Key::from(TradesKey::new(
+            provider,
+            BarInterval::OneDay,
+            calendar.range().first(),
+        ))
+        .series();
+        let paths = archive.list(&series).await.map_err(|error| {
+            tracing::warn!(%error, %provider, "Daily bars not listed");
+            unread(IndexReadRefusal::Unlisted { provider })
+        })?;
+        listed.push((provider, listed_bar_sessions(&paths)));
+    }
+    let symbol = INDEX.symbol();
     let mut bars = BTreeMap::new();
-    for session in sessions {
-        // The laboratory's order: Massive where it holds the session, which it stopped writing on 2026-10-26.
-        for provider in [Provider::Massive, Provider::Alpaca] {
-            let key = TradesKey::new(provider, BarInterval::OneDay, *session);
-            let bytes = match archive.get(&Key::from(key)).await {
-                Ok(Some(bytes)) => bytes,
-                // Today's bars are archived only after the run ends, so the record reads through the newest held.
-                Ok(None) => continue,
-                Err(error) => return Err(index_unread(error.to_string())),
-            };
-            let partition = match trade_bars::decode(&key, bytes) {
-                Ok((partition, _)) => partition,
-                Err(refusal) => {
-                    return Err(index_unread(format!("{key:?} did not decode: {refusal:?}")));
-                }
-            };
-            let held: Vec<TradeBar> = partition
-                .into_rows()
-                .into_iter()
-                .filter(|bar| bar.symbol() == &symbol)
-                .collect();
-            // A file without the index's bar leaves the session to the next provider, as one it does not hold.
-            match Partition::try_from(held) {
-                Ok(held) => {
-                    bars.insert(*session, held);
-                    break;
-                }
-                Err(_) => continue,
+    for (session, providers) in index_files(sessions, &listed) {
+        // One file at a time, so a later provider's file is fetched only when the earlier lacks the bar.
+        for provider in providers {
+            let file = index_file(archive, session, provider).await;
+            let found =
+                index_bars(&symbol, BTreeMap::from([(session, vec![file])])).map_err(unread)?;
+            let held = !found.is_empty();
+            bars.extend(found);
+            if held {
+                break;
             }
         }
     }
-    let index =
-        index_returns(&bars, &symbol, calendar).map_err(|refusal| LiveRecordReading::Unread {
-            cause: LiveRecordUnread::Series(refusal),
-        })?;
-    let rates = risk_free_rates(sessions)
-        .await
-        .map_err(|cause| LiveRecordReading::RiskFreeUnread { cause })?;
-    Ok((index, rates))
+    index_returns(&bars, &symbol, calendar).map_err(|refusal| LiveRecordReading::Unread {
+        cause: LiveRecordUnread::Series(refusal),
+    })
 }
 
-/// Each of `sessions`' daily risk-free rate from the yields Massive published since the oldest a session reads.
-async fn risk_free_rates(sessions: &[SessionDate]) -> Result<Series, String> {
-    let first = sessions
-        .first()
-        .ok_or_else(|| "no session to read a rate for".to_string())?;
-    let massive =
-        Massive::from_environment(reqwest::Client::new()).map_err(|error| error.to_string())?;
+/// The session of each daily trade bar key among `paths`, every other path left out.
+fn listed_bar_sessions(paths: &[String]) -> BTreeSet<SessionDate> {
+    paths
+        .iter()
+        .filter_map(|path| match path.parse::<Key>() {
+            Ok(Key::Trades(key)) => match key.interval() {
+                BarInterval::OneDay => Some(key.session()),
+                BarInterval::OneMinute | BarInterval::FiveMinute => None,
+            },
+            Ok(
+                Key::Quotes(_)
+                | Key::Reference(_)
+                | Key::RawQuotes { .. }
+                | Key::RawTrades { .. }
+                | Key::RawReference(_)
+                | Key::Ticks(_)
+                | Key::Journal(_)
+                | Key::Logs(_),
+            )
+            | Err(_) => None,
+        })
+        .collect()
+}
+
+/// `provider`'s daily bars of `session`, a listed file, read and decoded.
+async fn index_file(
+    archive: &Bucket,
+    session: SessionDate,
+    provider: Provider,
+) -> Result<Partition<TradeBar>, IndexReadRefusal> {
+    let key = TradesKey::new(provider, BarInterval::OneDay, session);
+    let bytes = match archive.get(&Key::from(key)).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(IndexReadRefusal::Vanished { session, provider }),
+        Err(error) => {
+            tracing::warn!(%error, %session, %provider, "Daily bars not read");
+            return Err(IndexReadRefusal::Unfetched { session, provider });
+        }
+    };
+    match trade_bars::decode(&key, bytes) {
+        Ok((partition, _)) => Ok(partition),
+        Err(refusal) => {
+            tracing::warn!(%refusal, %session, %provider, "Daily bars did not decode");
+            Err(IndexReadRefusal::Undecoded { session, provider })
+        }
+    }
+}
+
+/// Each of `sessions`' daily risk-free rate from the yields Massive published since the oldest a session reads, with
+/// the digest of the response kept in `records`.
+async fn risk_free_rates(
+    sessions: &[SessionDate],
+    records: &std::path::Path,
+) -> (Result<Series, RiskFreeRefusal>, Option<SourceDigest>) {
+    let Some(first) = sessions.first() else {
+        return (Err(RiskFreeRefusal::NoSessions), None);
+    };
+    let massive = match Massive::from_environment(reqwest::Client::new()) {
+        Ok(massive) => massive,
+        Err(refusal) => {
+            let variable = match refusal {
+                VariableRefusal::Missing { name }
+                | VariableRefusal::Malformed { name, .. }
+                | VariableRefusal::NotUnicode { name, .. } => name.to_string(),
+            };
+            return (Err(RiskFreeRefusal::Unconfigured { variable }), None);
+        }
+    };
     let since = first.plus_calendar_days(-MAXIMUM_YIELD_AGE_DAYS).date();
-    let (yields, _) = massive.treasury_yields(since).await.into_parts();
-    let yields = yields.map_err(|error| error.to_string())?;
-    daily_rates(&yields, sessions.iter().copied()).map_err(|refusal| refusal.to_string())
+    rates_kept(records, massive.treasury_yields(since).await, sessions)
+}
+
+/// Keeps every body `fetched` received in `records` under its digest, even when reading it failed, then reads each
+/// session's rate; the digest is `None` when no body came or it could not be kept.
+fn rates_kept(
+    records: &std::path::Path,
+    fetched: Fetched<BTreeMap<chrono::NaiveDate, AnnualYield>>,
+    sessions: &[SessionDate],
+) -> (Result<Series, RiskFreeRefusal>, Option<SourceDigest>) {
+    let (yields, bodies) = fetched.into_parts();
+    let body = bodies.concat();
+    let digest = match body.is_empty() {
+        true => None,
+        false => match keep_response(records, &body) {
+            Ok(digest) => Some(digest),
+            Err(error) => {
+                tracing::error!(%error, "Yields response was not kept");
+                None
+            }
+        },
+    };
+    let rates = yields.map_err(RiskFreeRefusal::Fetch).and_then(|yields| {
+        daily_rates(&yields, sessions.iter().copied()).map_err(RiskFreeRefusal::Rates)
+    });
+    (rates, digest)
 }
 
 /// The founders' attribution file, `None` when the profile bucket holds none; listed before it is read, since the
@@ -1384,9 +1486,10 @@ async fn read_attribution(profile: &Bucket) -> Result<Option<Attribution>, Books
         .map_err(BooksRefusal::Attribution)
 }
 
-/// The books' records over `range`: each day's trader journal, read by `read_trader` beside the sessions `shipped` lists
-/// so a replaced host still finds what another run journaled, and each operator journal `backfills` lists in it, read
-/// by `read_operator`. A failed listing refuses the books, since the journals read without it could fold silently short.
+/// The books' records over `range` and the day after it: each day's trader journal, read by `read_trader` beside the
+/// sessions `shipped` lists so a replaced host still finds what another run journaled, and each operator journal
+/// `backfills` lists in `range`, read by `read_operator`. A failed listing refuses the books, since the journals read
+/// without it could fold silently short.
 async fn journaled_through(
     range: SessionRange,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
@@ -1409,11 +1512,12 @@ async fn journaled_through(
     let (shipped, backfills) = (shipped.map_err(unlisted)?, backfills.map_err(unlisted)?);
     let mut books = JournaledBooks::default();
     let mut session = range.first();
-    while session <= range.last() {
+    // The day after the range holds the last session's equity when its close was kept past Eastern midnight.
+    while session <= range.last().plus_calendar_days(1) {
         let lines = read_trader(&shipped, session)
             .await
             .map_err(unread(session))?;
-        books.read_trader(session, &lines.lines());
+        books.read_trader(&lines.lines());
         session = session.plus_calendar_days(1);
     }
     for session in backfills.range(range.first()..=range.last()) {
@@ -1584,9 +1688,13 @@ mod tests {
         let range = SessionRange::new(session(8, 3), session(12, 11)).unwrap();
         let calendar = alpaca.calendar(range).await.unwrap();
         let sessions = calendar.trading_days_in_range(range);
-        let (index, rates) = index_and_rates(&archive, &sessions, &calendar)
-            .await
-            .unwrap();
+        let index = index_series(&archive, &sessions, &calendar).await.unwrap();
+        let records =
+            std::env::temp_dir().join(format!("fund-live-record-{}", uuid::Uuid::new_v4()));
+        let (rates, yields) = risk_free_rates(&sessions, &records).await;
+        let rates = rates.unwrap();
+        assert!(yields.is_some());
+        std::fs::remove_dir_all(&records).unwrap();
         let measured: Vec<SessionDate> = index
             .readings()
             .iter()
@@ -1969,9 +2077,41 @@ mod tests {
         );
     }
 
-    /// The books fold history from the journals alone: the 5th's flow, which today's read no longer reports, and the
-    /// 6th's equity, which no run observed and an operator backfilled on the 8th, come from records; an operator
-    /// journal outside the range is never read, and one listed but gone refuses the books under its session.
+    /// A last session whose close was kept past Eastern midnight is read from the next day's journal, under itself.
+    #[tokio::test]
+    async fn test_the_books_read_a_close_kept_past_midnight() {
+        let range = SessionRange::new(session(5), session(6)).unwrap();
+        let kept = Observation::EquityObserved(EquityObserved::new(
+            session(6),
+            Cash::from_units(1_100 * Cash::PER_DOLLAR),
+            session(7).midnight(),
+            SessionEnding::ToTheClose,
+        ));
+        let journaled = BTreeMap::from([
+            (session(5), vec![equity_line(session(5), 1_000)]),
+            (session(7), vec![record_line(session(7), kept)]),
+        ]);
+        let books = journaled_through(
+            range,
+            Ok(BTreeSet::new()),
+            Ok(BTreeSet::new()),
+            async |_, day| {
+                let local = journaled.get(&day).cloned().unwrap_or_default();
+                Ok(SessionLines::of(local, None))
+            },
+            async |_| -> Result<Vec<ReadLine>, SessionJournalRefusal> { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            equity_of(&books),
+            [(session(5), 1_000), (session(6), 1_100)]
+        );
+    }
+
+    /// The books read history from the journals alone: the 6th's equity, which no run observed and an operator
+    /// backfilled on the 8th, comes from records; an operator journal outside the range is never read, and one listed
+    /// but gone refuses the books under its session.
     #[tokio::test]
     async fn test_the_books_fold_history_from_records_and_backfills() {
         let range = SessionRange::new(session(5), session(8)).unwrap();
@@ -2018,12 +2158,6 @@ mod tests {
                 (session(8), 1_050)
             ]
         );
-        let flows: Vec<&str> = books
-            .flows()
-            .iter()
-            .map(|flow| flow.id().as_str())
-            .collect();
-        assert_eq!(flows, ["a-1", "b-1"]);
         assert_eq!(
             journaled_through(
                 range,
@@ -2128,6 +2262,100 @@ mod tests {
         );
     }
 
+    /// Only a daily bar key names a session to read; a minute bar, a quote and a stray path do not.
+    #[test]
+    fn test_only_listed_daily_bars_name_a_session() {
+        let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
+        let path = |interval| Key::from(TradesKey::new(Provider::Alpaca, interval, session)).path();
+        assert_eq!(
+            listed_bar_sessions(&[
+                path(BarInterval::OneDay),
+                path(BarInterval::OneMinute),
+                "data/equity/stage=parsed/trades/provider=alpaca/interval=one_day/stray"
+                    .to_string(),
+            ]),
+            BTreeSet::from([session])
+        );
+    }
+
+    /// The yields response is kept under its digest whether or not it reads, and the digest names exactly those bytes.
+    #[test]
+    fn test_the_yields_response_is_kept_under_the_digest_journaled() {
+        let records =
+            std::env::temp_dir().join(format!("fund-trader-yields-{}", uuid::Uuid::new_v4()));
+        let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 11, 6).unwrap());
+        let body = b"{\"results\":[]}".to_vec();
+        let yields = BTreeMap::from([(
+            NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+            AnnualYield::new(5.04).unwrap(),
+        )]);
+        let (rates, digest) = rates_kept(
+            &records,
+            Fetched::new(Ok(yields), vec![body.clone()]),
+            &[session],
+        );
+        assert!((rates.unwrap().readings()[&session].unwrap() - 0.0002).abs() < 1e-15);
+        let digest = digest.unwrap();
+        assert_eq!(
+            std::fs::read(records.join(format!("risk_free_rate_{}.json", digest.as_str())))
+                .unwrap(),
+            body
+        );
+        let refused = FetchError::Malformed {
+            reason: "unreadable".to_string(),
+        };
+        let (rates, unread) = rates_kept(
+            &records,
+            Fetched::new(Err(refused.clone()), vec![b"not the yields".to_vec()]),
+            &[session],
+        );
+        assert_eq!(rates, Err(RiskFreeRefusal::Fetch(refused.clone())));
+        assert!(
+            records
+                .join(format!("risk_free_rate_{}.json", unread.unwrap().as_str()))
+                .exists()
+        );
+        assert_eq!(
+            rates_kept(&records, Fetched::new(Err(refused), Vec::new()), &[session]).1,
+            None
+        );
+        std::fs::remove_dir_all(&records).unwrap();
+    }
+
+    /// An unread record is journaled with its typed cause, its account and its digest, and reads back as written.
+    #[test]
+    fn test_an_unread_live_record_is_journaled_with_its_cause() {
+        use fund::common::journal::RunId;
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-record-{}", uuid::Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(uuid::Uuid::from_u128(3))).unwrap();
+        let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
+        let record = LiveRecordRead::new(
+            "2026-12-11T21:10:00Z".parse().unwrap(),
+            LedgerAccount::Paper,
+            None,
+            LiveRecordReading::IndexUnread {
+                cause: IndexReadRefusal::Undecoded {
+                    session,
+                    provider: Provider::Alpaca,
+                },
+            },
+        );
+        append_live_record(&mut journal, record.clone());
+        let mut journaled = Vec::new();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let lines = fund::common::journal::read(
+                &std::fs::read_to_string(entry.unwrap().path()).unwrap(),
+            );
+            let unread = fund::common::journal::observations(&lines, |_, observation| {
+                journaled.push(observation)
+            });
+            assert!(unread.is_empty());
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(journaled, [Observation::LiveRecordRead(Box::new(record))]);
+    }
+
     /// Every markout handed over is journaled, one record each.
     #[test]
     fn test_each_markout_is_journaled() {
@@ -2201,7 +2429,8 @@ mod tests {
 
     /// A host replacing one that stopped mid-session reads the earlier run's opening from its shipped copy, so it
     /// resumes rather than reading its run as the whole session; it carries the earlier run's tally only once that run
-    /// journaled one, and a listing that failed reads the coverage from the fills.
+    /// journaled one, a listing that failed reads this host's journal alone, and a journal that did not read either
+    /// reads the coverage from the fills.
     #[tokio::test]
     async fn test_a_replaced_host_resumes_the_session_its_shipped_copy_opened() {
         let directory =
@@ -2260,21 +2489,108 @@ mod tests {
                 CoverageRead::new(Coverage::Session, CoverageSource::Journal)
             )
         );
-        let unlisted = Err(BucketError::List {
-            series: fund::common::storage::SeriesPrefix::journals(Host::Trader),
-            reason: "throttled".to_string(),
-        });
+        let unlisted = || {
+            Err(BucketError::List {
+                series: fund::common::storage::SeriesPrefix::journals(Host::Trader),
+                reason: "throttled".to_string(),
+            })
+        };
         assert_eq!(
-            carry_with(unlisted, vec![opened]).await.2,
+            carry_with(unlisted(), vec![opened]).await.2,
             CoverageRead::new(
                 Coverage::Session,
-                CoverageSource::Fills {
-                    journal_unread: "listing records/journal/producer=trader/ failed: throttled"
+                CoverageSource::LocalOnly {
+                    listing_unread: "listing records/journal/producer=trader/ failed: throttled"
                         .to_string()
                 }
             )
         );
+        let (_, unread) = carry(
+            &journal,
+            unlisted(),
+            today,
+            started,
+            &[],
+            async |_, _, _| {
+                Err(SessionJournalRefusal::Local(std::io::Error::other(
+                    "disk unreadable",
+                )))
+            },
+        )
+        .await;
+        assert_eq!(
+            unread,
+            CoverageRead::new(
+                Coverage::Session,
+                CoverageSource::Fills {
+                    journal_unread: "disk unreadable".to_string()
+                }
+            )
+        );
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A same-host restart whose shipped-journal listing failed still reads its own journal, so it keeps the horizon
+    /// the earlier run held rather than carrying nothing and exiting it.
+    #[tokio::test]
+    async fn test_a_failed_listing_still_carries_the_local_horizons() {
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-local-{}", uuid::Uuid::new_v4()));
+        let today = session(6);
+        let held: fund::common::playbook::HorizonsHeld =
+            serde_json::from_value(serde_json::json!({
+                "stretches": {"09:30:00": {"AAA": {"side": "buy", "shares": 1_000_000, "until": "close"}}}
+            }))
+            .unwrap();
+        let mut stopped = Journal::open(
+            &directory,
+            fund::common::journal::RunId::new(uuid::Uuid::from_u128(1)),
+        )
+        .unwrap();
+        for observation in [
+            Observation::SessionOpened(SessionOpened::new(
+                today,
+                &Book::default(),
+                Cash::default(),
+            )),
+            Observation::HorizonsHeld(held.clone()),
+        ] {
+            stopped
+                .append("2026-10-06T14:10:00Z".parse().unwrap(), observation)
+                .unwrap();
+        }
+        drop(stopped);
+        let journal = Journal::open(
+            &directory,
+            fund::common::journal::RunId::new(uuid::Uuid::from_u128(9)),
+        )
+        .unwrap();
+        let started: DateTime<Utc> = "2026-10-06T14:25:00Z".parse().unwrap();
+        let unlisted = Err(BucketError::List {
+            series: fund::common::storage::SeriesPrefix::journals(Host::Trader),
+            reason: "throttled".to_string(),
+        });
+        let (carried, coverage) = carry(
+            &journal,
+            unlisted,
+            today,
+            started,
+            &[],
+            async |journal, listed, today| merged(journal, listed, today, &[]).await,
+        )
+        .await;
+        std::fs::remove_dir_all(&directory).ok();
+        assert_eq!(carried.into_parts().0, held);
+        assert_eq!(
+            coverage,
+            CoverageRead::new(
+                Coverage::ResumedAt(started),
+                CoverageSource::LocalOnly {
+                    listing_unread: "listing records/journal/producer=trader/ failed: throttled"
+                        .to_string()
+                }
+            )
+        );
     }
 
     /// A host replacing one that stopped mid-session reads the session's drift from the earlier run's shipped lines

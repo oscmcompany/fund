@@ -8,14 +8,18 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::capital::LedgerRow;
+use crate::common::fetch::FetchError;
 use crate::common::laboratory::blocks::{
-    BlocksRefusal, Clustered, Observations, QuotedRefusal, coarsen,
+    BlocksRefusal, Clustered, Coarsening, Grouping, Observations, QuotedRefusal, coarsen,
 };
+use crate::common::laboratory::experiment::SourceDigest;
 use crate::common::laboratory::haircut::Haircut;
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{
-    BesideIndex, BesideIndexRefusal, IndexReading, SESSIONS_PER_YEAR, beside_index,
+    BesideIndex, BesideIndexRefusal, IndexReadRefusal, IndexReading, SESSIONS_PER_YEAR,
+    beside_index,
 };
+use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
 
 /// A session's return on capital, the change in the price per unit from `previous` to `row`, so a flow, which moves
@@ -105,14 +109,26 @@ pub enum MarginReading {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum MarginErrorRefusal {
+    /// NaN or infinite, which a journal cannot carry as a number, so the variant holds none.
+    #[error("the margin's reading for {session} is not finite")]
+    NotFinite { session: SessionDate },
     #[error("the margin's reading for {session} is out of range: {value}")]
-    OutOfRange { session: SessionDate, value: f64 },
+    BeyondBound { session: SessionDate, value: f64 },
     #[error("{measured} measured sessions cannot carry an error")]
     TooFewMeasured { measured: u64 },
     #[error(
         "no grouping of the margin's readings reaches the quoted block count; the most is {most_blocks}"
     )]
     TooFewBlocks { most_blocks: u64 },
+    #[error("{grouping} has no blocks of its own")]
+    NotOneWay { grouping: Grouping },
+    #[error("every reading fell in one {grouping} block")]
+    OneBlock { grouping: Grouping },
+    /// A measured session the index has no return for, which would compare different days.
+    #[error("the index has no return for {session}")]
+    IndexMissing { session: SessionDate },
+    #[error("no risk-free rate for {session}")]
+    RiskFreeMissing { session: SessionDate },
 }
 
 /// The margin over the index's Sharpe and the interval its block error spans at a single test's bar.
@@ -141,24 +157,103 @@ impl MarginInterval {
     }
 }
 
-/// The live record the trader read as it kept the books, stamped with the instant its inputs were read.
+/// The live record the trader read as it kept the books, stamped with the instant its inputs were read, with the
+/// account its ledger was kept on and the digest of the yields response kept beside the run's journal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveRecordRead {
     known_at: DateTime<Utc>,
+    account: LedgerAccount,
+    /// `None` when no response was received or it could not be kept.
+    yields: Option<SourceDigest>,
     reading: LiveRecordReading,
 }
 
 impl LiveRecordRead {
-    pub fn new(known_at: DateTime<Utc>, reading: LiveRecordReading) -> Self {
-        Self { known_at, reading }
+    pub fn new(
+        known_at: DateTime<Utc>,
+        account: LedgerAccount,
+        yields: Option<SourceDigest>,
+        reading: LiveRecordReading,
+    ) -> Self {
+        Self {
+            known_at,
+            account,
+            yields,
+            reading,
+        }
     }
 
     pub fn known_at(&self) -> DateTime<Utc> {
         self.known_at
     }
 
+    pub fn account(&self) -> LedgerAccount {
+        self.account
+    }
+
+    pub fn yields(&self) -> Option<&SourceDigest> {
+        self.yields.as_ref()
+    }
+
     pub fn reading(&self) -> &LiveRecordReading {
         &self.reading
+    }
+}
+
+/// The account a ledger was kept on, which decides whether its equity is net of fees.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum LedgerAccount {
+    Paper,
+    Live,
+}
+
+/// Whether a ledger's equity has its fees taken out: a live account is charged them, while the paper account charges
+/// none, so a paper record reads gross of the fees the strategy would pay.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum FeesInEquity {
+    InEquity,
+    Unmodeled,
+}
+
+impl LedgerAccount {
+    /// The account `paper` attests, or the live account when it attests none.
+    pub fn of(paper: Option<Paper>) -> Self {
+        match paper {
+            Some(_) => Self::Paper,
+            None => Self::Live,
+        }
+    }
+
+    pub fn fees(self) -> FeesInEquity {
+        match self {
+            Self::Paper => FeesInEquity::Unmodeled,
+            Self::Live => FeesInEquity::InEquity,
+        }
     }
 }
 
@@ -168,8 +263,23 @@ impl LiveRecordRead {
 pub enum LiveRecordReading {
     Read(Box<LiveRecord>),
     Unread { cause: LiveRecordUnread },
-    IndexUnread { cause: String },
-    RiskFreeUnread { cause: String },
+    IndexUnread { cause: IndexReadRefusal },
+    RiskFreeUnread { cause: RiskFreeRefusal },
+}
+
+/// Why the daily risk-free rates were not read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskFreeRefusal {
+    #[error("no session to read a rate for")]
+    NoSessions,
+    /// The yields' provider is not configured on this host, by the variable named.
+    #[error("{variable} is not usable")]
+    Unconfigured { variable: String },
+    #[error("the yields were not fetched: {0}")]
+    Fetch(FetchError),
+    #[error("the rates were refused: {0}")]
+    Rates(SeriesRefusal),
 }
 
 /// Why a live record carries no interval on its margin.
@@ -277,22 +387,48 @@ pub enum LiveRecordUnread {
 }
 
 /// The block error of the annualized margin from each session's influence on it, the excess return's influence on its
-/// Sharpe (`(x − μ)/σ − S/2 · ((x − μ)²/σ² − 1)`) less the index's, read by `coarsen` as a mean's error.
+/// Sharpe (`(x − μ)/σ − S/2 · ((x − μ)²/σ² − 1)`) less the index's, read by `coarsen` as a mean's error and quoted with
+/// week admitted, the only grouping of one reading per session that spans sessions.
 fn margin_error(
     returns: &Series,
     index: &Series,
     risk_free: &Series,
 ) -> Result<Clustered, MarginErrorRefusal> {
-    // `beside_index` read both, so every measured session has an index return and a rate.
-    let excess: Vec<(SessionDate, f64, f64)> = returns
-        .readings()
-        .iter()
-        .filter_map(|(session, reading)| {
-            let rate = risk_free.readings().get(session).copied().flatten()?;
-            let index = index.readings().get(session).copied().flatten()?;
-            reading.map(|reading| (*session, reading - rate, index - rate))
+    margin_coarsening(returns, index, risk_free)?
+        .quoted_by_week()
+        .map_err(|refusal| match refusal {
+            QuotedRefusal::TooFewBlocks { most_blocks } => {
+                MarginErrorRefusal::TooFewBlocks { most_blocks }
+            }
         })
-        .collect();
+}
+
+/// Every grouping's error of the margin's readings; a measured session without an index return or a rate is refused.
+fn margin_coarsening(
+    returns: &Series,
+    index: &Series,
+    risk_free: &Series,
+) -> Result<Coarsening, MarginErrorRefusal> {
+    let mut excess: Vec<(SessionDate, f64, f64)> = Vec::new();
+    for (session, reading) in returns.readings() {
+        let reading = match reading {
+            Some(reading) => *reading,
+            None => continue,
+        };
+        let rate = risk_free
+            .readings()
+            .get(session)
+            .copied()
+            .flatten()
+            .ok_or(MarginErrorRefusal::RiskFreeMissing { session: *session })?;
+        let index = index
+            .readings()
+            .get(session)
+            .copied()
+            .flatten()
+            .ok_or(MarginErrorRefusal::IndexMissing { session: *session })?;
+        excess.push((*session, reading - rate, index - rate));
+    }
     let result = influences(excess.iter().map(|(_, result, _)| *result));
     let index = influences(excess.iter().map(|(_, _, index)| *index));
     let readings =
@@ -306,27 +442,26 @@ fn margin_error(
                 )
             });
     let observations = Observations::book(readings).map_err(blocks_refused)?;
-    let coarsening = coarsen(&observations).map_err(blocks_refused)?;
-    coarsening.quoted().map_err(|refusal| match refusal {
-        QuotedRefusal::TooFewBlocks { most_blocks } => {
-            MarginErrorRefusal::TooFewBlocks { most_blocks }
-        }
-    })
+    coarsen(&observations).map_err(blocks_refused)
 }
 
-/// A refusal of the margin's readings as the cause the record carries; a one-way refusal holds them in one block.
+/// A refusal of the margin's readings as the cause the record carries.
 fn blocks_refused(refusal: BlocksRefusal) -> MarginErrorRefusal {
     match refusal {
-        BlocksRefusal::OutOfRange { at, value, .. } => MarginErrorRefusal::OutOfRange {
-            session: SessionDate::at(at),
-            value,
+        BlocksRefusal::OutOfRange { at, value, .. } => match value.is_finite() {
+            true => MarginErrorRefusal::BeyondBound {
+                session: SessionDate::at(at),
+                value,
+            },
+            false => MarginErrorRefusal::NotFinite {
+                session: SessionDate::at(at),
+            },
         },
         BlocksRefusal::TooFewMeasured { measured } => {
             MarginErrorRefusal::TooFewMeasured { measured }
         }
-        BlocksRefusal::NotOneWay { .. } | BlocksRefusal::OneBlock { .. } => {
-            MarginErrorRefusal::TooFewBlocks { most_blocks: 1 }
-        }
+        BlocksRefusal::NotOneWay { grouping } => MarginErrorRefusal::NotOneWay { grouping },
+        BlocksRefusal::OneBlock { grouping } => MarginErrorRefusal::OneBlock { grouping },
     }
 }
 
@@ -774,6 +909,195 @@ mod tests {
             recorded(&rows, &Series::default(), &rates),
             Err(LiveRecordUnread::NoIndex)
         );
+    }
+
+    /// Sixty-one sessions whose index lacks an interior one: the record still reads, its margin refused at that
+    /// session rather than compared over different days.
+    #[test]
+    fn test_an_interior_session_the_index_lacks_is_refused() {
+        let rows: Vec<LedgerRow> = (0..62)
+            .map(|of| row(of, 1_000 + (of as i128 % 2) * 10, 0, 10_000_000))
+            .collect();
+        let index = Series::new(
+            (1..62)
+                .filter(|of| *of != 30)
+                .map(|of| (day(of), Some(if of % 4 < 2 { 0.001 } else { -0.001 }))),
+        )
+        .unwrap();
+        let rates = Series::new((1..62).map(|of| (day(of), Some(0.0)))).unwrap();
+        let record = recorded(&rows, &index, &rates).unwrap();
+        assert_eq!(record.through(), day(61));
+        assert_eq!(
+            record.margin(),
+            MarginReading::Refused {
+                cause: BesideIndexRefusal::IndexMissing { session: day(30) }
+            }
+        );
+        let returns = returns(&rows).unwrap();
+        assert_eq!(
+            margin_error(&returns, &index, &rates),
+            Err(MarginErrorRefusal::IndexMissing { session: day(30) })
+        );
+        let gapped_rates =
+            Series::new((1..62).filter(|of| *of != 7).map(|of| (day(of), Some(0.0)))).unwrap();
+        assert_eq!(
+            margin_error(&returns, &series(&[0.0; 62]), &gapped_rates),
+            Err(MarginErrorRefusal::RiskFreeMissing { session: day(7) })
+        );
+    }
+
+    /// A NaN or an infinity carries no value, which would journal as a null no reader accepts; a finite reading past
+    /// the bound carries its own, and each refusal reads back as written.
+    #[test]
+    fn test_a_margin_refusal_journals_and_reads_back() {
+        let at = day(3).regular_close();
+        let refused = |value: f64| {
+            blocks_refused(BlocksRefusal::OutOfRange {
+                at,
+                holder: crate::common::laboratory::blocks::Holder::Book,
+                value,
+            })
+        };
+        assert_eq!(
+            refused(f64::NAN),
+            MarginErrorRefusal::NotFinite { session: day(3) }
+        );
+        assert_eq!(
+            refused(f64::NEG_INFINITY),
+            MarginErrorRefusal::NotFinite { session: day(3) }
+        );
+        assert_eq!(
+            refused(2e50),
+            MarginErrorRefusal::BeyondBound {
+                session: day(3),
+                value: 2e50
+            }
+        );
+        for refusal in [refused(f64::NAN), refused(2e50)] {
+            let journaled = serde_json::to_string(&refusal).unwrap();
+            assert_eq!(
+                serde_json::from_str::<MarginErrorRefusal>(&journaled).unwrap(),
+                refusal,
+                "{journaled}"
+            );
+        }
+    }
+
+    /// A one-way refusal is carried as itself rather than as a block count no grouping measured.
+    #[test]
+    fn test_a_one_way_refusal_is_carried_as_itself() {
+        assert_eq!(
+            blocks_refused(BlocksRefusal::OneBlock {
+                grouping: Grouping::Session
+            }),
+            MarginErrorRefusal::OneBlock {
+                grouping: Grouping::Session
+            }
+        );
+        assert_eq!(
+            blocks_refused(BlocksRefusal::NotOneWay {
+                grouping: Grouping::SessionAndName
+            }),
+            MarginErrorRefusal::NotOneWay {
+                grouping: Grouping::SessionAndName
+            }
+        );
+    }
+
+    /// `weeks` weeks of seven sessions from Monday 2027-01-04, the result's return constant within a week and swinging
+    /// between weeks, beside an index alternating session by session at a zero rate.
+    fn weekly(weeks: u64) -> (Series, Series, Series) {
+        let sessions: Vec<u64> = (3..3 + 7 * weeks).collect();
+        let result = Series::new(sessions.iter().map(|of| {
+            let week = (of - 3) / 7;
+            let swing = if week % 2 == 0 { 0.004 } else { -0.002 };
+            (day(*of), Some(swing + (*of % 3) as f64 * 0.0005))
+        }))
+        .unwrap();
+        let index = Series::new(
+            sessions
+                .iter()
+                .map(|of| (day(*of), Some(if of % 2 == 0 { 0.001 } else { -0.001 }))),
+        )
+        .unwrap();
+        let rates = Series::new(sessions.iter().map(|of| (day(*of), Some(0.0)))).unwrap();
+        (result, index, rates)
+    }
+
+    /// Returns that move together within a week: once there are twenty weeks the weekly error, larger than any
+    /// session grouping's, is the one quoted; below twenty it is not.
+    #[test]
+    fn test_the_margin_quotes_the_weekly_error_once_it_has_twenty_weeks() {
+        let (result, index, rates) = weekly(20);
+        let coarsening = margin_coarsening(&result, &index, &rates).unwrap();
+        let by_session = coarsening.quoted().unwrap();
+        let quoted = margin_error(&result, &index, &rates).unwrap();
+        assert_eq!((quoted.grouping(), quoted.blocks()), (Grouping::Week, 20));
+        assert!(
+            quoted.standard_error() > by_session.standard_error(),
+            "{quoted:?} against {by_session:?}"
+        );
+        let (result, index, rates) = weekly(19);
+        let short = margin_error(&result, &index, &rates).unwrap();
+        assert_ne!(short.grouping(), Grouping::Week);
+        assert_eq!(short.blocks(), 133);
+    }
+
+    #[test]
+    fn test_a_ledger_account_round_trips_and_names_its_fees() {
+        use strum::IntoEnumIterator;
+        for account in LedgerAccount::iter() {
+            let journaled = serde_json::to_string(&account).unwrap();
+            assert_eq!(journaled, format!("\"{account}\""));
+            assert_eq!(account.to_string().parse::<LedgerAccount>(), Ok(account));
+        }
+        assert_eq!(
+            LedgerAccount::iter()
+                .map(|account| (account.to_string(), account.fees().to_string()))
+                .collect::<Vec<_>>(),
+            [
+                ("paper".to_string(), "unmodeled".to_string()),
+                ("live".to_string(), "in_equity".to_string())
+            ]
+        );
+        assert_eq!(
+            LedgerAccount::of(Some(Paper::attested())),
+            LedgerAccount::Paper
+        );
+        assert_eq!(LedgerAccount::of(None), LedgerAccount::Live);
+    }
+
+    /// An unread record keeps its typed cause, its account and its digest through the journal.
+    #[test]
+    fn test_an_unread_live_record_round_trips() {
+        for reading in [
+            LiveRecordReading::IndexUnread {
+                cause: IndexReadRefusal::Unlisted {
+                    provider: crate::common::storage::Provider::Alpaca,
+                },
+            },
+            LiveRecordReading::RiskFreeUnread {
+                cause: RiskFreeRefusal::Fetch(FetchError::Refused {
+                    status: 403,
+                    body: "forbidden".to_string(),
+                }),
+            },
+            LiveRecordReading::Unread {
+                cause: LiveRecordUnread::Series(SeriesRefusal::NotFinite { session: day(2) }),
+            },
+        ] {
+            let read = LiveRecordRead::new(
+                "2027-01-05T21:10:00Z".parse().unwrap(),
+                LedgerAccount::Paper,
+                Some(SourceDigest::new(&"a".repeat(64)).unwrap()),
+                reading,
+            );
+            let journaled = serde_json::to_string(&read).unwrap();
+            assert_eq!(
+                serde_json::from_str::<LiveRecordRead>(&journaled).unwrap(),
+                read
+            );
+        }
     }
 
     /// Excess returns 0, 0, 0, 4 have mean 1, deviation 2 and Sharpe 1/2, so standardized at -1/2 and 3/2 their

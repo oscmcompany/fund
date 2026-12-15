@@ -147,5 +147,14 @@ mod tests {
         ];
         assert_eq!(newest_root(&paths), Some(cost_key(7)));
         assert_eq!(listed_versions(&paths), vec![cost_key(9), cost_key(1)]);
+        // Version 10 sorts before 9 as text, so only a numeric order names it the newest.
+        let past_nine = [
+            ConfigurationKey::CostRoot(cost_key(10)).path(),
+            ConfigurationKey::CostRoot(cost_key(9)).path(),
+            ConfigurationKey::CostModel(cost_key(9)).path(),
+            ConfigurationKey::CostModel(cost_key(10)).path(),
+        ];
+        assert_eq!(newest_root(&past_nine), Some(cost_key(10)));
+        assert_eq!(listed_versions(&past_nine), vec![cost_key(10), cost_key(9)]);
     }
 }

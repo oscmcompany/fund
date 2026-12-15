@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The morning check of the trader's last session from what it shipped and what CloudWatch holds: its boots, runs and
-# endings, orders, fills, halts, refit, cost lineage and logged errors, each trading day since checked for a boot. Read
-# only.
+# endings, orders, fills, halts, refit, cost lineage and logged errors, each weekday since checked for a boot and for
+# the archive's daily bars. Read only.
 # Exits 0 when nothing needs attention, 3 when something does, and 1 when the check could not be made.
 set -euo pipefail
 export LC_ALL=C
@@ -21,9 +21,9 @@ Usage: daily-check --profile <profile> [--session <YYYY-MM-DD>] [--today <YYYY-M
                    [--archive <directory>]
   --profile   production or development/<name>, whose bucket, alarms and run metrics are read
   --session   the Eastern trading day to check; by default the latest day before today whose journal opened a session
-  --today     the Eastern day the check is made on, today by default; every trading day from the session to the one
-              before it is checked for a boot: a day the archive holds the daily bars of, or a weekday after the
-              newest it holds
+  --today     the Eastern day the check is made on, today by default; every weekday from the session to the one
+              before it is checked for a boot and for the archive's daily bars, so a holiday reads as a finding until
+              the calendar is archived
   --records   a local copy of the profile bucket's records/ to read in place of S3; CloudWatch is still read
   --archive   a local copy of the archive bucket's data/equity/ to list in place of S3
 
@@ -101,6 +101,19 @@ query() {
   duckdb "${@:1:$#-1}" -cmd ".output /dev/null" -cmd "$SETUP" -cmd ".output" -c "${*: -1}"
 }
 JOURNALS="${ROOT}/journal/producer=trader"
+VIEWS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/views.sql"
+# The statements of views.sql opening on each argument, each through its first line ending in `;`, reading ROOT in
+# place of the profile bucket's records/, as tests/test_books_views.rs points them, and the trader's journals alone,
+# since the check's role may list no other producer's.
+views() {
+  local opening
+  for opening in "$@"; do
+    awk -v opening="$opening" 'index($0, opening) == 1 { found = 1 } found { print } found && /;[[:space:]]*$/ { exit }' "$VIEWS"
+  done | sed -e "s#'s3://' || ##g" -e "s#'records/#'#g" -e "s#producer=\\*/#producer=trader/#g"
+}
+BOOKS="SET VARIABLE profile_bucket = '${ROOT}';
+$(views 'CREATE OR REPLACE MACRO partitions(' 'CREATE OR REPLACE MACRO sessions(' 'CREATE OR REPLACE MACRO trillionths(' \
+  'CREATE OR REPLACE VIEW equity AS' 'CREATE OR REPLACE VIEW runs AS')"
 LOGS="${ROOT}/logs/producer=trader/service=trader"
 
 scratch="$(mktemp -d)"
@@ -161,8 +174,8 @@ WHERE event_type = 'session_opened' AND day < DATE '${TODAY}';")"
     exit 1
   fi
 fi
-# Every trading day from the session through the day before today is checked for a boot; the broker's calendar is not
-# read, so a trading day is one the archive holds the trader's daily bars of, or a weekday past the newest it holds.
+# Every weekday from the session through the day before today is checked for a boot and for the archive's daily bars;
+# the broker's calendar is not read, so a holiday is a finding the operator dismisses.
 THROUGH="$(duckdb -csv -noheader -c "SELECT greatest(DATE '${SESSION}', DATE '${TODAY}' - 1);")"
 DAILY="${ARCHIVE_ROOT}/stage=parsed/trades/provider=alpaca/interval=one_day"
 archived=""
@@ -204,7 +217,7 @@ fi
 JOURNAL="$(relation "$(files_between journal "$SESSION" "$THROUGH")" "$JOURNAL_COLUMNS")"
 LOG="$(relation "$(files_between logs "$SESSION" "$THROUGH")" "$LOG_COLUMNS")"
 
-query -list -noheader "
+query -list -noheader "${BOOKS}
 CREATE TEMP TABLE journal AS SELECT run_id, timestamp, \"commit\", event_type, payload, unreadable, day FROM (${JOURNAL});
 CREATE TEMP TABLE logs AS SELECT level, message, fields, run_id, timestamp, unreadable, day FROM (${LOG});
 CREATE TEMP TABLE metrics AS SELECT metric, CAST(CAST(timestamp AS TIMESTAMPTZ) AT TIME ZONE 'America/New_York' AS DATE) AS day,
@@ -214,13 +227,9 @@ CREATE TEMP TABLE unread AS SELECT * FROM read_csv('$scratch/unread.csv', header
 CREATE TEMP TABLE archived AS SELECT * FROM read_csv('$scratch/archived.csv', header = false, columns = {'day': 'DATE'});
 CREATE TEMP TABLE days AS SELECT day FROM (
   SELECT CAST(unnest(generate_series(DATE '${SESSION}', DATE '${THROUGH}', INTERVAL 1 DAY)) AS DATE) AS day)
-WHERE day = DATE '${SESSION}' OR day IN (SELECT day FROM archived)
-  OR (isodow(day) < 6 AND day > coalesce((SELECT max(day) FROM archived), DATE '${SESSION}'));
-CREATE TEMP TABLE runs AS
-SELECT day, run_id, min(timestamp) AS started, max(timestamp) AS ended, max(\"commit\") AS \"commit\",
-  coalesce(max(payload ->> '\$.ending') FILTER (WHERE event_type = 'session_closed'), 'unclosed') AS ending,
-  count(*) FILTER (WHERE unreadable IS NOT NULL) AS unreadable
-FROM journal GROUP BY day, run_id;
+WHERE day = DATE '${SESSION}' OR isodow(day) < 6;
+CREATE TEMP TABLE checked_runs AS
+SELECT session AS day, * EXCLUDE (session) FROM runs WHERE session BETWEEN DATE '${SESSION}' AND DATE '${THROUGH}';
 CREATE TEMP TABLE session AS SELECT * FROM journal WHERE day = DATE '${SESSION}';
 CREATE TEMP TABLE session_logs AS SELECT * FROM logs WHERE day = DATE '${SESSION}';
 CREATE MACRO dollars(trillionths) AS printf('\$%.2f', CAST(trillionths AS DECIMAL(38, 0)) / 1e12);
@@ -235,17 +244,18 @@ SELECT printf('  %s  %s  logs %s  RunCompleted %d  RunFailed %d', days.day,
     CASE WHEN days.day IN (SELECT day FROM logs) THEN 'shipped' ELSE 'not shipped' END,
     coalesce((SELECT CAST(sum(total) AS BIGINT) FROM metrics WHERE metrics.day = days.day AND metric = 'RunCompleted'), 0),
     coalesce((SELECT CAST(sum(total) AS BIGINT) FROM metrics WHERE metrics.day = days.day AND metric = 'RunFailed'), 0))
-FROM days LEFT JOIN runs USING (day) GROUP BY days.day ORDER BY days.day;
+FROM days LEFT JOIN checked_runs AS runs USING (day) GROUP BY days.day ORDER BY days.day;
 SELECT printf('  alarm %s is %s', alarm, state) FROM alarms ORDER BY alarm;
 SELECT '';
 SELECT 'Runs of the session';
 SELECT printf('  %s  commit %s  %s to %s UTC  ended %s', left(run_id, 8), coalesce(left(\"commit\", 8), 'unknown'),
     strftime(started, '%H:%M:%S'), strftime(ended, '%H:%M:%S'), ending)
-FROM runs WHERE day = DATE '${SESSION}' ORDER BY started;
+FROM checked_runs WHERE day = DATE '${SESSION}' ORDER BY started;
 SELECT printf('  equity opened %s, observed %s at the last run''s end (%s)',
     coalesce((SELECT dollars(arg_min(payload ->> '\$.opening', timestamp)) FROM session WHERE event_type = 'session_opened'), 'unread'),
-    coalesce((SELECT dollars(arg_max(payload ->> '\$.equity', timestamp)) FROM session WHERE event_type = 'equity_observed'), 'unread'),
-    coalesce((SELECT arg_max(payload ->> '\$.ending', timestamp) FROM session WHERE event_type = 'equity_observed'), 'none'));
+    coalesce((SELECT printf('\$%.2f', arg_max(equity, timestamp)) FROM equity
+      WHERE session = DATE '${SESSION}' AND producer = 'trader'), 'unread'),
+    coalesce((SELECT arg_max(ending, timestamp) FROM equity WHERE session = DATE '${SESSION}' AND producer = 'trader'), 'none'));
 SELECT '';
 SELECT printf('Orders: %d decisions, %d submitted, %d acknowledged, %d closed, %d refused, %d unresolved, %d guarded',
     tally('target_decided'), tally('order_submitted'), tally('order_acknowledged'), tally('order_closed'),
@@ -262,7 +272,9 @@ SELECT 'Refit';
 SELECT printf('  refitted %s v%s from v%s, %s costed', payload ->> '\$.refit.name', payload ->> '\$.refit.version',
     payload ->> '\$.prior.version', payload ->> '\$.costed')
 FROM session WHERE event_type = 'cost_model_refitted' ORDER BY timestamp;
-SELECT printf('  refused %s: %s', payload ->> '\$.name', payload -> '\$.refusal')
+SELECT CASE WHEN (payload ->> '\$.refusal.refusal') = 'nothing_costed'
+    THEN printf('  not refit %s: nothing costed, uncosted %s', payload ->> '\$.name', payload -> '\$.refusal.uncosted')
+    ELSE printf('  refused %s: %s', payload ->> '\$.name', payload -> '\$.refusal') END
 FROM session WHERE event_type = 'cost_model_refit_refused' ORDER BY timestamp;
 SELECT printf('  logged at %s: %s %s', strftime(timestamp, '%H:%M:%S'), message, coalesce(fields, ''))
 FROM session_logs WHERE message LIKE 'Cost model%refit%' ORDER BY timestamp;
@@ -277,17 +289,20 @@ FROM session_logs WHERE level IN ('ERROR', 'WARN') GROUP BY level, message ORDER
 
 CREATE TEMP TABLE findings AS
 SELECT printf('%s: no journal shipped, so the trader did not boot or did not ship', day) AS finding
-FROM days WHERE day NOT IN (SELECT day FROM runs)
+FROM days WHERE day NOT IN (SELECT day FROM checked_runs)
+UNION ALL SELECT printf('%s: no daily bars archived', day) FROM days WHERE day NOT IN (SELECT day FROM archived)
 UNION ALL SELECT printf('%s: no logs shipped', day) FROM days WHERE day NOT IN (SELECT day FROM logs)
-UNION ALL SELECT printf('%s: run %s journaled no session_closed', day, left(run_id, 8)) FROM runs WHERE ending = 'unclosed'
+UNION ALL SELECT printf('%s: run %s journaled no session_closed', day, left(run_id, 8)) FROM checked_runs WHERE ending = 'unclosed'
 UNION ALL SELECT printf('%s: the last run ended %s, not to_the_close or no_session', day, ending)
-FROM (SELECT day, arg_max(ending, started) AS ending FROM runs GROUP BY day) WHERE ending NOT IN ('to_the_close', 'no_session')
-UNION ALL SELECT printf('%s: run %s holds %d unreadable journal lines', day, left(run_id, 8), unreadable) FROM runs WHERE unreadable > 0
+FROM (SELECT day, arg_max(ending, started) AS ending FROM checked_runs GROUP BY day) WHERE ending NOT IN ('to_the_close', 'no_session')
+UNION ALL SELECT printf('%s: run %s holds %d unreadable journal lines', day, left(run_id, 8), unreadable) FROM checked_runs WHERE unreadable > 0
 UNION ALL SELECT printf('%s: %d %s', DATE '${SESSION}', count(*), event_type) FROM session
 WHERE event_type IN ('order_fills_unmatched', 'fill_uncosted', 'session_halted', 'order_refused', 'order_unresolved',
-  'order_guarded', 'ledger_refused', 'cost_model_refit_refused') GROUP BY event_type
-UNION ALL SELECT printf('%s: the cost model was not refit (%s)', DATE '${SESSION}', min(message)) FROM session_logs
-WHERE message LIKE 'Cost model not refit%' HAVING count(*) > 0 AND (SELECT tally('cost_model_refit_refused')) = 0
+  'order_guarded', 'ledger_refused') GROUP BY event_type
+UNION ALL SELECT printf('%s: %d cost_model_refit_refused (%s)', DATE '${SESSION}', count(*),
+    string_agg(DISTINCT payload ->> '\$.refusal.refusal', ', ')) FROM session
+WHERE event_type = 'cost_model_refit_refused' AND (payload ->> '\$.refusal.refusal') IS DISTINCT FROM 'nothing_costed'
+HAVING count(*) > 0
 UNION ALL SELECT printf('%s: run %s followed a lineage with %s unreached and %d refusals', DATE '${SESSION}', left(run_id, 8),
     payload ->> '\$.chain.unreached', coalesce(json_array_length(payload -> '\$.chain.refusals'), 0))
 FROM session WHERE event_type = 'cost_model_followed'

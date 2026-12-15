@@ -292,7 +292,12 @@ pub async fn ship_logged(
     // Taken now, so a run that crossed midnight ships the journal file its last records went to.
     let today = SessionDate::at(Utc::now());
     let shipments = shipments(host, service, journal_directory, log_directory, today);
-    logged(ship(profile, shipments).await)
+    let nothing = NothingToShip {
+        directories: vec![journal_directory.to_path_buf(), log_directory.to_path_buf()],
+        service: service.clone(),
+        today,
+    };
+    logged(ship(profile, shipments).await, nothing)
 }
 
 /// Ships `service`'s recent log files alone, for a host whose runs journal elsewhere, and logs each key's outcome; true
@@ -304,11 +309,36 @@ pub async fn ship_logs_logged(
     log_directory: &Path,
 ) -> bool {
     let today = SessionDate::at(Utc::now());
-    logged(ship(profile, log_shipments(host, service, log_directory, today)).await)
+    let nothing = NothingToShip {
+        directories: vec![log_directory.to_path_buf()],
+        service: service.clone(),
+        today,
+    };
+    logged(
+        ship(profile, log_shipments(host, service, log_directory, today)).await,
+        nothing,
+    )
 }
 
-/// Logs each key's outcome; true when every file landed.
-fn logged(shipped: Vec<(Key, Result<(), ShipFailure>)>) -> bool {
+/// Where a ship looked and found no file of `service` from the `RESHIPPED_DAYS` days through `today`.
+#[derive(Debug)]
+struct NothingToShip {
+    directories: Vec<PathBuf>,
+    service: Service,
+    today: SessionDate,
+}
+
+/// Logs each key's outcome; true when every file landed and there was one, `nothing` logged when there was none.
+fn logged(shipped: Vec<(Key, Result<(), ShipFailure>)>, nothing: NothingToShip) -> bool {
+    if shipped.is_empty() {
+        tracing::error!(
+            directories = ?nothing.directories,
+            service = nothing.service.as_str(),
+            today = %nothing.today,
+            "Records not shipped: no file was found"
+        );
+        return false;
+    }
     let mut all_shipped = true;
     for (key, outcome) in &shipped {
         match outcome {
@@ -462,6 +492,25 @@ mod tests {
             .iter()
             .map(|record| record.observation().event_type())
             .collect()
+    }
+
+    /// A ship that found no file reports failure, so a study whose log directory was never written is not read as
+    /// shipped.
+    #[test]
+    fn test_nothing_to_ship_is_not_shipped() {
+        let directory = std::env::temp_dir().join(format!("fund-records-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let service = Service::new("a_study").unwrap();
+        let today = date("2026-10-06");
+        let shipments = log_shipments(Host::Researcher, &service, &directory, today);
+        assert_eq!(shipments.len(), 0);
+        let nothing = NothingToShip {
+            directories: vec![directory.clone()],
+            service,
+            today,
+        };
+        assert!(!logged(Vec::new(), nothing));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// A run refuses while another holds the lock, and so does a run whose log file did not open; neither journals.

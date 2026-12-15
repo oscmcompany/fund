@@ -564,7 +564,7 @@ mod tests {
         let paired = paired(Treatment(&high), Control(&low));
         assert!(matches!(
             paired,
-            Err(EstimateRefusal::Series(SeriesRefusal::OutOfRange { .. }))
+            Err(EstimateRefusal::Series(SeriesRefusal::BeyondBound { .. }))
         ));
         let disjoint = welch(
             Treatment(&high),

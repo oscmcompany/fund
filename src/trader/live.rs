@@ -1265,9 +1265,14 @@ mod tests {
     }
 
     fn quote(raw: &str, known_at: DateTime<Utc>, bid: i64) -> Keyed {
+        quote_between(raw, known_at, bid, bid + 1)
+    }
+
+    /// A quote of `raw` known at `known_at` bidding `bid` cents and asking `ask` cents.
+    fn quote_between(raw: &str, known_at: DateTime<Utc>, bid: i64, ask: i64) -> Keyed {
         let sides = QuoteSides::of(
             Some(Price::from_ticks(bid * 10_000).unwrap()),
-            Some(Price::from_ticks((bid + 1) * 10_000).unwrap()),
+            Some(Price::from_ticks(ask * 10_000).unwrap()),
             Shares::whole(100).unwrap(),
             Shares::whole(100).unwrap(),
         );
@@ -1513,19 +1518,23 @@ mod tests {
         );
     }
 
-    /// A name off the decision's trigger reads its trailing spread from the fold as it stands, and a name the fold has
-    /// folded no quote for reads none.
+    /// A name off the decision's trigger reads its trailing spread from the fold as it stands, the mean of one, two and
+    /// three cents rather than the last quote's, at the latest mid; a name the fold has folded no quote for reads none.
     #[test]
     fn test_a_name_off_the_trigger_reads_its_trailing_spread_from_the_fold() {
         let mut live = LiveFold::new(fold());
         live.receive(
-            vec![quote("AAA", at("14:00:00"), 1000)],
+            vec![
+                quote_between("AAA", at("14:00:00"), 1000, 1001),
+                quote_between("AAA", at("14:00:01"), 1000, 1002),
+                quote_between("AAA", at("14:00:02"), 1000, 1003),
+            ],
             at("14:00:05"),
             |_| {},
         );
         assert_eq!(
             live.trailing_spread(&symbol("AAA")),
-            Some(Spread::from_ticks(10_000))
+            Some(Spread::from_ticks(20_007))
         );
         assert_eq!(live.trailing_spread(&symbol("ZZZ")), None);
     }
@@ -1537,15 +1546,15 @@ mod tests {
         let mut live = LiveFold::new(fold());
         live.receive(
             vec![
-                quote("BBB", at("14:00:00"), 1000),
-                quote("BBB", at("14:00:01"), 1000),
+                quote_between("BBB", at("14:00:00"), 1000, 1003),
+                quote_between("BBB", at("14:00:01"), 1000, 1001),
             ],
             at("14:00:05"),
             |_| {},
         );
         assert_eq!(
             live.trailing_spread(&symbol("BBB")),
-            Some(Spread::from_ticks(10_000))
+            Some(Spread::from_ticks(19_985))
         );
     }
 

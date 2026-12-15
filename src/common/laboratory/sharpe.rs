@@ -1,17 +1,17 @@
 //! A result's Sharpe on excess returns, the index's over exactly the same sessions beside it, and the targets a result
 //! is gated on, so no Sharpe is read without the market's over the same days.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::common::laboratory::READING_BOUND;
 use crate::common::laboratory::score::equal_up_to_rounding;
 use crate::common::laboratory::series::{Series, SeriesRefusal};
-use crate::common::market::Price;
-use crate::common::market::Symbol;
-use crate::common::market::record::Partition;
+use crate::common::market::record::{Partition, PartitionRefusal};
 use crate::common::market::trade_bars::TradeBar;
+use crate::common::market::{IndexName, Price, Symbol};
+use crate::common::storage::Provider;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
@@ -23,6 +23,13 @@ pub const MINIMUM_SESSIONS: usize = 60;
 
 /// How far a result's Sharpe must clear the index's over the same sessions.
 pub const SHARPE_MARGIN_OVER_INDEX: f64 = 2.0;
+
+/// The index the live record and the market fold set a result beside.
+pub const INDEX: IndexName = IndexName::Spy;
+
+/// The providers whose daily bars the index is read from, in the laboratory's order: Massive where it holds a session,
+/// which it stopped writing on 2026-10-26.
+pub const INDEX_PROVIDERS: [Provider; 2] = [Provider::Massive, Provider::Alpaca];
 
 /// The mean daily net return on capital a result must reach, in hundredths of a basis point.
 pub const DAILY_RETURN_TARGET_HUNDREDTHS: i64 = 800;
@@ -188,6 +195,75 @@ pub fn index_returns(
             .map(|(previous, close)| close.ticks() as f64 / previous.ticks() as f64 - 1.0);
         (session, reading)
     }))
+}
+
+/// Why the index's daily bars were not read from the archive, with the provider and session that refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexReadRefusal {
+    #[error("{provider}'s daily bars could not be listed")]
+    Unlisted { provider: Provider },
+    #[error("{provider}'s daily bars of {session} were listed but could not be read")]
+    Unfetched {
+        session: SessionDate,
+        provider: Provider,
+    },
+    #[error("{provider}'s daily bars of {session} were listed but are gone")]
+    Vanished {
+        session: SessionDate,
+        provider: Provider,
+    },
+    #[error("{provider}'s daily bars of {session} did not decode")]
+    Undecoded {
+        session: SessionDate,
+        provider: Provider,
+    },
+}
+
+/// Each of `sessions`' providers to fetch the daily bars of, in `listed`'s order, among those whose listing holds it;
+/// a session no listing holds is left out, so no file the archive lacks is ever read.
+pub fn index_files(
+    sessions: &[SessionDate],
+    listed: &[(Provider, BTreeSet<SessionDate>)],
+) -> BTreeMap<SessionDate, Vec<Provider>> {
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let providers: Vec<Provider> = listed
+                .iter()
+                .filter(|(_, held)| held.contains(session))
+                .map(|(provider, _)| *provider)
+                .collect();
+            (!providers.is_empty()).then_some((*session, providers))
+        })
+        .collect()
+}
+
+/// Each session's bar of `symbol` from the first of its `fetched` files that holds one, in order; a file without the
+/// bar leaves the session to the next, and a session none holds is left out. A refused file reached before the bar is
+/// found refuses the whole, so a later provider's bar never stands in for a file that was not read.
+pub fn index_bars(
+    symbol: &Symbol,
+    fetched: BTreeMap<SessionDate, Vec<Result<Partition<TradeBar>, IndexReadRefusal>>>,
+) -> Result<BTreeMap<SessionDate, Partition<TradeBar>>, IndexReadRefusal> {
+    let mut bars = BTreeMap::new();
+    for (session, files) in fetched {
+        for file in files {
+            let held: Vec<TradeBar> = file?
+                .into_rows()
+                .into_iter()
+                .filter(|bar| bar.symbol() == symbol)
+                .collect();
+            match Partition::try_from(held) {
+                Ok(held) => {
+                    bars.insert(session, held);
+                    break;
+                }
+                Err(PartitionRefusal::Empty) => {}
+            }
+        }
+    }
+    Ok(bars)
 }
 
 /// A result's Sharpe and the index's over exactly the sessions the result was measured on.
@@ -688,6 +764,103 @@ mod tests {
         assert!((readings[0].unwrap() - 0.01).abs() < 1e-12);
         assert_eq!((readings[1], readings[2], readings[4]), (None, None, None));
         assert!((readings[3].unwrap() + 0.0025062656641604).abs() < 1e-12);
+    }
+
+    /// Only a listed file is fetched: session 1 under both providers in order, session 2 under Alpaca alone, and
+    /// session 3, which neither lists, not at all.
+    #[test]
+    fn test_only_listed_index_files_are_fetched_in_the_laboratory_s_order() {
+        let listed = [
+            (Provider::Massive, BTreeSet::from([session(1)])),
+            (Provider::Alpaca, BTreeSet::from([session(1), session(2)])),
+        ];
+        assert_eq!(
+            index_files(&[session(1), session(2), session(3)], &listed),
+            BTreeMap::from([
+                (session(1), vec![Provider::Massive, Provider::Alpaca]),
+                (session(2), vec![Provider::Alpaca]),
+            ])
+        );
+    }
+
+    /// Session 1's first file lacks the index's bar, so the second's is read; session 2's only file lacks it, so the
+    /// session is left out; the bar kept is the index's alone.
+    #[test]
+    fn test_a_file_without_the_index_s_bar_falls_through_to_the_next() {
+        let (spy, other) = (INDEX.symbol(), Symbol::new("QQQ").unwrap());
+        let file = |offset: u64, symbols: &[&Symbol]| {
+            Ok(Partition::try_from(
+                symbols
+                    .iter()
+                    .map(|symbol| daily_bar(symbol, session(offset), 400.0))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap())
+        };
+        let bars = index_bars(
+            &spy,
+            BTreeMap::from([
+                (
+                    session(1),
+                    vec![file(1, &[&other]), file(1, &[&other, &spy])],
+                ),
+                (session(2), vec![file(2, &[&other])]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(bars.keys().copied().collect::<Vec<_>>(), [session(1)]);
+        assert_eq!(
+            bars[&session(1)].rows(),
+            [daily_bar(&spy, session(1), 400.0)]
+        );
+    }
+
+    /// A refused file before the bar is found refuses the read; one after it is never reached.
+    #[test]
+    fn test_a_refused_index_file_refuses_unless_the_bar_was_already_found() {
+        let spy = INDEX.symbol();
+        let refused = IndexReadRefusal::Undecoded {
+            session: session(1),
+            provider: Provider::Massive,
+        };
+        let found = || Ok(Partition::try_from(vec![daily_bar(&spy, session(1), 400.0)]).unwrap());
+        assert_eq!(
+            index_bars(
+                &spy,
+                BTreeMap::from([(session(1), vec![Err(refused), found()])])
+            ),
+            Err(IndexReadRefusal::Undecoded {
+                session: session(1),
+                provider: Provider::Massive
+            })
+        );
+        assert_eq!(
+            index_bars(
+                &spy,
+                BTreeMap::from([(session(1), vec![found(), Err(refused)])])
+            )
+            .map(|bars| bars.len()),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn test_an_index_read_refusal_round_trips() {
+        for refusal in [
+            IndexReadRefusal::Unlisted {
+                provider: Provider::Alpaca,
+            },
+            IndexReadRefusal::Vanished {
+                session: session(2),
+                provider: Provider::Massive,
+            },
+        ] {
+            let journaled = serde_json::to_string(&refusal).unwrap();
+            assert_eq!(
+                serde_json::from_str::<IndexReadRefusal>(&journaled).unwrap(),
+                refusal
+            );
+        }
     }
 
     proptest! {

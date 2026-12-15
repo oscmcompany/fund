@@ -1429,8 +1429,8 @@ note = "Exercise the afternoon on paper"
     }
 
     /// A forecast entry plays its model only when the model's manifest records it was trained under the entry's read
-    /// delay, halt rule and market set; one trained reading 250ms after an event is refused under an entry reading at
-    /// 1000ms.
+    /// delay, halt rule and market set; one trained reading 250ms after an event, pausing 30s, or over 400 names is
+    /// refused under an entry reading at 1000ms, pausing 60s, over 500.
     #[test]
     fn test_a_forecast_entry_refuses_a_model_trained_under_other_conditions() {
         use std::num::NonZeroU16;
@@ -1447,7 +1447,7 @@ note = "Exercise the afternoon on paper"
         );
         let playbook = Playbook::parse(&text).unwrap();
         let name = ModelName::new("short_ridge").unwrap();
-        let opened = |read_delay_milliseconds| {
+        let opened = |read_delay_milliseconds, halt_rule: &str, names| {
             let inputs = Inputs::new(&["quote_imbalance"]).unwrap();
             let weights = Weights::<Ridge>::decode(
                 br#"{"inputs":["quote_imbalance"],"fitted":{"intercept":0.0,"coefficients":[1.0]}}"#,
@@ -1463,10 +1463,8 @@ note = "Exercise the afternoon on paper"
                 Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
                 TrainedUnder::new(
                     ReadDelay::from_milliseconds(read_delay_milliseconds),
-                    "conditions_unresumed_pause_milliseconds=60000"
-                        .parse()
-                        .unwrap(),
-                    MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
+                    halt_rule.parse().unwrap(),
+                    MarketUniverseSize::new(NonZeroU16::new(names).unwrap()),
                 ),
                 &weights,
             )
@@ -1480,24 +1478,49 @@ note = "Exercise the afternoon on paper"
             .unwrap();
             BTreeMap::from([(name.clone(), OpenedModel::Ridge(model))])
         };
-        assert_eq!(
+        let entry_rule = "conditions_unresumed_pause_milliseconds=60000";
+        let refused = |read_delay_milliseconds, halt_rule, names| {
             playbook
-                .play(&universe(), &opened(250), Some(Paper::attested()))
-                .err(),
+                .play(
+                    &universe(),
+                    &opened(read_delay_milliseconds, halt_rule, names),
+                    Some(Paper::attested()),
+                )
+                .err()
+        };
+        let untrained = |refusal| {
             Some(PlayRefusal::Untrained {
                 from: time(9, 30),
                 name: name.clone(),
-                refusal: TrainingRefusal::ReadDelay {
-                    trained: ReadDelay::from_milliseconds(250),
-                    entry: ReadDelay::from_milliseconds(1_000),
-                },
+                refusal,
+            })
+        };
+        assert_eq!(
+            refused(250, entry_rule, 500),
+            untrained(TrainingRefusal::ReadDelay {
+                trained: ReadDelay::from_milliseconds(250),
+                entry: ReadDelay::from_milliseconds(1_000),
             })
         );
-        assert!(
-            playbook
-                .play(&universe(), &opened(1_000), Some(Paper::attested()))
-                .is_ok()
+        assert_eq!(
+            refused(1_000, "conditions_unresumed_pause_milliseconds=30000", 500),
+            untrained(TrainingRefusal::HaltRule {
+                trained: "conditions_unresumed_pause_milliseconds=30000"
+                    .parse()
+                    .unwrap(),
+                entry: "conditions_unresumed_pause_milliseconds=60000"
+                    .parse()
+                    .unwrap(),
+            })
         );
+        assert_eq!(
+            refused(1_000, entry_rule, 400),
+            untrained(TrainingRefusal::MarketUniverseSize {
+                trained: MarketUniverseSize::new(NonZeroU16::new(400).unwrap()),
+                entry: MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
+            })
+        );
+        assert_eq!(refused(1_000, entry_rule, 500), None);
     }
 
     /// Models read at two horizons hold for the longer, in whichever stretch it falls; a playbook with no forecast

@@ -448,6 +448,20 @@ SELECT
 FROM sessions('profile_bucket', 'records/journal/producer=*/')
 WHERE event_type = 'equity_observed' AND producer IN ('trader', 'operator');
 
+-- Each trader run, one row per run and session journal it wrote in: its first and last record, the commit it was built
+-- from, how its `session_closed` says it ended or `unclosed` when it journaled none, and its unreadable lines.
+CREATE OR REPLACE VIEW runs AS
+SELECT
+    session,
+    run_id,
+    min(timestamp) AS started,
+    max(timestamp) AS ended,
+    max("commit") AS "commit",
+    coalesce(max(payload ->> '$.ending') FILTER (WHERE event_type = 'session_closed'), 'unclosed') AS ending,
+    count(*) FILTER (WHERE unreadable IS NOT NULL) AS unreadable
+FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+GROUP BY session, run_id;
+
 -- Every external flow Alpaca reported for the account, once per id and amount, with the first instant a run read it.
 CREATE OR REPLACE VIEW capital_flows AS
 WITH read AS (

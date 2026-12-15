@@ -595,6 +595,43 @@ mod tests {
         )
     }
 
+    /// A quote of `AAA` at `second` past 14:00 bidding $10.00 and asking `ask` in millionths, or one-sided without one.
+    fn quoted(second: u32, ask: Option<i64>) -> QuoteUpdate {
+        let at: DateTime<Utc> = format!("2026-10-06T14:00:{second:02}Z").parse().unwrap();
+        let price = |ticks: i64| Price::from_ticks(ticks).unwrap();
+        let sides = QuoteSides::of(
+            Some(price(10_000_000)),
+            ask.map(price),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        );
+        QuoteUpdate::new(
+            crate::common::market::Symbol::new("AAA").unwrap(),
+            at,
+            at,
+            sides,
+        )
+        .unwrap()
+    }
+
+    /// The mean spread averages every valid quote's relative spread, one, two and three cents on a $10 bid here, so it
+    /// is neither the first's nor the last's, and a one-sided quote between them counts for nothing.
+    #[test]
+    fn test_the_mean_spread_averages_every_valid_quote() {
+        let mut name = NameState::default();
+        assert_eq!(name.mean_spread(), None);
+        for (second, ask) in [
+            (0, Some(10_010_000)),
+            (1, None),
+            (2, Some(10_020_000)),
+            (3, Some(10_030_000)),
+        ] {
+            assert_eq!(name.apply(&quoted(second, ask)).is_ok(), ask.is_some());
+        }
+        let mean = name.mean_spread().unwrap();
+        assert!((mean - 19.976_696_625_890_75).abs() < 1e-9, "{mean}");
+    }
+
     proptest! {
         /// Law 10: quote sums are a commutative monoid.
         #[test]

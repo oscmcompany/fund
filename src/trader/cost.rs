@@ -7,8 +7,8 @@ use chrono::Utc;
 
 use crate::broker::Broker;
 use crate::common::cost::lineage::{
-    CostModelFollowed, CostRooted, Followed, Journaled, LineageRead, Rerooting, RootRefusal, Step,
-    Walk, follow, sessions,
+    CostModelFollowed, CostRooted, Followed, Journaled, LineageRead, Rerooting, RootRefusal,
+    RootedRefusal, Step, Unrecorded, Walk, follow, sessions,
 };
 use crate::common::cost::model::{CostKey, CostModel, CostOpenRefusal, CostPin};
 use crate::common::cost::refit::{
@@ -106,7 +106,7 @@ pub async fn follow_lineage(
 
 /// The newest version a verified chain reaches from the root derived under `name`, followed as `follow_lineage` follows
 /// a stated root, and the chosen version recorded as the next root once the chain passes `REROOTING_LENGTH`; a root
-/// record that does not read is logged and the root derived from the uploads alone.
+/// record that is not trusted is logged and the root derived from the uploads alone.
 pub async fn follow_derived(
     profile: &Bucket,
     journal: &Journal,
@@ -115,61 +115,119 @@ pub async fn follow_derived(
     let listed = listed_costs(profile, name)
         .await
         .map_err(CostFollowRefusal::VersionsUnread)?;
-    let mut read = LineageRead::derived(newest_rooted(profile, &listed).await);
-    let versions = read_costs(profile, &listed, |key, bytes| Ok(read.step(key, bytes)))
+    let shipped = shipped_sessions(profile, Host::Trader)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "Cost lineage's root record is checked against this host's journals alone: the shipped ones were not listed");
+            BTreeSet::new()
+        });
+    let fetch = async |key: &CostKey| profile.get(&ConfigurationKey::CostRoot(key.clone())).await;
+    let read =
+        async |session| session_journal(profile, Host::Trader, journal, &shipped, session).await;
+    let rooted = newest_rooted(&listed, &fetch, &read).await;
+    let mut lineage = LineageRead::derived(rooted);
+    let versions = read_costs(profile, &listed, |key, bytes| Ok(lineage.step(key, bytes)))
         .await
         .map_err(CostFollowRefusal::VersionsUnread)?;
-    let root = read.root().cloned().ok_or(CostFollowRefusal::Underived {
-        name: name.clone(),
-        listed: versions.len(),
-    })?;
+    let root = lineage
+        .root()
+        .cloned()
+        .ok_or(CostFollowRefusal::Underived {
+            name: name.clone(),
+            listed: versions.len(),
+        })?;
     let followed = verified(profile, journal, &root, &versions).await?;
-    let rerooting = match followed.rooted() {
+    let rerooting = match followed.rooted(SessionDate::at(Utc::now())) {
         None => Rerooting::Within,
-        Some(rooted) => match profile
-            .create(
-                &ConfigurationKey::CostRoot(rooted.root().key().clone()),
-                rooted.encode(),
-            )
-            .await
-        {
-            Ok(()) => Rerooting::Recorded,
-            Err(error) => {
-                tracing::error!(%error, "Cost lineage's next root was not recorded");
-                Rerooting::Unrecorded {
-                    cause: error.to_string(),
-                }
-            }
-        },
+        Some(rooted) => {
+            let write = async |key: &CostKey, bytes: Vec<u8>| {
+                profile
+                    .create(&ConfigurationKey::CostRoot(key.clone()), bytes)
+                    .await
+            };
+            reroot(&listed, rooted, &fetch, &read, write).await
+        }
     };
     Ok(followed.rerooted(rerooting))
 }
 
-/// The pin the newest root record among `listed` names, `None` when none is listed or the newest does not read, which
+/// The pin the newest root record among `listed` names, `None` when none is listed or the newest is not trusted, which
 /// is logged.
-async fn newest_rooted(profile: &Bucket, listed: &[String]) -> Option<CostPin> {
+async fn newest_rooted(
+    listed: &[String],
+    fetch: impl AsyncFn(&CostKey) -> Result<Option<Vec<u8>>, BucketError>,
+    read: impl AsyncFn(SessionDate) -> Result<SessionLines, SessionJournalRefusal>,
+) -> Option<CostPin> {
     let key = newest_root(listed)?;
-    let bytes = match profile.get(&ConfigurationKey::CostRoot(key.clone())).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            tracing::error!(
-                version = key.version().get(),
-                "Cost lineage's root record is listed but absent"
-            );
-            return None;
-        }
-        Err(error) => {
-            tracing::error!(%error, version = key.version().get(), "Cost lineage's root record was not read");
-            return None;
-        }
-    };
-    match CostRooted::decode(&key, &bytes) {
-        Ok(rooted) => Some(rooted.root().clone()),
+    match rooted_at(&key, fetch, read).await {
+        Ok(root) => Some(root),
         Err(refusal) => {
-            tracing::error!(%refusal, version = key.version().get(), "Cost lineage's root record was refused");
+            tracing::error!(%refusal, version = key.version().get(), "Cost lineage's root record was refused; the root is derived from the uploads alone");
             None
         }
     }
+}
+
+/// The root the record stored beside `key` names, as `fetch` returns it, trusted only when the journal of the session
+/// it names, as `read` returns it, holds the run that recorded it.
+async fn rooted_at(
+    key: &CostKey,
+    fetch: impl AsyncFn(&CostKey) -> Result<Option<Vec<u8>>, BucketError>,
+    read: impl AsyncFn(SessionDate) -> Result<SessionLines, SessionJournalRefusal>,
+) -> Result<CostPin, RootedRefusal> {
+    let bytes = fetch(key)
+        .await
+        .map_err(|error| RootedRefusal::Unfetched {
+            stored: key.clone(),
+            cause: error.to_string(),
+        })?
+        .ok_or_else(|| RootedRefusal::Vanished {
+            stored: key.clone(),
+        })?;
+    let rooted = CostRooted::decode(key, &bytes)?;
+    let session = rooted.session();
+    let lines = read(session)
+        .await
+        .map_err(|cause| RootedRefusal::JournalUnread {
+            session,
+            cause: cause.to_string(),
+        })?;
+    Ok(rooted.journaled(&lines.lines())?.root().clone())
+}
+
+/// Records `rooted` beside its version by `write`, unless `listed` already holds a record there: one trusted stands
+/// as recorded, and one refused is left for an operator to repair rather than written over, since the write would
+/// only be refused again.
+async fn reroot(
+    listed: &[String],
+    rooted: CostRooted,
+    fetch: impl AsyncFn(&CostKey) -> Result<Option<Vec<u8>>, BucketError>,
+    read: impl AsyncFn(SessionDate) -> Result<SessionLines, SessionJournalRefusal>,
+    write: impl AsyncFn(&CostKey, Vec<u8>) -> Result<(), BucketError>,
+) -> Rerooting {
+    let key = rooted.root().key().clone();
+    let present = listed
+        .iter()
+        .any(|path| ConfigurationKey::cost_root(path).as_ref() == Some(&key));
+    let unrecorded = match present {
+        true => match rooted_at(&key, fetch, read).await {
+            Ok(_) => return Rerooting::Recorded,
+            Err(refusal) => Unrecorded::Present { refusal },
+        },
+        false => match write(&key, rooted.encode()).await {
+            Ok(()) => return Rerooting::Recorded,
+            Err(error) => Unrecorded::Absent {
+                cause: error.to_string(),
+            },
+        },
+    };
+    tracing::error!(
+        ?unrecorded,
+        present = unrecorded.present(),
+        version = key.version().get(),
+        "Cost lineage's next root was not recorded"
+    );
+    Rerooting::Unrecorded(unrecorded)
 }
 
 /// The lineage from `root` through `versions`, each refit's runs and journaled bytes checked against the journals of
@@ -1005,6 +1063,175 @@ mod tests {
             Reach::Unfollowed {
                 session: session(7)
             }
+        );
+    }
+
+    /// A root record naming version 22 over a chain of 22, recorded in `session(23)`, and its bytes.
+    fn root_record() -> (CostPin, Vec<u8>) {
+        let pin = CostPin::of(cost_key(22), b"chosen");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "root": serde_json::to_value(&pin).unwrap(),
+            "length": 22,
+            "session": "2026-10-23",
+        }))
+        .unwrap();
+        (pin, bytes)
+    }
+
+    /// The journal line of a run that chose `pin` over a chain of 22 and journaled `rerooting` for it.
+    fn followed_line(pin: &CostPin, rerooting: &str) -> ReadLine {
+        let mut followed = serde_json::to_value(CostModelFollowed::pinned(pin)).unwrap();
+        followed["length"] = serde_json::json!(22);
+        followed["rerooting"] = serde_json::json!({ "outcome": rerooting });
+        let record = Record::new(
+            RunId::new(uuid::Uuid::from_u128(5)),
+            std::num::NonZeroU64::new(1).unwrap(),
+            "2026-10-23T15:00:00Z".parse().unwrap(),
+            None,
+            Observation::CostModelFollowed(Box::new(serde_json::from_value(followed).unwrap())),
+        );
+        lines(&record.encode()).remove(0)
+    }
+
+    fn path(key: ConfigurationKey) -> String {
+        crate::common::storage::ObjectKey::path(&key)
+    }
+
+    fn unfetched() -> BucketError {
+        BucketError::Get {
+            path: "configuration/costs/by_name/22/root.json".to_string(),
+            reason: "throttled".to_string(),
+        }
+    }
+
+    /// A root record is the root only when it is fetched, reads, and the journal of the session it names holds the run
+    /// that recorded it; one listed but gone, unfetched, garbled, unjournaled or beside an unread journal is refused
+    /// with its cause, and with no record listed there is none.
+    #[tokio::test]
+    async fn test_a_root_record_is_trusted_only_when_its_session_journaled_recording_it() {
+        let (pin, bytes) = root_record();
+        let stored = cost_key(22);
+        let listed = [
+            path(ConfigurationKey::CostModel(cost_key(22))),
+            path(ConfigurationKey::CostRoot(cost_key(22))),
+        ];
+        let journaled = async |read: SessionDate| match read == session(23) {
+            true => Ok(SessionLines::of(
+                Vec::new(),
+                Some(vec![followed_line(&pin, "recorded")]),
+            )),
+            false => panic!("only the named session is read"),
+        };
+        let fetched = async |_: &CostKey| Ok(Some(bytes.clone()));
+        assert_eq!(
+            rooted_at(&stored, fetched, journaled).await,
+            Ok(pin.clone())
+        );
+        assert_eq!(
+            newest_rooted(&listed, fetched, journaled).await,
+            Some(pin.clone())
+        );
+        assert_eq!(newest_rooted(&listed[..1], fetched, journaled).await, None);
+        let within =
+            async |_: SessionDate| Ok(SessionLines::of(vec![followed_line(&pin, "within")], None));
+        assert_eq!(
+            rooted_at(&stored, fetched, within).await,
+            Err(RootedRefusal::Unjournaled {
+                root: cost_key(22),
+                session: session(23)
+            })
+        );
+        assert_eq!(newest_rooted(&listed, fetched, within).await, None);
+        let unread =
+            async |read: SessionDate| Err(SessionJournalRefusal::ListedButGone { session: read });
+        assert_eq!(
+            rooted_at(&stored, fetched, unread).await,
+            Err(RootedRefusal::JournalUnread {
+                session: session(23),
+                cause: "the journal of 2026-10-23 was listed but is gone".to_string()
+            })
+        );
+        assert_eq!(
+            rooted_at(&stored, async |_: &CostKey| Ok(None), journaled).await,
+            Err(RootedRefusal::Vanished {
+                stored: cost_key(22)
+            })
+        );
+        assert_eq!(
+            rooted_at(&stored, async |_: &CostKey| Err(unfetched()), journaled).await,
+            Err(RootedRefusal::Unfetched {
+                stored: cost_key(22),
+                cause: "reading configuration/costs/by_name/22/root.json failed: throttled"
+                    .to_string()
+            })
+        );
+        assert!(matches!(
+            rooted_at(
+                &stored,
+                async |_: &CostKey| Ok(Some(b"garbage".to_vec())),
+                journaled
+            )
+            .await,
+            Err(RootedRefusal::Unreadable { .. })
+        ));
+    }
+
+    /// An owed root record is written only where none is listed; one listed and refused is never written over, so the
+    /// run journals it present for an operator, and a refused write journals it absent.
+    #[tokio::test]
+    async fn test_a_root_record_listed_and_refused_is_not_written_again() {
+        let (pin, bytes) = root_record();
+        let rooted = CostRooted::decode(&cost_key(22), &bytes).unwrap();
+        let listed = [path(ConfigurationKey::CostRoot(cost_key(22)))];
+        let fetched = async |_: &CostKey| Ok(Some(bytes.clone()));
+        let silent = async |_: SessionDate| Ok(SessionLines::of(Vec::new(), None));
+        let vouched = async |_: SessionDate| {
+            Ok(SessionLines::of(
+                vec![followed_line(&pin, "recorded")],
+                None,
+            ))
+        };
+        let never = async |_: &CostKey, _: Vec<u8>| -> Result<(), BucketError> {
+            panic!("a listed root record is never written over")
+        };
+        assert_eq!(
+            reroot(&listed, rooted.clone(), fetched, silent, never).await,
+            Rerooting::Unrecorded(Unrecorded::Present {
+                refusal: RootedRefusal::Unjournaled {
+                    root: cost_key(22),
+                    session: session(23)
+                }
+            })
+        );
+        assert_eq!(
+            reroot(&listed, rooted.clone(), fetched, vouched, never).await,
+            Rerooting::Recorded
+        );
+        let written = std::sync::Mutex::new(Vec::new());
+        let write = async |key: &CostKey, body: Vec<u8>| {
+            written.lock().unwrap().push((key.clone(), body));
+            Ok(())
+        };
+        assert_eq!(
+            reroot(&[], rooted.clone(), fetched, silent, write).await,
+            Rerooting::Recorded
+        );
+        assert_eq!(
+            *written.lock().unwrap(),
+            vec![(cost_key(22), rooted.encode())]
+        );
+        let refused = async |_: &CostKey, _: Vec<u8>| {
+            Err(BucketError::Contended {
+                path: "configuration/costs/by_name/22/root.json".to_string(),
+            })
+        };
+        let unrecorded = reroot(&[], rooted, fetched, silent, refused).await;
+        assert_eq!(
+            unrecorded,
+            Rerooting::Unrecorded(Unrecorded::Absent {
+                cause: "configuration/costs/by_name/22/root.json was written by someone else first; read it again"
+                    .to_string()
+            })
         );
     }
 }

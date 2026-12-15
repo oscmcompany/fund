@@ -1,6 +1,6 @@
-//! Object keys for the archive and the records. Each `Key` is a hive path whose partition values a reader surfaces as
-//! columns, each parses back to the parts that built it, and each has exactly one producer allowed to write it; a
-//! `ConfigurationKey` is a host's configuration, which an operator writes outside any session.
+//! Object keys for the archive and the records: each `Key` is a hive path whose partition values a reader surfaces as
+//! columns, parses back to its parts and has one producer allowed to write it; a `ConfigurationKey` is a host's
+//! configuration, which an operator uploads, save the cost versions and roots a trader writes.
 
 use crate::common::cost::model::{COST_FILE, COST_ROOT_FILE, COSTS_ROOT, CostKey};
 use crate::common::learning::registry::{MANIFEST_FILE, ModelKey, ModelName, WEIGHTS_FILE};

@@ -140,10 +140,11 @@ program() {
 
 # The command that runs `$2`, the study `$1`, with its output also appended to the study's file of the session it started
 # in under the box's log directory, then ships that study's recent files whatever the run did, ending with the run's
-# status; the file is named as `records::log_file_name` names a service's.
+# status; the file is named as `records::log_file_name` names a service's, and a directory not made runs nothing.
 logged() {
   local log_directory="\"\${FUND_LOG_DIRECTORY:-/var/log/fund}\""
-  echo "mkdir -p $log_directory; { $2; } 2>&1 | tee -a $log_directory/$1-\$(TZ=America/New_York date +%F).log;
+  echo "mkdir -p $log_directory || { echo 'Error: the log directory was not made, so the study did not run' >&2; exit 1; }
+    { $2; } 2>&1 | tee -a $log_directory/$1-\$(TZ=America/New_York date +%F).log;
     status=\${PIPESTATUS[0]}; cargo run -q --profile study -p fund --bin ship_study_log -- $1 ||
     echo 'Error: the study log was not shipped' >&2; exit \$status"
 }

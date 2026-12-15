@@ -259,6 +259,8 @@ pub struct Session<D: Decide> {
     carried: ViabilityTally,
     /// What the strategy held to its horizons as last journaled, journaled again only once it changes.
     held_journaled: HorizonsHeld,
+    /// This run's tally as last journaled, journaled again only once it changes.
+    tally_journaled: ViabilityTally,
     /// The last decision journaled, which a read's decision is journaled only when it differs from.
     last_journaled: Option<TargetDecided>,
     /// The reads whose decision repeated the last one journaled, and those skipped as stale, since the last tally
@@ -339,6 +341,7 @@ impl<D: Decide> Session<D> {
             viability: ViabilityTally::default(),
             carried: ViabilityTally::default(),
             held_journaled: HorizonsHeld::default(),
+            tally_journaled: ViabilityTally::default(),
             last_journaled: None,
             tallied: ReadsTallied::default(),
             stale_warnings: StaleWarnings::default(),
@@ -399,13 +402,40 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Journals this run's own tally of what its decisions priced and admitted, which a later run of the session carries.
+    /// Journals this run's own cumulative tally of what its decisions priced and admitted, which a later run of the
+    /// session carries.
     pub fn journal_viability_tallied(
-        &self,
+        &mut self,
         now: DateTime<Utc>,
         journal: &mut Journal,
     ) -> std::io::Result<()> {
-        journal.append(now, Observation::ViabilityTallied(self.viability))
+        journal.append(now, Observation::ViabilityTallied(self.viability))?;
+        self.tally_journaled = self.viability;
+        Ok(())
+    }
+
+    /// Journals this run's tally once it differs from what was last journaled, so a run that stops without its tail
+    /// leaves its tally; a refused write is logged and tried again at the next decision.
+    fn journal_tally(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
+        if self.viability == self.tally_journaled {
+            return;
+        }
+        if let Err(error) = self.journal_viability_tallied(now, journal) {
+            tracing::error!(%error, "Viability tally was not journaled");
+        }
+    }
+
+    /// Journals that the strategy holds nothing to its horizons once a flatten closed the book, since no decision
+    /// follows to journal it; a refused write is logged.
+    fn journal_flattened_held(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
+        let held = HorizonsHeld::default();
+        if held == self.held_journaled {
+            return;
+        }
+        match journal.append(now, Observation::HorizonsHeld(held.clone())) {
+            Ok(()) => self.held_journaled = held,
+            Err(error) => tracing::error!(%error, "Horizons held were not journaled"),
+        }
     }
 
     /// Journals what the strategy holds to its horizons once it differs from what was last journaled; a refused write
@@ -612,6 +642,7 @@ impl<D: Decide> Session<D> {
             .expect("a backstop falls due only before the close");
         let patience = self.settings.patience;
         self.flattened = Some(flatten(broker, journal, clock, cause, patience, left).await);
+        self.journal_flattened_held(clock(), journal);
     }
 
     /// The fills' markouts read since the last call.
@@ -1570,7 +1601,7 @@ mod tests {
             .journal_viability_tallied(at("14:10:10"), &mut stopped_journal)
             .unwrap();
         // Fills the stopped run read late: one whose markout its stop ended unread before the horizon, one due before
-        // the restart, and one a run between them read after it was ended.
+        // the restart, one due at the restart's very instant, and one a run between them read after it was ended.
         let fill = |id: &str, filled_at: &str| {
             OrderFilled::new(
                 ClientOrderId::new(stopped_journal.run_id(), 0),
@@ -1591,9 +1622,10 @@ mod tests {
             ended_at: at("14:10:10"),
             ending: SessionEnding::StoppedTrading,
         };
-        let (late, early, read) = (
+        let (late, early, due, read) = (
             fill("late", "14:10:05"),
             fill("early", "14:09:00"),
+            fill("due", "14:09:30"),
             fill("read", "14:10:05"),
         );
         for observation in [
@@ -1601,6 +1633,8 @@ mod tests {
             markout(&late, ended),
             Observation::OrderFilled(early.clone()),
             markout(&early, ended),
+            Observation::OrderFilled(due.clone()),
+            markout(&due, ended),
             Observation::OrderFilled(read.clone()),
             markout(&read, ended),
             markout(&read, Marked::Read { quote: touch }),
@@ -1674,6 +1708,85 @@ mod tests {
         );
         std::fs::remove_dir_all(&stopped_directory).unwrap();
         std::fs::remove_dir_all(&restarted_directory).ok();
+    }
+
+    /// A run that admitted a buy and stopped without its end-of-run records still leaves its tally, journaled as it
+    /// changed, so a restart carries it over the whole session.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_run_stopped_without_its_tail_leaves_its_tally() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(10_010_000, funded);
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let (mut stopped_journal, stopped_directory) = journal();
+        let mut stopped = forecasting_session(TimeDelta::minutes(15), "14:09:00");
+        stopped
+            .on_read(
+                &|| at("14:10:01"),
+                &fixtures::read_when("AAA", at("14:10:00"), 1.0, touch),
+                &CachedTradability::new(&broker),
+                &mut stopped_journal,
+            )
+            .await
+            .unwrap();
+        let lines: Vec<ReadLine> = stopped_journal
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .flat_map(|session| stopped_journal.session_lines(session).unwrap())
+            .collect();
+        let carried = carried(&lines, RunId::new(Uuid::from_u128(9)), at("14:10:30"));
+        assert_eq!(carried.coverage(), Coverage::Session);
+        assert_eq!(carried.into_parts().1.admitted_count(), 1);
+        std::fs::remove_dir_all(&stopped_directory).unwrap();
+    }
+
+    /// A run that bought to a horizon and then halted flattens its book, so a restart carries no horizon to keep.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_halt_then_restart_carries_no_horizon() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let funded = Book::funded(Cash::from_units(10_000 * DOLLAR));
+        let broker = Filling::new(10_010_000, funded);
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let (mut stopped_journal, stopped_directory) = journal();
+        let mut stopped = forecasting_session(TimeDelta::minutes(15), "14:09:00");
+        stopped
+            .on_read(
+                &|| at("14:10:01"),
+                &fixtures::read_when("AAA", at("14:10:00"), 1.0, touch),
+                &CachedTradability::new(&broker),
+                &mut stopped_journal,
+            )
+            .await
+            .unwrap();
+        let read_lines = |journal: &Journal| -> Vec<ReadLine> {
+            journal
+                .sessions()
+                .unwrap()
+                .into_iter()
+                .flat_map(|session| journal.session_lines(session).unwrap())
+                .collect()
+        };
+        let restarted = RunId::new(Uuid::from_u128(9));
+        let held = carried(&read_lines(&stopped_journal), restarted, at("14:10:30"));
+        assert_ne!(held.into_parts().0, HorizonsHeld::default());
+        stopped.halt(
+            &mut stopped_journal,
+            journal_refused(&std::io::Error::other("disk full")),
+        );
+        stopped
+            .backstop(&|| at("14:10:20"), &broker, &mut stopped_journal)
+            .await;
+        assert!(stopped.flattened.is_some());
+        let carried = carried(&read_lines(&stopped_journal), restarted, at("14:10:30"));
+        assert_eq!(carried.into_parts().0, HorizonsHeld::default());
+        std::fs::remove_dir_all(&stopped_directory).unwrap();
     }
 
     /// A read released in the receive that also took the stream's loss reads its name as unquoted since the loss, not
@@ -2963,16 +3076,17 @@ mod tests {
     }
 
     /// A paper entry into a name the fold only watches, as every name of the paper universe is since index funds go
-    /// unranked, keys its exit by the trailing spread the fold measured, so the refit costs the exit's fill.
+    /// unranked, keys its exit by the trailing spread the fold measured, so the refit costs the exit's fill; the quotes'
+    /// spreads of one, three and two cents leave that mean two cents, neither the first's nor the last's.
     #[tokio::test(start_paused = true)]
     async fn test_a_paper_exit_of_a_watched_name_is_costed_by_the_refit() {
         let aapl = Symbol::new("AAPL").unwrap();
-        let quoted = |when: &str| {
+        let quoted = |when: &str, ask: i64| {
             Quote::new(
                 aapl.clone(),
                 at(when),
                 Price::from_ticks(250_000_000).unwrap(),
-                Price::from_ticks(250_020_000).unwrap(),
+                Price::from_ticks(ask).unwrap(),
                 Shares::whole(1).unwrap(),
                 Shares::whole(1).unwrap(),
             )
@@ -3010,14 +3124,15 @@ mod tests {
         let tape = Scripted::default();
         tape.file(print_of(&aapl, at("14:04:30"), 250_010_000, 1, ' '));
         tape.file(print_of(&aapl, at("14:09:30"), 250_010_000, 1, ' '));
-        session.stream_quote(&quoted("14:04:40"));
+        session.stream_quote(&quoted("14:04:35", 250_010_000));
+        session.stream_quote(&quoted("14:04:40", 250_030_000));
         session
             .advance_unstreamed(&|| at("14:05:02"), &tape, &broker, &mut journal)
             .await
             .unwrap();
         assert_eq!(session.book.position(&aapl).units(), 1_000_000);
         *broker.ticks.lock().unwrap() = 250_000_000;
-        session.stream_quote(&quoted("14:09:40"));
+        session.stream_quote(&quoted("14:09:40", 250_020_000));
         session
             .advance_unstreamed(&|| at("14:10:02"), &tape, &broker, &mut journal)
             .await

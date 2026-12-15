@@ -223,6 +223,7 @@ impl<D: Decide> Session<D> {
         );
         self.viability = self.viability.combine(decided.tally());
         self.journal_held(now, journal);
+        self.journal_tally(now, journal);
         let scored = decided.forecast();
         let wanted = decided.target();
         let live = &self.live;

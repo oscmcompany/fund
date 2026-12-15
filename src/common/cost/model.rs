@@ -692,7 +692,8 @@ pub const COST_FILE: &str = "cost.json";
 pub const COST_ROOT_FILE: &str = "root.json";
 
 /// One version of one cost model, named by a model's rules, stored under `costs/<name>/<version>/`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CostKey {
     name: ModelName,
     version: NonZeroU32,

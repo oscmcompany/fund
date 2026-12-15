@@ -1,11 +1,13 @@
 //! Prints the viability equation with its current values: the newest viability reading and live record the trader
-//! shipped, and, when the profile bucket holds the private economics file, the fee stream and break-even assets.
+//! shipped, and, when the profile bucket holds the private economics file, the fee stream on the ledger's equity and
+//! the break-even assets.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use fund::common::book::Cash;
-use fund::common::economics::{AnnualRate, Economics};
+use fund::common::capital::LedgerFolded;
+use fund::common::economics::{AnnualRate, Capital, Economics, EconomicsRefusal};
 use fund::common::journal::{Observation, observations};
 use fund::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_BASIS_POINTS, IndexReading, SHARPE_MARGIN_OVER_INDEX,
@@ -14,8 +16,8 @@ use fund::common::performance::{LiveRecord, LiveRecordRead, LiveRecordReading};
 use fund::common::storage::{ConfigurationKey, Host, JournalKey, ObjectKey, SeriesPrefix};
 use fund::common::time::SessionDate;
 use fund::common::viability::ViabilityRead;
-use fund::records::{shipped_journal, shipped_sessions};
-use fund::storage::Bucket;
+use fund::records::{SessionJournalRefusal, shipped_journal, shipped_sessions};
+use fund::storage::{Bucket, BucketError};
 
 /// How many of the newest shipped sessions are searched for each reading before it is reported absent.
 const SEARCHED_SESSIONS: usize = 20;
@@ -29,7 +31,11 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (viability, record) = match newest_readings(&profile).await {
+    let Readings {
+        viability,
+        record,
+        ledger,
+    } = match newest_readings(&profile).await {
         Ok(readings) => readings,
         Err(cause) => {
             eprintln!("The trader's journals did not read: {cause}");
@@ -61,7 +67,7 @@ async fn main() -> ExitCode {
         }
     };
     match read_economics(&profile).await {
-        Ok(Some(economics)) => print_economics(&economics, record),
+        Ok(Some(economics)) => print_economics(&economics, record, ledger.as_deref()),
         Ok(None) => println!("Economics\n  no economics file, so only the trading half is shown"),
         Err(cause) => {
             eprintln!("The economics file did not read: {cause}");
@@ -71,29 +77,61 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The newest viability reading and live record among the newest `SEARCHED_SESSIONS` sessions the trader shipped.
-async fn newest_readings(
-    profile: &Bucket,
-) -> Result<
-    (
-        Option<(SessionDate, Box<ViabilityRead>)>,
-        Option<Box<LiveRecordRead>>,
-    ),
-    String,
-> {
+/// The newest of each reading the report prints, each `None` when no searched session holds one.
+#[derive(Default)]
+struct Readings {
+    viability: Option<(SessionDate, Box<ViabilityRead>)>,
+    record: Option<Box<LiveRecordRead>>,
+    ledger: Option<Box<LedgerFolded>>,
+}
+
+/// Why the trader's journals did not read.
+#[derive(Debug, thiserror::Error)]
+enum JournalsRefusal {
+    #[error("the shipped sessions were not listed: {0}")]
+    Unlisted(BucketError),
+    #[error("the journal of {session} did not read: {cause}")]
+    Unread {
+        session: SessionDate,
+        cause: SessionJournalRefusal,
+    },
+}
+
+/// Why the economics file did not read.
+#[derive(Debug, thiserror::Error)]
+enum EconomicsUnread {
+    #[error("{0}")]
+    Bucket(BucketError),
+    #[error("the economics file was listed but is gone")]
+    ListedButGone,
+    #[error("the economics file is not text: {0}")]
+    NotText(std::string::FromUtf8Error),
+    #[error("{0}")]
+    Refused(EconomicsRefusal),
+}
+
+/// The newest viability reading, live record and folded ledger among the newest `SEARCHED_SESSIONS` sessions the
+/// trader shipped.
+async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> {
     let sessions = shipped_sessions(profile, Host::Trader)
         .await
-        .map_err(|error| error.to_string())?;
-    let (mut viability, mut record) = (None, None);
+        .map_err(JournalsRefusal::Unlisted)?;
+    let mut readings = Readings::default();
     for session in sessions.iter().rev().take(SEARCHED_SESSIONS) {
         let lines = shipped_journal(profile, JournalKey::new(Host::Trader, *session))
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|cause| JournalsRefusal::Unread {
+                session: *session,
+                cause,
+            })?;
         // Lines run oldest first, so within a session the last one found is its newest.
-        let (mut session_viability, mut session_record) = (None, None);
+        let mut session_readings = Readings::default();
         let unread = observations(&lines, |_, observation| match found(observation) {
-            Some(Found::Viability(reading)) => session_viability = Some(reading),
-            Some(Found::Record(read)) => session_record = Some(read),
+            Some(Found::Viability(reading)) => {
+                session_readings.viability = Some((*session, reading));
+            }
+            Some(Found::Record(read)) => session_readings.record = Some(read),
+            Some(Found::Ledger(folded)) => session_readings.ledger = Some(folded),
             None => {}
         });
         if !unread.is_empty() {
@@ -105,19 +143,21 @@ async fn newest_readings(
             }
             eprintln!("Lines of {session}'s journal that did not read: {kinds:?}");
         }
-        viability = viability.or(session_viability.map(|reading| (*session, reading)));
-        record = record.or(session_record);
-        if viability.is_some() && record.is_some() {
+        readings.viability = readings.viability.or(session_readings.viability);
+        readings.record = readings.record.or(session_readings.record);
+        readings.ledger = readings.ledger.or(session_readings.ledger);
+        if readings.viability.is_some() && readings.record.is_some() && readings.ledger.is_some() {
             break;
         }
     }
-    Ok((viability, record))
+    Ok(readings)
 }
 
 /// A reading the report prints.
 enum Found {
     Viability(Box<ViabilityRead>),
     Record(Box<LiveRecordRead>),
+    Ledger(Box<LedgerFolded>),
 }
 
 /// The reading `observation` holds, `None` for every record the report does not print.
@@ -125,6 +165,7 @@ fn found(observation: Observation) -> Option<Found> {
     match observation {
         Observation::ViabilityRead(reading) => Some(Found::Viability(reading)),
         Observation::LiveRecordRead(read) => Some(Found::Record(read)),
+        Observation::LedgerFolded(folded) => Some(Found::Ledger(folded)),
         Observation::ConfigurationResolved(_)
         | Observation::PartitionWritten(_)
         | Observation::PartitionFailed(_)
@@ -178,34 +219,43 @@ fn found(observation: Observation) -> Option<Found> {
         | Observation::SessionClosed(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)
-        | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_) => None,
     }
 }
 
 /// The economics file, `None` when the profile bucket holds none; listed before it is read, as the attribution file is.
-async fn read_economics(profile: &Bucket) -> Result<Option<Economics>, String> {
+async fn read_economics(profile: &Bucket) -> Result<Option<Economics>, EconomicsUnread> {
     let key = ConfigurationKey::Economics;
     let listed = profile
         .list(&SeriesPrefix::economics())
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(EconomicsUnread::Bucket)?;
     if !listed.contains(&ObjectKey::path(&key)) {
         return Ok(None);
     }
     let bytes = profile
         .get(&key)
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "the economics file was listed but is gone".to_string())?;
-    let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+        .map_err(EconomicsUnread::Bucket)?
+        .ok_or(EconomicsUnread::ListedButGone)?;
+    let text = String::from_utf8(bytes).map_err(EconomicsUnread::NotText)?;
     Economics::parse(&text)
         .map(Some)
-        .map_err(|refusal| refusal.to_string())
+        .map_err(EconomicsUnread::Refused)
 }
 
 fn print_record(read: &LiveRecordRead) {
     println!("  known at {}", read.known_at());
+    // A paper ledger's equity is gross of the fees the strategy would pay, so its margin is never read as net.
+    println!(
+        "  account {}, fees {}",
+        read.account(),
+        read.account().fees()
+    );
+    match read.yields() {
+        Some(digest) => println!("  yields response kept as {}", digest.as_str()),
+        None => println!("  no yields response kept"),
+    }
     let record = match read.reading() {
         LiveRecordReading::Read(record) => record,
         LiveRecordReading::Unread { cause } => return println!("  unread: {cause}"),
@@ -256,10 +306,14 @@ fn print_margin(record: &LiveRecord) {
     }
 }
 
-/// The fee stream at the live record's return when one was read, and the assets the fees break even at.
-fn print_economics(economics: &Economics, record: Option<LiveRecord>) {
+/// The fee stream on the ledger's equity at the live record's return when both were read, and the assets the fees
+/// break even at.
+fn print_economics(
+    economics: &Economics,
+    record: Option<LiveRecord>,
+    ledger: Option<&LedgerFolded>,
+) {
     println!("Economics");
-    println!("  capital {}", presented(economics.capital()));
     for (name, cost) in economics.costs() {
         println!("  cost {name}: {} a year", presented(*cost));
     }
@@ -269,7 +323,19 @@ fn print_economics(economics: &Economics, record: Option<LiveRecord>) {
         Some(Err(refusal)) => return println!("  the record's return is not a rate: {refusal}"),
         None => return println!("  no live record, so no fee stream is read"),
     };
-    let stream = economics.fee_stream(rate);
+    let Some(ledger) = ledger else {
+        return println!("  no ledger_folded, so no capital to read a fee stream on");
+    };
+    let capital = match Capital::new(ledger.row().equity()) {
+        Ok(capital) => capital,
+        Err(refusal) => return println!("  the ledger's equity is not a capital: {refusal}"),
+    };
+    println!(
+        "  capital {}, the ledger's equity on {}",
+        presented(capital.cash()),
+        ledger.row().session()
+    );
+    let stream = economics.fee_stream(capital, rate);
     println!(
         "  at {:.2}% a year: management fee {}, performance fee {}, costs {}, net {}",
         rate.hundredths_of_basis_points() as f64 / 10_000.0,
