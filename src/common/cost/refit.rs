@@ -310,12 +310,15 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
                 | Observation::BookFlattened(_)
                 | Observation::ViabilityRead(_)
                 | Observation::ReadsTallied(_)
+                | Observation::HorizonsHeld(_)
+                | Observation::ViabilityTallied(_)
                 | Observation::MarkoutRead(_)
                 | Observation::DriftRead(_)
                 | Observation::EquityObserved(_)
                 | Observation::CapitalFlowsRead(_)
                 | Observation::LedgerFolded(_)
                 | Observation::LedgerRefused(_)
+                | Observation::LiveRecordRead(_)
                 | Observation::SessionClosed(_) => {}
             }
         });
@@ -393,9 +396,33 @@ pub enum RefitRefusal {
     NotJournaled { version: NonZeroU32, cause: String },
     #[error("version {version} was not written: {cause}")]
     NotWritten { version: NonZeroU32, cause: String },
+    /// No fill of the runs read was costed, each counted by why, so there was nothing to fold.
+    #[error("no fill was costed: {uncosted:?}")]
+    NothingCosted { uncosted: Tally<Uncosted> },
 }
 
-/// A refit of the cost model named `name` that wrote no version, and why; the run that journals it fails.
+impl RefitRefusal {
+    /// Whether the run that journals the refusal fails: every refusal does but a refit that costed no fill, which a
+    /// session that reduced nothing, or reduced only what cannot be costed, reaches with nothing gone wrong.
+    pub fn fails_run(&self) -> bool {
+        match self {
+            Self::NothingCosted { .. } => false,
+            Self::JournalUnread { .. }
+            | Self::JournalsUnlisted { .. }
+            | Self::VersionsUnlisted { .. }
+            | Self::VersionUnread { .. }
+            | Self::VersionAbsent { .. }
+            | Self::VersionUnreadable { .. }
+            | Self::NewestUnopened { .. }
+            | Self::VersionsSpent { .. }
+            | Self::NotJournaled { .. }
+            | Self::NotWritten { .. } => true,
+        }
+    }
+}
+
+/// A refit of the cost model named `name` that wrote no version, and why; the run that journals it fails when
+/// `RefitRefusal::fails_run` says so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostModelRefitRefused {
     name: ModelName,

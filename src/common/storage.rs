@@ -1,8 +1,8 @@
-//! Object keys for the archive and the records. Each `Key` is a hive path whose partition values a reader surfaces as
-//! columns, each parses back to the parts that built it, and each has exactly one producer allowed to write it; a
-//! `ConfigurationKey` is a host's configuration, which an operator writes outside any session.
+//! Object keys for the archive and the records: each `Key` is a hive path whose partition values a reader surfaces as
+//! columns, parses back to its parts and has one producer allowed to write it; a `ConfigurationKey` is a host's
+//! configuration, which an operator uploads, save the cost versions and roots a trader writes.
 
-use crate::common::cost::model::{COST_FILE, COSTS_ROOT, CostKey};
+use crate::common::cost::model::{COST_FILE, COST_ROOT_FILE, COSTS_ROOT, CostKey};
 use crate::common::learning::registry::{MANIFEST_FILE, ModelKey, ModelName, WEIGHTS_FILE};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -362,8 +362,12 @@ pub enum ConfigurationKey {
     Model { key: ModelKey, file: ModelFile },
     /// A cost model version the playbook pins.
     CostModel(CostKey),
+    /// The record that a cost model version is the root its derived lineage starts from, written by the trader.
+    CostRoot(CostKey),
     /// The founders' attribution of each capital flow, as TOML: private state, kept out of git.
     CapitalFlows,
+    /// The fund's fee terms, costs and capital the economics report reads, as TOML: private state, kept out of git.
+    Economics,
 }
 
 /// The two files a stored model version holds.
@@ -390,15 +394,22 @@ impl ObjectKey for ConfigurationKey {
                 format!("{CONFIGURATION_ROOT}/{}/{}", key.directory(), file.name())
             }
             Self::CostModel(key) => format!("{CONFIGURATION_ROOT}/{}/{COST_FILE}", key.directory()),
+            Self::CostRoot(key) => {
+                format!("{CONFIGURATION_ROOT}/{}/{COST_ROOT_FILE}", key.directory())
+            }
             Self::CapitalFlows => format!("{CONFIGURATION_ROOT}/capital_flows.toml"),
+            Self::Economics => format!("{CONFIGURATION_ROOT}/economics.toml"),
         }
     }
 
     fn storage_class(&self) -> StorageClass {
         match self {
-            Self::Playbook | Self::Model { .. } | Self::CostModel(_) | Self::CapitalFlows => {
-                StorageClass::Standard
-            }
+            Self::Playbook
+            | Self::Model { .. }
+            | Self::CostModel(_)
+            | Self::CostRoot(_)
+            | Self::CapitalFlows
+            | Self::Economics => StorageClass::Standard,
         }
     }
 }
@@ -406,12 +417,24 @@ impl ObjectKey for ConfigurationKey {
 impl ConfigurationKey {
     /// The cost model version stored at `path`, accepting only the exact path its key writes, `None` for any other.
     pub fn cost_model(path: &str) -> Option<CostKey> {
+        let key = Self::cost_key(path)?;
+        (Self::CostModel(key.clone()).path() == path).then_some(key)
+    }
+
+    /// The cost model version whose root record is stored at `path`, accepting only the exact path its key writes,
+    /// `None` for any other.
+    pub fn cost_root(path: &str) -> Option<CostKey> {
+        let key = Self::cost_key(path)?;
+        (Self::CostRoot(key.clone()).path() == path).then_some(key)
+    }
+
+    /// The cost model version whose directory `path` lies in, if it lies in one.
+    fn cost_key(path: &str) -> Option<CostKey> {
         let rest = path.strip_prefix(&format!("{CONFIGURATION_ROOT}/{COSTS_ROOT}/"))?;
         let mut parts = rest.split('/');
         let name = ModelName::new(parts.next()?).ok()?;
         let version = parts.next()?.parse().ok()?;
-        let key = CostKey::new(name, version);
-        (Self::CostModel(key.clone()).path() == path).then_some(key)
+        Some(CostKey::new(name, version))
     }
 }
 
@@ -861,11 +884,24 @@ impl SeriesPrefix {
         Self(ObjectKey::path(&ConfigurationKey::CapitalFlows))
     }
 
+    /// The economics file's own key, listed to tell its absence from a refused read.
+    pub fn economics() -> Self {
+        Self(ObjectKey::path(&ConfigurationKey::Economics))
+    }
+
     /// Every shipped session of `host`'s journal.
     pub fn journals(host: Host) -> Self {
         Self(format!(
             "{RECORDS_ROOT}/journal/producer={}/",
             Producer::Host(host)
+        ))
+    }
+
+    /// Every session of the operator's journal.
+    pub fn operator_journals() -> Self {
+        Self(format!(
+            "{RECORDS_ROOT}/journal/producer={}/",
+            Producer::Operator
         ))
     }
 
@@ -1343,6 +1379,14 @@ pub(crate) mod tests {
             SeriesPrefix::capital_flows().as_str(),
             "configuration/capital_flows.toml"
         );
+        assert_eq!(
+            ObjectKey::path(&ConfigurationKey::Economics),
+            "configuration/economics.toml"
+        );
+        assert_eq!(
+            SeriesPrefix::economics().as_str(),
+            "configuration/economics.toml"
+        );
     }
 
     /// A pinned model's two files and a pinned cost model sit under the configuration, one directory per version.
@@ -1393,6 +1437,33 @@ pub(crate) mod tests {
         ] {
             assert_eq!(ConfigurationKey::cost_model(other), None, "{other}");
         }
+    }
+
+    /// A cost model version's root record sits beside its bytes and reads back as its key, while its bytes and every
+    /// other path read as no root record, and the root record reads as no version.
+    #[test]
+    fn test_a_root_record_sits_beside_its_version() {
+        let name = crate::common::learning::registry::ModelName::new("short_ridge").unwrap();
+        let key = CostKey::new(name, std::num::NonZeroU32::new(12).unwrap());
+        assert_eq!(
+            ConfigurationKey::CostRoot(key.clone()).path(),
+            "configuration/costs/short_ridge/12/root.json"
+        );
+        assert_eq!(
+            ConfigurationKey::cost_root("configuration/costs/short_ridge/12/root.json"),
+            Some(key)
+        );
+        for other in [
+            "configuration/costs/short_ridge/12/cost.json",
+            "configuration/costs/short_ridge/012/root.json",
+            "configuration/costs/short_ridge/12/root.json/extra",
+        ] {
+            assert_eq!(ConfigurationKey::cost_root(other), None, "{other}");
+        }
+        assert_eq!(
+            ConfigurationKey::cost_model("configuration/costs/short_ridge/12/root.json"),
+            None
+        );
     }
 
     #[test]

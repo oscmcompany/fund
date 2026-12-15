@@ -24,6 +24,7 @@ use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::problem::Problem;
 use crate::common::solver::{Solution, Solver};
+use crate::common::strategy::forecasting::Held;
 use crate::common::viability::ViabilityTally;
 
 /// Decides the holdings wanted after each decision bar; pure, so replay and the live loop share one `decide`.
@@ -71,6 +72,15 @@ pub trait Decide {
 
     /// The horizon the strategy deciding at `state`'s clock forecasts over, none for one that forecasts nothing.
     fn horizon(&self, state: &MarketState) -> Option<Horizon>;
+
+    /// The names the strategy holds to a horizon, for a later run of the session to resume; none for one that holds
+    /// nothing past its decision.
+    fn held(&self) -> Held {
+        Held::default()
+    }
+
+    /// Keeps the names `held` reports, as an earlier run of the session held them; nothing for one that holds nothing.
+    fn resume(&mut self, _held: &Held) {}
 }
 
 /// That the broker is the paper account, the only licence for holdings no cost priced.

@@ -1,5 +1,5 @@
-//! The `verdicts` view of `views.sql` run by a real `duckdb` over a local journal laid out as the profile bucket is, so
-//! its join to declarations is read rather than stubbed.
+//! The `verdicts` and `experiments` views of `views.sql` run by a real `duckdb` over a local journal laid out as the
+//! profile bucket is, so the join to declarations and the glob over sessions are read rather than stubbed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,15 +24,16 @@ fn statement(views: &str, opening: &str) -> String {
     panic!("{opening} never ends a line in `;`")
 }
 
-/// The macros `verdicts` calls and the view itself, reading `records` in place of the profile bucket.
-fn pointed(records: &Path) -> String {
+/// The macros `verdicts` and `experiments` call and the view opening on `view`, reading `records` in place of the
+/// profile bucket.
+fn pointed(records: &Path, view: &str) -> String {
     let views = std::fs::read_to_string(root().join("views.sql")).unwrap();
     let script = format!(
         "SET VARIABLE profile_bucket = '{}';\n{}\n{}\n{}\n",
         records.display(),
         statement(&views, "CREATE OR REPLACE MACRO partitions("),
         statement(&views, "CREATE OR REPLACE MACRO sessions("),
-        statement(&views, "CREATE OR REPLACE VIEW verdicts AS\n"),
+        statement(&views, view),
     )
     .replace("'s3://' || ", "");
     assert!(!script.contains("s3://"), "{script}");
@@ -94,7 +95,7 @@ fn test_each_verdict_reads_the_declaration_standing_when_it_was_reached() {
          SELECT strftime(timestamp, '%H:%M'), question, outcome, coalesce(bar ->> '$.above', 'none'), \
          coalesce(strftime(declared_at, '%H:%M'), 'none'), len(runs) FROM verdicts ORDER BY timestamp;\n",
         lines.join(" UNION ALL "),
-        pointed(&records),
+        pointed(&records, "CREATE OR REPLACE VIEW verdicts AS\n"),
         journal = journal.display(),
     );
     let output = Command::new("duckdb")
@@ -114,6 +115,79 @@ fn test_each_verdict_reads_the_declaration_standing_when_it_was_reached() {
             "14:30,first,refuted,1.0,14:00,0",
             "15:30,first,live,0.1,15:00,0",
             "16:00,undeclared,inconclusive,none,none,0",
+        ]
+    );
+}
+
+/// A researcher journal line of `run` at `instant`, UTC.
+fn ran(run: &str, instant: &str, label: &str) -> String {
+    format!(
+        "SELECT '{run}' AS run_id, TIMESTAMPTZ '{instant}+00' AS timestamp, 'abc' AS \"commit\", \
+         'experiment_ran' AS event_type, '{{\"label\":\"{label}\",\"parameters\":{{}},\"metrics\":{{}}}}' AS payload"
+    )
+}
+
+/// Each journaled experiment is one row, whichever session's file holds it, so a run whose lines span two session files
+/// and another run under the same label count their lines and no more.
+#[test]
+fn test_each_journaled_experiment_is_one_row() {
+    let directory = std::env::temp_dir().join(format!("experiments-{}", uuid::Uuid::new_v4()));
+    let records = directory.join("records");
+    let day = |day: u32| {
+        records.join(format!(
+            "records/journal/producer=researcher/year=2026/month=12/day={day:02}"
+        ))
+    };
+    let sessions = [
+        (
+            day(5),
+            [
+                ran("spanning", "2026-12-06 03:36:00", "read"),
+                ran("spanning", "2026-12-06 04:21:00", "read"),
+            ]
+            .join(" UNION ALL "),
+        ),
+        (
+            day(6),
+            [
+                ran("spanning", "2026-12-06 10:31:00", "read"),
+                ran("spanning", "2026-12-06 10:32:00", "read"),
+                ran("spanning", "2026-12-06 10:33:00", "other"),
+            ]
+            .join(" UNION ALL "),
+        ),
+        (day(14), ran("later", "2026-12-14 15:39:00", "read")),
+    ];
+    let mut copies = String::new();
+    for (journal, lines) in &sessions {
+        std::fs::create_dir_all(journal).unwrap();
+        copies.push_str(&format!(
+            "COPY ({lines}) TO '{}/data.parquet';\n",
+            journal.display()
+        ));
+    }
+    let script = format!(
+        "SET TimeZone = 'UTC';\n{copies}{}\n\
+         SELECT session, run_id, count(*) FROM experiments WHERE label = 'read' GROUP BY ALL ORDER BY session;\n",
+        pointed(&records, "CREATE OR REPLACE VIEW experiments AS\n"),
+    );
+    let output = Command::new("duckdb")
+        .args(["-csv", "-noheader", "-c", &script])
+        .output();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = output.expect("duckdb is on the path, as devenv provides it");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "2026-12-05,spanning,2",
+            "2026-12-06,spanning,2",
+            "2026-12-14,later,1",
         ]
     );
 }

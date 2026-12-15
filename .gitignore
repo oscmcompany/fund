@@ -18,6 +18,7 @@
 /journal/
 playbook*.toml
 capital_flows.toml
+economics.toml
 *.parquet
 *.csv.gz
 *.jsonl

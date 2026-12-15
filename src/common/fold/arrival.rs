@@ -371,13 +371,16 @@ pub fn session_arrival_lag(lines: &[ReadLine]) -> ArrivalLag {
         | Observation::BookFlattened(_)
         | Observation::ViabilityRead(_)
         | Observation::ReadsTallied(_)
+        | Observation::HorizonsHeld(_)
+        | Observation::ViabilityTallied(_)
         | Observation::MarkoutRead(_)
         | Observation::DriftRead(_)
         | Observation::SessionClosed(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
-        | Observation::LedgerRefused(_) => {}
+        | Observation::LedgerRefused(_)
+        | Observation::LiveRecordRead(_) => {}
     });
     session
 }

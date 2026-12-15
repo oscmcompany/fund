@@ -11,11 +11,15 @@ pub struct Series {
     readings: BTreeMap<SessionDate, Option<f64>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum SeriesRefusal {
-    /// NaN, or beyond `READING_BOUND`, where sums and squares would stop being finite.
+    /// NaN or infinite, which a journal cannot carry as a number, so the variant holds none.
+    #[error("the reading for {session} is not finite")]
+    NotFinite { session: SessionDate },
+    /// Finite but beyond `READING_BOUND`, where sums and squares would stop being finite.
     #[error("the reading for {session} is out of range: {value}")]
-    OutOfRange { session: SessionDate, value: f64 },
+    BeyondBound { session: SessionDate, value: f64 },
     #[error("{session} was read twice")]
     ReadTwice { session: SessionDate },
 }
@@ -74,8 +78,9 @@ impl Series {
 
 fn admit(session: SessionDate, reading: Option<f64>) -> Result<Option<f64>, SeriesRefusal> {
     match reading {
-        Some(value) if value.is_nan() || value.abs() > READING_BOUND => {
-            Err(SeriesRefusal::OutOfRange { session, value })
+        Some(value) if !value.is_finite() => Err(SeriesRefusal::NotFinite { session }),
+        Some(value) if value.abs() > READING_BOUND => {
+            Err(SeriesRefusal::BeyondBound { session, value })
         }
         Some(_) | None => Ok(reading),
     }
@@ -106,11 +111,11 @@ mod tests {
     fn test_a_series_refuses_what_it_could_not_have_read() {
         assert_eq!(
             Series::new([(session(0), Some(f64::NAN))]).map_err(|refusal| refusal.to_string()),
-            Err("the reading for 2026-03-02 is out of range: NaN".to_string())
+            Err("the reading for 2026-03-02 is not finite".to_string())
         );
         assert_eq!(
             Series::new([(session(1), Some(-1.1e50))]),
-            Err(SeriesRefusal::OutOfRange {
+            Err(SeriesRefusal::BeyondBound {
                 session: session(1),
                 value: -1.1e50
             })
@@ -124,7 +129,7 @@ mod tests {
         assert!(Series::new([(session(0), Some(1e50)), (session(1), Some(-1e50))]).is_ok());
         assert_eq!(
             series(0, &[Some(1e50)]).map(|value| value * 2.0),
-            Err(SeriesRefusal::OutOfRange {
+            Err(SeriesRefusal::BeyondBound {
                 session: session(0),
                 value: 2e50
             })
@@ -139,6 +144,22 @@ mod tests {
             left.zip_with(&right, |left, right| left - right).unwrap(),
             series(1, &[None, Some(5.0), None])
         );
+    }
+
+    #[test]
+    fn test_a_refused_reading_round_trips_through_its_journaled_form() {
+        for refusal in [
+            Series::new([(session(0), Some(f64::NAN))]).unwrap_err(),
+            Series::new([(session(1), Some(f64::INFINITY))]).unwrap_err(),
+            Series::new([(session(2), Some(-1.1e50))]).unwrap_err(),
+        ] {
+            let journaled = serde_json::to_string(&refusal).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SeriesRefusal>(&journaled).unwrap(),
+                refusal,
+                "{journaled}"
+            );
+        }
     }
 
     #[test]

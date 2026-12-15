@@ -209,16 +209,45 @@ fn shipments(
         if let Some(contents) = contents(&journal_path) {
             shipments.push(Shipment::Journal(JournalKey::new(host, session), contents));
         }
-        let logs_key = LogsKey::new(host, service.clone(), session);
-        if let Some(contents) = contents(&log_directory.join(log_file_name(service, session))) {
-            let encoded = contents.and_then(|text| {
-                logs::encode(&logs::parse(&text))
-                    .map_err(|refusal| ShipFailure::Encode(refusal.into()))
-            });
-            shipments.push(Shipment::Logs(logs_key, encoded));
-        }
+        shipments.extend(log_shipment(host, service, log_directory, session));
     }
     shipments
+}
+
+/// `service`'s log file of `session`, encoded for its key, or why it could not be; none when there is no file.
+fn log_shipment(
+    host: Host,
+    service: &Service,
+    log_directory: &Path,
+    session: SessionDate,
+) -> Option<Shipment> {
+    let encoded =
+        contents(&log_directory.join(log_file_name(service, session)))?.and_then(|text| {
+            logs::encode(&logs::parse(&text)).map_err(|refusal| ShipFailure::Encode(refusal.into()))
+        });
+    Some(Shipment::Logs(
+        LogsKey::new(host, service.clone(), session),
+        encoded,
+    ))
+}
+
+/// Each recent log file of `service` that exists, encoded for its key, or why it could not be.
+fn log_shipments(
+    host: Host,
+    service: &Service,
+    log_directory: &Path,
+    today: SessionDate,
+) -> Vec<Shipment> {
+    (0..RESHIPPED_DAYS)
+        .filter_map(|days| {
+            log_shipment(
+                host,
+                service,
+                log_directory,
+                today.plus_calendar_days(-days),
+            )
+        })
+        .collect()
 }
 
 /// The file's text, or `None` when there is no file, which is nothing to ship rather than a failure.
@@ -233,17 +262,10 @@ pub(crate) fn contents(path: &Path) -> Option<Result<String, ShipFailure>> {
     }
 }
 
-/// Ships every recent file, returning each key with whether it landed.
-async fn ship(
-    profile: &Bucket,
-    host: Host,
-    service: &Service,
-    journal_directory: &Path,
-    log_directory: &Path,
-    today: SessionDate,
-) -> Vec<(Key, Result<(), ShipFailure>)> {
+/// Ships each of `shipments`, returning each key with whether it landed.
+async fn ship(profile: &Bucket, shipments: Vec<Shipment>) -> Vec<(Key, Result<(), ShipFailure>)> {
     let mut shipped = Vec::new();
-    for shipment in shipments(host, service, journal_directory, log_directory, today) {
+    for shipment in shipments {
         shipped.push(match shipment {
             Shipment::Journal(key, Ok(text)) => (key.into(), merge_into(profile, key, &text).await),
             Shipment::Journal(key, Err(failure)) => (key.into(), Err(failure)),
@@ -269,15 +291,54 @@ pub async fn ship_logged(
 ) -> bool {
     // Taken now, so a run that crossed midnight ships the journal file its last records went to.
     let today = SessionDate::at(Utc::now());
-    let shipped = ship(
-        profile,
-        host,
-        service,
-        journal_directory,
-        log_directory,
+    let shipments = shipments(host, service, journal_directory, log_directory, today);
+    let nothing = NothingToShip {
+        directories: vec![journal_directory.to_path_buf(), log_directory.to_path_buf()],
+        service: service.clone(),
         today,
+    };
+    logged(ship(profile, shipments).await, nothing)
+}
+
+/// Ships `service`'s recent log files alone, for a host whose runs journal elsewhere, and logs each key's outcome; true
+/// when every file landed.
+pub async fn ship_logs_logged(
+    profile: &Bucket,
+    host: Host,
+    service: &Service,
+    log_directory: &Path,
+) -> bool {
+    let today = SessionDate::at(Utc::now());
+    let nothing = NothingToShip {
+        directories: vec![log_directory.to_path_buf()],
+        service: service.clone(),
+        today,
+    };
+    logged(
+        ship(profile, log_shipments(host, service, log_directory, today)).await,
+        nothing,
     )
-    .await;
+}
+
+/// Where a ship looked and found no file of `service` from the `RESHIPPED_DAYS` days through `today`.
+#[derive(Debug)]
+struct NothingToShip {
+    directories: Vec<PathBuf>,
+    service: Service,
+    today: SessionDate,
+}
+
+/// Logs each key's outcome; true when every file landed and there was one, `nothing` logged when there was none.
+fn logged(shipped: Vec<(Key, Result<(), ShipFailure>)>, nothing: NothingToShip) -> bool {
+    if shipped.is_empty() {
+        tracing::error!(
+            directories = ?nothing.directories,
+            service = nothing.service.as_str(),
+            today = %nothing.today,
+            "Records not shipped: no file was found"
+        );
+        return false;
+    }
     let mut all_shipped = true;
     for (key, outcome) in &shipped {
         match outcome {
@@ -363,17 +424,30 @@ pub async fn session_journal(
     let local = journal
         .session_lines(session)
         .map_err(SessionJournalRefusal::Local)?;
-    let fetch = async |session| {
-        let key = JournalKey::new(host, session);
-        match profile.get(&Key::from(key)).await {
-            Ok(Some(bytes)) => {
-                storage::journal::decode(&key, bytes).map_err(SessionJournalRefusal::Decode)
-            }
-            Ok(None) => Err(SessionJournalRefusal::ListedButGone { session }),
-            Err(error) => Err(SessionJournalRefusal::Bucket(error)),
-        }
-    };
+    let fetch = async |session| shipped_journal(profile, JournalKey::new(host, session)).await;
     session_lines(local, shipped, session, fetch).await
+}
+
+/// The sessions an operator journaled a change in, listed as `shipped_sessions` lists a host's.
+pub async fn operator_sessions(profile: &Bucket) -> Result<BTreeSet<SessionDate>, BucketError> {
+    let listed = profile.list(&SeriesPrefix::operator_journals()).await?;
+    Ok(listed_sessions(&listed))
+}
+
+/// The lines of `key`'s journal as shipped, refused when it is listed but gone or does not decode.
+pub async fn shipped_journal(
+    profile: &Bucket,
+    key: JournalKey,
+) -> Result<Vec<ReadLine>, SessionJournalRefusal> {
+    match profile.get(&Key::from(key)).await {
+        Ok(Some(bytes)) => {
+            storage::journal::decode(&key, bytes).map_err(SessionJournalRefusal::Decode)
+        }
+        Ok(None) => Err(SessionJournalRefusal::ListedButGone {
+            session: key.session(),
+        }),
+        Err(error) => Err(SessionJournalRefusal::Bucket(error)),
+    }
 }
 
 /// `session`'s lines from `local`, this host's own, merged with the shipped copy `fetch` reads, which is asked for only
@@ -418,6 +492,25 @@ mod tests {
             .iter()
             .map(|record| record.observation().event_type())
             .collect()
+    }
+
+    /// A ship that found no file reports failure, so a study whose log directory was never written is not read as
+    /// shipped.
+    #[test]
+    fn test_nothing_to_ship_is_not_shipped() {
+        let directory = std::env::temp_dir().join(format!("fund-records-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let service = Service::new("a_study").unwrap();
+        let today = date("2026-10-06");
+        let shipments = log_shipments(Host::Researcher, &service, &directory, today);
+        assert_eq!(shipments.len(), 0);
+        let nothing = NothingToShip {
+            directories: vec![directory.clone()],
+            service,
+            today,
+        };
+        assert!(!logged(Vec::new(), nothing));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// A run refuses while another holds the lock, and so does a run whose log file did not open; neither journals.
@@ -498,6 +591,63 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A study's log ships under the researcher with the study as its service, a study's text kept line by line, while
+    /// the journal files beside it and another study's log stay behind.
+    #[test]
+    fn test_a_study_log_ships_alone_under_the_researcher() {
+        let directory = std::env::temp_dir().join(format!("fund-records-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let study = Service::new("short_horizon").unwrap();
+        let today = date("2026-12-14");
+        std::fs::write(
+            directory.join(log_file_name(&study, today)),
+            "haircut 1.9\nnull refused\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join(log_file_name(&study, date("2026-12-01"))),
+            "too old",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join(log_file_name(&Service::new("other").unwrap(), today)),
+            "another study",
+        )
+        .unwrap();
+        std::fs::write(directory.join(crate::journal::file_name(today)), "journal").unwrap();
+        let shipped: Vec<(String, Vec<logs::LogLine>)> =
+            log_shipments(Host::Researcher, &study, &directory, today)
+                .into_iter()
+                .map(|shipment| match shipment {
+                    Shipment::Logs(key, encoded) => (
+                        Key::from(key).path(),
+                        logs::decode(encoded.unwrap()).unwrap(),
+                    ),
+                    Shipment::Journal(key, _) => panic!("{key:?} shipped"),
+                })
+                .collect();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let text = |shipped: &[logs::LogLine]| {
+            shipped
+                .iter()
+                .map(|line| match line {
+                    logs::LogLine::Unreadable { line, text, .. } => format!("{line} {text}"),
+                    logs::LogLine::Read { line, .. } => panic!("line {line} read as tracing's"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shipped
+                .iter()
+                .map(|(path, lines)| (path.as_str(), text(lines)))
+                .collect::<Vec<_>>(),
+            [(
+                "records/logs/producer=researcher/service=short_horizon/year=2026/month=12/day=14/data.parquet",
+                vec!["1 haircut 1.9".to_string(), "2 null refused".to_string()]
+            )]
+        );
     }
 
     #[test]

@@ -37,14 +37,20 @@
 - The viability equation's trading half is read in one place, `src/common/viability.rs`: the floor the cost model's
   error sets, the threshold admissions cleared as an output, the admitted trades and the net per session against the
   iso-line, journaled at each close or halt as `viability_read`
+- The viability equation's economics half, the fee stream and the assets it breaks even at, is read from the private
+  economics file's terms on the ledger's equity in `src/common/economics.rs`; the live record, the Sharpe margin over
+  the index on the sessions kept with its block-error interval, is journaled as `live_record_read` when the books are
+  kept, by `recorded` in `src/common/performance.rs`; and the `report` binary prints both halves with their current
+  values
 - The fill loop closes as each trading run stops: every journaled fill of a reducing order a run submitted, from each
   session since the last an earlier refit ran in, or when none has since the first a run followed the upload in, is
   costed against its order's decision quote, keyed by the spread its entry's admission priced the exit at, and folded
   into a new cost model version with its error journaled beside it, which the next run's floor reads when its playbook
-  follows the lineage the operator approved, each version verified back to the root by `follow` in
-  `src/common/cost/lineage.rs`; a fill the account reports in those sessions of an order no run acknowledged, the
-  backstop's close among them, is journaled uncosted with its cause, by `costed` in `src/common/cost/refit.rs` and
-  `unfollowed` in `src/common/order.rs`
+  follows the lineage the operator approved, each version verified back to its root by `follow` in
+  `src/common/cost/lineage.rs`, a root the operator uploaded or one a trader recorded, trusted only beside the
+  journaled run that recorded it by `CostRooted::journaled`; a fill the account reports in those sessions of an order
+  no run acknowledged, the backstop's close among them, is journaled uncosted with its cause, by `costed` in
+  `src/common/cost/refit.rs` and `unfollowed` in `src/common/order.rs`
 - An instrument is admitted when it measures what was planted, not merely detects it: the stated strength must lie
   within the recovered interval, in the arm's direction, at a first attempt's bar, by `Recovery::admits_at` in
   `src/common/laboratory/recovery.rs`; the bar raised by every attempt is journaled and warned on, never gated on

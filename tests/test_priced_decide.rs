@@ -390,7 +390,9 @@ fn test_the_decide_and_the_session_take_the_cost_model() {
         signatures,
         [
             vec!["Decision".to_string(), "CostModel".to_string()],
-            vec!["MarketState".to_string()]
+            vec!["MarketState".to_string()],
+            vec![],
+            vec!["Held".to_string()]
         ]
     );
     let trader = source("trader.rs");

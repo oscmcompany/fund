@@ -139,6 +139,13 @@ struct QuoteHistory {
     decayed: DecayedState,
 }
 
+impl QuoteHistory {
+    /// The mean relative spread in basis points over every valid quote folded.
+    fn mean_spread(&self) -> f64 {
+        self.spread_sum / self.latest.number.get() as f64
+    }
+}
+
 /// One name's state; the touch is derived from the last valid quote and any invalid quote after it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NameState {
@@ -315,6 +322,12 @@ impl NameState {
         &mut self.halt
     }
 
+    /// The session's mean relative spread in basis points over every valid quote folded, a read's
+    /// `ScreenTrailingSpread`, or `None` before the first.
+    pub fn mean_spread(&self) -> Option<f64> {
+        self.history.as_ref().map(QuoteHistory::mean_spread)
+    }
+
     /// The number of the latest valid update, or `None` before the first.
     pub fn latest(&self) -> Option<EventNumber> {
         self.history.as_ref().map(|history| history.latest.number)
@@ -358,7 +371,7 @@ impl NameState {
             (QuoteWindow::Seconds(_), None) => Ok(QuoteCumulative::ZERO),
             (QuoteWindow::Updates(_), None) => Err(Unmeasured::BeforeFirstLookback),
         };
-        let mean_spread = history.spread_sum / now.number.get() as f64;
+        let mean_spread = history.mean_spread();
         let minutes_since_open = seconds(at - open) / 60.0;
         let sizes = |size: Shares| size.units() as f64;
         let touch_size = sizes(quote.bid_size()) + sizes(quote.ask_size());
@@ -580,6 +593,43 @@ mod tests {
                 squared_return: f64::from(sixteenths) / 16.0,
             },
         )
+    }
+
+    /// A quote of `AAA` at `second` past 14:00 bidding $10.00 and asking `ask` in millionths, or one-sided without one.
+    fn quoted(second: u32, ask: Option<i64>) -> QuoteUpdate {
+        let at: DateTime<Utc> = format!("2026-10-06T14:00:{second:02}Z").parse().unwrap();
+        let price = |ticks: i64| Price::from_ticks(ticks).unwrap();
+        let sides = QuoteSides::of(
+            Some(price(10_000_000)),
+            ask.map(price),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        );
+        QuoteUpdate::new(
+            crate::common::market::Symbol::new("AAA").unwrap(),
+            at,
+            at,
+            sides,
+        )
+        .unwrap()
+    }
+
+    /// The mean spread averages every valid quote's relative spread, one, two and three cents on a $10 bid here, so it
+    /// is neither the first's nor the last's, and a one-sided quote between them counts for nothing.
+    #[test]
+    fn test_the_mean_spread_averages_every_valid_quote() {
+        let mut name = NameState::default();
+        assert_eq!(name.mean_spread(), None);
+        for (second, ask) in [
+            (0, Some(10_010_000)),
+            (1, None),
+            (2, Some(10_020_000)),
+            (3, Some(10_030_000)),
+        ] {
+            assert_eq!(name.apply(&quoted(second, ask)).is_ok(), ask.is_some());
+        }
+        let mean = name.mean_spread().unwrap();
+        assert!((mean - 19.976_696_625_890_75).abs() < 1e-9, "{mean}");
     }
 
     proptest! {

@@ -89,6 +89,7 @@ fn test_each_private_file_fails_and_is_named() {
         "models/tick_fill/3/manifest.json",
         "studies/models/tick_fill/12/notes.md",
         "data/capital_flows.toml",
+        "configuration/economics.toml",
         "studies/journal/README.md",
         "studies/src/bin/null_check.rs",
         "studies/jobs/parse_ticks.sh",

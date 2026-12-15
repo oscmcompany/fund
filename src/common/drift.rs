@@ -293,10 +293,12 @@ pub struct DriftRead {
 }
 
 /// The drift read of `session` from its journal `lines`: an order journaled with the admission that licensed it is
-/// that admission's entry, and each of its fills is read at its markout.
+/// that admission's entry, and each of its fills is read at its markout, a markout read or missed by a run that resumed
+/// the session standing over one an earlier run ended unread.
 pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
     let mut entries: BTreeMap<ClientOrderId, (Side, Priced)> = BTreeMap::new();
     let mut fills: BTreeMap<FillId, (Side, Priced, Shares, Price)> = BTreeMap::new();
+    let mut markouts: BTreeMap<FillId, Marked> = BTreeMap::new();
     let mut tally = DriftTally::empty();
     let mut valued: Option<Valued> = None;
     let unread = journal::observations(lines, |_, observation| match observation {
@@ -322,9 +324,9 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
             }
         }
         Observation::MarkoutRead(markout) => {
-            if let Some((side, priced, shares, price)) = fills.remove(markout.fill_id()) {
-                let marked = DriftTally::of(priced, side, shares, price, markout.marked());
-                tally = tally.combine(marked);
+            let standing = markouts.get(markout.fill_id()).copied();
+            if superseded(standing, markout.marked()) {
+                markouts.insert(markout.fill_id().clone(), markout.marked());
             }
         }
         Observation::ViabilityRead(reading) => valued = Some(Valued::of(&reading)),
@@ -372,16 +374,28 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         | Observation::SessionHalted(_)
         | Observation::BookFlattened(_)
         | Observation::ReadsTallied(_)
+        | Observation::HorizonsHeld(_)
+        | Observation::ViabilityTallied(_)
         | Observation::DriftRead(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_)
+        | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });
+    let mut unmarked = 0_u64;
+    for (fill, (side, priced, shares, price)) in fills {
+        match markouts.get(&fill) {
+            Some(marked) => {
+                tally = tally.combine(DriftTally::of(priced, side, shares, price, *marked));
+            }
+            None => unmarked += 1,
+        }
+    }
     let unjournaled = DriftTally {
         unmarked: Unmarked {
-            unjournaled: u64::try_from(fills.len()).unwrap_or(u64::MAX),
+            unjournaled: unmarked,
             ..Unmarked::default()
         },
         ..DriftTally::default()
@@ -392,6 +406,17 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         tally: tally.combine(unjournaled),
         valued,
         unread,
+    }
+}
+
+/// Whether `marked` replaces the markout `standing` for its fill: the first one journaled, or a read or missed one over
+/// one a stopping run ended unread, never the reverse.
+fn superseded(standing: Option<Marked>, marked: Marked) -> bool {
+    match (standing, marked) {
+        (None, _) => true,
+        (Some(Marked::Ended { .. }), Marked::Read { .. } | Marked::Missed { .. }) => true,
+        (Some(Marked::Ended { .. }), Marked::Ended { .. })
+        | (Some(Marked::Read { .. } | Marked::Missed { .. }), _) => false,
     }
 }
 
@@ -810,6 +835,54 @@ mod tests {
                 }),
                 unread: 0,
             }
+        );
+    }
+
+    /// A fill whose markout a stopping run ended unread and the run that resumed the session read is marked, in
+    /// whichever order the journals hold the two, and an ended markout never displaces a read one.
+    #[test]
+    fn test_a_markout_read_after_a_restart_stands_over_the_one_ended_before_it() {
+        let (first, second) = (run(1), run(2));
+        let flat = Book::default();
+        let resumed = filled(first, 0, "resumed", 10, 50_010_000);
+        let kept = filled(first, 0, "kept", 10, 50_010_000);
+        let ended = Marked::Ended {
+            ended_at: at("14:00:30"),
+            ending: SessionEnding::StoppedTrading,
+        };
+        let read = Marked::Read {
+            quote: touch(50_020_000, 50_030_000),
+        };
+        let drifted = |markouts: Vec<(RunId, Observation)>| {
+            let mut observations = vec![
+                (
+                    first,
+                    submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
+                ),
+                (first, Observation::OrderFilled(resumed.clone())),
+                (first, Observation::OrderFilled(kept.clone())),
+            ];
+            observations.extend(markouts);
+            let tally = drift(day(), &lines(observations)).tally;
+            (tally.marked, tally.unmarked)
+        };
+        let marked_both = (2, Unmarked::default());
+        assert_eq!(
+            drifted(vec![
+                (first, marked(&resumed, ended)),
+                (first, marked(&kept, read)),
+                (second, marked(&resumed, read)),
+                (second, marked(&kept, ended)),
+            ]),
+            marked_both
+        );
+        assert_eq!(
+            drifted(vec![
+                (second, marked(&resumed, read)),
+                (first, marked(&resumed, ended)),
+                (first, marked(&kept, read)),
+            ]),
+            marked_both
         );
     }
 

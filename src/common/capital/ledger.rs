@@ -14,16 +14,108 @@ use crate::common::standing::SessionEnding;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
-/// The account's equity observed when a run of the session ended, which may be before the close.
+/// The account's equity for a session: observed when a run of it ended, which may be before the close, or backfilled
+/// by an operator for a session no run observed, whose `observed_at` is always the session's regular close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "EquityObservedFields")]
 pub struct EquityObserved {
     session: SessionDate,
     equity: Cash,
     observed_at: DateTime<Utc>,
-    ending: SessionEnding,
+    #[serde(rename = "ending")]
+    observer: Observer,
+}
+
+/// Who observed a session's equity: a run, with how it ended, or an operator backfilling the session by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Observer {
+    Run(SessionEnding),
+    Operator(Backfill),
+}
+
+/// `EquityObserved` as written, checked on read so an operator's record states its session's close.
+#[derive(Deserialize)]
+struct EquityObservedFields {
+    session: SessionDate,
+    equity: Cash,
+    observed_at: DateTime<Utc>,
+    ending: Observer,
+}
+
+/// Why an operator's backfill of a session's equity was refused, or a journaled one does not read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BackfillRefusal {
+    #[error("{session} had not reached its regular close at {written_at}")]
+    NotClosed {
+        session: SessionDate,
+        written_at: DateTime<Utc>,
+    },
+    #[error("{session} is a weekend, which never trades")]
+    Weekend { session: SessionDate },
+    /// A run journaled the session's equity, which the ledger reads over any backfill.
+    #[error("a run observed {session}'s equity at {observed_at}")]
+    RunObserved {
+        session: SessionDate,
+        observed_at: DateTime<Utc>,
+    },
+    #[error("a backfill of {session} states {observed_at}, not the session's regular close")]
+    OffTheClose {
+        session: SessionDate,
+        observed_at: DateTime<Utc>,
+    },
+}
+
+/// Where an operator's backfilled equity came from, written where a run writes its ending.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+pub enum Backfill {
+    /// Typed by the operator from the broker's statement.
+    #[serde(rename = "backfilled")]
+    #[strum(serialize = "backfilled")]
+    Typed,
+}
+
+impl TryFrom<EquityObservedFields> for EquityObserved {
+    type Error = BackfillRefusal;
+
+    fn try_from(fields: EquityObservedFields) -> Result<Self, Self::Error> {
+        let EquityObservedFields {
+            session,
+            equity,
+            observed_at,
+            ending,
+        } = fields;
+        match ending {
+            Observer::Operator(_) if observed_at != session.regular_close() => {
+                Err(BackfillRefusal::OffTheClose {
+                    session,
+                    observed_at,
+                })
+            }
+            Observer::Run(_) | Observer::Operator(_) => Ok(Self {
+                session,
+                equity,
+                observed_at,
+                observer: ending,
+            }),
+        }
+    }
 }
 
 impl EquityObserved {
+    /// The equity a run read as it ended the way `ending` names.
     pub fn new(
         session: SessionDate,
         equity: Cash,
@@ -34,7 +126,30 @@ impl EquityObserved {
             session,
             equity,
             observed_at,
-            ending,
+            observer: Observer::Run(ending),
+        }
+    }
+
+    /// An operator's statement, written at `written_at`, of `session`'s equity at its regular close, for a session no
+    /// run observed; refused on a weekend and before that close.
+    pub fn backfilled(
+        session: SessionDate,
+        equity: Cash,
+        written_at: DateTime<Utc>,
+    ) -> Result<Self, BackfillRefusal> {
+        let observed_at = session.regular_close();
+        match (session.is_weekend(), written_at < observed_at) {
+            (true, true | false) => Err(BackfillRefusal::Weekend { session }),
+            (false, true) => Err(BackfillRefusal::NotClosed {
+                session,
+                written_at,
+            }),
+            (false, false) => Ok(Self {
+                session,
+                equity,
+                observed_at,
+                observer: Observer::Operator(Backfill::Typed),
+            }),
         }
     }
 
@@ -50,24 +165,27 @@ impl EquityObserved {
         self.observed_at
     }
 
-    pub fn ending(&self) -> SessionEnding {
-        self.ending
+    pub fn observer(&self) -> Observer {
+        self.observer
     }
 }
 
-/// The unit ledger's row for the session it was folded through, each founder's units then, and every session whose
-/// flows were priced before its close.
+/// The unit ledger's row for the session it was folded through, each founder's units then, every session whose flows
+/// were priced before its close, and every session whose backfill the fold did not read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerFolded {
     inception: SessionDate,
     row: LedgerRow,
     holdings: BTreeMap<Founder, Units>,
     priced_before_close: BTreeSet<SessionDate>,
+    /// Absent from records folded before backfills existed, when none could be ignored.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    ignored_backfills: BTreeSet<SessionDate>,
 }
 
 impl LedgerFolded {
-    /// The last row of `folded`, its holdings and every session it priced before the close.
-    pub fn of(folded: &Folded) -> Self {
+    /// The last row of `folded`, its holdings, every session it priced before the close, and `ignored_backfills`.
+    pub fn of(folded: &Folded, ignored_backfills: BTreeSet<SessionDate>) -> Self {
         Self {
             inception: folded.inception(),
             row: folded
@@ -77,7 +195,17 @@ impl LedgerFolded {
                 .clone(),
             holdings: folded.holdings().clone(),
             priced_before_close: folded.priced_before_close().clone(),
+            ignored_backfills,
         }
+    }
+
+    pub fn ignored_backfills(&self) -> &BTreeSet<SessionDate> {
+        &self.ignored_backfills
+    }
+
+    /// The row of the session the ledger was folded through.
+    pub fn row(&self) -> &LedgerRow {
+        &self.row
     }
 }
 
@@ -920,8 +1048,29 @@ mod tests {
         );
         assert_eq!(ledger.priced_before_close(), &BTreeSet::from([day(6)]));
         assert_eq!(
-            LedgerFolded::of(&ledger).priced_before_close,
+            LedgerFolded::of(&ledger, BTreeSet::new()).priced_before_close,
             BTreeSet::from([day(6)])
+        );
+        let ignoring = LedgerFolded::of(&ledger, BTreeSet::from([day(5)]));
+        let written = serde_json::to_value(&ignoring).unwrap();
+        assert_eq!(
+            written["ignored_backfills"],
+            serde_json::json!(["2027-01-05"])
+        );
+        let mut before_backfills = written.clone();
+        before_backfills
+            .as_object_mut()
+            .unwrap()
+            .remove("ignored_backfills");
+        assert_eq!(
+            serde_json::from_value::<LedgerFolded>(before_backfills)
+                .unwrap()
+                .ignored_backfills(),
+            &BTreeSet::new()
+        );
+        assert_eq!(
+            serde_json::from_value::<LedgerFolded>(written).unwrap(),
+            ignoring
         );
         let closed = folded(
             fold(

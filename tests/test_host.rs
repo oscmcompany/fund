@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use fund::common::storage::Host;
+use fund::common::storage::{Host, Service};
+use fund::common::time::SessionDate;
+use fund::records::log_file_name;
 use strum::IntoEnumIterator;
 
 fn script(name: &str) -> PathBuf {
@@ -222,8 +224,9 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
 }
 
 /// A temporary home for `researcher`, where `ssh` runs its command with the upload on its input, so a push really
-/// unpacks into `working-tree`; `devenv`, `secretspec`, `cargo`, `sudo` and `flock` are stubs, and `cargo` and a
-/// failing `sudo` record their arguments, and `ssh` rewrites `.upload` before any but a push while `replace` exists.
+/// unpacks into `working-tree`; `devenv`, `secretspec`, `cargo`, `sudo` and `flock` are stubs, and `cargo`, a blank
+/// line ending each call, and `sudo` record their arguments; `sudo` fails unless `sudo_succeeds` exists, the ship fails
+/// while `ship_fails` exists, and `ssh` rewrites `.upload` before any but a push while `replace` exists.
 fn researcher_home() -> PathBuf {
     let directory = std::env::temp_dir().join(format!("researcher-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -242,7 +245,7 @@ fn researcher_home() -> PathBuf {
         ),
         (
             "sudo",
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$HOME/sudoed\"\nexit 1\n",
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$HOME/sudoed\"\n[[ -e \"$HOME/sudo_succeeds\" ]]\n",
         ),
         (
             "flock",
@@ -258,7 +261,7 @@ fn researcher_home() -> PathBuf {
         ),
         (
             ".nix-profile/bin/cargo",
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$HOME/cargo\"\n",
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" '' >> \"$HOME/cargo\"\n[[ ! -e \"$HOME/ship_fails\" || \"$*\" != *ship_study_log* ]]\n",
         ),
     ] {
         let path = directory.join(name);
@@ -285,6 +288,7 @@ fn researcher(home: &PathBuf, arguments: &[&str]) -> std::process::Output {
         )
         .env("HOME", home)
         .env("FUND_PROFILE", "development/a.b")
+        .env("FUND_LOG_DIRECTORY", home.join("logs"))
         .output()
         .unwrap()
 }
@@ -359,7 +363,172 @@ fn test_a_study_receives_its_arguments_after_cargo_has_read_its_own() {
             "probe",
             "--",
             "--help",
-            "a b"
+            "a b",
+            "",
+            "run",
+            "-q",
+            "--profile",
+            "study",
+            "-p",
+            "fund",
+            "--bin",
+            "ship_study_log",
+            "--",
+            "probe",
+            ""
+        ]
+    );
+}
+
+/// A study's output reaches the operator and the study's file of the session in the box's log directory, named as the
+/// records module names a service's, and ships once the study ends, whose status the run still ends with.
+#[test]
+fn test_a_study_logs_its_output_and_ships_it_once_it_ends() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = researcher_home();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(
+        jobs.join(format!("{job}.sh")),
+        "echo 'haircut 1.9'\necho 'null refused' >&2\nexit 3\n",
+    )
+    .unwrap();
+    let output = researcher(&home, &["run", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let session = SessionDate::at(chrono::Utc::now());
+    let logged = std::fs::read_to_string(
+        home.join("logs")
+            .join(log_file_name(&Service::new(&job).unwrap(), session)),
+    );
+    let cargo = std::fs::read_to_string(home.join("cargo"));
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.starts_with("Pushed "))
+            .collect::<Vec<_>>(),
+        ["haircut 1.9", "null refused"]
+    );
+    assert_eq!(logged.unwrap(), "haircut 1.9\nnull refused\n");
+    assert_eq!(
+        cargo
+            .unwrap()
+            .split("\n\n")
+            .map(|call| call.replace('\n', " "))
+            .collect::<Vec<_>>(),
+        [
+            "build -q --profile study --workspace".to_string(),
+            format!("run -q --profile study -p fund --bin ship_study_log -- {job}"),
+            String::new()
+        ]
+    );
+}
+
+/// A ship that fails is reported without changing the study's status, and a log directory that cannot be made stops
+/// the run before the study starts, since its output would reach no file to ship.
+#[test]
+fn test_a_failed_ship_is_reported_and_an_unmade_log_directory_runs_nothing() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = researcher_home();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(
+        jobs.join(format!("{job}.sh")),
+        "echo ran >> \"$HOME/ran\"\nexit 3\n",
+    )
+    .unwrap();
+    std::fs::write(home.join("ship_fails"), "").unwrap();
+    let unshipped = researcher(&home, &["run", job.as_str()]);
+    std::fs::remove_file(home.join("ship_fails")).unwrap();
+    std::fs::remove_file(home.join("ran")).unwrap();
+    std::fs::remove_dir_all(home.join("logs")).unwrap();
+    std::fs::write(home.join("logs"), "a file where the directory goes").unwrap();
+    let unmade = researcher(&home, &["run", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let ran = home.join("ran").exists();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(unshipped.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&unshipped.stderr).lines().last(),
+        Some("Error: the study log was not shipped")
+    );
+    assert_eq!(unmade.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&unmade.stderr).lines().last(),
+        Some("Error: the log directory was not made, so the study did not run")
+    );
+    assert!(
+        !ran,
+        "the study ran with no log directory to keep its output"
+    );
+}
+
+/// A detached study's output reaches its file of the session in the box's log directory and ships once it ends, before
+/// the box powers off.
+#[test]
+fn test_a_detached_study_logs_its_output_and_ships_it() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = researcher_home();
+    std::fs::write(home.join("sudo_succeeds"), "").unwrap();
+    let setsid = home.join("setsid");
+    std::fs::write(&setsid, "#!/usr/bin/env bash\nexec \"$@\"\n").unwrap();
+    let mut permissions = std::fs::metadata(&setsid).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&setsid, permissions).unwrap();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(jobs.join(format!("{job}.sh")), "echo 'detached 2.1'\n").unwrap();
+    let output = researcher(&home, &["detach", "1", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let powered_off = (0..300).any(|_| {
+        let sudoed = std::fs::read_to_string(home.join("sudoed")).unwrap_or_default();
+        let done = sudoed == "systemctl\npoweroff\n";
+        if !done {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        done
+    });
+    let session = SessionDate::at(chrono::Utc::now());
+    let logged = std::fs::read_to_string(
+        home.join("logs")
+            .join(log_file_name(&Service::new(&job).unwrap(), session)),
+    );
+    let cargo = std::fs::read_to_string(home.join("cargo"));
+    let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(powered_off, "the detached run never ended: {detached:?}");
+    assert_eq!(logged.unwrap(), "detached 2.1\n");
+    assert_eq!(
+        cargo
+            .unwrap()
+            .split("\n\n")
+            .map(|call| call.replace('\n', " "))
+            .collect::<Vec<_>>(),
+        [
+            "build -q --profile study --workspace".to_string(),
+            format!("run -q --profile study -p fund --bin ship_study_log -- {job}"),
+            String::new()
         ]
     );
 }
@@ -513,9 +682,9 @@ fn test_every_host_is_a_role_of_both_scripts() {
     }
 }
 
-/// Stands in for the `aws` CLI: answers each call from `STUB_*`, saves every policy, schedule target, lifecycle
-/// configuration, alarm and subscription it is handed under `STUB_DIRECTORY`, and logs each call's service and operation
-/// to `calls`.
+/// Stands in for the `aws` CLI: answers each call from `STUB_*`, saves every policy, new role's trust, schedule target,
+/// lifecycle configuration, alarm and subscription it is handed under `STUB_DIRECTORY`, and logs each call's service and
+/// operation to `calls`.
 const STUB: &str = r#"#!/usr/bin/env bash
 echo "$1 $2" >> "$STUB_DIRECTORY/calls"
 value_of() {
@@ -543,6 +712,8 @@ case "$1 $2" in
       *tag:fund-role*) echo "${STUB_INSTANCE:-}" ;;
       *) echo sg-1 ;;
     esac ;;
+  "iam create-role")
+    value_of --assume-role-policy-document "$@" > "$STUB_DIRECTORY/trust-$(value_of --role-name "$@").trust" ;;
   "iam put-role-policy")
     value_of --policy-document "$@" > "$STUB_DIRECTORY/policy-$(value_of --policy-name "$@").json" ;;
   "s3api put-bucket-lifecycle-configuration")
@@ -1256,6 +1427,11 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
             ),
             (
                 "s3:GetObject".to_string(),
+                format!("{records}/records/journal/producer=operator/*"),
+                unconditioned.clone()
+            ),
+            (
+                "s3:GetObject".to_string(),
                 format!("{records}/records/journal/producer=trader/*"),
                 unconditioned.clone()
             ),
@@ -1278,6 +1454,12 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
                 "s3:ListBucket".to_string(),
                 records.to_string(),
                 r#"{"StringLike":{"s3:prefix":["configuration/costs/*"]}}"#.to_string()
+            ),
+            (
+                "s3:ListBucket".to_string(),
+                records.to_string(),
+                r#"{"StringLike":{"s3:prefix":["records/journal/producer=operator/*"]}}"#
+                    .to_string()
             ),
             (
                 "s3:ListBucket".to_string(),
@@ -1314,6 +1496,117 @@ fn test_a_new_trader_reads_its_playbook_and_writes_only_its_own_records_and_cost
         provisioned.schedule("fund-trader-development-a-b-stop"),
         "cron(30 16 * * ? *) America/New_York"
     );
+}
+
+/// The trader's daily-check role is assumable by the account, reads only the trader's shipped journal and logs, lists
+/// only their prefixes and the archive's daily bars, and reads alarms and run metrics; no other role gets one, and a
+/// plan writes none.
+#[test]
+fn test_a_trader_grants_its_daily_check_only_reads_of_its_records_alarms_and_metrics() {
+    let provisioned = Provisioned::run_role("trader", "development/a.b", &[]);
+    assert_eq!(provisioned.code, 0, "{}", provisioned.output);
+    let trust = provisioned.json("trust-fund-trader-development-a-b-daily-check.trust");
+    assert_eq!(
+        trust["Statement"],
+        serde_json::json!([{
+            "Effect": "Allow",
+            "Principal": {"AWS": "arn:aws:iam::123456789012:root"},
+            "Action": "sts:AssumeRole"
+        }])
+    );
+    let grant = provisioned.json("policy-daily-check.json");
+    let records = "arn:aws:s3:::oscm-fund-development-a-b";
+    assert_eq!(
+        s3_grants(&grant),
+        [
+            (
+                "s3:GetObject".to_string(),
+                format!("{records}/records/journal/producer=trader/*"),
+                "null".to_string()
+            ),
+            (
+                "s3:GetObject".to_string(),
+                format!("{records}/records/logs/producer=trader/*"),
+                "null".to_string()
+            ),
+            (
+                "s3:ListBucket".to_string(),
+                "arn:aws:s3:::oscm-fund-archive".to_string(),
+                r#"{"StringLike":{"s3:prefix":["data/equity/stage=parsed/trades/provider=alpaca/interval=one_day/*"]}}"#
+                    .to_string()
+            ),
+            (
+                "s3:ListBucket".to_string(),
+                records.to_string(),
+                r#"{"StringLike":{"s3:prefix":["records/journal/producer=trader/*","records/logs/producer=trader/*"]}}"#
+                    .to_string()
+            ),
+        ]
+    );
+    let actions: Vec<String> = grant["Statement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|statement| {
+            assert_eq!(statement["Effect"], "Allow", "{statement}");
+            statement["Action"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|action| action.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "s3:GetObject",
+            "s3:ListBucket",
+            "s3:ListBucket",
+            "cloudwatch:DescribeAlarms",
+            "cloudwatch:GetMetricStatistics"
+        ]
+    );
+    for role in ["archiver", "researcher"] {
+        let other = Provisioned::run_role(role, "production", &[]);
+        assert_eq!(other.code, 0, "{}", other.output);
+        assert!(
+            !other.directory.join("policy-daily-check.json").exists(),
+            "{role}"
+        );
+    }
+    let planned = Provisioned::invoke(&["--role", "trader", "--profile", "development/a.b"], &[]);
+    assert_eq!(planned.code, 0, "{}", planned.output);
+    assert!(
+        planned.output.lines().any(|line| line
+            == "    WOULD CHANGE: put inline policy daily-check on fund-trader-development-a-b-daily-check"),
+        "{}",
+        planned.output
+    );
+    assert!(!planned.directory.join("policy-daily-check.json").exists());
+}
+
+/// A trader's profile is refused when its daily-check role's name would pass IAM's 64 characters, where every other
+/// role's longest name is its scheduler role's.
+#[test]
+fn test_a_trader_name_leaves_room_for_its_daily_check_role() {
+    let profile = format!("development/{}", "a".repeat(29));
+    let trader = Provisioned::run_role("trader", &profile, &[]);
+    assert_eq!(trader.code, 1, "{}", trader.output);
+    assert_eq!(
+        trader.output,
+        format!(
+            "Error: \"fund-trader-development-{name}\" is 53 characters; fund-trader-development-{name}-daily-check would exceed IAM's 64\n",
+            name = "a".repeat(29)
+        )
+    );
+    assert_eq!(trader.calls(), Vec::<String>::new());
+    let researcher = Provisioned::run_role(
+        "researcher",
+        &format!("development/{}", "a".repeat(25)),
+        &[],
+    );
+    assert_eq!(researcher.code, 0, "{}", researcher.output);
 }
 
 /// Each S3 operation the crate calls on an `s3_client` field, by file: a call on it that names a bucket next.
@@ -2329,4 +2622,628 @@ fn test_a_held_or_unreadable_box_publishes_nothing_and_stays_up() {
         let booted = Booted::run(&environment);
         assert_eq!(booted.events(), expected, "{}", booted.output);
     }
+}
+
+/// Stands in for the `aws` CLI the daily check reads CloudWatch through: Monday's one `RunCompleted`, the run-missing
+/// alarm firing, and each call's arguments logged to `calls`.
+const CLOUDWATCH_STUB: &str = r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_DIRECTORY/calls"
+case "$1 $2" in
+  "cloudwatch get-metric-statistics")
+    if [[ -n "${STUB_METRICS_REFUSED:-}" ]]; then
+      echo "An error occurred (AccessDenied) when calling the GetMetricStatistics operation" >&2
+      exit 254
+    fi
+    case "$*" in
+      *RunCompleted*) printf '2027-01-04T21:00:00+00:00\t1.0\n' ;;
+    esac ;;
+  "cloudwatch describe-alarms")
+    printf 'fund-trader-development-a-b-run-failed\tOK\nfund-trader-development-a-b-run-missing\t%s\n' "${STUB_MISSING_ALARM:-ALARM}" ;;
+  *) exit 254 ;;
+esac
+"#;
+
+/// The runs of the shipped Monday, whose ids lead with `a` and `b`.
+const FIRST_RUN: u128 = 0xa << 124;
+const SECOND_RUN: u128 = 0xb << 124;
+
+/// The line `observation` makes as run `run` at a commit of `digit` repeated, journaled at `time` on 2027-01-04.
+fn monday_line(
+    run: u128,
+    digit: char,
+    sequence: u64,
+    time: &str,
+    observation: fund::common::journal::Observation,
+) -> fund::common::journal::ReadLine {
+    let record = fund::common::journal::Record::new(
+        fund::common::journal::RunId::new(uuid::Uuid::from_u128(run)),
+        std::num::NonZeroU64::new(sequence).unwrap(),
+        format!("2027-01-04T{time}Z").parse().unwrap(),
+        Some(fund::common::journal::Commit::new(&digit.to_string().repeat(40)).unwrap()),
+        observation,
+    );
+    fund::common::journal::read_one(1, &record.encode())
+}
+
+/// The refusal the trader journals when its session's refit has `refusal`, under the cost model `by_name`.
+fn refit_refused(
+    refusal: fund::common::cost::refit::RefitRefusal,
+) -> fund::common::journal::Observation {
+    fund::common::journal::Observation::CostModelRefitRefused(
+        fund::common::cost::refit::CostModelRefitRefused::new(
+            fund::common::learning::registry::ModelName::new("by_name").unwrap(),
+            refusal,
+        ),
+    )
+}
+
+/// A refit that costed no fill, its only fill an increasing leg's: the routine refusal.
+fn nothing_costed() -> fund::common::journal::Observation {
+    refit_refused(fund::common::cost::refit::RefitRefusal::NothingCosted {
+        uncosted: fund::common::monoid::Tally::of(fund::common::cost::refit::Uncosted::Increasing),
+    })
+}
+
+/// The trader's journal of `day` holding `lines` and its logs holding `logs`, written under `directory` as the host
+/// ships them.
+fn ship_trader(
+    directory: &std::path::Path,
+    day: SessionDate,
+    lines: &[fund::common::journal::ReadLine],
+    logs: &str,
+) {
+    use fund::common::storage::{JournalKey, Key, LogsKey, ObjectKey};
+    let journal = JournalKey::new(Host::Trader, day);
+    let logged = LogsKey::new(Host::Trader, Service::new("trader").unwrap(), day);
+    for (key, bytes) in [
+        (
+            Key::from(journal),
+            fund::storage::journal::encode(&journal, lines).unwrap(),
+        ),
+        (
+            Key::from(logged),
+            fund::storage::logs::encode(&fund::storage::logs::parse(logs)).unwrap(),
+        ),
+    ] {
+        let path = directory.join(ObjectKey::path(&key));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+
+/// The log line the trader writes as run `run` at a commit of `digit` repeated.
+fn trader_log(run: u128, digit: char, at: &str, level: &str, message: &str) -> String {
+    format!(
+        r#"{{"timestamp":"{at}","level":"{level}","fields":{{"message":"{message}"}},"target":"trader","span":{{"commit":"{}","run_id":"{}","name":"run"}}}}"#,
+        digit.to_string().repeat(40),
+        uuid::Uuid::from_u128(run)
+    )
+}
+
+/// A profile bucket's `records/` holding the trader's journal and logs of Monday 2027-01-04 as the host ships them: a
+/// run halted on a divergence and a second run to the close whose refit costed nothing, an error, a warning and the
+/// unrefit cost model logged.
+fn shipped_monday(directory: &std::path::Path) {
+    use fund::common::book::{Book, Cash};
+    use fund::common::capital::EquityObserved;
+    use fund::common::journal::{Observation, SessionOpened};
+    use fund::common::standing::{HaltCause, SessionClosed, SessionEnding, SessionHalted};
+    let monday = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap());
+    let dollars = |amount: i128| Cash::from_units(amount * Cash::PER_DOLLAR);
+    let opened = |amount| {
+        Observation::SessionOpened(SessionOpened::new(
+            monday,
+            &Book::default(),
+            dollars(amount),
+        ))
+    };
+    let ended = |ending: SessionEnding, amount, time: &str| {
+        [
+            Observation::EquityObserved(EquityObserved::new(
+                monday,
+                dollars(amount),
+                format!("2027-01-04T{time}Z").parse().unwrap(),
+                ending,
+            )),
+            Observation::SessionClosed(SessionClosed::new(monday, ending)),
+        ]
+    };
+    let [halted_equity, halted_closed] = ended(SessionEnding::Halted, 1000, "15:01:00");
+    let [closed_equity, closed_closed] = ended(SessionEnding::ToTheClose, 990, "21:00:00");
+    let lines = [
+        monday_line(FIRST_RUN, 'a', 1, "14:30:00", opened(1000)),
+        monday_line(
+            FIRST_RUN,
+            'a',
+            2,
+            "15:00:00",
+            Observation::SessionHalted(SessionHalted::new(HaltCause::Diverged)),
+        ),
+        monday_line(FIRST_RUN, 'a', 3, "15:01:00", halted_equity),
+        monday_line(FIRST_RUN, 'a', 4, "15:01:00", halted_closed),
+        monday_line(SECOND_RUN, 'b', 1, "15:30:00", opened(1000)),
+        monday_line(SECOND_RUN, 'b', 2, "21:00:00", nothing_costed()),
+        monday_line(SECOND_RUN, 'b', 3, "21:00:00", closed_equity),
+        monday_line(SECOND_RUN, 'b', 4, "21:00:01", closed_closed),
+    ];
+    let logs = [
+        trader_log(
+            FIRST_RUN,
+            'a',
+            "2027-01-04T15:00:00Z",
+            "ERROR",
+            "Session stopped",
+        ),
+        trader_log(
+            SECOND_RUN,
+            'b',
+            "2027-01-04T15:30:00Z",
+            "WARN",
+            "Stream subscribed after the halt window opened",
+        ),
+        trader_log(
+            SECOND_RUN,
+            'b',
+            "2027-01-04T21:00:00Z",
+            "INFO",
+            "Cost model not refit",
+        ),
+    ]
+    .join("\n");
+    ship_trader(directory, monday, &lines, &logs);
+}
+
+/// A profile bucket's `records/` holding one healthy Monday: a run to the close whose refit costed nothing, logging
+/// nothing above INFO, followed by `extra` from the same run.
+fn shipped_healthy_monday(
+    directory: &std::path::Path,
+    extra: &[fund::common::journal::Observation],
+) {
+    use fund::common::book::{Book, Cash};
+    use fund::common::capital::EquityObserved;
+    use fund::common::journal::{Observation, SessionOpened};
+    use fund::common::standing::{SessionClosed, SessionEnding};
+    let monday = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap());
+    let dollars = |amount: i128| Cash::from_units(amount * Cash::PER_DOLLAR);
+    let mut observations = vec![
+        Observation::SessionOpened(SessionOpened::new(monday, &Book::default(), dollars(1000))),
+        nothing_costed(),
+    ];
+    observations.extend(extra.iter().cloned());
+    observations.extend([
+        Observation::EquityObserved(EquityObserved::new(
+            monday,
+            dollars(1010),
+            "2027-01-04T21:00:00Z".parse().unwrap(),
+            SessionEnding::ToTheClose,
+        )),
+        Observation::SessionClosed(SessionClosed::new(monday, SessionEnding::ToTheClose)),
+    ]);
+    let lines: Vec<_> = observations
+        .into_iter()
+        .zip(1..)
+        .map(|(observation, sequence)| {
+            monday_line(SECOND_RUN, 'b', sequence, "21:00:00", observation)
+        })
+        .collect();
+    let logs = trader_log(
+        SECOND_RUN,
+        'b',
+        "2027-01-04T21:00:00Z",
+        "INFO",
+        "Cost model not refit",
+    );
+    ship_trader(directory, monday, &lines, &logs);
+}
+
+/// The exit code and output of `daily-check` with `arguments` against the CloudWatch stub, and the calls it made, over
+/// the shipped Monday and an archive holding every weekday from Monday 2027-01-04 to Friday the 8th but Thursday the 7th.
+fn daily_check(arguments: &[&str]) -> (i32, String, Vec<String>) {
+    daily_check_of(shipped_monday, &[4, 5, 6, 8], &[], arguments)
+}
+
+/// The exit code, output and CloudWatch calls of `daily-check` with `arguments` over the records `ship` writes, an
+/// archive holding the daily bars of each of `archived` in January 2027, and the stub's `environment`.
+fn daily_check_of(
+    ship: impl FnOnce(&std::path::Path),
+    archived: &[u32],
+    environment: &[(&str, &str)],
+    arguments: &[&str],
+) -> (i32, String, Vec<String>) {
+    let directory = std::env::temp_dir().join(format!("daily-check-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    ship(&directory);
+    let stub = directory.join("aws");
+    std::fs::write(&stub, CLOUDWATCH_STUB).unwrap();
+    let mut permissions = std::fs::metadata(&stub).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&stub, permissions).unwrap();
+    let records = directory.join("records");
+    let archive = directory.join("archive");
+    for day in archived {
+        let partition = archive.join(format!(
+            "stage=parsed/trades/provider=alpaca/interval=one_day/year=2027/month=01/day={day:02}"
+        ));
+        std::fs::create_dir_all(&partition).unwrap();
+        std::fs::write(partition.join("data.parquet"), b"").unwrap();
+    }
+    let arguments: Vec<&str> = arguments
+        .iter()
+        .map(|argument| match *argument {
+            "<records>" => records.to_str().unwrap(),
+            "<archive>" => archive.to_str().unwrap(),
+            "<file>" => stub.to_str().unwrap(),
+            other => other,
+        })
+        .collect();
+    let output = Command::new("bash")
+        .arg(script("daily-check"))
+        .args(&arguments)
+        .env(
+            "PATH",
+            format!("{}:{}", directory.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("STUB_DIRECTORY", &directory)
+        .env("AWS_REGION", "us-east-1")
+        .envs(environment.iter().copied())
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(directory.join("calls")).unwrap_or_default();
+    std::fs::remove_dir_all(&directory).unwrap();
+    (
+        output.status.code().unwrap(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        calls.lines().map(str::to_string).collect(),
+    )
+}
+
+/// A malformed profile or date stops the check before any AWS call.
+#[test]
+fn test_the_daily_check_refuses_a_malformed_argument_before_any_aws_call() {
+    for (arguments, refusal) in [
+        (
+            ["--profile", "not-a-profile", "--session", "2027-01-04"],
+            "Error: --profile must be production or development/<name>; got \"not-a-profile\"",
+        ),
+        (
+            ["--profile", "development/a.b", "--session", "Monday"],
+            "Error: --session and --today must be dates as YYYY-MM-DD; got \"Monday\"",
+        ),
+    ] {
+        let (code, output, calls) = daily_check(&arguments);
+        assert_eq!(code, 1, "{output}");
+        assert_eq!(output.lines().next(), Some(refusal));
+        assert_eq!(calls, Vec::<String>::new());
+    }
+}
+
+/// The check of Monday made on Wednesday reads both runs, the halt, the refit and the errors from what was shipped,
+/// reads CloudWatch over Monday and Tuesday in Eastern days, and needs attention for Tuesday's missing boot, the halt,
+/// the error and the firing alarm, but not for the first run's halt ending, which a later run ran past to the close,
+/// nor for the refit that costed nothing, which is routine.
+#[test]
+fn test_the_daily_check_reads_a_session_and_names_what_needs_attention() {
+    let (code, output, calls) = daily_check(&[
+        "--profile",
+        "development/a.b",
+        "--session",
+        "2027-01-04",
+        "--today",
+        "2027-01-06",
+        "--records",
+        "<records>",
+        "--archive",
+        "<archive>",
+    ]);
+    assert_eq!(code, 3, "{output}");
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        [
+            "Daily check of the development/a.b trader, session 2027-01-04, boots through 2027-01-05",
+            "",
+            "Boots",
+            "  2027-01-04  2 run(s) ending halted, to_the_close  logs shipped  RunCompleted 1  RunFailed 0",
+            "  2027-01-05  no journal shipped  logs not shipped  RunCompleted 0  RunFailed 0",
+            "  alarm fund-trader-development-a-b-run-failed is OK",
+            "  alarm fund-trader-development-a-b-run-missing is ALARM",
+            "",
+            "Runs of the session",
+            "  a0000000  commit aaaaaaaa  14:30:00 to 15:01:00 UTC  ended halted",
+            "  b0000000  commit bbbbbbbb  15:30:00 to 21:00:01 UTC  ended to_the_close",
+            "  equity opened $1000.00, observed $990.00 at the last run's end (to_the_close)",
+            "",
+            "Orders: 0 decisions, 0 submitted, 0 acknowledged, 0 closed, 0 refused, 0 unresolved, 0 guarded",
+            "Fills: 0 filled, 0 unmatched, 0 uncosted, 0 marked out",
+            "Halts: 1",
+            "  halted at 15:00:00: diverged",
+            "Refit",
+            "  not refit by_name: nothing costed, uncosted {\"increasing\":1}",
+            "  logged at 21:00:00: Cost model not refit {}",
+            "Cost lineage",
+            "Errors and warnings by message",
+            "  ERROR  1x  Session stopped",
+            "  WARN  1x  Stream subscribed after the halt window opened",
+            "",
+            "Attention: 6",
+            "  2027-01-04: 1 session_halted",
+            "  2027-01-04: logged ERROR 1x: Session stopped",
+            "  2027-01-05: no RunCompleted",
+            "  2027-01-05: no journal shipped, so the trader did not boot or did not ship",
+            "  2027-01-05: no logs shipped",
+            "  alarm fund-trader-development-a-b-run-missing is ALARM",
+        ]
+    );
+    let window = "--start-time 2027-01-04T05:00:00Z --end-time 2027-01-06T05:00:00Z --period 3600 --statistics Sum";
+    assert_eq!(
+        calls,
+        [
+            format!(
+                "cloudwatch get-metric-statistics --region us-east-1 --namespace fund/trader/development/a.b \
+                 --metric-name RunCompleted {window} --query Datapoints[].[Timestamp,Sum] --output text"
+            ),
+            format!(
+                "cloudwatch get-metric-statistics --region us-east-1 --namespace fund/trader/development/a.b \
+                 --metric-name RunFailed {window} --query Datapoints[].[Timestamp,Sum] --output text"
+            ),
+            "cloudwatch describe-alarms --region us-east-1 --alarm-name-prefix fund-trader-development-a-b-run- \
+             --query MetricAlarms[].[AlarmName,StateValue] --output text"
+                .to_string(),
+        ]
+    );
+}
+
+/// The check made on Tuesday 2027-01-12 looks for a boot on every weekday but not the weekend, and names Thursday the
+/// 7th and Monday the 11th, whose daily bars the archive does not hold.
+#[test]
+fn test_the_daily_check_looks_for_a_boot_on_every_weekday() {
+    let (code, output, _) = daily_check(&[
+        "--profile",
+        "development/a.b",
+        "--session",
+        "2027-01-04",
+        "--today",
+        "2027-01-12",
+        "--records",
+        "<records>",
+        "--archive",
+        "<archive>",
+    ]);
+    assert_eq!(code, 3, "{output}");
+    let lines: Vec<&str> = output.lines().collect();
+    let boots = lines.iter().position(|line| *line == "Boots").unwrap();
+    assert_eq!(
+        lines[boots + 1..boots + 7]
+            .iter()
+            .map(|line| &line[2..12])
+            .collect::<Vec<_>>(),
+        [
+            "2027-01-04",
+            "2027-01-05",
+            "2027-01-06",
+            "2027-01-07",
+            "2027-01-08",
+            "2027-01-11"
+        ]
+    );
+    assert!(lines[boots + 7].starts_with("  alarm "), "{output}");
+    let missing: Vec<&str> = lines
+        .iter()
+        .filter(|line| {
+            line.ends_with(": no journal shipped, so the trader did not boot or did not ship")
+        })
+        .map(|line| &line[2..12])
+        .collect();
+    assert_eq!(
+        missing,
+        [
+            "2027-01-05",
+            "2027-01-06",
+            "2027-01-07",
+            "2027-01-08",
+            "2027-01-11"
+        ]
+    );
+    let unarchived: Vec<&str> = lines
+        .iter()
+        .filter(|line| line.ends_with(": no daily bars archived"))
+        .map(|line| &line[2..12])
+        .collect();
+    assert_eq!(unarchived, ["2027-01-07", "2027-01-11"]);
+}
+
+/// The arguments checking Monday 2027-01-04 on Tuesday against the local records and archive.
+const MONDAY_ON_TUESDAY: [&str; 10] = [
+    "--profile",
+    "development/a.b",
+    "--session",
+    "2027-01-04",
+    "--today",
+    "2027-01-05",
+    "--records",
+    "<records>",
+    "--archive",
+    "<archive>",
+];
+
+/// A healthy Monday checked on Tuesday, its alarms quiet and its refit having costed nothing, needs no attention and
+/// exits 0.
+#[test]
+fn test_the_daily_check_of_a_healthy_session_exits_zero() {
+    let (code, output, _) = daily_check_of(
+        |directory| shipped_healthy_monday(directory, &[]),
+        &[4],
+        &[("STUB_MISSING_ALARM", "OK")],
+        &MONDAY_ON_TUESDAY,
+    );
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        [
+            "Daily check of the development/a.b trader, session 2027-01-04, boots through 2027-01-04",
+            "",
+            "Boots",
+            "  2027-01-04  1 run(s) ending to_the_close  logs shipped  RunCompleted 1  RunFailed 0",
+            "  alarm fund-trader-development-a-b-run-failed is OK",
+            "  alarm fund-trader-development-a-b-run-missing is OK",
+            "",
+            "Runs of the session",
+            "  b0000000  commit bbbbbbbb  21:00:00 to 21:00:00 UTC  ended to_the_close",
+            "  equity opened $1000.00, observed $1010.00 at the last run's end (to_the_close)",
+            "",
+            "Orders: 0 decisions, 0 submitted, 0 acknowledged, 0 closed, 0 refused, 0 unresolved, 0 guarded",
+            "Fills: 0 filled, 0 unmatched, 0 uncosted, 0 marked out",
+            "Halts: 0",
+            "Refit",
+            "  not refit by_name: nothing costed, uncosted {\"increasing\":1}",
+            "  logged at 21:00:00: Cost model not refit {}",
+            "Cost lineage",
+            "Errors and warnings by message",
+            "",
+            "Attention: 0",
+        ]
+    );
+}
+
+/// A refit refused for any cause but costing nothing is a finding, printed under Refit with its refusal.
+#[test]
+fn test_the_daily_check_names_a_refit_refused_for_another_cause() {
+    let spent = refit_refused(fund::common::cost::refit::RefitRefusal::VersionsSpent {
+        version: std::num::NonZeroU32::new(4).unwrap(),
+    });
+    let (code, output, _) = daily_check_of(
+        |directory| shipped_healthy_monday(directory, &[spent]),
+        &[4],
+        &[("STUB_MISSING_ALARM", "OK")],
+        &MONDAY_ON_TUESDAY,
+    );
+    assert_eq!(code, 3, "{output}");
+    let lines: Vec<&str> = output.lines().collect();
+    let refit = lines.iter().position(|line| *line == "Refit").unwrap();
+    assert_eq!(
+        lines[refit + 1..refit + 3],
+        [
+            "  not refit by_name: nothing costed, uncosted {\"increasing\":1}",
+            "  refused by_name: {\"refusal\":\"versions_spent\",\"version\":4}",
+        ]
+    );
+    let attention = lines
+        .iter()
+        .position(|line| line.starts_with("Attention: "))
+        .unwrap();
+    assert_eq!(
+        lines[attention..],
+        [
+            "Attention: 1",
+            "  2027-01-04: 1 cost_model_refit_refused (versions_spent)",
+        ]
+    );
+}
+
+/// With no `--session`, the check takes the latest day before today whose shipped journal opened a session.
+#[test]
+fn test_the_daily_check_finds_the_last_session_by_default() {
+    let (_, output, _) = daily_check(&[
+        "--profile",
+        "development/a.b",
+        "--today",
+        "2027-01-06",
+        "--records",
+        "<records>",
+        "--archive",
+        "<archive>",
+    ]);
+    assert_eq!(
+        output.lines().next(),
+        Some(
+            "Daily check of the development/a.b trader, session 2027-01-04, boots through 2027-01-05"
+        ),
+        "{output}"
+    );
+}
+
+/// A CloudWatch metric that does not read is a finding naming the refusal, never a quiet zero.
+#[test]
+fn test_the_daily_check_names_an_unread_metric() {
+    let (code, output, _) = daily_check_of(
+        |directory| shipped_healthy_monday(directory, &[]),
+        &[4],
+        &[("STUB_MISSING_ALARM", "OK"), ("STUB_METRICS_REFUSED", "1")],
+        &MONDAY_ON_TUESDAY,
+    );
+    assert_eq!(code, 3, "{output}");
+    let lines: Vec<&str> = output.lines().collect();
+    let attention = lines
+        .iter()
+        .position(|line| line.starts_with("Attention: "))
+        .unwrap();
+    let refused = "An error occurred (AccessDenied) when calling the GetMetricStatistics operation";
+    assert_eq!(
+        lines[attention..],
+        [
+            "Attention: 3".to_string(),
+            "  2027-01-04: no RunCompleted".to_string(),
+            format!("  CloudWatch RunCompleted unread: {refused}"),
+            format!("  CloudWatch RunFailed unread: {refused}"),
+        ]
+    );
+}
+
+/// `--records` naming a file rather than a directory stops the check before any AWS call.
+#[test]
+fn test_the_daily_check_refuses_records_naming_a_file() {
+    let (code, output, calls) = daily_check(&[
+        "--profile",
+        "development/a.b",
+        "--session",
+        "2027-01-04",
+        "--records",
+        "<file>",
+    ]);
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.starts_with("Error: --records and --archive must name directories; got \""),
+        "{output}"
+    );
+    assert_eq!(calls, Vec::<String>::new());
+}
+
+/// A Tuesday between two archived weekdays with no daily bars and no journal is named, not skipped: the check of
+/// Monday made on Thursday needs attention for it and exits 3.
+#[test]
+fn test_the_daily_check_names_an_unarchived_weekday_between_archived_ones() {
+    let (code, output, _) = daily_check_of(
+        |directory| shipped_healthy_monday(directory, &[]),
+        &[4, 6],
+        &[("STUB_MISSING_ALARM", "OK")],
+        &[
+            "--profile",
+            "development/a.b",
+            "--session",
+            "2027-01-04",
+            "--today",
+            "2027-01-07",
+            "--records",
+            "<records>",
+            "--archive",
+            "<archive>",
+        ],
+    );
+    assert_eq!(code, 3, "{output}");
+    let tuesday: Vec<&str> = output
+        .lines()
+        .filter(|line| line.starts_with("  2027-01-05: "))
+        .collect();
+    assert_eq!(
+        tuesday,
+        [
+            "  2027-01-05: no RunCompleted",
+            "  2027-01-05: no daily bars archived",
+            "  2027-01-05: no journal shipped, so the trader did not boot or did not ship",
+            "  2027-01-05: no logs shipped",
+        ]
+    );
 }

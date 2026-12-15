@@ -138,12 +138,15 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
         | Observation::BookFlattened(_)
         | Observation::ViabilityRead(_)
         | Observation::ReadsTallied(_)
+        | Observation::HorizonsHeld(_)
+        | Observation::ViabilityTallied(_)
         | Observation::MarkoutRead(_)
         | Observation::DriftRead(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_)
+        | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });
     let mut unread_counts: BTreeMap<Option<String>, u64> = BTreeMap::new();

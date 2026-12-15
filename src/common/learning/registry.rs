@@ -2,15 +2,19 @@
 //! them, and the pin a playbook holds, so a model opens only as the bytes it was pinned to and only for a caller
 //! that builds its rows in the order it was fitted on.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::common::fold::halt::HaltRule;
+use crate::common::fold::market::MarketUniverseSize;
+use crate::common::fold::timing::ReadDelay;
 use crate::common::journal::{Commit, RunId};
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::ridge::Ridge;
+use crate::common::risk::SinceSchema;
 use crate::common::time::{SessionDate, SessionRange, SessionRangeRefusal};
 
 /// Every model lives under this directory, one subdirectory per name and below it one per version.
@@ -323,8 +327,85 @@ impl ModelKey {
     }
 }
 
+/// How the fold that built a model's training rows read its events: the delay from an event to its read, the rule
+/// that tells a name halted, and how many top-ranked names market flow summed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TrainedUnderFields", into = "TrainedUnderFields")]
+pub struct TrainedUnder {
+    read_delay: ReadDelay,
+    halt_rule: HaltRule,
+    market_universe_size: MarketUniverseSize,
+}
+
+/// A `TrainedUnder` as stored, spelled as a playbook's forecast entry spells the same three.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrainedUnderFields {
+    read_delay_milliseconds: u32,
+    halt_rule: String,
+    market_universe_size: NonZeroU16,
+}
+
+impl TryFrom<TrainedUnderFields> for TrainedUnder {
+    type Error = crate::common::fold::halt::HaltRuleRefusal;
+
+    fn try_from(fields: TrainedUnderFields) -> Result<Self, Self::Error> {
+        Ok(Self {
+            read_delay: ReadDelay::from_milliseconds(fields.read_delay_milliseconds),
+            halt_rule: fields.halt_rule.parse()?,
+            market_universe_size: MarketUniverseSize::new(fields.market_universe_size),
+        })
+    }
+}
+
+impl From<TrainedUnder> for TrainedUnderFields {
+    fn from(trained: TrainedUnder) -> Self {
+        Self {
+            read_delay_milliseconds: trained.read_delay.milliseconds(),
+            halt_rule: trained.halt_rule.to_string(),
+            market_universe_size: trained.market_universe_size.names(),
+        }
+    }
+}
+
+impl TrainedUnder {
+    pub fn new(
+        read_delay: ReadDelay,
+        halt_rule: HaltRule,
+        market_universe_size: MarketUniverseSize,
+    ) -> Self {
+        Self {
+            read_delay,
+            halt_rule,
+            market_universe_size,
+        }
+    }
+}
+
+/// Why a model may not be read under an entry: its manifest predates recording what it was trained under, or the entry
+/// reads under a value other than the one it was trained under.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrainingRefusal {
+    #[error("the manifest predates recording what its model was trained under")]
+    Unrecorded,
+    #[error("the model was trained reading {}ms after an event and the entry reads {}ms after", .trained.milliseconds(), .entry.milliseconds())]
+    ReadDelay {
+        trained: ReadDelay,
+        entry: ReadDelay,
+    },
+    #[error(
+        "the model was trained under the halt rule {trained} and the entry reads under {entry}"
+    )]
+    HaltRule { trained: HaltRule, entry: HaltRule },
+    #[error("the model was trained on market flow over {} names and the entry reads {}", .trained.names(), .entry.names())]
+    MarketUniverseSize {
+        trained: MarketUniverseSize,
+        entry: MarketUniverseSize,
+    },
+}
+
 /// What fitted a model: the commit of its architecture, the run that trained it, the sessions it trained on, the
-/// instant by which every row it read was known, and the digest of its weights.
+/// instant by which every row it read was known, how the fold read the rows' events, and the digest of its weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     key: ModelKey,
@@ -332,6 +413,7 @@ pub struct Manifest {
     training: RunId,
     window: SessionRange,
     known_at: DateTime<Utc>,
+    trained_under: SinceSchema<TrainedUnder>,
     weights: Digest,
 }
 
@@ -346,6 +428,8 @@ struct ManifestFields {
     first_session: SessionDate,
     last_session: SessionDate,
     known_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    trained_under: SinceSchema<TrainedUnder>,
     weights_sha256: Digest,
 }
 
@@ -377,6 +461,7 @@ impl Manifest {
         training: RunId,
         window: SessionRange,
         known_at: DateTime<Utc>,
+        trained_under: TrainedUnder,
         weights: &Weights<M>,
     ) -> Result<Self, ManifestRefusal> {
         Self::checked(
@@ -385,6 +470,7 @@ impl Manifest {
             training,
             window,
             known_at,
+            SinceSchema::Recorded(trained_under),
             Digest::of(&weights.encode()),
         )
     }
@@ -395,6 +481,7 @@ impl Manifest {
         training: RunId,
         window: SessionRange,
         known_at: DateTime<Utc>,
+        trained_under: SinceSchema<TrainedUnder>,
         weights: Digest,
     ) -> Result<Self, ManifestRefusal> {
         if architecture.is_dirty() {
@@ -412,6 +499,7 @@ impl Manifest {
             training,
             window,
             known_at,
+            trained_under,
             weights,
         })
     }
@@ -428,6 +516,39 @@ impl Manifest {
         self.known_at
     }
 
+    /// What the model was recorded as trained under, refused as `Unrecorded` for a manifest predating the record.
+    pub fn trained_under(&self) -> Result<TrainedUnder, TrainingRefusal> {
+        match self.trained_under {
+            SinceSchema::Recorded(trained) => Ok(trained),
+            SinceSchema::Predated => Err(TrainingRefusal::Unrecorded),
+        }
+    }
+
+    /// Refused unless the model was recorded as trained under exactly what `entry` reads under; a manifest predating
+    /// the record is refused, since nothing says what its rows were read under.
+    pub fn read_under(&self, entry: TrainedUnder) -> Result<(), TrainingRefusal> {
+        let trained = self.trained_under()?;
+        if trained.read_delay != entry.read_delay {
+            return Err(TrainingRefusal::ReadDelay {
+                trained: trained.read_delay,
+                entry: entry.read_delay,
+            });
+        }
+        if trained.halt_rule != entry.halt_rule {
+            return Err(TrainingRefusal::HaltRule {
+                trained: trained.halt_rule,
+                entry: entry.halt_rule,
+            });
+        }
+        if trained.market_universe_size != entry.market_universe_size {
+            return Err(TrainingRefusal::MarketUniverseSize {
+                trained: trained.market_universe_size,
+                entry: entry.market_universe_size,
+            });
+        }
+        Ok(())
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let fields = ManifestFields {
             name: self.key.name.clone(),
@@ -437,6 +558,7 @@ impl Manifest {
             first_session: self.window.first(),
             last_session: self.window.last(),
             known_at: self.known_at,
+            trained_under: self.trained_under,
             weights_sha256: self.weights.clone(),
         };
         serde_json::to_vec_pretty(&fields).expect("a manifest serializes to JSON")
@@ -476,6 +598,7 @@ impl Manifest {
             fields.training,
             window,
             fields.known_at,
+            fields.trained_under,
             fields.weights_sha256,
         )
     }
@@ -640,6 +763,16 @@ mod tests {
         .unwrap()
     }
 
+    fn trained_under() -> TrainedUnder {
+        TrainedUnder::new(
+            ReadDelay::from_milliseconds(1_000),
+            "conditions_unresumed_pause_milliseconds=60000"
+                .parse()
+                .unwrap(),
+            MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
+        )
+    }
+
     fn session(day: u32) -> SessionDate {
         SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 3, day).unwrap())
     }
@@ -651,6 +784,7 @@ mod tests {
             RunId::new(Uuid::nil()),
             SessionRange::new(session(2), session(6)).unwrap(),
             Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
+            trained_under(),
             weights,
         )
         .unwrap()
@@ -860,6 +994,7 @@ mod tests {
                 RunId::new(Uuid::nil()),
                 window,
                 known_at,
+                trained_under(),
                 &weights,
             )
         };
@@ -900,6 +1035,95 @@ mod tests {
                 first: session(9),
                 last: session(6)
             }))
+        );
+    }
+
+    /// A new manifest records what its model was trained under, spelled as a forecast entry spells it, and is read
+    /// only under exactly that; one stored before the record decodes, keeps its pin, and is read under nothing.
+    #[test]
+    fn test_a_model_is_read_only_under_what_it_was_trained_under() {
+        let (_, manifest, weights) = stored(&["a"]);
+        let written: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(
+            written["trained_under"],
+            serde_json::json!({
+                "read_delay_milliseconds": 1000,
+                "halt_rule": "conditions_unresumed_pause_milliseconds=60000",
+                "market_universe_size": 500,
+            })
+        );
+        let opened = |bytes: &[u8]| {
+            Model::<Ridge>::open(
+                &pin("tick_fill", bytes),
+                &Inputs::new(&["a"]).unwrap(),
+                bytes,
+                &weights,
+            )
+            .unwrap()
+        };
+        let model = opened(&manifest);
+        let entry = |milliseconds, halt_rule: &str, names| {
+            TrainedUnder::new(
+                ReadDelay::from_milliseconds(milliseconds),
+                halt_rule.parse().unwrap(),
+                MarketUniverseSize::new(NonZeroU16::new(names).unwrap()),
+            )
+        };
+        assert_eq!(
+            model.manifest().read_under(entry(
+                1_000,
+                "conditions_unresumed_pause_milliseconds=60000",
+                500
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            model.manifest().read_under(entry(
+                250,
+                "conditions_unresumed_pause_milliseconds=60000",
+                500
+            )),
+            Err(TrainingRefusal::ReadDelay {
+                trained: ReadDelay::from_milliseconds(1_000),
+                entry: ReadDelay::from_milliseconds(250),
+            })
+        );
+        let refused = model
+            .manifest()
+            .read_under(entry(
+                1_000,
+                "conditions_and_quote_gap_milliseconds=30000",
+                500,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the model was trained under the halt rule conditions_unresumed_pause_milliseconds=60000 and the entry reads under conditions_and_quote_gap_milliseconds=30000"
+        );
+        assert_eq!(
+            model.manifest().read_under(entry(
+                1_000,
+                "conditions_unresumed_pause_milliseconds=60000",
+                100
+            )),
+            Err(TrainingRefusal::MarketUniverseSize {
+                trained: MarketUniverseSize::new(NonZeroU16::new(500).unwrap()),
+                entry: MarketUniverseSize::new(NonZeroU16::new(100).unwrap()),
+            })
+        );
+        let text = String::from_utf8(manifest).unwrap();
+        let start = text.find("  \"trained_under\"").unwrap();
+        let end = start + text[start..].find("},\n").unwrap() + 3;
+        let predated = format!("{}{}", &text[..start], &text[end..]).into_bytes();
+        let model = opened(&predated);
+        assert_eq!(model.manifest().encode(), predated);
+        assert_eq!(
+            model.manifest().read_under(entry(
+                1_000,
+                "conditions_unresumed_pause_milliseconds=60000",
+                500
+            )),
+            Err(TrainingRefusal::Unrecorded)
         );
     }
 

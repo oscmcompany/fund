@@ -222,13 +222,13 @@ impl<D: Decide> Session<D> {
             &self.cost,
         );
         self.viability = self.viability.combine(decided.tally());
+        self.journal_held(now, journal);
+        self.journal_tally(now, journal);
         let scored = decided.forecast();
         let wanted = decided.target();
         let live = &self.live;
         let admitted = entry_spreads(&decided, |symbol| {
-            decision_trailing(trigger, symbol, || {
-                live.trailing_spread(symbol, trigger.at())
-            })
+            decision_trailing(trigger, symbol, || live.trailing_spread(symbol))
         });
         let phase = self.calendar.phase_at(now);
         let mut losses = std::mem::take(&mut self.losses);

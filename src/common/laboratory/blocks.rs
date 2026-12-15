@@ -120,7 +120,7 @@ pub enum Grouping {
     FiveMinutes,
     Hour,
     Session,
-    /// Shown as a check on dependence across sessions, never quoted, since every hold ends by the close.
+    /// A check on dependence across sessions, quoted only by `quoted_by_week`, since a study's holds end by the close.
     Week,
     Name,
     NameSession,
@@ -348,11 +348,23 @@ impl Coarsening {
 
     /// The grouping with the largest error among those with at least `QUOTED_BLOCKS` blocks, week excepted.
     pub fn quoted(&self) -> Result<Clustered, QuotedRefusal> {
+        self.quoted_among(|grouping| grouping != Grouping::Week)
+    }
+
+    /// `quoted` with week admitted, for one reading per session, where week is the only grouping that spans sessions.
+    pub fn quoted_by_week(&self) -> Result<Clustered, QuotedRefusal> {
+        self.quoted_among(|_| true)
+    }
+
+    fn quoted_among(
+        &self,
+        admitted: impl Fn(Grouping) -> bool,
+    ) -> Result<Clustered, QuotedRefusal> {
         let quotable = || {
             self.groupings
                 .values()
                 .filter_map(|clustered| clustered.as_ref().ok())
-                .filter(|clustered| clustered.grouping != Grouping::Week)
+                .filter(|clustered| admitted(clustered.grouping))
         };
         quotable()
             .filter(|clustered| clustered.blocks >= QUOTED_BLOCKS)

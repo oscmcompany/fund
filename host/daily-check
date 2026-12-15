@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# The morning check of the trader's last session from what it shipped and what CloudWatch holds: its boots, runs and
+# endings, orders, fills, halts, refit, cost lineage and logged errors, each weekday since checked for a boot and for
+# the archive's daily bars. Read only.
+# Exits 0 when nothing needs attention, 3 when something does, and 1 when the check could not be made.
+set -euo pipefail
+export LC_ALL=C
+
+REGION="${AWS_REGION:-us-east-1}"
+PROFILE=""
+SESSION=""
+TODAY=""
+RECORDS=""
+ARCHIVE=""
+# How far back the default session is looked for; an older one is named with --session.
+LOOKBACK_DAYS=14
+
+usage() {
+  cat <<'EOF'
+Usage: daily-check --profile <profile> [--session <YYYY-MM-DD>] [--today <YYYY-MM-DD>] [--records <directory>]
+                   [--archive <directory>]
+  --profile   production or development/<name>, whose bucket, alarms and run metrics are read
+  --session   the Eastern trading day to check; by default the latest day before today whose journal opened a session
+  --today     the Eastern day the check is made on, today by default; every weekday from the session to the one
+              before it is checked for a boot and for the archive's daily bars, so a holiday reads as a finding until
+              the calendar is archived
+  --records   a local copy of the profile bucket's records/ to read in place of S3; CloudWatch is still read
+  --archive   a local copy of the archive bucket's data/equity/ to list in place of S3
+
+Run inside devenv, which provides duckdb and aws, under any credentials the AWS chain finds: an operator's own, or the
+read-only role host/provision-host grants for the trader's check, `fund-trader-<profile slug>-daily-check`, assumed
+first and exported, as a cloud routine runs it:
+  aws sts assume-role --role-arn arn:aws:iam::<account>:role/fund-trader-<slug>-daily-check \
+    --role-session-name daily-check
+  export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_SESSION_TOKEN=...
+  host/daily-check --profile development/john.forstmeier
+EOF
+  exit "${1:-0}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      [[ -z "${2:-}" ]] && { echo "Error: --profile requires a value" >&2; usage 1; }
+      PROFILE="$2"; shift 2 ;;
+    --session)
+      [[ -z "${2:-}" ]] && { echo "Error: --session requires a value" >&2; usage 1; }
+      SESSION="$2"; shift 2 ;;
+    --today)
+      [[ -z "${2:-}" ]] && { echo "Error: --today requires a value" >&2; usage 1; }
+      TODAY="$2"; shift 2 ;;
+    --records)
+      [[ -z "${2:-}" ]] && { echo "Error: --records requires a value" >&2; usage 1; }
+      RECORDS="$2"; shift 2 ;;
+    --archive)
+      [[ -z "${2:-}" ]] && { echo "Error: --archive requires a value" >&2; usage 1; }
+      ARCHIVE="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    *) echo "Error: unknown option '$1'" >&2; usage 1 ;;
+  esac
+done
+
+if [[ ! "$PROFILE" =~ ^(production|development/[a-z0-9][a-z0-9.-]*)$ ]]; then
+  echo "Error: --profile must be production or development/<name>; got \"$PROFILE\"" >&2
+  exit 1
+fi
+for date in "$SESSION" "$TODAY"; do
+  if [[ -n "$date" && ! "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    echo "Error: --session and --today must be dates as YYYY-MM-DD; got \"$date\"" >&2
+    exit 1
+  fi
+done
+for directory in "$RECORDS" "$ARCHIVE"; do
+  if [[ -n "$directory" && ! -d "$directory" ]]; then
+    echo "Error: --records and --archive must name directories; got \"$directory\"" >&2
+    exit 1
+  fi
+done
+
+SLUG="${PROFILE//[\/.]/-}"
+NAME="fund-trader-${SLUG}"
+NAMESPACE="fund/trader/${PROFILE}"
+SETUP="SET TimeZone = 'UTC';"
+if [[ -n "$RECORDS" ]]; then
+  ROOT="$(cd "$RECORDS" && pwd)"
+else
+  ROOT="s3://oscm-fund-${SLUG}/records"
+fi
+if [[ -n "$ARCHIVE" ]]; then
+  ARCHIVE_ROOT="$(cd "$ARCHIVE" && pwd)"
+else
+  ARCHIVE_ROOT="s3://oscm-fund-archive/data/equity"
+fi
+if [[ -z "$RECORDS" || -z "$ARCHIVE" ]]; then
+  SETUP="${SETUP} INSTALL httpfs; LOAD httpfs; INSTALL aws; LOAD aws;
+CREATE OR REPLACE SECRET records (TYPE s3, PROVIDER credential_chain, REGION '${REGION}');"
+fi
+
+# Runs the SQL of the last argument after the setup, printing only its own rows in the mode the flags before it set.
+query() {
+  duckdb "${@:1:$#-1}" -cmd ".output /dev/null" -cmd "$SETUP" -cmd ".output" -c "${*: -1}"
+}
+JOURNALS="${ROOT}/journal/producer=trader"
+VIEWS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/views.sql"
+# The statements of views.sql opening on each argument, each through its first line ending in `;`, reading ROOT in
+# place of the profile bucket's records/, as tests/test_books_views.rs points them, and the trader's journals alone,
+# since the check's role may list no other producer's.
+views() {
+  local opening
+  for opening in "$@"; do
+    awk -v opening="$opening" 'index($0, opening) == 1 { found = 1 } found { print } found && /;[[:space:]]*$/ { exit }' "$VIEWS"
+  done | sed -e "s#'s3://' || ##g" -e "s#'records/#'#g" -e "s#producer=\\*/#producer=trader/#g"
+}
+BOOKS="SET VARIABLE profile_bucket = '${ROOT}';
+$(views 'CREATE OR REPLACE MACRO partitions(' 'CREATE OR REPLACE MACRO sessions(' 'CREATE OR REPLACE MACRO trillionths(' \
+  'CREATE OR REPLACE VIEW equity AS' 'CREATE OR REPLACE VIEW runs AS')"
+LOGS="${ROOT}/logs/producer=trader/service=trader"
+
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+if [[ -z "$TODAY" ]]; then
+  TODAY="$(duckdb -csv -noheader -c "SELECT CAST(now() AT TIME ZONE 'America/New_York' AS DATE);")"
+fi
+
+# Each shipped day of a series as `kind,day,file`.
+query -csv -noheader "
+SELECT kind, make_date(CAST(regexp_extract(file, 'year=([0-9]+)/', 1) AS INTEGER),
+    CAST(regexp_extract(file, 'month=([0-9]+)/', 1) AS INTEGER),
+    CAST(regexp_extract(file, 'day=([0-9]+)/', 1) AS INTEGER)) AS day, file
+FROM (
+    SELECT 'journal' AS kind, file FROM glob('${JOURNALS}/year=*/month=*/day=*/data.parquet')
+    UNION ALL
+    SELECT 'logs' AS kind, file FROM glob('${LOGS}/year=*/month=*/day=*/data.parquet')
+)
+ORDER BY kind, day;" >"$scratch/listing.csv" 2>"$scratch/listing.error" || {
+  echo "Error: the shipped records under ${ROOT} were not listed: $(cat "$scratch/listing.error")" >&2
+  exit 1
+}
+
+# The files of `kind` shipped for days from `first` through `last`, as a DuckDB list literal.
+files_between() {
+  awk -F, -v kind="$1" -v first="$2" -v last="$3" '
+    $1 == kind && $2 >= first && $2 <= last { listed = listed sep "'\''" $3 "'\''"; sep = ", " }
+    END { print "[" listed "]" }' "$scratch/listing.csv"
+}
+
+# A table of the journal or logs in `files`, or an empty one of the same columns when none was shipped, its day
+# assembled from the partition's year, month and day.
+relation() {
+  local files="$1" columns="$2" source
+  if [[ "$files" == "[]" ]]; then
+    source="SELECT ${columns}, NULL::BIGINT AS year, NULL::BIGINT AS month, NULL::BIGINT AS day WHERE false"
+  else
+    source="SELECT * FROM read_parquet(${files}, hive_partitioning = true, union_by_name = true,
+      hive_types = {'year': BIGINT, 'month': BIGINT, 'day': BIGINT})"
+  fi
+  echo "SELECT * EXCLUDE (year, month, day), make_date(year, month, day) AS day FROM (${source})"
+}
+JOURNAL_COLUMNS="NULL::VARCHAR AS run_id, NULL::TIMESTAMPTZ AS timestamp, NULL::VARCHAR AS \"commit\",
+  NULL::VARCHAR AS event_type, NULL::VARCHAR AS payload, NULL::VARCHAR AS unreadable"
+LOG_COLUMNS="NULL::VARCHAR AS level, NULL::VARCHAR AS message, NULL::VARCHAR AS fields, NULL::VARCHAR AS run_id,
+  NULL::TIMESTAMPTZ AS timestamp, NULL::VARCHAR AS unreadable"
+
+if [[ -z "$SESSION" ]]; then
+  recent="$(files_between journal "$(duckdb -csv -noheader -c "SELECT DATE '${TODAY}' - ${LOOKBACK_DAYS};")" "$TODAY")"
+  if [[ "$recent" != "[]" ]]; then
+    SESSION="$(query -csv -noheader "
+SELECT max(day) FROM ($(relation "$recent" "$JOURNAL_COLUMNS"))
+WHERE event_type = 'session_opened' AND day < DATE '${TODAY}';")"
+  fi
+  if [[ -z "$SESSION" ]]; then
+    echo "Error: no shipped trader journal opened a session in the ${LOOKBACK_DAYS} days before ${TODAY}; pass --session" >&2
+    exit 1
+  fi
+fi
+# Every weekday from the session through the day before today is checked for a boot and for the archive's daily bars;
+# the broker's calendar is not read, so a holiday is a finding the operator dismisses.
+THROUGH="$(duckdb -csv -noheader -c "SELECT greatest(DATE '${SESSION}', DATE '${TODAY}' - 1);")"
+DAILY="${ARCHIVE_ROOT}/stage=parsed/trades/provider=alpaca/interval=one_day"
+archived=""
+for year in $(seq "${SESSION:0:4}" "${THROUGH:0:4}"); do
+  archived="${archived}${archived:+ UNION ALL }SELECT file FROM glob('${DAILY}/year=${year}/month=*/day=*/data.parquet')"
+done
+query -csv -noheader "
+SELECT make_date(CAST(regexp_extract(file, 'year=([0-9]+)/', 1) AS INTEGER),
+    CAST(regexp_extract(file, 'month=([0-9]+)/', 1) AS INTEGER),
+    CAST(regexp_extract(file, 'day=([0-9]+)/', 1) AS INTEGER)) AS day
+FROM (${archived}) ORDER BY day;" >"$scratch/archived.csv" 2>"$scratch/archived.error" || {
+  echo "Error: the archived sessions under ${DAILY} were not listed: $(cat "$scratch/archived.error")" >&2
+  exit 1
+}
+
+# CloudWatch's run outcomes by hour across the days checked, and the trader's alarms; an unread one is a finding.
+read -r START END < <(duckdb -list -noheader -separator ' ' -c "SET TimeZone = 'UTC';
+SELECT strftime(timezone('America/New_York', DATE '${SESSION}'::TIMESTAMP), '%Y-%m-%dT%H:%M:%SZ'),
+  strftime(timezone('America/New_York', (DATE '${THROUGH}' + 1)::TIMESTAMP), '%Y-%m-%dT%H:%M:%SZ');")
+echo "metric,timestamp,total" >"$scratch/metrics.csv"
+echo "alarm,state" >"$scratch/alarms.csv"
+echo "source,cause" >"$scratch/unread.csv"
+for metric in RunCompleted RunFailed; do
+  if points="$(aws cloudwatch get-metric-statistics --region "$REGION" --namespace "$NAMESPACE" \
+    --metric-name "$metric" --start-time "$START" --end-time "$END" --period 3600 --statistics Sum \
+    --query 'Datapoints[].[Timestamp,Sum]' --output text 2>"$scratch/aws.error")"; then
+    awk -v metric="$metric" 'NF == 2 { print metric "," $1 "," $2 }' <<<"$points" >>"$scratch/metrics.csv"
+  else
+    printf '%s,"%s"\n' "$metric" "$(tr -d '"\n' <"$scratch/aws.error")" >>"$scratch/unread.csv"
+  fi
+done
+if alarms="$(aws cloudwatch describe-alarms --region "$REGION" --alarm-name-prefix "${NAME}-run-" \
+  --query 'MetricAlarms[].[AlarmName,StateValue]' --output text 2>"$scratch/aws.error")"; then
+  awk 'NF == 2 { print $1 "," $2 }' <<<"$alarms" >>"$scratch/alarms.csv"
+else
+  printf 'alarms,"%s"\n' "$(tr -d '"\n' <"$scratch/aws.error")" >>"$scratch/unread.csv"
+fi
+
+JOURNAL="$(relation "$(files_between journal "$SESSION" "$THROUGH")" "$JOURNAL_COLUMNS")"
+LOG="$(relation "$(files_between logs "$SESSION" "$THROUGH")" "$LOG_COLUMNS")"
+
+query -list -noheader "${BOOKS}
+CREATE TEMP TABLE journal AS SELECT run_id, timestamp, \"commit\", event_type, payload, unreadable, day FROM (${JOURNAL});
+CREATE TEMP TABLE logs AS SELECT level, message, fields, run_id, timestamp, unreadable, day FROM (${LOG});
+CREATE TEMP TABLE metrics AS SELECT metric, CAST(CAST(timestamp AS TIMESTAMPTZ) AT TIME ZONE 'America/New_York' AS DATE) AS day,
+  CAST(CAST(total AS DOUBLE) AS BIGINT) AS total FROM read_csv('$scratch/metrics.csv', header = true, all_varchar = true);
+CREATE TEMP TABLE alarms AS SELECT * FROM read_csv('$scratch/alarms.csv', header = true, all_varchar = true);
+CREATE TEMP TABLE unread AS SELECT * FROM read_csv('$scratch/unread.csv', header = true, all_varchar = true);
+CREATE TEMP TABLE archived AS SELECT * FROM read_csv('$scratch/archived.csv', header = false, columns = {'day': 'DATE'});
+CREATE TEMP TABLE days AS SELECT day FROM (
+  SELECT CAST(unnest(generate_series(DATE '${SESSION}', DATE '${THROUGH}', INTERVAL 1 DAY)) AS DATE) AS day)
+WHERE day = DATE '${SESSION}' OR isodow(day) < 6;
+CREATE TEMP TABLE checked_runs AS
+SELECT session AS day, * EXCLUDE (session) FROM runs WHERE session BETWEEN DATE '${SESSION}' AND DATE '${THROUGH}';
+CREATE TEMP TABLE session AS SELECT * FROM journal WHERE day = DATE '${SESSION}';
+CREATE TEMP TABLE session_logs AS SELECT * FROM logs WHERE day = DATE '${SESSION}';
+CREATE MACRO dollars(trillionths) AS printf('\$%.2f', CAST(trillionths AS DECIMAL(38, 0)) / 1e12);
+CREATE MACRO tally(event) AS (SELECT count(*) FROM session WHERE event_type = event);
+
+SELECT printf('Daily check of the %s trader, session %s, boots through %s', '${PROFILE}', DATE '${SESSION}', DATE '${THROUGH}');
+SELECT '';
+SELECT 'Boots';
+SELECT printf('  %s  %s  logs %s  RunCompleted %d  RunFailed %d', days.day,
+    CASE WHEN count(runs.run_id) = 0 THEN 'no journal shipped'
+      ELSE printf('%d run(s) ending %s', count(runs.run_id), string_agg(runs.ending, ', ' ORDER BY runs.started)) END,
+    CASE WHEN days.day IN (SELECT day FROM logs) THEN 'shipped' ELSE 'not shipped' END,
+    coalesce((SELECT CAST(sum(total) AS BIGINT) FROM metrics WHERE metrics.day = days.day AND metric = 'RunCompleted'), 0),
+    coalesce((SELECT CAST(sum(total) AS BIGINT) FROM metrics WHERE metrics.day = days.day AND metric = 'RunFailed'), 0))
+FROM days LEFT JOIN checked_runs AS runs USING (day) GROUP BY days.day ORDER BY days.day;
+SELECT printf('  alarm %s is %s', alarm, state) FROM alarms ORDER BY alarm;
+SELECT '';
+SELECT 'Runs of the session';
+SELECT printf('  %s  commit %s  %s to %s UTC  ended %s', left(run_id, 8), coalesce(left(\"commit\", 8), 'unknown'),
+    strftime(started, '%H:%M:%S'), strftime(ended, '%H:%M:%S'), ending)
+FROM checked_runs WHERE day = DATE '${SESSION}' ORDER BY started;
+SELECT printf('  equity opened %s, observed %s at the last run''s end (%s)',
+    coalesce((SELECT dollars(arg_min(payload ->> '\$.opening', timestamp)) FROM session WHERE event_type = 'session_opened'), 'unread'),
+    coalesce((SELECT printf('\$%.2f', arg_max(equity, timestamp)) FROM equity
+      WHERE session = DATE '${SESSION}' AND producer = 'trader'), 'unread'),
+    coalesce((SELECT arg_max(ending, timestamp) FROM equity WHERE session = DATE '${SESSION}' AND producer = 'trader'), 'none'));
+SELECT '';
+SELECT printf('Orders: %d decisions, %d submitted, %d acknowledged, %d closed, %d refused, %d unresolved, %d guarded',
+    tally('target_decided'), tally('order_submitted'), tally('order_acknowledged'), tally('order_closed'),
+    tally('order_refused'), tally('order_unresolved'), tally('order_guarded'));
+SELECT printf('Fills: %d filled, %d unmatched, %d uncosted, %d marked out',
+    tally('order_filled'), tally('order_fills_unmatched'), tally('fill_uncosted'), tally('markout_read'));
+SELECT printf('  unmatched: %s', coalesce(payload -> '\$.cause', '{}')) FROM session WHERE event_type = 'order_fills_unmatched';
+SELECT printf('  uncosted %s: %d', coalesce(payload ->> '\$.cause', 'unread'), count(*))
+FROM session WHERE event_type = 'fill_uncosted' GROUP BY payload ->> '\$.cause' ORDER BY 1;
+SELECT printf('Halts: %d', tally('session_halted'));
+SELECT printf('  halted at %s: %s', strftime(timestamp, '%H:%M:%S'), payload ->> '\$.cause')
+FROM session WHERE event_type = 'session_halted' ORDER BY timestamp;
+SELECT 'Refit';
+SELECT printf('  refitted %s v%s from v%s, %s costed', payload ->> '\$.refit.name', payload ->> '\$.refit.version',
+    payload ->> '\$.prior.version', payload ->> '\$.costed')
+FROM session WHERE event_type = 'cost_model_refitted' ORDER BY timestamp;
+SELECT CASE WHEN (payload ->> '\$.refusal.refusal') = 'nothing_costed'
+    THEN printf('  not refit %s: nothing costed, uncosted %s', payload ->> '\$.name', payload -> '\$.refusal.uncosted')
+    ELSE printf('  refused %s: %s', payload ->> '\$.name', payload -> '\$.refusal') END
+FROM session WHERE event_type = 'cost_model_refit_refused' ORDER BY timestamp;
+SELECT printf('  logged at %s: %s %s', strftime(timestamp, '%H:%M:%S'), message, coalesce(fields, ''))
+FROM session_logs WHERE message LIKE 'Cost model%refit%' ORDER BY timestamp;
+SELECT 'Cost lineage';
+SELECT printf('  %s followed %s v%s, length %s, unreached %s, refusals %d', left(run_id, 8),
+    payload ->> '\$.chosen.name', payload ->> '\$.chosen.version', payload ->> '\$.length',
+    payload ->> '\$.chain.unreached', coalesce(json_array_length(payload -> '\$.chain.refusals'), 0))
+FROM session WHERE event_type = 'cost_model_followed' ORDER BY timestamp;
+SELECT 'Errors and warnings by message';
+SELECT printf('  %s  %dx  %s', level, count(*), message)
+FROM session_logs WHERE level IN ('ERROR', 'WARN') GROUP BY level, message ORDER BY level, count(*) DESC, message;
+
+CREATE TEMP TABLE findings AS
+SELECT printf('%s: no journal shipped, so the trader did not boot or did not ship', day) AS finding
+FROM days WHERE day NOT IN (SELECT day FROM checked_runs)
+UNION ALL SELECT printf('%s: no daily bars archived', day) FROM days WHERE day NOT IN (SELECT day FROM archived)
+UNION ALL SELECT printf('%s: no logs shipped', day) FROM days WHERE day NOT IN (SELECT day FROM logs)
+UNION ALL SELECT printf('%s: run %s journaled no session_closed', day, left(run_id, 8)) FROM checked_runs WHERE ending = 'unclosed'
+UNION ALL SELECT printf('%s: the last run ended %s, not to_the_close or no_session', day, ending)
+FROM (SELECT day, arg_max(ending, started) AS ending FROM checked_runs GROUP BY day) WHERE ending NOT IN ('to_the_close', 'no_session')
+UNION ALL SELECT printf('%s: run %s holds %d unreadable journal lines', day, left(run_id, 8), unreadable) FROM checked_runs WHERE unreadable > 0
+UNION ALL SELECT printf('%s: %d %s', DATE '${SESSION}', count(*), event_type) FROM session
+WHERE event_type IN ('order_fills_unmatched', 'fill_uncosted', 'session_halted', 'order_refused', 'order_unresolved',
+  'order_guarded', 'ledger_refused') GROUP BY event_type
+UNION ALL SELECT printf('%s: %d cost_model_refit_refused (%s)', DATE '${SESSION}', count(*),
+    string_agg(DISTINCT payload ->> '\$.refusal.refusal', ', ')) FROM session
+WHERE event_type = 'cost_model_refit_refused' AND (payload ->> '\$.refusal.refusal') IS DISTINCT FROM 'nothing_costed'
+HAVING count(*) > 0
+UNION ALL SELECT printf('%s: run %s followed a lineage with %s unreached and %d refusals', DATE '${SESSION}', left(run_id, 8),
+    payload ->> '\$.chain.unreached', coalesce(json_array_length(payload -> '\$.chain.refusals'), 0))
+FROM session WHERE event_type = 'cost_model_followed'
+  AND (payload ->> '\$.chain.unreached' <> '0' OR json_array_length(payload -> '\$.chain.refusals') > 0)
+UNION ALL SELECT printf('%s: logged ERROR %dx: %s', DATE '${SESSION}', count(*), message) FROM session_logs
+WHERE level = 'ERROR' GROUP BY message
+UNION ALL SELECT printf('%s: RunFailed %d', day, CAST(sum(total) AS BIGINT)) FROM metrics WHERE metric = 'RunFailed' GROUP BY day
+UNION ALL SELECT printf('%s: no RunCompleted', day) FROM days
+WHERE day NOT IN (SELECT day FROM metrics WHERE metric = 'RunCompleted' AND total > 0)
+UNION ALL SELECT printf('alarm %s is %s', alarm, state) FROM alarms WHERE state <> 'OK'
+UNION ALL SELECT printf('CloudWatch %s unread: %s', source, cause) FROM unread;
+
+SELECT '';
+SELECT printf('Attention: %d', count(*)) FROM findings;
+SELECT printf('  %s', finding) FROM findings ORDER BY finding;" >"$scratch/check.txt" 2>"$scratch/check.error" || {
+  echo "Error: the check's query failed: $(cat "$scratch/check.error")" >&2
+  exit 1
+}
+cat "$scratch/check.txt"
+if grep -qx 'Attention: 0' "$scratch/check.txt"; then
+  exit 0
+fi
+exit 3

@@ -687,15 +687,26 @@ pub enum Acknowledgement {
     ReadBack,
 }
 
-/// An order the broker took under `broker_order_id`, sent at `sent_at` on this host's wall clock, and answered
-/// `round_trip_microseconds` after the send on its monotonic clock.
+/// An order the broker took under `broker_order_id`, sent at `sent_at` on this host's wall clock, and answered when
+/// `answer` says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderAcknowledged {
     client_order_id: ClientOrderId,
     broker_order_id: BrokerOrderId,
     sent_at: DateTime<Utc>,
-    round_trip_microseconds: u64,
+    #[serde(flatten)]
+    answer: Answer,
     acknowledgement: Acknowledgement,
+}
+
+/// When the broker's answer to a submission came, as its acknowledgement journaled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Answer {
+    /// Elapsed since the send on this host's monotonic clock.
+    RoundTrip { round_trip_microseconds: u64 },
+    /// The answer's instant on this host's wall clock, as a record journaled before the round trip was holds it.
+    WallClock { answered_at: DateTime<Utc> },
 }
 
 impl OrderAcknowledged {
@@ -711,7 +722,9 @@ impl OrderAcknowledged {
             client_order_id,
             broker_order_id,
             sent_at,
-            round_trip_microseconds,
+            answer: Answer::RoundTrip {
+                round_trip_microseconds,
+            },
             acknowledgement,
         }
     }
@@ -1521,6 +1534,34 @@ mod tests {
         assert_eq!(
             Pricing::of(reduce, quoted(10_005_000, 10_020_000)),
             Ok(Pricing::Market(MarketCause::Reducing))
+        );
+    }
+
+    /// An acknowledgement journaled with its wall-clock answer, before the round trip was, types and keeps that answer.
+    #[test]
+    fn test_an_acknowledgement_journaled_before_its_round_trip_reads_back() {
+        let line = r#"{"schema_version":1,"run_id":"00000000-0000-0000-0000-000000000001","sequence":82,"timestamp":"2026-12-11T14:45:18.273008Z","commit":"0000000000000000000000000000000000000001","event_type":"order_acknowledged","payload":{"acknowledgement":"answered","answered_at":"2026-12-11T14:45:10.577063372Z","broker_order_id":"00000000-0000-0000-0000-00000000000b","client_order_id":"fund:00000000-0000-0000-0000-000000000001:0","sent_at":"2026-12-11T14:45:10.493258496Z"}}"#;
+        let read = crate::common::journal::read(line);
+        let typed = match read.as_slice() {
+            [crate::common::journal::ReadLine::Read(read)] => read.typed().unwrap(),
+            other => panic!("expected one read line, got {other:?}"),
+        };
+        let crate::common::journal::Observation::OrderAcknowledged(acknowledged) = &typed else {
+            panic!("expected an acknowledgement, got {typed:?}");
+        };
+        assert_eq!(
+            acknowledged.client_order_id(),
+            ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0)
+        );
+        assert_eq!(
+            serde_json::to_value(acknowledged).unwrap(),
+            serde_json::json!({
+                "client_order_id": "fund:00000000-0000-0000-0000-000000000001:0",
+                "broker_order_id": "00000000-0000-0000-0000-00000000000b",
+                "sent_at": "2026-12-11T14:45:10.493258496Z",
+                "answered_at": "2026-12-11T14:45:10.577063372Z",
+                "acknowledgement": "answered",
+            })
         );
     }
 
