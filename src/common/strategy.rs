@@ -13,9 +13,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{
-    Admitted, AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, admit_delta,
+    AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, Expected, admit_delta,
 };
-use crate::common::cost::model::CostModel;
+use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::drift::Forecast;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::Horizon;
@@ -129,10 +129,10 @@ impl<S: Strategy> Decide for Exercised<S> {
 pub enum Want {
     /// No more than the book holds on that side: keeping or reducing needs no licence.
     Keep(Holding),
-    /// Exposure the admission that priced it licenses.
+    /// Exposure priced by its candidate, which the whole delta's admission licenses or refuses.
     Enter {
         holding: Holding,
-        admitted: Admitted,
+        expected: Expected,
     },
     /// Exposure on the paper account alone, which exercises the order path and earns nothing.
     Exercise { holding: Holding, paper: Paper },
@@ -152,8 +152,8 @@ impl Want {
         let on_side = |holding: &Holding| holding_side(*holding) == Some(side);
         match self {
             Self::Keep(_) => None,
-            Self::Enter { holding, admitted } => {
-                on_side(holding).then(|| Licence::Admitted(admitted.clone()))
+            Self::Enter { holding, expected } => {
+                on_side(holding).then(|| Licence::Priced(expected.clone()))
             }
             Self::Exercise { holding, paper } => on_side(holding).then_some(Licence::Paper(*paper)),
         }
@@ -163,7 +163,7 @@ impl Want {
 /// What lets a want add exposure.
 #[derive(Debug, Clone)]
 enum Licence {
-    Admitted(Admitted),
+    Priced(Expected),
     Paper(Paper),
 }
 
@@ -183,9 +183,9 @@ pub enum EntryRefusal {
     Opposes(#[from] OpposesHolding),
     #[error(transparent)]
     Holding(#[from] HoldingRefusal),
-    /// The admission priced another name, so it licenses nothing in this one.
-    #[error("an admission priced for {admitted} cannot enter {entered}")]
-    OtherSymbol { entered: Symbol, admitted: Symbol },
+    /// The candidate priced another name, so it prices nothing in this one.
+    #[error("a candidate priced for {priced} cannot enter {entered}")]
+    OtherSymbol { entered: Symbol, priced: Symbol },
 }
 
 /// The holdings a live decision wants, every exposure it adds licensed, and what it priced along the way; a name
@@ -211,42 +211,47 @@ impl Decided {
         self
     }
 
-    /// Enters `shares` of `symbol` on the side `admitted` priced, refused for an admission of another name, against an
-    /// opposing holding in `book`, as the laboratory's ledger refuses it, or for a fractional short.
+    /// Enters `shares` of `symbol` on the side `expected` priced, refused for a candidate of another name, against an
+    /// opposing holding in `book`, as the laboratory's ledger refuses it, or for a fractional short; tallied as admitted
+    /// when the candidate alone clears its floor and as priced at the floor when it does not.
     pub fn enter(
         self,
         book: &Book,
         symbol: Symbol,
         shares: Shares,
-        admitted: Admitted,
+        expected: Expected,
     ) -> Result<Self, EntryRefusal> {
-        let tally = ViabilityTally::admitted(&admitted, shares);
-        let mut entered = self.hold(book, symbol, shares, admitted)?;
+        let tally = match expected.clone().admit() {
+            Ok(admitted) => ViabilityTally::admitted(&admitted, shares),
+            Err(AdmissionRefusal::InsideFloor { floor, .. }) => ViabilityTally::priced(floor),
+            Err(AdmissionRefusal::OutOfRange(_)) => ViabilityTally::default(),
+        };
+        let mut entered = self.hold(book, symbol, shares, expected)?;
         entered.tally = entered.tally.combine(tally);
         Ok(entered)
     }
 
-    /// Wants `shares` of `symbol` under the admission that entered them, which counted when it entered; refused as
+    /// Wants `shares` of `symbol` under the candidate that entered them, which counted when it entered; refused as
     /// `enter` refuses. It tallies nothing, so a renewal passes the shares first entered rather than a new size.
     pub fn hold(
         mut self,
         book: &Book,
         symbol: Symbol,
         shares: Shares,
-        admitted: Admitted,
+        expected: Expected,
     ) -> Result<Self, EntryRefusal> {
-        if *admitted.symbol() != symbol {
+        if *expected.symbol() != symbol {
             return Err(EntryRefusal::OtherSymbol {
                 entered: symbol,
-                admitted: admitted.symbol().clone(),
+                priced: expected.symbol().clone(),
             });
         }
-        admits_entry(book.position(&symbol), admitted.side())?;
-        let holding = match admitted.side() {
+        admits_entry(book.position(&symbol), expected.side())?;
+        let holding = match expected.side() {
             Side::Buy => Holding::Long(shares),
             Side::Sell => Holding::short(shares)?,
         };
-        self.wants.insert(symbol, Want::Enter { holding, admitted });
+        self.wants.insert(symbol, Want::Enter { holding, expected });
         Ok(self)
     }
 
@@ -295,6 +300,17 @@ impl Decided {
         self.forecast
     }
 
+    /// The decision without the entries whose candidate does not clear its own floor, which a roll never blends, so a
+    /// roll trades only what each decision would trade alone.
+    fn clearing(&self) -> Self {
+        let mut cleared = self.clone();
+        cleared.wants.retain(|_, want| match want {
+            Want::Enter { expected, .. } => expected.clone().admit().is_ok(),
+            Want::Keep(_) | Want::Exercise { .. } => true,
+        });
+        cleared
+    }
+
     /// The holdings wanted, for risk and the orders.
     pub fn target(&self) -> Target {
         Target::new(
@@ -321,9 +337,10 @@ pub(crate) fn capped_to(held: Position, wanted: Holding) -> Holding {
 }
 
 /// The decision `progress` of the way from `from` to `to`, each name rolled as `roll` rolls a target; a rolled holding
-/// past what `book` holds keeps the licence of whichever decision wanted at least as much on that side, the incoming
-/// one first, so an admission never licenses more than it sized, and is capped to the book when neither did.
+/// past what `book` holds keeps the candidate or attestation of whichever decision wanted at least as much on that side,
+/// the incoming one first, so a candidate never prices more than it sized, and is capped to the book when neither did.
 pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progress) -> Decided {
+    let (from, to) = (&from.clearing(), &to.clearing());
     let rolled = roll(&from.target(), &to.target(), progress);
     let symbols: BTreeSet<&Symbol> = from.wants.keys().chain(to.wants.keys()).collect();
     let wants = symbols
@@ -340,7 +357,7 @@ pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progres
                     .find_map(|want| want.licence(side))
             });
             let want = match (raises, licence) {
-                (true, Some(Licence::Admitted(admitted))) => Want::Enter { holding, admitted },
+                (true, Some(Licence::Priced(expected))) => Want::Enter { holding, expected },
                 (true, Some(Licence::Paper(paper))) => Want::Exercise { holding, paper },
                 (true, None) | (false, Some(_) | None) => Want::Keep(capped_to(held, holding)),
             };
@@ -451,8 +468,8 @@ pub fn license(book: &Book, ground: &Target, decided: &Decided) -> Licensed {
             continue;
         };
         match decided.wants.get(symbol) {
-            Some(Want::Enter { admitted, .. }) if admitted.side() == side => {
-                priced.push((Shares::from_units(added), admitted.expected()));
+            Some(Want::Enter { expected, .. }) if expected.side() == side => {
+                priced.push((Shares::from_units(added), expected));
             }
             Some(Want::Exercise {
                 holding,
@@ -870,11 +887,12 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Admitted, BTreeMap, Book, Decided, EntryRefusal, Holding, HoldingRefusal, Leg,
-        OpposesHolding, Order, Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol,
-        Target, TimeDelta, Want, capped_to, orders, roll, roll_decided,
+        BTreeMap, Book, Decided, EntryRefusal, Holding, HoldingRefusal, Leg, OpposesHolding, Order,
+        Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol, Target, TimeDelta, Want,
+        capped_to, orders, roll, roll_decided,
     };
     use crate::common::book::{Cash, Fill};
+    use crate::common::cost::admission::Expected;
     use crate::common::market::{DollarVolume, Price};
     use crate::common::monoid::{Monoid, concatenate};
 
@@ -1023,11 +1041,13 @@ mod tests {
         assert!(serde_json::from_str::<Progress>("1000001").is_err());
     }
 
-    /// An admission to buy `AAA`, from the decision fixtures.
-    fn admitted_buy() -> Admitted {
-        use crate::common::decision::assess;
+    /// A candidate to buy `AAA` that clears its floor alone, from the decision fixtures.
+    fn priced_buy() -> Expected {
+        use crate::common::decision::assessed;
         use crate::common::decision::fixtures::{cost, model, read};
-        assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap()
+        assessed(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new())
+            .priced
+            .unwrap()
     }
 
     /// A delta that only reduces needs no licence; one that adds exposure in a name its decision priced is admitted
@@ -1051,7 +1071,7 @@ mod tests {
                 &book,
                 symbol("AAA"),
                 Shares::whole(9).unwrap(),
-                admitted_buy(),
+                priced_buy(),
             )
             .unwrap();
         let ground = Target::new(BTreeMap::from([
@@ -1086,7 +1106,7 @@ mod tests {
                 &book,
                 symbol("AAA"),
                 Shares::whole(9).unwrap(),
-                admitted_buy(),
+                priced_buy(),
             )
             .unwrap();
         let ground = Target::new(BTreeMap::from([
@@ -1154,7 +1174,7 @@ mod tests {
                 &book,
                 symbol("AAA"),
                 Shares::whole(9).unwrap(),
-                admitted_buy(),
+                priced_buy(),
             )
             .unwrap();
         decided.wants.insert(
@@ -1200,6 +1220,110 @@ mod tests {
         );
         assert_eq!(licensed.licence(), &Ok(DeltaLicence::Reducing));
         assert_eq!(licensed.refused, Some(Unlicensed::Mixed));
+    }
+
+    /// Under declared couplings a candidate inside its floor is passed to the solve and fails its transition, so the
+    /// ground state stays at the flat book and the delta needs no licence; one that clears it is entered and admitted.
+    #[test]
+    fn test_an_inside_floor_candidate_stays_put_under_declared_couplings() {
+        use super::{DeltaLicence, solve_licensed};
+        use crate::common::decision::assessed;
+        use crate::common::decision::fixtures::{cost, model, read};
+        use crate::common::energy::Energy;
+        use crate::common::problem::{Objective, Venue, formulate};
+        use crate::common::risk::{Limits, NameLosses};
+        use crate::common::solver::Solver;
+        use crate::common::time::calendar::SessionPhase;
+
+        let dollars = |count: i128| Cash::from_units(count * 1_000_000_000_000);
+        let book = Book::reported(dollars(1_000), []);
+        let ten = |_: &Symbol| Price::from_ticks(10_000_000).ok();
+        let limits = Limits::new(
+            dollars(1_000),
+            dollars(1_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let solved = |imbalance: f64| {
+            let expected = assessed(
+                &model(),
+                &cost(),
+                &read("AAA", 1, imbalance),
+                &mut Vec::new(),
+            )
+            .priced
+            .unwrap();
+            let decided = Decided::flat()
+                .enter(&book, symbol("AAA"), Shares::whole(9).unwrap(), expected)
+                .unwrap();
+            let problem = formulate(
+                &limits,
+                SessionPhase::Open {
+                    until_close: TimeDelta::hours(2),
+                },
+                book.value(ten).unwrap(),
+                &book,
+                Ok(&NameLosses::default()),
+                ten,
+                Objective::Joint(Energy::of(&decided)),
+                &Venue::Unrestricted,
+            )
+            .unwrap();
+            solve_licensed(Solver::Quadratic, &problem, &book, &decided).1
+        };
+        let inside = solved(0.1);
+        assert_eq!(inside.target(), &Target::default());
+        assert_eq!(inside.licence(), &Ok(DeltaLicence::Reducing));
+        let cleared = solved(1.0);
+        assert_eq!(
+            cleared.target(),
+            &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(9).unwrap())]))
+        );
+        assert!(
+            matches!(cleared.licence(), Ok(DeltaLicence::Admitted(_))),
+            "{cleared:?}"
+        );
+    }
+
+    /// A roll from an admitted entry into a candidate inside its floor blends the entry toward flat, 49.950050 of its
+    /// 99.900099 shares at half progress, as it did before inside-floor candidates were passed to the solve.
+    #[test]
+    fn test_a_roll_does_not_blend_an_inside_floor_candidate() {
+        use crate::common::decision::assessed;
+        use crate::common::decision::fixtures::{cost, model, read};
+        let decided = |imbalance: f64| {
+            let expected = assessed(
+                &model(),
+                &cost(),
+                &read("AAA", 1, imbalance),
+                &mut Vec::new(),
+            )
+            .priced
+            .unwrap();
+            Decided::flat()
+                .enter(
+                    &Book::default(),
+                    symbol("AAA"),
+                    Shares::from_units(99_900_099),
+                    expected,
+                )
+                .unwrap()
+        };
+        let rolled = roll_decided(
+            &decided(1.0),
+            &decided(0.1),
+            &Book::default(),
+            Progress::new(500_000).unwrap(),
+        );
+        assert!(
+            matches!(
+                rolled.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(49_950_050))
+            ),
+            "{rolled:?}"
+        );
     }
 
     /// A wanted holding is capped to the book on its own side, short as long, and flat against the other side, against
@@ -1251,7 +1375,7 @@ mod tests {
                 &short,
                 symbol("AAA"),
                 Shares::whole(2).unwrap(),
-                admitted_buy()
+                priced_buy()
             ),
             Err(EntryRefusal::Opposes(OpposesHolding {
                 held: Position::from_units(-3_000_000)
@@ -1262,7 +1386,7 @@ mod tests {
                 &long,
                 symbol("AAA"),
                 Shares::whole(2).unwrap(),
-                admitted_buy(),
+                priced_buy(),
             )
             .unwrap();
         assert_eq!(entered.tally().admitted_count(), 1);
@@ -1272,29 +1396,29 @@ mod tests {
         );
     }
 
-    /// An admission priced for one name enters no other, whether entered or held, and the refusal names both.
+    /// A candidate priced for one name enters no other, whether entered or held, and the refusal names both.
     #[test]
-    fn test_an_admission_enters_only_the_name_it_priced() {
+    fn test_a_candidate_enters_only_the_name_it_priced() {
         let refused = Err(EntryRefusal::OtherSymbol {
             entered: symbol("BBB"),
-            admitted: symbol("AAA"),
+            priced: symbol("AAA"),
         });
         let shares = Shares::whole(2).unwrap();
         assert_eq!(
-            Decided::flat().enter(&Book::default(), symbol("BBB"), shares, admitted_buy()),
+            Decided::flat().enter(&Book::default(), symbol("BBB"), shares, priced_buy()),
             refused
         );
         assert_eq!(
-            Decided::flat().hold(&Book::default(), symbol("BBB"), shares, admitted_buy()),
+            Decided::flat().hold(&Book::default(), symbol("BBB"), shares, priced_buy()),
             refused
         );
         assert_eq!(
             EntryRefusal::OtherSymbol {
                 entered: symbol("BBB"),
-                admitted: symbol("AAA"),
+                priced: symbol("AAA"),
             }
             .to_string(),
-            "an admission priced for AAA cannot enter BBB"
+            "a candidate priced for AAA cannot enter BBB"
         );
     }
 
@@ -1312,7 +1436,7 @@ mod tests {
                 &book,
                 symbol("AAA"),
                 Shares::whole(4).unwrap(),
-                admitted_buy(),
+                priced_buy(),
             )
             .unwrap();
         let half = Progress(500_000);
@@ -1343,7 +1467,7 @@ mod tests {
                 &Book::default(),
                 symbol("AAA"),
                 Shares::whole(1).unwrap(),
-                admitted_buy(),
+                priced_buy(),
             )
             .unwrap();
         assert!(matches!(

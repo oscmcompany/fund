@@ -883,13 +883,13 @@ mod tests {
 
     use crate::common::book::Book;
     use crate::common::cost::PerShare;
-    use crate::common::energy::fixtures::{field, held};
+    use crate::common::energy::fixtures::{band, field, held};
     use crate::common::energy::{Couplings, Energy, Temperature, Term};
     use crate::common::fold::halt::HaltSignal;
     use crate::common::guard::{Tradability, TradabilityRead};
     use crate::common::market::Shares;
     use crate::common::problem::{Objective, Untraded, Venue, formulate};
-    use crate::common::risk::{DollarLimit, Limits, NameLosses, Uncoupled};
+    use crate::common::risk::{Limits, NameLosses, Uncoupled};
     use crate::common::time::calendar::SessionPhase;
 
     const DOLLAR: i128 = 1_000_000_000_000;
@@ -980,7 +980,7 @@ mod tests {
         Couplings::Priced {
             covariance: covariance(correlation),
             temperature: Temperature::derived(50, Cash::from_units(20_000 * DOLLAR)).unwrap(),
-            net: DollarLimit::new(Cash::from_units(net * DOLLAR)).unwrap(),
+            net: band(net),
         }
     }
 
@@ -1127,7 +1127,7 @@ mod tests {
         let couplings = Couplings::Priced {
             covariance: covariance(50),
             temperature: Temperature::derived(50, Cash::from_units(i128::MAX)).unwrap(),
-            net: DollarLimit::new(Cash::from_units(100_000 * DOLLAR)).unwrap(),
+            net: band(100_000),
         };
         let energy = energy(&[("AAA", whole(10), 10_000, 0)], couplings);
         let solution = Solver::Quadratic.solve(&problem(
@@ -1355,7 +1355,7 @@ mod tests {
         let couplings = Couplings::Priced {
             covariance: covariance(90),
             temperature: Temperature::derived(2_000, Cash::from_units(20_000 * DOLLAR)).unwrap(),
-            net: DollarLimit::new(Cash::from_units(100_000 * DOLLAR)).unwrap(),
+            net: band(100_000),
         };
         let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
         let energy = energy(
@@ -1793,7 +1793,7 @@ mod tests {
             let zero = Couplings::Priced {
                 covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), vec![0; 16]).unwrap(),
                 temperature: Temperature::derived(50, Cash::from_units(20_000 * DOLLAR)).unwrap(),
-                net: DollarLimit::new(Cash::from_units(1_000_000 * DOLLAR)).unwrap(),
+                net: band(1_000_000),
             };
             let declared = solve(assemble(with_couplings(Couplings::Declared)));
             let unweighted = solve(assemble(with_couplings(zero)));

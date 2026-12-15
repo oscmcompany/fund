@@ -31,7 +31,7 @@ use crate::common::order::{
     OrderRefused, OrderSubmitted, OrderUnresolved,
 };
 use crate::common::parameter::Parameter;
-use crate::common::performance::LiveRecordRead;
+use crate::common::performance::{IndexSharpeRead, LiveRecordRead};
 use crate::common::playbook::{HorizonsHeld, PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
@@ -288,6 +288,7 @@ pub enum Observation {
     LedgerFolded(Box<LedgerFolded>),
     LedgerRefused(LedgerRefused),
     LiveRecordRead(Box<LiveRecordRead>),
+    IndexSharpeRead(Box<IndexSharpeRead>),
 }
 
 impl Observation {
@@ -431,6 +432,7 @@ pub fn pause_window_start<'a>(
             | Observation::CapitalFlowsRead(_)
             | Observation::LedgerFolded(_)
             | Observation::LedgerRefused(_)
+            | Observation::IndexSharpeRead(_)
             | Observation::LiveRecordRead(_) => None,
         })
         .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)

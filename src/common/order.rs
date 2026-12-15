@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::book::{Fill, Side};
-use crate::common::cost::admission::Admitted;
+use crate::common::cost::admission::Expected;
 use crate::common::drift::Priced;
 use crate::common::journal::RunId;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
@@ -411,11 +411,11 @@ pub enum EntrySpread {
 }
 
 impl EntrySpread {
-    /// The entry `admitted` licenses, keyed by the trailing spread it priced the exit at.
-    pub fn admitted(admitted: &Admitted) -> Self {
+    /// The entry `expected` priced for the whole delta's admission, keyed by the trailing spread it priced the exit at.
+    pub fn admitted(expected: &Expected) -> Self {
         Self::Admitted(AdmittedEntry::new(
-            admitted.expected().trailing(),
-            Priced::of(admitted.expected()),
+            expected.trailing(),
+            Priced::of(expected),
         ))
     }
 }

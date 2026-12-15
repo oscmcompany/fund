@@ -146,6 +146,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_)
+        | Observation::IndexSharpeRead(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });

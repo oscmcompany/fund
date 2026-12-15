@@ -167,6 +167,7 @@ fn found(observation: Observation) -> Option<Found> {
         Observation::LiveRecordRead(read) => Some(Found::Record(read)),
         Observation::LedgerFolded(folded) => Some(Found::Ledger(folded)),
         Observation::ConfigurationResolved(_)
+        | Observation::IndexSharpeRead(_)
         | Observation::PartitionWritten(_)
         | Observation::PartitionFailed(_)
         | Observation::ConditionsWritten(_)

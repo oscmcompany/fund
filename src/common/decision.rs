@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use crate::common::book::Side;
 use crate::common::cost::PerShare;
-use crate::common::cost::admission::{Admitted, ExpectRefusal, expect};
+use crate::common::cost::admission::{Admitted, ExpectRefusal, Expected, expect};
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::drift::{Forecast, Priced};
 use crate::common::fold::halt::{HaltSignal, HaltState};
@@ -261,17 +261,20 @@ pub fn assess(
     read: &Read,
     buffer: &mut Vec<f64>,
 ) -> Result<Admitted, Declined> {
-    assessed(model, cost, read, buffer).admitted
+    assessed(model, cost, read, buffer)
+        .priced?
+        .admit()
+        .map_err(Declined::from)
 }
 
-/// What assessing a read saw: its forecast when scored, and whether its candidate was admitted.
+/// What assessing a read saw: its forecast when scored, and its candidate when priced, admitted or not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assessed {
     pub forecast: Option<Forecast>,
-    pub admitted: Result<Admitted, Declined>,
+    pub priced: Result<Expected, Declined>,
 }
 
-/// `assess` with the forecast it read, kept whether or not the candidate was admitted.
+/// The forecast and the priced candidate `assess` reads, before its single-name admission.
 pub fn assessed(
     model: &ForecastModel,
     cost: &CostModel,
@@ -280,7 +283,7 @@ pub fn assessed(
 ) -> Assessed {
     let unscored = |declined: Declined| Assessed {
         forecast: None,
-        admitted: Err(declined),
+        priced: Err(declined),
     };
     match read.halted() {
         HaltState::Halted(signal) => return unscored(Declined::Halted { signal }),
@@ -301,11 +304,11 @@ pub fn assessed(
     match expect(cost, read.symbol(), &touch, trailing, forecast) {
         Ok(expected) => Assessed {
             forecast: Some(Forecast::new(forecast, Some(Priced::of(&expected)))),
-            admitted: expected.admit().map_err(Declined::from),
+            priced: Ok(expected),
         },
         Err(refusal) => Assessed {
             forecast: Some(Forecast::new(forecast, None)),
-            admitted: Err(Declined::from(refusal)),
+            priced: Err(Declined::from(refusal)),
         },
     }
 }
@@ -488,7 +491,7 @@ mod tests {
 
     /// The forecast a read scored is kept whether or not its candidate is admitted: an imbalance of a tenth forecasts
     /// 20,000 millionths, which the 10,000 half spread and 10,000 exit cost leave inside the floor; an unscored read
-    /// keeps none, and the admission is always `assess`'s.
+    /// keeps none; both candidates are priced, and the admission is always `assess`'s.
     #[test]
     fn test_a_scored_forecast_is_kept_through_a_decline() {
         let by_hand = |imbalance: f64| {
@@ -510,9 +513,10 @@ mod tests {
             let read = read("AAA", 1, imbalance);
             let assessed = assessed(&model(), &cost(), &read, &mut Vec::new());
             assert_eq!(assessed.forecast, Some(by_hand(imbalance)), "{imbalance}");
-            assert_eq!(assessed.admitted.is_ok(), admitted, "{imbalance}");
+            let priced = assessed.priced.unwrap();
+            assert_eq!(priced.clone().admit().is_ok(), admitted, "{imbalance}");
             assert_eq!(
-                assessed.admitted,
+                priced.admit().map_err(Declined::from),
                 assess(&model(), &cost(), &read, &mut Vec::new())
             );
         }
