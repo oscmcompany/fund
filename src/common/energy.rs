@@ -167,7 +167,11 @@ impl VarianceError {
 
 /// The band on a priced book's net worth, derived from the daily loss limit and the covariance's error, never asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetBand {
+pub struct NetBand(NetWidth);
+
+/// How wide a derived net band is, read off it for matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetWidth {
     /// The error is too small for the band to bind before the largest limit, so the couplings alone price the net.
     Vanished,
     Bound(DollarLimit),
@@ -188,7 +192,7 @@ impl NetBand {
         const DOLLAR: u128 = 1_000_000_000_000;
         let refused = NetBandRefusal { daily_loss, error };
         let Some(divisor) = std::num::NonZeroU128::new(u128::from(error.0)) else {
-            return Ok(Self::Vanished);
+            return Ok(Self(NetWidth::Vanished));
         };
         // A limit is at most `u128::MAX / 10^8` units, so its dollars square within `u128`, and `n^2 <= q` where
         // `q = floor(loss^2 x 10^12 / error)`; past `u128` the band is past the largest limit too.
@@ -197,14 +201,20 @@ impl NetBand {
         let whole = (squared / divisor).checked_mul(DOLLAR);
         let part = squared % divisor * DOLLAR / divisor;
         let Some(bound) = whole.and_then(|whole| whole.checked_add(part)) else {
-            return Ok(Self::Vanished);
+            return Ok(Self(NetWidth::Vanished));
         };
         let net = i128::try_from(bound.isqrt() * DOLLAR).map(Cash::from_units);
         match net.map(DollarLimit::new) {
-            Err(_) | Ok(Err(DollarLimitRefusal::BeyondRange { .. })) => Ok(Self::Vanished),
-            Ok(Ok(limit)) => Ok(Self::Bound(limit)),
+            Err(_) | Ok(Err(DollarLimitRefusal::BeyondRange { .. })) => {
+                Ok(Self(NetWidth::Vanished))
+            }
+            Ok(Ok(limit)) => Ok(Self(NetWidth::Bound(limit))),
             Ok(Err(DollarLimitRefusal::NotPositive { .. })) => Err(refused),
         }
+    }
+
+    pub fn width(self) -> NetWidth {
+        self.0
     }
 }
 
@@ -580,13 +590,14 @@ mod tests {
     fn test_the_net_band_is_the_net_whose_error_variance_is_the_daily_loss_squared() {
         let band = |loss: u128, error: u64| {
             NetBand::derived(dollars(loss), VarianceError::from_squared_millionths(error))
+                .map(NetBand::width)
         };
         assert_eq!(
             band(1_000, 100_000_000),
-            Ok(NetBand::Bound(dollars(100_000)))
+            Ok(NetWidth::Bound(dollars(100_000)))
         );
-        assert_eq!(band(1_000, 3), Ok(NetBand::Bound(dollars(577_350_269))));
-        assert_eq!(band(1_000, 0), Ok(NetBand::Vanished));
+        assert_eq!(band(1_000, 3), Ok(NetWidth::Bound(dollars(577_350_269))));
+        assert_eq!(band(1_000, 0), Ok(NetWidth::Vanished));
         let cents = DollarLimit::new(Cash::from_units(10_000_000_000)).unwrap();
         let error = VarianceError::from_squared_millionths(1);
         assert_eq!(
@@ -598,16 +609,17 @@ mod tests {
         );
         let largest = DollarLimit::new(Cash::from_units(i128::MAX / 100_000_000)).unwrap();
         assert_eq!(
-            NetBand::derived(largest, VarianceError::from_squared_millionths(1)),
-            Ok(NetBand::Vanished)
+            NetBand::derived(largest, VarianceError::from_squared_millionths(1))
+                .map(NetBand::width),
+            Ok(NetWidth::Vanished)
         );
     }
 
     /// A band's width in dollars, the vanished one widest and a refused one none.
-    fn width(band: Result<NetBand, NetBandRefusal>) -> u128 {
+    fn width(band: Result<NetWidth, NetBandRefusal>) -> u128 {
         match band {
-            Ok(NetBand::Vanished) => u128::MAX,
-            Ok(NetBand::Bound(limit)) => limit.units() / 1_000_000_000_000,
+            Ok(NetWidth::Vanished) => u128::MAX,
+            Ok(NetWidth::Bound(limit)) => limit.units() / 1_000_000_000_000,
             Err(_) => 0,
         }
     }
@@ -622,11 +634,13 @@ mod tests {
             larger in 0_u64..=u64::MAX,
         ) {
             let (smaller, larger) = (smaller.min(larger), smaller.max(larger));
-            let band = |error| NetBand::derived(dollars(loss), VarianceError::from_squared_millionths(error));
+            let band = |error| {
+                NetBand::derived(dollars(loss), VarianceError::from_squared_millionths(error)).map(NetBand::width)
+            };
             proptest::prop_assert!(width(band(smaller)) >= width(band(larger)));
-            proptest::prop_assert_eq!(band(0), Ok(NetBand::Vanished));
+            proptest::prop_assert_eq!(band(0), Ok(NetWidth::Vanished));
             match band(larger) {
-                Ok(NetBand::Bound(limit)) => {
+                Ok(NetWidth::Bound(limit)) => {
                     let net = limit.units() / 1_000_000_000_000;
                     let within = |net: u128| {
                         net.checked_mul(net)
@@ -636,7 +650,7 @@ mod tests {
                     proptest::prop_assert!(within(net));
                     proptest::prop_assert!(!within(net + 1));
                 }
-                Ok(NetBand::Vanished) | Err(_) => {}
+                Ok(NetWidth::Vanished) | Err(_) => {}
             }
         }
     }

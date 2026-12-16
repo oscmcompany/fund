@@ -35,7 +35,7 @@ use fund::common::laboratory::risk_free::{AnnualYield, MAXIMUM_YIELD_AGE_DAYS, d
 use fund::common::laboratory::series::Series;
 use fund::common::laboratory::sharpe::{
     INDEX, INDEX_PROVIDERS, IndexReadRefusal, MINIMUM_SESSIONS, SharpeRefusal, index_bars,
-    index_files, index_returns,
+    index_files, index_returns, index_sessions,
 };
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -1410,7 +1410,8 @@ async fn read_live_record(
 }
 
 /// The index's returns over `sessions` from the archive's daily bars: each provider's sessions listed once, since the
-/// trader's grant answers a read of a missing key refused rather than absent, and only listed files read.
+/// trader's grant answers a read of a missing key refused rather than absent, and only listed files read; a session
+/// whose previous trading day `calendar` does not hold stays unmeasured.
 async fn index_series(
     archive: &Bucket,
     sessions: &[SessionDate],
@@ -1433,7 +1434,8 @@ async fn index_series(
     }
     let symbol = INDEX.symbol();
     let mut bars = BTreeMap::new();
-    for (session, providers) in index_files(sessions, &listed) {
+    let fetched = index_sessions(sessions, calendar);
+    for (session, providers) in index_files(&fetched, &listed) {
         // One file at a time, so a later provider's file is fetched only when the earlier lacks the bar.
         for provider in providers {
             let file = index_file(archive, session, provider).await;
@@ -1446,7 +1448,10 @@ async fn index_series(
             }
         }
     }
-    index_returns(&bars, &symbol, calendar).map_err(IndexUnread::Series)
+    let shipped = sessions.iter().copied().collect();
+    index_returns(&bars, &symbol, calendar)
+        .map(|returns| returns.restricted_to(&shipped))
+        .map_err(IndexUnread::Series)
 }
 
 /// The session of each daily trade bar key among `paths`, every other path left out.
