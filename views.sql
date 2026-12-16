@@ -303,6 +303,22 @@ FROM sessions('profile_bucket', 'records/journal/producer=trader/')
 WHERE event_type = 'drift_read'
 QUALIFY row_number() OVER (PARTITION BY session ORDER BY timestamp DESC) = 1;
 
+-- Each trading session's solves by how their relaxation ended, with the share of relaxed solves the sweep cap stopped
+-- short of a fixed point and the most sweeps one converged in; a solve journaled before relaxations were is predated.
+CREATE OR REPLACE VIEW relaxations AS
+SELECT
+    session,
+    count(*) AS solves,
+    count(*) FILTER (WHERE (payload -> '$.solution.relaxation') IS NULL) AS predated,
+    count(*) FILTER (WHERE payload ->> '$.solution.relaxation' = 'skipped') AS skipped,
+    count(*) FILTER (WHERE (payload -> '$.solution.relaxation.converged') IS NOT NULL) AS converged,
+    count(*) FILTER (WHERE (payload -> '$.solution.relaxation.capped') IS NOT NULL) AS capped,
+    capped / nullif(converged + capped, 0) AS capped_share,
+    max(CAST(payload ->> '$.solution.relaxation.converged.sweeps' AS UINTEGER)) AS most_sweeps
+FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+WHERE event_type = 'target_decided'
+GROUP BY session;
+
 -- Every service's logs, one row per line; a file holds the runs that started in its session.
 CREATE OR REPLACE VIEW logs AS
 SELECT * FROM sessions('profile_bucket', 'records/logs/producer=*/service=*/');

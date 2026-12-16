@@ -13,7 +13,7 @@ use crate::common::problem::{Problem, Trading};
 use crate::common::risk::{Cut, Risk, SCALE_GRID, SinceSchema, Uncoupled};
 use crate::common::strategy::{Holding, Target, capped_to};
 
-/// The most proximal-gradient steps a priced solve takes before stopping even without an integer fixed point.
+/// The most proximal coordinate sweeps a priced solve takes before stopping even without an integer fixed point.
 const MAXIMUM_ITERATIONS: u32 = 256;
 
 /// One way to solve a problem.
@@ -36,7 +36,7 @@ pub enum Solver {
     /// Each name at its own energy's least within the room its hard cuts leave, then the whole target cut to the net
     /// and gross limits.
     Clip,
-    /// The book of least energy within each name's room, its couplings relaxed by proximal-gradient steps in integer
+    /// The book of least energy within each name's room, its couplings relaxed by proximal coordinate sweeps in integer
     /// worth until an integer fixed point or `MAXIMUM_ITERATIONS`, then cut as `Clip` cuts.
     Quadratic,
 }
@@ -397,6 +397,8 @@ struct Variable {
     /// The field's pull and the transition's threshold per step.
     field: i128,
     threshold: i128,
+    /// The name's own variance, its coordinate's curvature.
+    variance: i128,
 }
 
 /// What a priced solve relaxes over.
@@ -414,10 +416,10 @@ struct Relaxed {
 }
 
 impl Coupled<'_> {
-    /// Lowers each name a priced field pulls by its priced risk: proximal-gradient steps on worth along each name's
-    /// side, the step the inverse of a Gershgorin bound on the couplings, the transition's kink taken exactly by its
-    /// proximal map and the room by clamping, every other placed name fixed exposure; refused when a fixed name has
-    /// no row in the covariance or a step passes the integer range.
+    /// Lowers each name a priced field pulls by its priced risk: proximal coordinate steps on worth along each name's
+    /// side, swept name by name against the others' latest worth, each step the inverse of the name's own curvature,
+    /// the transition's kink taken exactly by its proximal map and the room by clamping, every other placed name fixed
+    /// exposure; refused when a fixed name has no row in the covariance or a step passes the integer range.
     fn relax(
         &self,
         rooms: &BTreeMap<Symbol, Room>,
@@ -450,49 +452,40 @@ impl Coupled<'_> {
                 (None, Some(_) | None) => {}
             }
         }
-        let mut bound = 0_i128;
-        for variable in &variables {
-            let mut sum = 0_i128;
-            for column in variables
-                .iter()
-                .map(|other| other.row)
-                .chain(fixed.iter().map(|(row, _)| *row))
-            {
-                sum = sum
-                    .checked_add(i128::from(self.covariance.entry(variable.row, column)).abs())
-                    .ok_or(Uncoupled::BeyondRange)?;
-            }
-            bound = bound.max(sum);
-        }
-        if bound == 0 {
-            return Ok(Relaxed {
-                moves: Vec::new(),
-                relaxation: Relaxation::Skipped,
-            });
-        }
         let numerator =
             i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
         let denominator =
             i128::try_from(self.temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
-        // A step of 1 / L, L = 2 x temperature x bound / 1e12 per millionth of a dollar, moves a field of `a` per share
-        // at `p` by `a x 1e12 x denominator / (2 x numerator x bound x p)`, floored once so a field below its threshold
-        // stays at or below it.
-        let step = |per_share: i128, price: Price| -> Result<i128, Uncoupled> {
+        // A step of 1 / L, L = 2 x temperature x variance / 1e12 per millionth of a dollar, the coordinate's own
+        // curvature, moves a field of `a` per share at `p` by `a x 1e12 x denominator / (2 x numerator x variance x p)`,
+        // floored once so a field below its threshold stays at or below it.
+        let step = |per_share: i128, variance: i128, price: Price| -> Result<i128, Uncoupled> {
             let scaled = per_share
                 .checked_mul(1_000_000_000_000)
                 .and_then(|scaled| scaled.checked_mul(denominator));
             let divisor = numerator
                 .checked_mul(2)
-                .and_then(|divisor| divisor.checked_mul(bound))
+                .and_then(|divisor| divisor.checked_mul(variance))
                 .and_then(|divisor| divisor.checked_mul(i128::from(price.ticks())));
             scaled
                 .zip(divisor)
                 .and_then(|(scaled, divisor)| scaled.checked_div(divisor))
                 .ok_or(Uncoupled::BeyondRange)
         };
+        let mut coupled_any = false;
         for variable in &mut variables {
-            variable.field = step(variable.field, variable.price)?;
-            variable.threshold = step(variable.threshold, variable.price)?;
+            variable.variance = self.covariance.entry(variable.row, variable.row).into();
+            if variable.variance > 0 {
+                coupled_any = true;
+                variable.field = step(variable.field, variable.variance, variable.price)?;
+                variable.threshold = step(variable.threshold, variable.variance, variable.price)?;
+            }
+        }
+        if !coupled_any {
+            return Ok(Relaxed {
+                moves: Vec::new(),
+                relaxation: Relaxation::Skipped,
+            });
         }
         let mut along: Vec<i128> = variables
             .iter()
@@ -502,43 +495,56 @@ impl Coupled<'_> {
             sweeps: MAXIMUM_ITERATIONS,
         };
         for sweep in 1..=MAXIMUM_ITERATIONS {
-            let signed: Vec<(usize, i128)> = variables
-                .iter()
-                .zip(&along)
-                .map(|(variable, along)| (variable.row, variable.side * along))
-                .chain(fixed.iter().copied())
-                .collect();
-            let mut next = Vec::with_capacity(variables.len());
-            for (variable, along) in variables.iter().zip(&along) {
-                let mut coupled = 0_i128;
-                for (column, worth) in &signed {
-                    coupled = i128::from(self.covariance.entry(variable.row, *column))
-                        .checked_mul(*worth)
-                        .and_then(|term| coupled.checked_add(term))
-                        .ok_or(Uncoupled::BeyondRange)?;
-                }
-                let stepped = along
-                    .checked_add(variable.field)
-                    .and_then(|pulled| {
-                        pulled.checked_sub(variable.side.checked_mul(coupled)? / bound)
-                    })
-                    .ok_or(Uncoupled::BeyondRange)?;
-                let threshold = variable
-                    .booked
-                    .checked_add(variable.threshold)
-                    .ok_or(Uncoupled::BeyondRange)?;
-                let proximal = match (stepped > threshold, stepped > variable.booked) {
-                    (true, true | false) => stepped - variable.threshold,
-                    (false, true) => variable.booked,
-                    (false, false) => stepped,
+            let mut moved = false;
+            for index in 0..variables.len() {
+                let variable = &variables[index];
+                let proximal = match variable.variance > 0 {
+                    // A name without variance has no couplings either, so its own field alone places it.
+                    false => match (variable.field > variable.threshold, variable.field > 0) {
+                        (true, true | false) => variable.extreme,
+                        (false, true) => variable.booked,
+                        (false, false) => 0,
+                    },
+                    true => {
+                        let mut coupled = 0_i128;
+                        let others = variables
+                            .iter()
+                            .zip(&along)
+                            .map(|(other, along)| (other.row, other.side * along))
+                            .chain(fixed.iter().copied());
+                        for (column, worth) in others {
+                            coupled = i128::from(self.covariance.entry(variable.row, column))
+                                .checked_mul(worth)
+                                .and_then(|term| coupled.checked_add(term))
+                                .ok_or(Uncoupled::BeyondRange)?;
+                        }
+                        let stepped = along[index]
+                            .checked_add(variable.field)
+                            .and_then(|pulled| {
+                                pulled.checked_sub(
+                                    variable.side.checked_mul(coupled)? / variable.variance,
+                                )
+                            })
+                            .ok_or(Uncoupled::BeyondRange)?;
+                        let threshold = variable
+                            .booked
+                            .checked_add(variable.threshold)
+                            .ok_or(Uncoupled::BeyondRange)?;
+                        match (stepped > threshold, stepped > variable.booked) {
+                            (true, true | false) => stepped - variable.threshold,
+                            (false, true) => variable.booked,
+                            (false, false) => stepped,
+                        }
+                    }
                 };
-                next.push(proximal.clamp(0, variable.extreme));
+                let proximal = proximal.clamp(0, variable.extreme);
+                moved |= proximal != along[index];
+                along[index] = proximal;
             }
-            if next == along {
+            if !moved {
                 relaxation = Relaxation::Converged { sweeps: sweep };
                 break;
             }
-            along = next;
         }
         let mut moves = Vec::new();
         for (variable, along) in variables.iter().zip(along) {
@@ -584,6 +590,7 @@ impl Coupled<'_> {
             booked: worth(capped_to(self.problem.held(symbol), most), price).abs(),
             field: value,
             threshold: self.energy.transition(symbol).millionths().into(),
+            variance: 0,
         })
     }
 }
@@ -1343,7 +1350,7 @@ mod tests {
         );
         assert_eq!(
             alike.relaxation(),
-            SinceSchema::Recorded(Relaxation::Converged { sweeps: 2 })
+            SinceSchema::Recorded(Relaxation::Converged { sweeps: 85 })
         );
         assert_eq!(
             hedged.relaxation(),
@@ -1356,33 +1363,42 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), legacy);
     }
 
-    /// A hedged pair priced at a temperature high enough to hold both names inside their rooms contracts toward its
-    /// fixed point by under a twentieth a sweep, so the relaxation stops at the cap and journals it as capped.
+    /// A hedged pair priced at a temperature high enough to hold both names inside their rooms converges at a
+    /// correlation of 90 hundredths, which the whole-book Jacobi step left capped, but at 99 it contracts by under a
+    /// fiftieth a sweep, so the relaxation stops at the cap and journals it as capped.
     #[test]
     fn test_a_relaxation_stopped_by_the_cap_is_journaled_capped() {
-        let couplings = Couplings::Priced {
-            covariance: covariance(90),
-            temperature: Temperature::derived(
-                SharpeHundredths::new(2_000),
-                Cash::from_units(20_000 * DOLLAR),
-            )
-            .unwrap(),
-            net: band(100_000),
+        let relaxed = |correlation| {
+            let couplings = Couplings::Priced {
+                covariance: covariance(correlation),
+                temperature: Temperature::derived(
+                    SharpeHundredths::new(2_000),
+                    Cash::from_units(20_000 * DOLLAR),
+                )
+                .unwrap(),
+                net: band(100_000),
+            };
+            let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
+            let energy = energy(
+                &[("AAA", whole(100), 10_000, 0), ("BBB", short, 10_000, 0)],
+                couplings,
+            );
+            Solver::Quadratic
+                .solve(&problem(
+                    &limits(100_000, 50_000),
+                    open(),
+                    &funded(),
+                    Objective::Joint(energy),
+                    &Venue::Unrestricted,
+                ))
+                .relaxation()
         };
-        let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
-        let energy = energy(
-            &[("AAA", whole(100), 10_000, 0), ("BBB", short, 10_000, 0)],
-            couplings,
-        );
-        let solution = Solver::Quadratic.solve(&problem(
-            &limits(100_000, 50_000),
-            open(),
-            &funded(),
-            Objective::Joint(energy),
-            &Venue::Unrestricted,
-        ));
         assert_eq!(
-            solution.relaxation(),
+            relaxed(90),
+            SinceSchema::Recorded(Relaxation::Converged { sweeps: 92 })
+        );
+        assert_eq!(
+            relaxed(99),
             SinceSchema::Recorded(Relaxation::Capped { sweeps: 256 })
         );
     }
