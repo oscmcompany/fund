@@ -162,7 +162,7 @@ impl Admitted {
 }
 
 /// The exposure-adding legs of a delta admitted as one decision: the shares each adds on the side its admission
-/// priced, and their summed net strictly above their summed floor; built only by `admit_delta`, and never read back
+/// priced, and their summed net strictly above their floors summed in quadrature; built only by `admit_delta`, and never read back
 /// from a journal, so holding one proves the whole delta was priced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedDelta {
@@ -197,7 +197,7 @@ impl AdmittedDelta {
         self.net
     }
 
-    /// Each leg's cost error per share times its shares, summed as though the errors move together.
+    /// The root of the summed squares of each leg's cost error per share times its shares, rounded down to the unit.
     pub fn floor(&self) -> Cash {
         self.floor
     }
@@ -207,7 +207,7 @@ impl AdmittedDelta {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum DeltaRefusal {
-    #[error("a summed net of {} units is inside the summed floor of {} units", .net.units(), .floor.units())]
+    #[error("a summed net of {} units is inside the quadrature floor of {} units", .net.units(), .floor.units())]
     InsideFloor { net: Cash, floor: Cash },
     /// Two legs name `symbol`, which one licence entry cannot hold.
     #[error("{symbol} is named by two legs")]
@@ -217,30 +217,27 @@ pub enum DeltaRefusal {
 }
 
 /// Admits every leg or none: `legs`, the shares each adds under the candidate that priced its name, one leg a name, are
-/// licensed when the sum of each leg's net times its shares lies strictly above the sum of each leg's floor times its
-/// shares, so a leg inside its own floor rides on the rest; the first version of the whole-delta rule, which takes the
-/// errors to move together and so over-refuses.
+/// licensed when their summed net lies strictly above their floors summed in quadrature, so a leg inside its own floor
+/// rides on the rest. A leg's floor is its floor per share times its shares, which share one error; the rule assumes
+/// different names' cost errors independent, so a correlated error across names is under-floored.
 pub fn admit_delta<'a>(
     legs: impl IntoIterator<Item = (Shares, &'a Expected)>,
 ) -> Result<AdmittedDelta, DeltaRefusal> {
-    let mut admitted = AdmittedDelta {
-        legs: BTreeMap::new(),
-        net: Cash::default(),
-        floor: Cash::default(),
-    };
+    let mut summed_legs = BTreeMap::new();
+    let (mut net, mut squared): (i128, u128) = (0, 0);
     for (shares, leg) in legs {
         let units = i128::from(shares.units());
-        let summed = |total: Cash, per_share: PerShare| {
-            units
-                .checked_mul(i128::from(per_share.millionths()))
-                .and_then(|added| total.units().checked_add(added))
-                .map(Cash::from_units)
-                .ok_or(DeltaRefusal::BeyondRange)
-        };
-        admitted.net = summed(admitted.net, leg.net())?;
-        admitted.floor = summed(admitted.floor, leg.priced().floor())?;
-        if admitted
-            .legs
+        let times = |per_share: PerShare| units.checked_mul(i128::from(per_share.millionths()));
+        let leg_floor = times(leg.priced().floor()).ok_or(DeltaRefusal::BeyondRange)?;
+        net = times(leg.net())
+            .and_then(|added| net.checked_add(added))
+            .ok_or(DeltaRefusal::BeyondRange)?;
+        squared = leg_floor
+            .unsigned_abs()
+            .checked_mul(leg_floor.unsigned_abs())
+            .and_then(|added| squared.checked_add(added))
+            .ok_or(DeltaRefusal::BeyondRange)?;
+        if summed_legs
             .insert(leg.symbol().clone(), (leg.side(), shares))
             .is_some()
         {
@@ -249,12 +246,16 @@ pub fn admit_delta<'a>(
             });
         }
     }
-    match admitted.net > admitted.floor {
-        true => Ok(admitted),
-        false => Err(DeltaRefusal::InsideFloor {
-            net: admitted.net,
-            floor: admitted.floor,
+    // An integer net lies above the root exactly when it lies above the root's floor.
+    let floor = i128::try_from(squared.isqrt()).map_err(|_| DeltaRefusal::BeyondRange)?;
+    let (net, floor) = (Cash::from_units(net), Cash::from_units(floor));
+    match net > floor {
+        true => Ok(AdmittedDelta {
+            legs: summed_legs,
+            net,
+            floor,
         }),
+        false => Err(DeltaRefusal::InsideFloor { net, floor }),
     }
 }
 
@@ -343,6 +344,7 @@ mod tests {
             CostBasis::ByName(BTreeMap::from([
                 (Symbol::new("AAA").unwrap(), estimate),
                 (Symbol::new("BBB").unwrap(), estimate),
+                (Symbol::new("CCC").unwrap(), estimate),
             ])),
             FeeRegime::CommissionFree {
                 regulatory: RegulatoryFees::new(Dollars::from_millionths(0), PerShare::ZERO)
@@ -409,7 +411,7 @@ mod tests {
             (both.net(), both.floor()),
             (
                 Cash::from_units(32_000_000_000),
-                Cash::from_units(6_140_000_000)
+                Cash::from_units(4_341_635_636)
             )
         );
         assert_eq!(
@@ -432,6 +434,31 @@ mod tests {
         );
     }
 
+    /// Three legs each inside a floor of 3,070,000,000 units net 6,000,000,000 together, refused against the summed
+    /// 9,210,000,000 but admitted against the quadrature floor of 5,317,395,979; two of them are still refused.
+    #[test]
+    fn test_a_delta_s_floors_add_in_quadrature_across_names() {
+        let shares = Shares::whole(10).unwrap();
+        let legs: Vec<Expected> = ["AAA", "BBB", "CCC"]
+            .map(|symbol| expected_in(symbol, 2_200, 49_999_000, 50_001_000, 1_000, 300))
+            .into();
+        let admitted = admit_delta(legs.iter().map(|leg| (shares, leg))).unwrap();
+        assert_eq!(
+            (admitted.net(), admitted.floor()),
+            (
+                Cash::from_units(6_000_000_000),
+                Cash::from_units(5_317_395_979)
+            )
+        );
+        assert_eq!(
+            admit_delta(legs[..2].iter().map(|leg| (shares, leg))),
+            Err(DeltaRefusal::InsideFloor {
+                net: Cash::from_units(4_000_000_000),
+                floor: Cash::from_units(4_341_635_636)
+            })
+        );
+    }
+
     /// Two legs naming one symbol are refused rather than summed twice into a licence that keeps only the later leg.
     #[test]
     fn test_a_delta_naming_a_symbol_twice_is_refused() {
@@ -447,6 +474,44 @@ mod tests {
     }
 
     proptest! {
+        /// The quadrature floor lies between the largest leg's floor and the legs' floors summed, does not depend on the
+        /// legs' order, and admits exactly a net above it.
+        #[test]
+        fn property_the_quadrature_floor_lies_between_the_largest_and_the_sum(
+            errors in proptest::collection::vec(1i64..2_000, 1..=3),
+            forecasts in proptest::collection::vec(1i64..20_000, 3),
+            whole in proptest::collection::vec(1u64..1_000, 3),
+        ) {
+            let legs: Vec<(Shares, Expected)> = ["AAA", "BBB", "CCC"]
+                .iter()
+                .zip(&errors)
+                .enumerate()
+                .map(|(index, (symbol, error))| {
+                    let leg = expected_in(symbol, forecasts[index], 49_999_000, 50_001_000, 1_000, *error);
+                    (Shares::whole(whole[index]).unwrap(), leg)
+                })
+                .collect();
+            let floors: Vec<i128> = legs
+                .iter()
+                .map(|(shares, leg)| i128::from(shares.units()) * i128::from(leg.priced().floor().millionths()))
+                .collect();
+            let net: i128 = legs
+                .iter()
+                .map(|(shares, leg)| i128::from(shares.units()) * i128::from(leg.net().millionths()))
+                .sum();
+            let floor = |delta: Result<AdmittedDelta, DeltaRefusal>| match delta {
+                Ok(admitted) => admitted.floor().units(),
+                Err(DeltaRefusal::InsideFloor { floor, .. }) => floor.units(),
+                Err(DeltaRefusal::Repeated { .. } | DeltaRefusal::BeyondRange) => -1,
+            };
+            let forward = admit_delta(legs.iter().map(|(shares, leg)| (*shares, leg)));
+            let quadrature = floor(forward.clone());
+            prop_assert!(quadrature >= *floors.iter().max().unwrap());
+            prop_assert!(quadrature <= floors.iter().sum::<i128>());
+            prop_assert_eq!(quadrature, floor(admit_delta(legs.iter().rev().map(|(shares, leg)| (*shares, leg)))));
+            prop_assert_eq!(forward.is_ok(), net > quadrature);
+        }
+
         /// The bar is cleared and the next tighter one is not, and admission is exactly `PricedCost::admit`.
         #[test]
         fn property_the_bar_is_the_tightest_threshold_cleared(
