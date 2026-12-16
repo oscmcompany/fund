@@ -1518,6 +1518,41 @@ mod tests {
         );
     }
 
+    /// A fill 30 seconds before the 21:00 close under a 60-second horizon is marked out at the close in a run that folds
+    /// through it, cut to the 30 seconds left, while the same fill in a run stopped at 20:59:45 is ended.
+    #[test]
+    fn test_a_fill_near_the_close_is_marked_out_at_the_close() {
+        let horizon = MarkoutHorizon::from_seconds(60).within(at("20:59:30"), at("21:00:00"));
+        assert_eq!(horizon, MarkoutHorizon::from_seconds(30));
+        let run = |stop: &str, ending| {
+            let mut live = LiveFold::new(fold());
+            live.receive(
+                vec![quote("AAA", at("20:59:20"), 1000)],
+                at("20:59:25"),
+                |_| {},
+            );
+            live.mark(symbol("AAA"), filled("near", at("20:59:30")), horizon);
+            live.receive(vec![quote("AAA", at("20:59:40"), 1001)], at(stop), |_| {});
+            let mut marked = live.markouts();
+            marked.extend(live.end_markouts(at(stop), ending));
+            marked.iter().map(MarkoutRead::marked).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run("21:00:05", SessionEnding::ToTheClose)
+                .iter()
+                .map(|marked| matches!(marked, Marked::Read { .. }))
+                .collect::<Vec<_>>(),
+            [true]
+        );
+        assert_eq!(
+            run("20:59:45", SessionEnding::StoppedTrading),
+            [Marked::Ended {
+                ended_at: at("20:59:45"),
+                ending: SessionEnding::StoppedTrading
+            }]
+        );
+    }
+
     /// A name off the decision's trigger reads its trailing spread from the fold as it stands, the mean of one, two and
     /// three cents rather than the last quote's, at the latest mid; a name the fold has folded no quote for reads none.
     #[test]

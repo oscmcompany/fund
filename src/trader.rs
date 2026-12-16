@@ -398,6 +398,7 @@ impl<D: Decide> Session<D> {
         self.carried = tally;
         for markout in markouts {
             let (symbol, filled, horizon) = markout.into_parts();
+            let horizon = horizon.within(filled.filled_at(), self.close);
             self.live.mark(symbol, filled, horizon);
         }
     }

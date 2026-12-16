@@ -22,6 +22,12 @@ impl MarkoutHorizon {
     pub fn after(self, filled_at: DateTime<Utc>) -> DateTime<Utc> {
         filled_at + chrono::TimeDelta::seconds(i64::from(self.0))
     }
+
+    /// This horizon cut to the whole seconds from `filled_at` to `close`, so a fill near the close is marked out by it.
+    pub fn within(self, filled_at: DateTime<Utc>, close: DateTime<Utc>) -> Self {
+        let left = u32::try_from((close - filled_at).num_seconds().max(0)).unwrap_or(u32::MAX);
+        Self(self.0.min(left))
+    }
 }
 
 /// The touch a horizon after a fill, or why it was not read.
@@ -71,5 +77,40 @@ impl MarkoutRead {
 
     pub fn fill_id(&self) -> &FillId {
         &self.fill_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    use super::MarkoutHorizon;
+
+    fn instant(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_765_000_000 + seconds, 0).unwrap()
+    }
+
+    proptest::proptest! {
+        /// A cut horizon is never longer than the horizon, never reaches past the close from a fill before it, cuts a
+        /// fill at or after the close to none, and cutting twice cuts no further.
+        #[test]
+        fn property_a_horizon_within_the_close_never_passes_it(
+            seconds in 0_u32..=100_000,
+            filled in 0_i64..=100_000,
+            close in 0_i64..=100_000,
+        ) {
+            let horizon = MarkoutHorizon::from_seconds(seconds);
+            let (filled_at, close_at) = (instant(filled), instant(close));
+            let cut = horizon.within(filled_at, close_at);
+            proptest::prop_assert!(cut <= horizon);
+            proptest::prop_assert!(cut.after(filled_at) <= close_at.max(filled_at));
+            proptest::prop_assert_eq!(cut.within(filled_at, close_at), cut);
+            if filled_at < close_at && horizon.after(filled_at) <= close_at {
+                proptest::prop_assert_eq!(cut, horizon);
+            }
+            if filled_at >= close_at {
+                proptest::prop_assert_eq!(cut.after(filled_at) - filled_at, TimeDelta::zero());
+            }
+        }
     }
 }

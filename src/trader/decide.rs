@@ -79,7 +79,7 @@ impl StaleWarnings {
 
 /// The horizon a fill at `filled_at` is marked out at: its decision's `forecast` horizon, the time left to `close` for
 /// one forecasting to the close, and, for a strategy that forecasts nothing, its `decision` interval, since a bar's
-/// decision stands until the next bar.
+/// decision stands until the next bar; each cut to the time left to `close`.
 fn markout_horizon(
     forecast: Option<Horizon>,
     decision: DecisionInterval,
@@ -87,11 +87,12 @@ fn markout_horizon(
     filled_at: DateTime<Utc>,
 ) -> MarkoutHorizon {
     let seconds = |delta: TimeDelta| u32::try_from(delta.num_seconds().max(0)).unwrap_or(u32::MAX);
-    match forecast {
+    let horizon = match forecast {
         Some(Horizon::After(seconds)) => MarkoutHorizon::from_seconds(seconds.get()),
-        Some(Horizon::Close) => MarkoutHorizon::from_seconds(seconds(close - filled_at)),
+        Some(Horizon::Close) => MarkoutHorizon::from_seconds(u32::MAX),
         None => MarkoutHorizon::from_seconds(seconds(decision.length())),
-    }
+    };
+    horizon.within(filled_at, close)
 }
 
 impl<D: Decide> Session<D> {
@@ -666,7 +667,7 @@ impl<D: Decide> Session<D> {
 
     /// Marks `filled` out at its own instant from what `read` captured, or, past what it captured, on the fold's clock.
     fn mark_captured(&mut self, read: &CapturedFillRead, filled: &OrderFilled) {
-        let horizon = read.horizon();
+        let horizon = read.horizon().within(filled.filled_at(), self.close);
         match read.marked_at(horizon.after(filled.filled_at())) {
             Some(marked) => self
                 .live
@@ -804,8 +805,8 @@ mod tests {
         assert_eq!(due, [true, false, true, false, true, false, true]);
     }
 
-    /// A forecast's fill is marked out at the forecast's horizon, one forecasting to the close at the close, and a
-    /// bar strategy's at its decision interval.
+    /// A forecast's fill is marked out at the forecast's horizon, here cut to the 90 seconds left, one forecasting to
+    /// the close at the close, and a bar strategy's at its decision interval.
     #[test]
     fn test_a_fill_is_marked_out_at_its_decisions_horizon() {
         let horizon = |forecast| {
@@ -823,7 +824,7 @@ mod tests {
                 horizon(Some(Horizon::Close)),
                 horizon(None)
             ],
-            [120, 90, 60].map(MarkoutHorizon::from_seconds)
+            [90, 90, 60].map(MarkoutHorizon::from_seconds)
         );
     }
 
