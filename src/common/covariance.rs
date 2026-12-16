@@ -20,6 +20,10 @@ const LEAST_OBSERVATIONS: usize = 3;
 /// one degree of freedom for its residual.
 const SHARED_OBSERVATIONS: usize = 4;
 
+/// The least share of its own variance the factors may explain of a measured name; far below zero the name's series is
+/// broken (an unadjusted split, a stale close) rather than poorly fitted, and its residual would bend its industry's.
+const LEAST_EXPLAINED: f64 = -1.0;
+
 /// The millionths a return is counted in; a covariance entry is in their square.
 const RETURN_SCALE: f64 = 1_000_000.0;
 
@@ -68,6 +72,29 @@ pub enum Unmeasured {
     FlatMarket { observations: usize },
     #[error("no industry was supplied for the name")]
     NoIndustry,
+    #[error("the factors explained {explained} of the name's variance, below {LEAST_EXPLAINED}")]
+    Unexplained { explained: ExplainedShare },
+}
+
+/// A share of a name's variance the factors explain, in millionths, negative when they fit worse than its mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExplainedShare(i64);
+
+impl ExplainedShare {
+    /// The share `fraction` rounded to the millionth, saturating past the range.
+    fn of(fraction: f64) -> Self {
+        Self((fraction * 1_000_000.0).round() as i64)
+    }
+
+    pub fn millionths(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ExplainedShare {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:.6}", self.0 as f64 / 1_000_000.0)
+    }
 }
 
 /// Why a measured name has no loading on its industry's factor, with the observations it shared with a peer.
@@ -203,11 +230,35 @@ struct Series {
 
 impl CovarianceModel {
     /// The covariance as known at `as_of`: only periods known by then are read, and each name is placed in the
-    /// industry `industries` gives it as of `as_of`.
+    /// industry `industries` gives it as of `as_of`. A name the factors explain less than `LEAST_EXPLAINED` of is
+    /// refused and the rest refitted, the worst first, since a broken name can drag its industry's peers down with it.
     pub fn fit(
         periods: &[Period],
         industries: impl Fn(&Symbol, DateTime<Utc>) -> Option<Industry>,
         as_of: DateTime<Utc>,
+    ) -> Result<Self, CovarianceRefusal> {
+        let mut refused = BTreeMap::new();
+        loop {
+            let model = Self::fit_refusing(periods, &industries, as_of, &refused)?;
+            let worst = model
+                .loadings
+                .iter()
+                .filter(|(_, loading)| loading.explained < LEAST_EXPLAINED)
+                .min_by(|(_, left), (_, right)| left.explained.total_cmp(&right.explained));
+            let Some((symbol, loading)) = worst else {
+                return Ok(model);
+            };
+            let explained = ExplainedShare::of(loading.explained);
+            refused.insert(symbol.clone(), Unmeasured::Unexplained { explained });
+        }
+    }
+
+    /// The covariance `fit` reads with each of `refused` left unmeasured for its cause.
+    fn fit_refusing(
+        periods: &[Period],
+        industries: &impl Fn(&Symbol, DateTime<Utc>) -> Option<Industry>,
+        as_of: DateTime<Utc>,
+        refused: &BTreeMap<Symbol, Unmeasured>,
     ) -> Result<Self, CovarianceRefusal> {
         let known: Vec<&Period> = periods
             .iter()
@@ -237,6 +288,10 @@ impl CovarianceModel {
             }
         }
         for (symbol, points) in raw {
+            if let Some(cause) = refused.get(symbol) {
+                unmeasured.insert(symbol.clone(), *cause);
+                continue;
+            }
             let Some(industry) = industries(symbol, as_of) else {
                 unmeasured.insert(symbol.clone(), Unmeasured::NoIndustry);
                 continue;
@@ -889,6 +944,48 @@ mod tests {
         period.returns.insert(symbol(raw), simple(value));
     }
 
+    /// A utility whose series jumps by its own price on one session, paired with one healthy utility, is explained
+    /// -1.07 of its variance and refused with that share; its peer is refitted alone, keeping its market fit.
+    #[test]
+    fn test_a_name_its_factors_explain_far_below_nothing_is_refused() {
+        let (mut periods, mut industries) = panel(120);
+        industries.insert(symbol("EEE"), Industry::Utilities);
+        industries.insert(symbol("FFF"), Industry::Utilities);
+        for (index, period) in periods.iter_mut().enumerate() {
+            let step = u64::try_from(index).unwrap();
+            let market = period.market.get();
+            let jump = if index == 60 { 1.0 } else { 0.0 };
+            insert(period, "EEE", market + 0.004 * wobble(20, step) + jump);
+            insert(period, "FFF", market + 0.004 * wobble(21, step));
+        }
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+        let refused = model.loading(&symbol("EEE")).unwrap_err();
+        assert_eq!(
+            refused,
+            CovarianceAbsence::Unmeasured {
+                symbol: symbol("EEE"),
+                cause: Unmeasured::Unexplained {
+                    explained: ExplainedShare(-1_071_915)
+                }
+            }
+        );
+        assert_eq!(
+            refused.to_string(),
+            "EEE was seen but unmeasured: the factors explained -1.071915 of the name's variance, below -1"
+        );
+        let peer = model.loading(&symbol("FFF")).unwrap();
+        assert_eq!(peer.industry_loading(), Err(NoIndustryLoading::Alone));
+        assert!(peer.explained > 0.8, "{}", peer.explained);
+        assert_eq!(
+            model
+                .loadings
+                .keys()
+                .map(Symbol::as_str)
+                .collect::<Vec<_>>(),
+            ["AAA", "BBB", "CCC", "DDD", "FFF"]
+        );
+    }
+
     #[test]
     fn test_names_sharing_an_industry_factor_covary_more_than_names_that_do_not() {
         let (periods, industries) = panel(250);
@@ -1480,6 +1577,43 @@ mod tests {
     }
 
     proptest! {
+        /// Whatever jumps break a utility pair's series, every name the fit measures is explained at least
+        /// `LEAST_EXPLAINED` of its variance, and every name it refuses for its share was explained less.
+        #[test]
+        fn property_every_measured_name_is_explained_at_least_the_least(
+            jumps in proptest::collection::vec((0_usize..120, -0.9_f64..3.0, 0_usize..2), 0..4),
+        ) {
+            let (mut periods, mut industries) = panel(120);
+            industries.insert(symbol("EEE"), Industry::Utilities);
+            industries.insert(symbol("FFF"), Industry::Utilities);
+            for (index, period) in periods.iter_mut().enumerate() {
+                let step = u64::try_from(index).unwrap();
+                let market = period.market.get();
+                for (position, raw) in ["EEE", "FFF"].iter().enumerate() {
+                    let jump: f64 = jumps
+                        .iter()
+                        .filter(|(at, _, name)| *at == index && *name == position)
+                        .map(|(_, size, _)| size)
+                        .sum();
+                    insert(period, raw, market + 0.004 * wobble(20 + position as u64, step) + jump);
+                }
+            }
+            let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+            for loading in model.loadings.values() {
+                prop_assert!(loading.explained >= LEAST_EXPLAINED, "{}", loading.explained);
+            }
+            for cause in model.unmeasured.values() {
+                match cause {
+                    Unmeasured::Unexplained { explained } => {
+                        prop_assert!(explained.millionths() <= -1_000_000, "{explained}");
+                    }
+                    Unmeasured::TooFewObservations { .. }
+                    | Unmeasured::FlatMarket { .. }
+                    | Unmeasured::NoIndustry => {}
+                }
+            }
+        }
+
         /// Shrinkage moves no estimate away from the cross-sectional mean and never past it.
         #[test]
         fn property_shrinkage_pulls_toward_the_mean_without_crossing_it(
