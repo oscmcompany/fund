@@ -44,6 +44,10 @@ fn line(instant: &str, event_type: &str, relaxation: Option<&str>) -> String {
         Some(relaxation) => format!(r#"{{"solution":{{"relaxation":{relaxation}}}}}"#),
         None => r#"{"solution":{}}"#.to_string(),
     };
+    record(instant, event_type, &payload)
+}
+
+fn record(instant: &str, event_type: &str, payload: &str) -> String {
     format!(
         "SELECT 'fixture' AS run_id, TIMESTAMPTZ '{instant}+00' AS timestamp, 'abc' AS \"commit\", \
          '{event_type}' AS event_type, '{payload}' AS payload"
@@ -51,7 +55,8 @@ fn line(instant: &str, event_type: &str, relaxation: Option<&str>) -> String {
 }
 
 /// A session's solves are counted by how each relaxation ended, the capped share taken over the relaxed ones alone and
-/// the most sweeps over the converged; a session with no relaxed solve reads no share, and other events are not solves.
+/// the most sweeps over the converged; a session with no relaxed solve reads no share, and neither other events nor a
+/// refused decision are solves.
 #[test]
 fn test_each_session_reads_its_capped_share() {
     let directory = std::env::temp_dir().join(format!("relaxations-{}", uuid::Uuid::new_v4()));
@@ -85,6 +90,11 @@ fn test_each_session_reads_its_capped_share() {
             Some(r#"{"capped":{"sweeps":256}}"#),
         ),
         line("2026-11-02 15:04:00", "target_decided", None),
+        record(
+            "2026-11-02 15:05:00",
+            "target_decided",
+            r#"{"refused":"unpriced"}"#,
+        ),
         line("2026-11-02 21:00:00", "session_closed", None),
     ];
     let third = [line(

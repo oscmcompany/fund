@@ -304,7 +304,8 @@ WHERE event_type = 'drift_read'
 QUALIFY row_number() OVER (PARTITION BY session ORDER BY timestamp DESC) = 1;
 
 -- Each trading session's solves by how their relaxation ended, with the share of relaxed solves the sweep cap stopped
--- short of a fixed point and the most sweeps one converged in; a solve journaled before relaxations were is predated.
+-- short of a fixed point and the most sweeps one converged in; a solve journaled before relaxations were is predated,
+-- and a decision refused before solving is no solve.
 CREATE OR REPLACE VIEW relaxations AS
 SELECT
     session,
@@ -316,7 +317,7 @@ SELECT
     capped / nullif(converged + capped, 0) AS capped_share,
     max(CAST(payload ->> '$.solution.relaxation.converged.sweeps' AS UINTEGER)) AS most_sweeps
 FROM sessions('profile_bucket', 'records/journal/producer=trader/')
-WHERE event_type = 'target_decided'
+WHERE event_type = 'target_decided' AND (payload -> '$.solution') IS NOT NULL
 GROUP BY session;
 
 -- Every service's logs, one row per line; a file holds the runs that started in its session.

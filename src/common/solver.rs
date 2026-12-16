@@ -499,18 +499,16 @@ impl Coupled<'_> {
             for index in 0..variables.len() {
                 let variable = &variables[index];
                 let proximal = match variable.variance > 0 {
-                    // A name without variance has no couplings either, so its own field alone places it.
-                    false => match (variable.field > variable.threshold, variable.field > 0) {
-                        (true, true | false) => variable.extreme,
-                        (false, true) => variable.booked,
-                        (false, false) => 0,
-                    },
+                    // A name without variance carries no risk of its own, so it keeps where its field alone placed it.
+                    false => along[index],
                     true => {
                         let mut coupled = 0_i128;
                         let others = variables
                             .iter()
                             .zip(&along)
-                            .map(|(other, along)| (other.row, other.side * along))
+                            .enumerate()
+                            .filter(|(other, _)| *other != index)
+                            .map(|(_, (other, along))| (other.row, other.side * along))
                             .chain(fixed.iter().copied());
                         for (column, worth) in others {
                             coupled = i128::from(self.covariance.entry(variable.row, column))
@@ -518,13 +516,12 @@ impl Coupled<'_> {
                                 .and_then(|term| coupled.checked_add(term))
                                 .ok_or(Uncoupled::BeyondRange)?;
                         }
-                        let stepped = along[index]
-                            .checked_add(variable.field)
-                            .and_then(|pulled| {
-                                pulled.checked_sub(
-                                    variable.side.checked_mul(coupled)? / variable.variance,
-                                )
-                            })
+                        // The coordinate's exact minimizer given the others' latest worth, their pull floored.
+                        let stepped = variable
+                            .side
+                            .checked_mul(coupled)
+                            .map(|pull| pull.div_euclid(variable.variance))
+                            .and_then(|pull| variable.field.checked_sub(pull))
                             .ok_or(Uncoupled::BeyondRange)?;
                         let threshold = variable
                             .booked
@@ -1401,6 +1398,54 @@ mod tests {
             relaxed(99),
             SinceSchema::Recorded(Relaxation::Capped { sweeps: 256 })
         );
+    }
+
+    /// A name of no variance beside a coupled one keeps where its own field placed it, here the book's holding under a
+    /// field worth nothing, rather than being sold flat by a relaxation it carries no risk into.
+    #[test]
+    fn test_a_name_without_variance_keeps_its_own_placement() {
+        let variance = 2_500_000_000_i64;
+        let entries = (0..NAMES.len())
+            .flat_map(|row| {
+                (0..NAMES.len()).map(move |column| match (row, column) {
+                    (1, 1) => variance,
+                    _ => 0,
+                })
+            })
+            .collect();
+        let couplings = Couplings::Priced {
+            covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), entries)
+                .unwrap(),
+            temperature: Temperature::derived(
+                SharpeHundredths::new(50),
+                Cash::from_units(20_000 * DOLLAR),
+            )
+            .unwrap(),
+            net: band(100_000),
+        };
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("AAA"), Position::from_units(20_000_000))],
+        );
+        let energy = energy(
+            &[("AAA", whole(100), 0, 0), ("BBB", whole(100), 10_000, 0)],
+            couplings,
+        );
+        let solution = Solver::Quadratic.solve(&problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        ));
+        assert_eq!(
+            solution.target().holdings().get(&symbol("AAA")),
+            Some(&whole(20))
+        );
+        assert!(matches!(
+            solution.relaxation(),
+            SinceSchema::Recorded(Relaxation::Converged { .. })
+        ));
     }
 
     /// Each way a relaxation ends, pinned so a rename shows up as a changed wire format, and read back as written.
