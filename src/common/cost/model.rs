@@ -12,6 +12,7 @@ use super::refit::CostedFill;
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
 use crate::common::journal::RunId;
+use crate::common::laboratory::haircut::{DegreesOfFreedom, Haircut};
 use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::market::quote_bars::Spread;
 use crate::common::market::{Price, Symbol};
@@ -147,6 +148,20 @@ impl CostEstimate {
     /// computed in integers and rounded up, refused below `MINIMUM_ERROR_FILLS` and refused at exactly zero, since
     /// identical fills measure no error and a floor of nothing would admit any edge above the point.
     pub fn error(self) -> Result<PerShare, EstimateRefusal> {
+        let unrepresentable = EstimateRefusal::Unrepresentable { fills: self.fills };
+        let error = self
+            .standard_error()?
+            .checked_mul(student_t_millionths(self.fills - 1))
+            .ok_or(unrepresentable)?
+            .div_ceil(1_000_000);
+        i64::try_from(error)
+            .ok()
+            .and_then(|error| PerShare::from_millionths(error).ok())
+            .ok_or(unrepresentable)
+    }
+
+    /// The unscaled standard error of the mean in millionths, rounded up, refused as `error` refuses.
+    fn standard_error(self) -> Result<u128, EstimateRefusal> {
         let (sum, sum_of_squares) = self.exact()?;
         if self.fills < MINIMUM_ERROR_FILLS {
             return Err(EstimateRefusal::TooFewFills { fills: self.fills });
@@ -164,15 +179,7 @@ impl CostEstimate {
         // Successive ceilings equal the ceiling of the whole quotient, and the root of a ceiling rounds up the same.
         let variance = spread.div_ceil(fills).div_ceil(fills).div_ceil(fills - 1);
         let root = variance.isqrt();
-        let standard_error = root + u128::from(root * root < variance);
-        let error = standard_error
-            .checked_mul(student_t_millionths(self.fills - 1))
-            .ok_or(unrepresentable)?
-            .div_ceil(1_000_000);
-        i64::try_from(error)
-            .ok()
-            .and_then(|error| PerShare::from_millionths(error).ok())
-            .ok_or(unrepresentable)
+        Ok(root + u128::from(root * root < variance))
     }
 }
 
@@ -336,8 +343,8 @@ pub struct BinFitRefusal {
 
 impl SpreadBins {
     /// Bins cut recursively between distinct realized spreads wherever both halves hold `MINIMUM_SPLIT_FILLS`, measure
-    /// an error and separate their points past their combined errors, stopping when no split clears error; refused
-    /// unless the whole sample measures an error.
+    /// an error and separate their points past the haircut `split_by_error` sets, stopping when no split clears it;
+    /// refused unless the whole sample measures an error.
     pub fn fit(realized: &[(Spread, PerShare)]) -> Result<Self, BinFitRefusal> {
         let mut grouped: BTreeMap<Spread, CostEstimate> = BTreeMap::new();
         for (spread, cost) in realized {
@@ -356,7 +363,14 @@ impl SpreadBins {
         })?;
         let mut lower_bounds = Vec::new();
         let mut estimates = Vec::new();
-        split_by_error(&groups, total, &mut lower_bounds, &mut estimates);
+        split_by_error(
+            &groups,
+            total,
+            &mut lower_bounds,
+            &mut estimates,
+            0,
+            usize::from(MAXIMUM_SPREAD_BINS),
+        );
         Ok(Self::new(lower_bounds, estimates)
             .expect("recursive splits over distinct ascending spreads produce ascending bins"))
     }
@@ -382,15 +396,23 @@ fn greater_separation(
     }
 }
 
-/// Splits `groups` at the distinct spread whose halves, each holding `MINIMUM_SPLIT_FILLS`, separate furthest past their
-/// combined errors, recursing on each side until no split clears error or `MAXIMUM_SPREAD_BINS` is reached.
+/// The normal's 5% two-sided point in millionths of a standard error, below every Bonferroni bar on Student's t.
+const LEAST_BAR: u128 = 1_959_963;
+
+/// Splits `groups` at the distinct spread whose halves, each holding `MINIMUM_SPLIT_FILLS`, separate furthest past the
+/// standard error of their difference, recursing on each side until no split clears the bar or `limit` bins would be
+/// passed, counting one for each of the `pending` sides to its right. A split clears at the Bonferroni bar over every
+/// distinct spread it could cut at its level, against Student's t at the smaller side's fills less one.
 fn split_by_error(
     groups: &[(Spread, CostEstimate)],
     whole: CostEstimate,
     lower_bounds: &mut Vec<Spread>,
     estimates: &mut Vec<CostEstimate>,
+    pending: usize,
+    limit: usize,
 ) {
-    if groups.len() < 2 || estimates.len() + 1 >= usize::from(MAXIMUM_SPREAD_BINS) {
+    // Every side still pending on the right holds at least one bin, so the limit counts them.
+    if groups.len() < 2 || estimates.len() + pending + 1 >= limit {
         estimates.push(whole);
         return;
     }
@@ -406,6 +428,11 @@ fn split_by_error(
         running = groups[index].1.combine(running);
         suffixes[index] = running;
     }
+    let candidates = u32::try_from(groups.len() - 1).unwrap_or(u32::MAX);
+    // This level's bars by degrees of freedom, in whole millionths of a standard error.
+    let mut bars: BTreeMap<u64, u128> = BTreeMap::new();
+    let haircut =
+        Haircut::new(NonZeroU32::new(candidates).expect("two groups leave one candidate split"));
     let mut best: Option<(usize, u128, u128, CostEstimate, CostEstimate)> = None;
     for split in 1..groups.len() {
         let left = prefixes[split - 1];
@@ -413,16 +440,33 @@ fn split_by_error(
         if left.fills() < MINIMUM_SPLIT_FILLS || right.fills() < MINIMUM_SPLIT_FILLS {
             continue;
         }
-        let (Ok(left_point), Ok(left_error), Ok(right_point), Ok(right_error)) =
-            (left.point(), left.error(), right.point(), right.error())
-        else {
+        let (Ok(left_point), Ok(left_error), Ok(right_point), Ok(right_error)) = (
+            left.point(),
+            left.standard_error(),
+            right.point(),
+            right.standard_error(),
+        ) else {
             continue;
         };
         let difference =
             i128::from(left_point.millionths()).abs_diff(i128::from(right_point.millionths()));
-        let combined_error = u128::from(left_error.millionths().unsigned_abs())
-            + u128::from(right_error.millionths().unsigned_abs());
-        if difference <= combined_error {
+        // The standard error of a difference of independent means, rounded up; each error is below 2^64.
+        let variance = left_error * left_error + right_error * right_error;
+        let root = variance.isqrt();
+        let combined_error = root + u128::from(root * root < variance);
+        let freedom = left.fills().min(right.fills()) - 1;
+        // No bar lies below the normal's 5% two-sided point, so a split short of it needs no quantile.
+        if difference.saturating_mul(1_000_000) <= combined_error.saturating_mul(LEAST_BAR) {
+            continue;
+        }
+        let bar = *bars.entry(freedom).or_insert_with(|| {
+            let degrees = DegreesOfFreedom::new(freedom as f64)
+                .expect("a side of at least four fills leaves three degrees of freedom");
+            // Rounded up, so the comparison stays in integers and never flatters a split.
+            ((haircut.required_standard_errors(degrees) * 1_000_000.0).ceil() as u128)
+                .max(LEAST_BAR)
+        });
+        if difference.saturating_mul(1_000_000) <= combined_error.saturating_mul(bar) {
             continue;
         }
         let better = match best {
@@ -437,9 +481,23 @@ fn split_by_error(
     }
     match best {
         Some((split, _, _, left, right)) => {
-            split_by_error(&groups[..split], left, lower_bounds, estimates);
+            split_by_error(
+                &groups[..split],
+                left,
+                lower_bounds,
+                estimates,
+                pending + 1,
+                limit,
+            );
             lower_bounds.push(groups[split].0);
-            split_by_error(&groups[split..], right, lower_bounds, estimates);
+            split_by_error(
+                &groups[split..],
+                right,
+                lower_bounds,
+                estimates,
+                pending,
+                limit,
+            );
         }
         None => estimates.push(whole),
     }
@@ -1634,6 +1692,66 @@ mod tests {
         );
     }
 
+    /// Eight regimes in two far-apart halves, each separated past any bar, fill a limit of four bins and no more,
+    /// though the right half's splits are still pending when the left reaches the limit.
+    #[test]
+    fn test_separated_regimes_past_the_limit_fill_it_exactly() {
+        let groups: Vec<(Spread, CostEstimate)> = (1..=8_u64)
+            .map(|tier| {
+                let estimate = concatenate([0, 10, 0, 10].map(|offset| {
+                    let gap = if tier > 4 { 1_000_000 } else { 0 };
+                    CostEstimate::of(per_share(tier as i64 * 10_000 + gap + offset))
+                }));
+                (spread(tier), estimate)
+            })
+            .collect();
+        let whole = concatenate(groups.iter().map(|(_, estimate)| *estimate));
+        let (mut lower_bounds, mut estimates) = (Vec::new(), Vec::new());
+        split_by_error(&groups, whole, &mut lower_bounds, &mut estimates, 0, 4);
+        assert_eq!((lower_bounds.len(), estimates.len()), (3, 4));
+    }
+
+    /// The least bar a split is first held to lies at or below the haircut of a single split at any degrees of freedom.
+    #[test]
+    fn test_the_least_bar_lies_below_every_haircut() {
+        let single = Haircut::new(NonZeroU32::new(1).unwrap());
+        let widest = DegreesOfFreedom::new(1e12).unwrap();
+        assert!(LEAST_BAR as f64 <= single.required_standard_errors(widest) * 1_000_000.0);
+        assert_eq!(LEAST_BAR, 1_959_963);
+    }
+
+    /// A uniform draw in (0, 1) mixed by splitmix64 from `seed` and `index`, so a fixture carries noise without a
+    /// generator.
+    fn uniform(seed: u64, index: u64) -> f64 {
+        let mut mixed = (seed << 32 | index).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        ((mixed >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
+    }
+
+    /// 64 fills drawn from one cost, 5,000 millionths with a deviation of 1,500, spread over 8 distinct spreads, so any
+    /// split is chance and few of 100 such samples split.
+    #[test]
+    fn test_a_one_cost_sample_stays_one_bin_across_many_candidate_splits() {
+        let split = (0..100_u64)
+            .filter(|seed| {
+                let sample: Vec<(Spread, PerShare)> = (0..64_u64)
+                    .map(|fill| {
+                        let (first, second) =
+                            (uniform(*seed, 2 * fill), uniform(*seed, 2 * fill + 1));
+                        let normal = (-2.0 * first.ln()).sqrt()
+                            * (2.0 * std::f64::consts::PI * second).cos();
+                        let cost = (5_000.0 + 1_500.0 * normal).round() as i64;
+                        (spread(fill % 8 + 1), per_share(cost))
+                    })
+                    .collect();
+                SpreadBins::fit(&sample).unwrap().bins() > 1
+            })
+            .count();
+        assert_eq!(split, 1);
+    }
+
     /// Each bin's lower bound in ticks, fills, point and error in millionths, narrowest first.
     fn floors(bins: &SpreadBins) -> Vec<(Option<u64>, u64, i64, i64)> {
         bins.estimates()
@@ -1832,18 +1950,17 @@ mod tests {
             CostBasis::BySpreadBin(bins) => floors(bins),
             CostBasis::ByName(_) => panic!("a held-out model is keyed by spread bin"),
         };
-        // Costs a hundred millionths a tick apart separate every four fills: fifty bins opening at 5, 9, .. 197 ticks,
-        // each point its middle cost rounded up and each error 65 * t(df=3) 1.196882 -> 78.
-        let expected = |offset: i64| -> Vec<(Option<u64>, u64, i64, i64)> {
-            (0..50_u64)
-                .map(|bin| {
-                    let lower = (bin > 0).then_some(4 * bin + 1);
-                    (lower, 4, 250 + offset + 400 * bin as i64, 78)
-                })
-                .collect()
-        };
-        assert_eq!(fitted(1), expected(7));
-        assert_eq!(fitted(2), expected(0));
+        // Costs a hundred millionths a tick apart separate into 36 bins at the haircut, the first nine fills wide; fold
+        // 1's are fold 2's to the bound, fill and error, each point seven millionths higher.
+        let fold_two = fitted(2);
+        assert_eq!((fold_two.len(), fold_two[0]), (36, (None, 9, 500, 99)));
+        assert_eq!(
+            fitted(1),
+            fold_two
+                .iter()
+                .map(|(lower, fills, point, error)| (*lower, *fills, point + 7, *error))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             held_out(&realized(1), free()),
             Err(BinFitRefusal {
