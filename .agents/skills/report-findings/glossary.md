@@ -177,3 +177,22 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   size, an underserved gap, and a capability we hold.
 - **Arm** — one variant in a comparison (the model, the null, the trivial baseline), named with its parameters.
 - **Kill** — a direction declared refuted, scoped to exactly the conditions under which it failed.
+- **False-split rate** — how often a rule that cuts a sample into bins finds a cut when the bins are really the same;
+  the share of pure-noise samples it splits. **Good:** at or under the declared level, 5% here; a rule that splits
+  noise half the time is reading luck as structure.
+- **Haircut (Bonferroni)** — a stricter bar for a test that tried several candidates: the required separation grows
+  with the number of candidates so that the chance any one of them passes by luck stays at or under the declared level.
+  The level is a ceiling, and in the spread-bin fit it covers one bin's candidate cuts, not the whole recursive fit.
+  **Good:** a false-pass rate at or under the ceiling; whether the bar costs power is judged separately, by how often
+  it finds a planted difference of known size.
+- **Explained share** — the fraction of each name's daily return variance the covariance model's factors (market and
+  industry) account for, averaged over the names the model fitted; the rest is the name's own residual. **Good:** a
+  third of variance explained is typical for US equities, and near zero means the factors carry nothing. A slightly
+  negative value can come from clean data, because each loading is pulled toward the cross-section's and can then fit
+  worse than no factors at all; check both the fit and the data. A name's share far below zero (under -1, which the
+  model refuses and leaves out of the average) points to broken data, such as an unadjusted split or a stale close.
+- **Rotation null** — the same returns with each name's series shifted in time by its own offset, so every name keeps
+  its own returns but its days no longer line up with the market, which stays in place, or with other names' (names
+  given the same offset stay aligned with each other); the model's explained share on these shifted panels is what
+  broken alignment scores. **Good:** the real panel's share beats every rotation, which is the pass; the margin over
+  the rotations' mean and their standard deviation are reported beside it as its size, not as the criterion.
