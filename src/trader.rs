@@ -1660,7 +1660,7 @@ mod tests {
         };
         let started = at("14:10:30");
         let (restarted_journal, restarted_directory) = journal();
-        let carried = carried(&lines, restarted_journal.run_id(), started);
+        let carried = carried(&lines, restarted_journal.run_id(), started, at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
         assert_eq!(
             carried
@@ -1710,6 +1710,83 @@ mod tests {
         std::fs::remove_dir_all(&restarted_directory).ok();
     }
 
+    /// A markout an earlier run ended unread on a fill at 19:59:30, journaled at 300 seconds, is cut to the close
+    /// before it is carried: a run started at the close carries nothing, since the cut mark falls due there, and one
+    /// started at 19:59:45 carries it at 30 seconds, never queueing a read the fold cannot quote.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_carried_markout_is_cut_to_the_close_before_it_is_carried() {
+        use crate::common::decision::fixtures;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::{DecisionQuote, FillId, OrderFilled};
+
+        let broker = Filling::new(10_010_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+        let touch = DecisionQuote::Quoted(LastQuote::of_standing(&fixtures::touch()));
+        let (mut stopped_journal, stopped_directory) = journal();
+        let mut stopped = forecasting_session(TimeDelta::minutes(15), "14:09:00");
+        stopped
+            .on_read(
+                &|| at("14:10:01"),
+                &fixtures::read_when("AAA", at("14:10:00"), 1.0, touch),
+                &CachedTradability::new(&broker),
+                &mut stopped_journal,
+            )
+            .await
+            .unwrap();
+        let filled = OrderFilled::new(
+            ClientOrderId::new(stopped_journal.run_id(), 0),
+            FillId::new("near".to_string()),
+            at("19:59:30"),
+            Shares::from_units(33_300_033),
+            Price::from_ticks(10_010_000).unwrap(),
+        );
+        let ended = Marked::Ended {
+            ended_at: at("19:59:40"),
+            ending: SessionEnding::StoppedTrading,
+        };
+        for observation in [
+            Observation::OrderFilled(filled.clone()),
+            Observation::MarkoutRead(MarkoutRead::new(
+                &filled,
+                MarkoutHorizon::from_seconds(300),
+                ended,
+            )),
+        ] {
+            stopped_journal.append(at("19:59:40"), observation).unwrap();
+        }
+        let lines: Vec<ReadLine> = stopped_journal
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .flat_map(|session| stopped_journal.session_lines(session).unwrap())
+            .collect();
+        let resumed = |started: &str| {
+            carried(
+                &lines,
+                RunId::new(Uuid::from_u128(9)),
+                at(started),
+                at("20:00:00"),
+            )
+            .into_parts()
+            .2
+            .into_iter()
+            .map(|markout| {
+                let (symbol, filled, horizon) = markout.into_parts();
+                (symbol, filled.fill_id().clone(), horizon)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(resumed("20:00:00"), []);
+        assert_eq!(
+            resumed("19:59:45"),
+            [(
+                Symbol::new("AAA").unwrap(),
+                FillId::new("near".to_string()),
+                MarkoutHorizon::from_seconds(30)
+            )]
+        );
+        std::fs::remove_dir_all(&stopped_directory).unwrap();
+    }
+
     /// A run that admitted a buy and stopped without its end-of-run records still leaves its tally, journaled as it
     /// changed, so a restart carries it over the whole session.
     #[tokio::test(start_paused = true)]
@@ -1738,7 +1815,12 @@ mod tests {
             .into_iter()
             .flat_map(|session| stopped_journal.session_lines(session).unwrap())
             .collect();
-        let carried = carried(&lines, RunId::new(Uuid::from_u128(9)), at("14:10:30"));
+        let carried = carried(
+            &lines,
+            RunId::new(Uuid::from_u128(9)),
+            at("14:10:30"),
+            at("20:00:00"),
+        );
         assert_eq!(carried.coverage(), Coverage::Session);
         assert_eq!(carried.into_parts().1.admitted_count(), 1);
         std::fs::remove_dir_all(&stopped_directory).unwrap();
@@ -1774,7 +1856,12 @@ mod tests {
                 .collect()
         };
         let restarted = RunId::new(Uuid::from_u128(9));
-        let held = carried(&read_lines(&stopped_journal), restarted, at("14:10:30"));
+        let held = carried(
+            &read_lines(&stopped_journal),
+            restarted,
+            at("14:10:30"),
+            at("20:00:00"),
+        );
         assert_ne!(held.into_parts().0, HorizonsHeld::default());
         stopped.halt(
             &mut stopped_journal,
@@ -1784,7 +1871,12 @@ mod tests {
             .backstop(&|| at("14:10:20"), &broker, &mut stopped_journal)
             .await;
         assert!(stopped.flattened.is_some());
-        let carried = carried(&read_lines(&stopped_journal), restarted, at("14:10:30"));
+        let carried = carried(
+            &read_lines(&stopped_journal),
+            restarted,
+            at("14:10:30"),
+            at("20:00:00"),
+        );
         assert_eq!(carried.into_parts().0, HorizonsHeld::default());
         std::fs::remove_dir_all(&stopped_directory).unwrap();
     }

@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use chrono::{DateTime, TimeDelta, Utc};
 
 pub use self::markout::CapturedFillRead;
+pub(super) use self::markout::capture_opens;
 use self::markout::{FillReadQueue, MarkoutQueue};
 pub use crate::common::fold::arrival::LateKind as Late;
 use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag};
@@ -1515,6 +1516,53 @@ mod tests {
                     ending: SessionEnding::Halted
                 }
             ]
+        );
+    }
+
+    /// A fill 30 seconds before the 20:00 close under a 60-second horizon is marked out at the close in a run that
+    /// folds through it, cut to the 30 seconds left, reading the quote standing there, while the same fill in a run
+    /// stopped at 19:59:45 is ended at the fold's last clock.
+    #[test]
+    fn test_a_fill_near_the_close_is_marked_out_at_the_close() {
+        let horizon = MarkoutHorizon::from_seconds(60).within(at("19:59:30"), at("20:00:00"));
+        assert_eq!(horizon, MarkoutHorizon::from_seconds(30));
+        let run = |stop: &str, ending| {
+            let mut live = LiveFold::new(fold());
+            live.receive(
+                vec![quote("AAA", at("19:59:20"), 1000)],
+                at("19:59:25"),
+                |_| {},
+            );
+            live.mark(symbol("AAA"), filled("near", at("19:59:30")), horizon);
+            live.receive(
+                vec![
+                    quote("AAA", at("19:59:40"), 1001),
+                    quote("AAA", at("20:00:03"), 1002),
+                ],
+                at(stop),
+                |_| {},
+            );
+            let mut marked = live.markouts();
+            marked.extend(live.end_markouts(at(stop), ending));
+            marked
+        };
+        // The quote standing at the close, never the one after it.
+        assert_eq!(
+            run("20:00:05", SessionEnding::ToTheClose)
+                .iter()
+                .map(bid)
+                .collect::<Vec<_>>(),
+            [Some(1001)]
+        );
+        assert_eq!(
+            run("19:59:45", SessionEnding::StoppedTrading)
+                .iter()
+                .map(MarkoutRead::marked)
+                .collect::<Vec<_>>(),
+            [Marked::Ended {
+                ended_at: at("19:59:40"),
+                ending: SessionEnding::StoppedTrading
+            }]
         );
     }
 

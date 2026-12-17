@@ -83,9 +83,14 @@ impl Carried {
 /// What `this_run`, started at `started`, carries from the day's journal `lines` as `Carried` names it. The tally is
 /// carried whole only when every earlier run that opened or decided journaled its own, each run's latest line being its
 /// cumulative tally, and is otherwise left behind with `coverage`'s resumption; the horizons are the latest any earlier
-/// run journaled; and a markout is carried when every record of it was ended unread and it falls due after `started`,
-/// since the fold reads no touch before then.
-pub fn carried(lines: &[ReadLine], this_run: RunId, started: DateTime<Utc>) -> Carried {
+/// run journaled; and a markout is carried when every record of it was ended unread and, cut to `close`, it falls due
+/// after `started`, since the fold reads no touch before then.
+pub fn carried(
+    lines: &[ReadLine],
+    this_run: RunId,
+    started: DateTime<Utc>,
+    close: DateTime<Utc>,
+) -> Carried {
     let mut tallies: BTreeMap<RunId, (DateTime<Utc>, ViabilityTally)> = BTreeMap::new();
     let mut horizons: Option<(DateTime<Utc>, HorizonsHeld)> = None;
     let mut symbols: BTreeMap<ClientOrderId, Symbol> = BTreeMap::new();
@@ -197,8 +202,8 @@ pub fn carried(lines: &[ReadLine], this_run: RunId, started: DateTime<Utc>) -> C
     let markouts = ended
         .into_iter()
         .filter_map(|(fill, horizon)| {
-            let horizon = horizon?;
             let filled = filled.remove(&fill)?;
+            let horizon = horizon?.within(filled.filled_at(), close);
             let symbol = symbols.get(&filled.client_order_id())?.clone();
             (horizon.after(filled.filled_at()) > started).then_some(ResumedMarkout {
                 symbol,
@@ -363,7 +368,7 @@ mod tests {
             line(1, 3, "14:20:00", Observation::ViabilityTallied(priced(500))),
             line(1, 2, "14:10:00", Observation::ViabilityTallied(priced(300))),
         ];
-        let carried = carried(&lines, run(9), at("14:30:00"));
+        let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
         assert_eq!(carried.into_parts().1, priced(500));
     }
@@ -375,7 +380,7 @@ mod tests {
             opened(1, "13:30:00"),
             line(1, 2, "14:10:00", Observation::ViabilityTallied(priced(300))),
         ];
-        let carried = carried(&lines, run(9), at("14:30:00"));
+        let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
         assert_eq!(carried.into_parts().1, priced(300));
     }
@@ -389,7 +394,7 @@ mod tests {
             opened(2, "14:15:00"),
         ];
         let started = at("14:30:00");
-        let carried = carried(&lines, run(9), started);
+        let carried = carried(&lines, run(9), started, at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::ResumedAt(started));
         assert_eq!(carried.into_parts().1, ViabilityTally::default());
     }
@@ -403,7 +408,7 @@ mod tests {
             opened(2, "14:15:00"),
             line(2, 2, "14:20:00", Observation::ViabilityTallied(priced(500))),
         ];
-        let carried = carried(&lines, run(9), at("14:30:00"));
+        let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
         assert_eq!(carried.into_parts().1, priced(300).combine(priced(500)));
     }
@@ -427,7 +432,7 @@ mod tests {
                 Observation::HorizonsHeld(holding(1_000_000)),
             ),
         ];
-        let carried = carried(&lines, run(9), at("14:30:00"));
+        let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.into_parts().0, holding(2_000_000));
     }
 
@@ -452,7 +457,8 @@ mod tests {
             ),
             line(9, 3, "14:41:00", Observation::ViabilityTallied(priced(500))),
         ];
-        let (horizons, tally, _) = carried(&lines, run(9), at("14:30:00")).into_parts();
+        let (horizons, tally, _) =
+            carried(&lines, run(9), at("14:30:00"), at("20:00:00")).into_parts();
         assert_eq!((horizons, tally), (holding(1_000_000), priced(300)));
     }
 
@@ -472,7 +478,7 @@ mod tests {
             })
             .count();
         assert_eq!(tallied, 1);
-        let carried = carried(&merged, run(9), at("14:30:00"));
+        let carried = carried(&merged, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.into_parts().1, priced(300));
     }
 }

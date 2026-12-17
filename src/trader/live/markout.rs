@@ -181,6 +181,16 @@ impl CapturedFillRead {
                 .is_some_and(|missed| missed > self.closes())
     }
 
+    /// A fill at `filled_at`'s horizon cut to `close` and its markout from what was captured, `None` past it.
+    pub fn marked(
+        &self,
+        filled_at: DateTime<Utc>,
+        close: DateTime<Utc>,
+    ) -> (MarkoutHorizon, Option<Marked>) {
+        let horizon = self.horizon.within(filled_at, close);
+        (horizon, self.marked_at(horizon.after(filled_at)))
+    }
+
     /// The markout at `instant`: missed when the fold had passed it before the order was queued, the touch captured
     /// there, or `None` past what was captured, for the fold to read on its own clock.
     pub fn marked_at(&self, instant: DateTime<Utc>) -> Option<Marked> {
@@ -202,6 +212,16 @@ impl CapturedFillRead {
             .or(self.touches.first())
             .map(|touch| Marked::Read { quote: touch.quote })
     }
+}
+
+/// The instant a fill read anchored at `anchor` starts capturing: `horizon` after it, and by the second before `close`,
+/// where a fill's own mark cut by the close lands.
+pub(in crate::trader) fn capture_opens(
+    horizon: MarkoutHorizon,
+    anchor: DateTime<Utc>,
+    close: DateTime<Utc>,
+) -> DateTime<Utc> {
+    horizon.after(anchor).min(close - TimeDelta::seconds(1))
 }
 
 /// Executed orders whose markout span the fold is still crossing, and those it has crossed, ready for one broker fill
@@ -581,6 +601,36 @@ mod tests {
         );
         assert!(queue.ready().is_empty());
         assert_eq!(queue.next_due(), Some(at("14:01:00.5")));
+    }
+
+    /// An order anchored at 20:59:00.900 under a 60-second horizon cut to 59 by a 21:00:00 close opens its capture at
+    /// 20:59:59, not 20:59:59.900, so its fill at 20:59:01.100, whose own cut mark is 20:59:59.100, reads the touch
+    /// standing then rather than the one that replaced it at 20:59:59.500.
+    #[test]
+    fn test_a_fill_cut_by_the_close_reads_the_touch_before_a_later_quote() {
+        let close = at("21:00:00");
+        let anchor = at("20:59:00.900");
+        let cut = horizon(60).within(anchor, close);
+        let opens = capture_opens(cut, anchor, close);
+        assert_eq!(opens, at("20:59:59"));
+        let earlier = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::NoneFolded,
+        };
+        let later = DecisionQuote::Unquoted {
+            cause: QuoteAbsence::StreamLost {
+                since: at("20:59:59.500"),
+            },
+        };
+        let mut queue = FillReadQueue::default();
+        queue.push(executed("20:59:00", "20:59:00.900"), cut, opens, None);
+        queue.capture_due(at("20:59:59.499"), |_, _| earlier);
+        queue.capture_due(close, |_, _| later);
+        let ready = queue.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].marked(at("20:59:01.100"), close),
+            (horizon(58), Some(Marked::Read { quote: earlier }))
+        );
     }
 
     /// A capture behind what was already captured, as before a late event, takes nothing, so a later touch never

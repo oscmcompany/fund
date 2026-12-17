@@ -38,7 +38,7 @@ use crate::execution::{
 };
 use crate::journal::Journal;
 
-use super::live::{CapturedFillRead, FoldQuotes};
+use super::live::{CapturedFillRead, FoldQuotes, capture_opens};
 use super::{
     DECISION_LATENCY_BUDGET, DecisionInterval, Session, SessionError, Standing, decision_after,
     decision_before, journal_refused,
@@ -79,19 +79,19 @@ impl StaleWarnings {
 
 /// The horizon a fill at `filled_at` is marked out at: its decision's `forecast` horizon, the time left to `close` for
 /// one forecasting to the close, and, for a strategy that forecasts nothing, its `decision` interval, since a bar's
-/// decision stands until the next bar.
+/// decision stands until the next bar; each cut to the time left to `close`.
 fn markout_horizon(
     forecast: Option<Horizon>,
     decision: DecisionInterval,
     close: DateTime<Utc>,
     filled_at: DateTime<Utc>,
 ) -> MarkoutHorizon {
-    let seconds = |delta: TimeDelta| u32::try_from(delta.num_seconds().max(0)).unwrap_or(u32::MAX);
-    match forecast {
+    let horizon = match forecast {
         Some(Horizon::After(seconds)) => MarkoutHorizon::from_seconds(seconds.get()),
-        Some(Horizon::Close) => MarkoutHorizon::from_seconds(seconds(close - filled_at)),
-        None => MarkoutHorizon::from_seconds(seconds(decision.length())),
-    }
+        Some(Horizon::Close) => MarkoutHorizon::until(filled_at, close),
+        None => MarkoutHorizon::until(filled_at, filled_at + decision.length()),
+    };
+    horizon.within(filled_at, close)
 }
 
 impl<D: Decide> Session<D> {
@@ -501,10 +501,13 @@ impl<D: Decide> Session<D> {
                     let anchor = now.min(fill.filled_against());
                     let horizon =
                         markout_horizon(forecast, self.settings.decision, self.close, anchor);
-                    // The span closes a horizon after the broker's close; a fill stamped later is marked out on the
-                    // fold's clock.
-                    self.live
-                        .queue_fill_read(executed.clone(), horizon, horizon.after(anchor));
+                    // The span opens by the session's last second, where a fill's own cut mark can land, and closes a
+                    // horizon after the broker's close; a fill stamped later is marked out on the fold's clock.
+                    self.live.queue_fill_read(
+                        executed.clone(),
+                        horizon,
+                        capture_opens(horizon, anchor, self.close),
+                    );
                 }
                 OrderOutcome::Closed {
                     fill: None,
@@ -666,8 +669,8 @@ impl<D: Decide> Session<D> {
 
     /// Marks `filled` out at its own instant from what `read` captured, or, past what it captured, on the fold's clock.
     fn mark_captured(&mut self, read: &CapturedFillRead, filled: &OrderFilled) {
-        let horizon = read.horizon();
-        match read.marked_at(horizon.after(filled.filled_at())) {
+        let (horizon, marked) = read.marked(filled.filled_at(), self.close);
+        match marked {
             Some(marked) => self
                 .live
                 .record_markout(MarkoutRead::new(filled, horizon, marked)),
@@ -804,8 +807,8 @@ mod tests {
         assert_eq!(due, [true, false, true, false, true, false, true]);
     }
 
-    /// A forecast's fill is marked out at the forecast's horizon, one forecasting to the close at the close, and a
-    /// bar strategy's at its decision interval.
+    /// A forecast's fill is marked out at the forecast's horizon, here cut to the 90 seconds left, one forecasting to
+    /// the close at the close, and a bar strategy's at its decision interval.
     #[test]
     fn test_a_fill_is_marked_out_at_its_decisions_horizon() {
         let horizon = |forecast| {
@@ -823,7 +826,7 @@ mod tests {
                 horizon(Some(Horizon::Close)),
                 horizon(None)
             ],
-            [120, 90, 60].map(MarkoutHorizon::from_seconds)
+            [90, 90, 60].map(MarkoutHorizon::from_seconds)
         );
     }
 
