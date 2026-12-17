@@ -49,7 +49,8 @@ pub enum Relaxation {
     Skipped,
     /// The sweep that changed no name's worth, an integer fixed point.
     Converged { sweeps: u32 },
-    /// Every sweep up to the cap still moved a name, so the worth kept is the last sweep's and not a fixed point.
+    /// Every sweep up to the cap still moved a name, so the worth kept is the last sweep's, in symbol order, and not a
+    /// fixed point.
     Capped { sweeps: u32 },
 }
 
@@ -394,7 +395,7 @@ struct Variable {
     /// Worth at the room's end, and at the book's holding on the same side within it.
     extreme: i128,
     booked: i128,
-    /// The field's pull and the transition's threshold per step.
+    /// The field's pull and the transition's threshold per step, zero for a name without variance, which takes no step.
     field: i128,
     threshold: i128,
     /// The name's own variance, its coordinate's curvature.
@@ -434,7 +435,7 @@ impl Coupled<'_> {
                 self.energy.fields().get(symbol).map(|field| field.pull()),
             ) {
                 (Room::UpTo(most), Some(Pull::Priced(value))) => {
-                    self.variable(symbol, *most, placed.holding, value.millionths().into())
+                    self.variable(symbol, *most, placed.holding, value.millionths().into())?
                 }
                 (Room::UpTo(_), Some(Pull::Held) | None) | (Room::Held(_), _) => None,
             };
@@ -452,36 +453,7 @@ impl Coupled<'_> {
                 (None, Some(_) | None) => {}
             }
         }
-        let numerator =
-            i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
-        let denominator =
-            i128::try_from(self.temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
-        // A step of 1 / L, L = 2 x temperature x variance / 1e12 per millionth of a dollar, the coordinate's own
-        // curvature, moves a field of `a` per share at `p` by `a x 1e12 x denominator / (2 x numerator x variance x p)`,
-        // floored once so a field below its threshold stays at or below it.
-        let step = |per_share: i128, variance: i128, price: Price| -> Result<i128, Uncoupled> {
-            let scaled = per_share
-                .checked_mul(1_000_000_000_000)
-                .and_then(|scaled| scaled.checked_mul(denominator));
-            let divisor = numerator
-                .checked_mul(2)
-                .and_then(|divisor| divisor.checked_mul(variance))
-                .and_then(|divisor| divisor.checked_mul(i128::from(price.ticks())));
-            scaled
-                .zip(divisor)
-                .and_then(|(scaled, divisor)| scaled.checked_div(divisor))
-                .ok_or(Uncoupled::BeyondRange)
-        };
-        let mut coupled_any = false;
-        for variable in &mut variables {
-            variable.variance = self.covariance.entry(variable.row, variable.row).into();
-            if variable.variance > 0 {
-                coupled_any = true;
-                variable.field = step(variable.field, variable.variance, variable.price)?;
-                variable.threshold = step(variable.threshold, variable.variance, variable.price)?;
-            }
-        }
-        if !coupled_any {
+        if !variables.iter().any(|variable| variable.variance > 0) {
             return Ok(Relaxed {
                 moves: Vec::new(),
                 relaxation: Relaxation::Skipped,
@@ -562,33 +534,65 @@ impl Coupled<'_> {
         Ok(Relaxed { moves, relaxation })
     }
 
+    /// A step of the inverse of a coordinate's own curvature, `2 x temperature x variance / 1e12` per millionth of a
+    /// dollar, on `per_share` at `price`, floored once so a field below its threshold stays at or below it.
+    fn step(&self, per_share: i128, variance: i128, price: Price) -> Result<i128, Uncoupled> {
+        let numerator =
+            i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
+        let denominator =
+            i128::try_from(self.temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
+        let scaled = per_share
+            .checked_mul(1_000_000_000_000)
+            .and_then(|scaled| scaled.checked_mul(denominator));
+        let divisor = numerator
+            .checked_mul(2)
+            .and_then(|divisor| divisor.checked_mul(variance))
+            .and_then(|divisor| divisor.checked_mul(i128::from(price.ticks())));
+        scaled
+            .zip(divisor)
+            .and_then(|(scaled, divisor)| scaled.checked_div(divisor))
+            .ok_or(Uncoupled::BeyondRange)
+    }
+
     /// `symbol`'s terms, its room ending at `most` and starting at `start` with a field worth `value` per share; none
-    /// without a price or a row.
+    /// without a price or a row, and refused when a step passes the integer range.
     fn variable(
         &self,
         symbol: &Symbol,
         most: Holding,
         start: Holding,
         value: i128,
-    ) -> Option<Variable> {
-        let price = self.problem.price(symbol)?;
+    ) -> Result<Option<Variable>, Uncoupled> {
+        let (Some(price), Some(row)) = (self.problem.price(symbol), self.covariance.index(symbol))
+        else {
+            return Ok(None);
+        };
         let side = match most.position().units() < 0 {
             true => -1,
             false => 1,
         };
-        Some(Variable {
+        let variance = i128::from(self.covariance.entry(row, row));
+        let threshold = self.energy.transition(symbol).millionths().into();
+        let (field, threshold) = match variance > 0 {
+            true => (
+                self.step(value, variance, price)?,
+                self.step(threshold, variance, price)?,
+            ),
+            false => (0, 0),
+        };
+        Ok(Some(Variable {
             symbol: symbol.clone(),
-            row: self.covariance.index(symbol)?,
+            row,
             price,
             side,
             most,
             start,
             extreme: worth(most, price).abs(),
             booked: worth(capped_to(self.problem.held(symbol), most), price).abs(),
-            field: value,
-            threshold: self.energy.transition(symbol).millionths().into(),
-            variance: 0,
-        })
+            field,
+            threshold,
+            variance,
+        }))
     }
 }
 
@@ -1305,7 +1309,9 @@ mod tests {
     }
 
     /// Two longs whose returns move together carry more risk than one long hedged by a short, so the priced solve
-    /// lowers the pair of longs further, and journals each lowered name as coupled.
+    /// lowers the pair of longs further, and journals each lowered name as coupled. A field of 1 cent a share at $10
+    /// steps `0.01 x 1e12 x 8.064e15 / (2 x 6.25e6 x 2.5e9 x 1e7)` millionths, $258.048 of worth; the alike pair's
+    /// fixed point is that over `1 + 0.9`, $135.81 or 13.58 shares each, and the hedged pair's lies past both rooms.
     #[test]
     fn test_priced_couplings_lower_a_correlated_pair_more_than_a_hedged_one() {
         let held = |couplings, second: Holding| {
@@ -1339,6 +1345,18 @@ mod tests {
                 .all(|cut| matches!(cut, Cut::Coupled { .. }))
         );
         assert_eq!(alike.cuts().len(), 2);
+        assert_eq!(
+            alike
+                .target()
+                .holdings()
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            [
+                Holding::Long(Shares::from_units(13_581_473)),
+                Holding::Long(Shares::from_units(13_581_474))
+            ]
+        );
         let declared = held(Couplings::Declared, whole(100));
         assert_eq!(units(&declared, "AAA"), 100_000_000);
         assert_eq!(
@@ -1400,19 +1418,13 @@ mod tests {
         );
     }
 
-    /// A name of no variance beside a coupled one keeps where its own field placed it, here the book's holding under a
-    /// field worth nothing, rather than being sold flat by a relaxation it carries no risk into.
+    /// A name of no variance beside a coupled one keeps where its own field placed it, the whole room rather than the
+    /// book's 20 shares, never moved by a relaxation it carries no risk into; the coupled name, alone in the
+    /// covariance, rests at its bare field of $258.048, 25.8048 shares.
     #[test]
     fn test_a_name_without_variance_keeps_its_own_placement() {
-        let variance = 2_500_000_000_i64;
-        let entries = (0..NAMES.len())
-            .flat_map(|row| {
-                (0..NAMES.len()).map(move |column| match (row, column) {
-                    (1, 1) => variance,
-                    _ => 0,
-                })
-            })
-            .collect();
+        let mut entries = vec![0; NAMES.len() * NAMES.len()];
+        entries[NAMES.len() + 1] = 2_500_000_000;
         let couplings = Couplings::Priced {
             covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), entries)
                 .unwrap(),
@@ -1428,7 +1440,10 @@ mod tests {
             [(symbol("AAA"), Position::from_units(20_000_000))],
         );
         let energy = energy(
-            &[("AAA", whole(100), 0, 0), ("BBB", whole(100), 10_000, 0)],
+            &[
+                ("AAA", whole(100), 10_000, 0),
+                ("BBB", whole(100), 10_000, 0),
+            ],
             couplings,
         );
         let solution = Solver::Quadratic.solve(&problem(
@@ -1439,8 +1454,13 @@ mod tests {
             &Venue::Unrestricted,
         ));
         assert_eq!(
-            solution.target().holdings().get(&symbol("AAA")),
-            Some(&whole(20))
+            solution
+                .target()
+                .holdings()
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            [whole(100), Holding::Long(Shares::from_units(25_804_800))]
         );
         assert!(matches!(
             solution.relaxation(),

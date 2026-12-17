@@ -93,7 +93,13 @@ fn test_each_session_reads_its_capped_share() {
         record(
             "2026-11-02 15:05:00",
             "target_decided",
-            r#"{"refused":"unpriced"}"#,
+            // A refused decision's whole payload, copied from the one `journal.rs` round-trips.
+            concat!(
+                r#"{"bar":"2026-10-07T14:05:01Z","trigger":{"kind":"read","symbol":"SPY","quote":12,"#,
+                r#""touch":{"unquoted":{"cause":"none_folded"}}},"#,
+                r#""latency":{"step_microseconds":2500,"read_lag_microseconds":40000},"stretch":null,"#,
+                r#""wanted":{"SPY":5000000},"solver":"clip","refused":{"unpriced":{"symbol":"SPY"}}}"#,
+            ),
         ),
         line("2026-11-02 21:00:00", "session_closed", None),
     ];

@@ -723,6 +723,7 @@ async fn trade(
         shipped.clone(),
         today,
         started,
+        close,
         &fills,
         async |journal, shipped, session| {
             session_journal(profile, Host::Trader, journal, shipped, session).await
@@ -994,14 +995,16 @@ async fn journal_viability<D: Decide>(
     }
 }
 
-/// What this run, started at `started`, carries into `today` from its earlier runs' records, as `read` merges this
-/// host's journal with the copies `shipped` lists, and where its coverage was read; a listing that failed reads this
-/// host's journal alone, and only a journal that did not read carries nothing and reads the coverage from `fills`.
+/// What this run, started at `started`, carries into `today`, closing at `close`, from its earlier runs' records, as
+/// `read` merges this host's journal with the copies `shipped` lists, and where its coverage was read; a listing that
+/// failed reads this host's journal alone, and only a journal that did not read carries nothing and reads the coverage
+/// from `fills`.
 async fn carry(
     journal: &Journal,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
     today: SessionDate,
     started: DateTime<Utc>,
+    close: DateTime<Utc>,
     fills: &[Fill],
     read: impl AsyncFn(
         &Journal,
@@ -1024,7 +1027,7 @@ async fn carry(
     };
     match lines.map_err(|refusal| refusal.to_string()) {
         Ok(lines) => {
-            let carried = carried(&lines.lines(), journal.run_id(), started);
+            let carried = carried(&lines.lines(), journal.run_id(), started, close);
             let coverage = CoverageRead::new(carried.coverage(), source);
             (carried, coverage)
         }
@@ -2553,6 +2556,7 @@ mod tests {
                 listed,
                 today,
                 started,
+                "2026-10-06T20:00:00Z".parse().unwrap(),
                 &[],
                 async |journal, listed, today| merged(journal, listed, today, &shipped).await,
             )
@@ -2597,6 +2601,7 @@ mod tests {
             unlisted(),
             today,
             started,
+            "2026-10-06T20:00:00Z".parse().unwrap(),
             &[],
             async |_, _, _| {
                 Err(SessionJournalRefusal::Local(std::io::Error::other(
@@ -2662,6 +2667,7 @@ mod tests {
             unlisted,
             today,
             started,
+            "2026-10-06T20:00:00Z".parse().unwrap(),
             &[],
             async |journal, listed, today| merged(journal, listed, today, &[]).await,
         )

@@ -162,21 +162,23 @@ impl Admitted {
 }
 
 /// The exposure-adding legs of a delta admitted as one decision: the shares each adds on the side its admission
-/// priced, and their summed net strictly above their floors summed in quadrature; built only by `admit_delta`, and never read back
-/// from a journal, so holding one proves the whole delta was priced.
+/// priced, and their summed net strictly above their floors summed in quadrature; built only by `admit_delta`, and
+/// never read back from a journal, so holding one proves the whole delta was priced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedDelta {
     legs: BTreeMap<Symbol, (Side, Shares)>,
     net: Cash,
-    floor: Cash,
+    quadrature_floor: Cash,
 }
 
-/// An admitted delta as journaled, which licenses nothing.
+/// An admitted delta as journaled, which licenses nothing; a record journaled as `floor` holds the floors summed
+/// linearly, as the rule stood before the quadrature one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdmittedDeltaRecord {
     legs: BTreeMap<Symbol, (Side, Shares)>,
     net: Cash,
-    floor: Cash,
+    #[serde(alias = "floor")]
+    quadrature_floor: Cash,
 }
 
 impl AdmittedDelta {
@@ -184,7 +186,7 @@ impl AdmittedDelta {
         AdmittedDeltaRecord {
             legs: self.legs.clone(),
             net: self.net,
-            floor: self.floor,
+            quadrature_floor: self.quadrature_floor,
         }
     }
 
@@ -198,8 +200,8 @@ impl AdmittedDelta {
     }
 
     /// The root of the summed squares of each leg's cost error per share times its shares, rounded down to the unit.
-    pub fn floor(&self) -> Cash {
-        self.floor
+    pub fn quadrature_floor(&self) -> Cash {
+        self.quadrature_floor
     }
 }
 
@@ -207,8 +209,17 @@ impl AdmittedDelta {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum DeltaRefusal {
-    #[error("a summed net of {} units is inside the quadrature floor of {} units", .net.units(), .floor.units())]
-    InsideFloor { net: Cash, floor: Cash },
+    /// A refusal journaled with `floor` holds the floors summed linearly, as the rule stood before the quadrature one.
+    #[error(
+        "a summed net of {} units is inside the quadrature floor of {} units",
+        .net.units(),
+        .quadrature_floor.units()
+    )]
+    InsideFloor {
+        net: Cash,
+        #[serde(alias = "floor")]
+        quadrature_floor: Cash,
+    },
     /// Two legs name `symbol`, which one licence entry cannot hold.
     #[error("{symbol} is named by two legs")]
     Repeated { symbol: Symbol },
@@ -223,7 +234,7 @@ pub enum DeltaRefusal {
 pub fn admit_delta<'a>(
     legs: impl IntoIterator<Item = (Shares, &'a Expected)>,
 ) -> Result<AdmittedDelta, DeltaRefusal> {
-    let mut summed_legs = BTreeMap::new();
+    let mut admitted_legs = BTreeMap::new();
     let (mut net, mut squared): (i128, u128) = (0, 0);
     for (shares, leg) in legs {
         let units = i128::from(shares.units());
@@ -237,7 +248,7 @@ pub fn admit_delta<'a>(
             .checked_mul(leg_floor.unsigned_abs())
             .and_then(|added| squared.checked_add(added))
             .ok_or(DeltaRefusal::BeyondRange)?;
-        if summed_legs
+        if admitted_legs
             .insert(leg.symbol().clone(), (leg.side(), shares))
             .is_some()
         {
@@ -247,15 +258,18 @@ pub fn admit_delta<'a>(
         }
     }
     // An integer net lies above the root exactly when it lies above the root's floor.
-    let floor = i128::try_from(squared.isqrt()).map_err(|_| DeltaRefusal::BeyondRange)?;
-    let (net, floor) = (Cash::from_units(net), Cash::from_units(floor));
-    match net > floor {
+    let root = u64::try_from(squared.isqrt()).expect("the root of a u128 fits 64 bits");
+    let (net, quadrature_floor) = (Cash::from_units(net), Cash::from_units(i128::from(root)));
+    match net > quadrature_floor {
         true => Ok(AdmittedDelta {
-            legs: summed_legs,
+            legs: admitted_legs,
             net,
-            floor,
+            quadrature_floor,
         }),
-        false => Err(DeltaRefusal::InsideFloor { net, floor }),
+        false => Err(DeltaRefusal::InsideFloor {
+            net,
+            quadrature_floor,
+        }),
     }
 }
 
@@ -408,7 +422,7 @@ mod tests {
         let shares = Shares::whole(10).unwrap();
         let both = admit_delta([(shares, &strong), (shares, &weak)]).unwrap();
         assert_eq!(
-            (both.net(), both.floor()),
+            (both.net(), both.quadrature_floor()),
             (
                 Cash::from_units(32_000_000_000),
                 Cash::from_units(4_341_635_636)
@@ -422,15 +436,47 @@ mod tests {
             admit_delta([(shares, &weak)]),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::from_units(2_000_000_000),
-                floor: Cash::from_units(3_070_000_000)
+                quadrature_floor: Cash::from_units(3_070_000_000)
             })
         );
         assert_eq!(
             admit_delta(std::iter::empty()),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::default(),
-                floor: Cash::default()
+                quadrature_floor: Cash::default()
             })
+        );
+    }
+
+    /// Ten million shares at a floor near $10 a share square past the integer range, refused rather than wrapped.
+    #[test]
+    fn test_a_delta_whose_floors_square_past_the_range_is_refused() {
+        let leg = expected(2_200, 49_999_000, 50_001_000, 1_000, 10_000_000);
+        assert!(leg.priced().floor().millionths() > 9_000_000, "{leg:?}");
+        assert_eq!(
+            admit_delta([(Shares::from_units(10_000_000_000_000), &leg)]),
+            Err(DeltaRefusal::BeyondRange)
+        );
+    }
+
+    /// A delta journaled before the quadrature rule, under `floor`, still reads, and one journaled now writes the
+    /// quadrature floor under its own key.
+    #[test]
+    fn test_a_delta_record_names_its_quadrature_floor() {
+        let legacy: AdmittedDeltaRecord =
+            serde_json::from_str(r#"{"legs":{},"net":"5","floor":"3"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"legs":{},"net":"5","quadrature_floor":"3"}"#
+        );
+        let refused: DeltaRefusal =
+            serde_json::from_str(r#"{"inside_floor":{"net":"2","floor":"3"}}"#).unwrap();
+        assert_eq!(
+            refused,
+            DeltaRefusal::InsideFloor {
+                net: Cash::from_units(2),
+                quadrature_floor: Cash::from_units(3)
+            }
         );
     }
 
@@ -444,7 +490,7 @@ mod tests {
             .into();
         let admitted = admit_delta(legs.iter().map(|leg| (shares, leg))).unwrap();
         assert_eq!(
-            (admitted.net(), admitted.floor()),
+            (admitted.net(), admitted.quadrature_floor()),
             (
                 Cash::from_units(6_000_000_000),
                 Cash::from_units(5_317_395_979)
@@ -454,7 +500,7 @@ mod tests {
             admit_delta(legs[..2].iter().map(|leg| (shares, leg))),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::from_units(4_000_000_000),
-                floor: Cash::from_units(4_341_635_636)
+                quadrature_floor: Cash::from_units(4_341_635_636)
             })
         );
     }
@@ -500,8 +546,8 @@ mod tests {
                 .map(|(shares, leg)| i128::from(shares.units()) * i128::from(leg.net().millionths()))
                 .sum();
             let floor = |delta: Result<AdmittedDelta, DeltaRefusal>| match delta {
-                Ok(admitted) => admitted.floor().units(),
-                Err(DeltaRefusal::InsideFloor { floor, .. }) => floor.units(),
+                Ok(admitted) => admitted.quadrature_floor().units(),
+                Err(DeltaRefusal::InsideFloor { quadrature_floor, .. }) => quadrature_floor.units(),
                 Err(DeltaRefusal::Repeated { .. } | DeltaRefusal::BeyondRange) => -1,
             };
             let forward = admit_delta(legs.iter().map(|(shares, leg)| (*shares, leg)));

@@ -945,7 +945,8 @@ mod tests {
     }
 
     /// A utility whose series jumps by its own price on one session, paired with one healthy utility, is explained
-    /// -1.07 of its variance and refused with that share; its peer is refitted alone, keeping its market fit.
+    /// -1.07 of its variance and refused with that share; its peer, explained 0.837 beside it, is refitted alone at
+    /// 0.835 on its market fit.
     #[test]
     fn test_a_name_its_factors_explain_far_below_nothing_is_refused() {
         let (mut periods, mut industries) = panel(120);
@@ -975,7 +976,18 @@ mod tests {
         );
         let peer = model.loading(&symbol("FFF")).unwrap();
         assert_eq!(peer.industry_loading(), Err(NoIndustryLoading::Alone));
-        assert!(peer.explained > 0.8, "{}", peer.explained);
+        let beside = CovarianceModel::fit_refusing(
+            &periods,
+            &placed(&industries),
+            at(1_000),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            [&beside, &model]
+                .map(|fitted| ExplainedShare::of(fitted.loadings[&symbol("FFF")].explained)),
+            [ExplainedShare(837_481), ExplainedShare(834_581)]
+        );
         assert_eq!(
             model
                 .loadings
@@ -983,6 +995,50 @@ mod tests {
                 .map(Symbol::as_str)
                 .collect::<Vec<_>>(),
             ["AAA", "BBB", "CCC", "DDD", "FFF"]
+        );
+    }
+
+    /// A utility jumping a dollar on the session a peer falls 60 cents is refused at -1.09, and the refit lifts that
+    /// peer from the 0.485 it was explained beside the broken name to 0.706, the drag the refit removes; the third,
+    /// healthy utility keeps its fit.
+    #[test]
+    fn test_refusing_a_broken_name_lifts_the_peer_it_dragged() {
+        let (mut periods, mut industries) = panel(120);
+        for raw in ["EEE", "FFF", "GGG"] {
+            industries.insert(symbol(raw), Industry::Utilities);
+        }
+        for (index, period) in periods.iter_mut().enumerate() {
+            let step = u64::try_from(index).unwrap();
+            let market = period.market.get();
+            let (rise, fall) = match index == 60 {
+                true => (1.0, -0.6),
+                false => (0.0, 0.0),
+            };
+            insert(period, "EEE", market + 0.004 * wobble(20, step) + rise);
+            insert(period, "FFF", market + 0.004 * wobble(21, step));
+            insert(period, "GGG", market + 0.004 * wobble(22, step) + fall);
+        }
+        let explained = |model: &CovarianceModel, raw: &str| {
+            model
+                .loadings
+                .get(&symbol(raw))
+                .map(|loading| ExplainedShare::of(loading.explained).millionths())
+        };
+        let beside = CovarianceModel::fit_refusing(
+            &periods,
+            &placed(&industries),
+            at(1_000),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let refitted = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+        assert_eq!(
+            ["EEE", "FFF", "GGG"].map(|raw| explained(&beside, raw)),
+            [Some(-1_090_538), Some(836_490), Some(484_595)]
+        );
+        assert_eq!(
+            ["EEE", "FFF", "GGG"].map(|raw| explained(&refitted, raw)),
+            [None, Some(838_942), Some(705_925)]
         );
     }
 
@@ -1577,8 +1633,8 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever jumps break a utility pair's series, every name the fit measures is explained at least
-        /// `LEAST_EXPLAINED` of its variance, and every name it refuses for its share was explained less.
+        /// Whatever jumps break a utility pair's series, the healthy names stay measured, every name the fit measures
+        /// is explained at least -1 of its variance, and every name it refuses for its share was explained less.
         #[test]
         fn property_every_measured_name_is_explained_at_least_the_least(
             jumps in proptest::collection::vec((0_usize..120, -0.9_f64..3.0, 0_usize..2), 0..4),
@@ -1599,8 +1655,15 @@ mod tests {
                 }
             }
             let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+            // The healthy names are always measured, and every name is either measured or refused.
+            let measured: Vec<&str> = model.loadings.keys().map(Symbol::as_str).collect();
+            prop_assert!(["AAA", "BBB", "CCC", "DDD"].iter().all(|raw| measured.contains(raw)), "{measured:?}");
+            let mut seen: Vec<&str> = measured.clone();
+            seen.extend(model.unmeasured.keys().map(Symbol::as_str));
+            seen.sort_unstable();
+            prop_assert_eq!(seen, ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]);
             for loading in model.loadings.values() {
-                prop_assert!(loading.explained >= LEAST_EXPLAINED, "{}", loading.explained);
+                prop_assert!(loading.explained >= -1.0, "{}", loading.explained);
             }
             for cause in model.unmeasured.values() {
                 match cause {
