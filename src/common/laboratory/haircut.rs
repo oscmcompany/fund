@@ -64,20 +64,23 @@ impl Haircut {
 
     /// Whether `standard_errors` from zero, in either direction, clears the bar.
     pub fn clears(self, standard_errors: f64, degrees_of_freedom: DegreesOfFreedom) -> bool {
-        standard_errors.abs() >= self.required_standard_errors(degrees_of_freedom)
+        student_tail(standard_errors.abs(), degrees_of_freedom) <= self.error_rate()
     }
 }
 
-/// The t beyond which Student's distribution puts `two_sided_tail` of its mass, split evenly between the tails.
+/// The mass Student's distribution puts beyond `statistic` in either direction.
+fn student_tail(statistic: f64, degrees_of_freedom: DegreesOfFreedom) -> f64 {
+    let freedom = degrees_of_freedom.value();
+    regularized_incomplete_beta(
+        freedom / (freedom + statistic * statistic),
+        freedom / 2.0,
+        0.5,
+    )
+}
+
+/// The least t beyond which Student's distribution puts at most `two_sided_tail` of its mass, so it clears its own bar.
 fn student_quantile(two_sided_tail: f64, degrees_of_freedom: DegreesOfFreedom) -> f64 {
-    let tail = |statistic: f64| {
-        let freedom = degrees_of_freedom.value();
-        regularized_incomplete_beta(
-            freedom / (freedom + statistic * statistic),
-            freedom / 2.0,
-            0.5,
-        )
-    };
+    let tail = |statistic: f64| student_tail(statistic, degrees_of_freedom);
     let mut upper = 1.0;
     while tail(upper) > two_sided_tail {
         upper *= 2.0;
@@ -90,7 +93,7 @@ fn student_quantile(two_sided_tail: f64, degrees_of_freedom: DegreesOfFreedom) -
             false => upper = middle,
         }
     }
-    0.5 * (lower + upper)
+    upper
 }
 
 /// I_x(a, b) by its continued fraction, taken on whichever side of the mean converges.
@@ -164,6 +167,7 @@ fn log_gamma(argument: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn freedom(value: f64) -> DegreesOfFreedom {
         DegreesOfFreedom::new(value).unwrap()
@@ -248,6 +252,22 @@ mod tests {
         assert!(haircut.clears(required, freedom(10.0)));
         assert!(!haircut.clears(2.2, freedom(10.0)));
         assert!(haircut.clears(2.2, freedom(1e9)));
+        assert!(haircut.clears(f64::INFINITY, freedom(10.0)));
+        assert!(!haircut.clears(f64::NAN, freedom(10.0)));
+    }
+
+    proptest! {
+        #[test]
+        fn test_clearing_by_tail_agrees_with_the_bar(
+            tests in 1u32..100_000,
+            degrees_of_freedom in 3.0f64..1e7,
+        ) {
+            let haircut = Haircut::new(NonZeroU32::new(tests).unwrap());
+            let freedom = freedom(degrees_of_freedom);
+            let required = haircut.required_standard_errors(freedom);
+            prop_assert!(haircut.clears(required, freedom));
+            prop_assert!(!haircut.clears(required * (1.0 - 1e-9), freedom));
+        }
     }
 
     #[test]
