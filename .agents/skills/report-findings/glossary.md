@@ -177,3 +177,17 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   size, an underserved gap, and a capability we hold.
 - **Arm** — one variant in a comparison (the model, the null, the trivial baseline), named with its parameters.
 - **Kill** — a direction declared refuted, scoped to exactly the conditions under which it failed.
+- **False-split rate** — how often a rule that cuts a sample into bins finds a cut when the bins are really the same;
+  the share of pure-noise samples it splits. **Good:** at or under the declared level, 5% here; a rule that splits
+  noise half the time is reading luck as structure.
+- **Haircut (Bonferroni)** — a stricter bar for a test that tried several candidates: the required separation grows
+  with the number of candidates so that the chance any one of them passes by luck stays at the declared level.
+  **Good:** a false-pass rate near the declared level, not far under it, which means the bar is costing power.
+- **Explained share** — the fraction of each name's daily return variance the covariance model's factors (market and
+  industry) account for, averaged over names; the rest is the name's own residual. **Good:** a third of variance
+  explained is typical for US equities; near zero means the factors carry nothing, and a negative value means a name's
+  data is broken (an unadjusted split, a stale close), never that the model is merely poor.
+- **Rotation null** — the same returns with each name's series shifted in time by its own offset, so every name keeps
+  its own distribution but no two names move on the same day; the model's explained share on these shifted panels is
+  what pure noise would score. **Good:** a real panel's share sits many null standard deviations above the rotations'
+  mean, and the null's spread is quoted beside the margin.
