@@ -11,6 +11,9 @@ use crate::common::market::{
 };
 use crate::common::monoid::Monoid;
 
+/// A dollar in `Cash` units, a millionth of a share at a millionth of a dollar.
+pub const CASH_PER_DOLLAR: i128 = PRICE_SCALE as i128 * SHARE_SCALE as i128;
+
 /// A signed amount of money in `DollarVolume` units, ticks × millionths of a share, so a fill's cash is exact.
 // Written as a decimal string, since serde's buffer for a tagged journal record cannot hold an i128.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

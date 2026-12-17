@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 
-use crate::common::book::Cash;
+use crate::common::book::{CASH_PER_DOLLAR, Cash};
 use crate::common::cost::PerShare;
-use crate::common::covariance::Covariance;
+use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE};
 use crate::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
 };
@@ -64,11 +64,30 @@ pub enum TemperatureRefusal {
     EquityNotPositive { equity: Cash },
 }
 
+/// An annualized Sharpe in whole hundredths, as the index's is read and a temperature takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct SharpeHundredths(i64);
+
+impl SharpeHundredths {
+    pub fn new(hundredths: i64) -> Self {
+        Self(hundredths)
+    }
+
+    pub fn hundredths(self) -> i64 {
+        self.0
+    }
+}
+
 impl Temperature {
-    /// The temperature at the target Sharpe, `index_sharpe_hundredths` plus the margin over it, and `equity`: a mean
+    /// The temperature at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean
     /// `m` and variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k`
     /// times the target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`; the same over any horizon.
-    pub fn derived(index_sharpe_hundredths: i64, equity: Cash) -> Result<Self, TemperatureRefusal> {
+    pub fn derived(
+        index_sharpe: SharpeHundredths,
+        equity: Cash,
+    ) -> Result<Self, TemperatureRefusal> {
+        let SharpeHundredths(index_sharpe_hundredths) = index_sharpe;
         // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
         let margin = (SHARPE_MARGIN_OVER_INDEX * 100.0).round() as i64;
         let target = index_sharpe_hundredths.checked_add(margin).ok_or(
@@ -113,16 +132,13 @@ impl Temperature {
 /// the input `Temperature::derived` adds the margin to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexSharpe {
-    hundredths: i64,
-    sessions: usize,
+    hundredths: SharpeHundredths,
     bars: DateTime<Utc>,
 }
 
 /// Why couplings were not priced at an index Sharpe, with both instants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "the index's bars through {bars} are not fresher than the covariance known at {covariance}"
-)]
+#[error("the index's bars through {bars} are older than the covariance known at {covariance}")]
 pub struct StaleIndex {
     bars: DateTime<Utc>,
     covariance: DateTime<Utc>,
@@ -132,25 +148,24 @@ impl IndexSharpe {
     /// `sharpe` rounded to the hundredth, its newest session's bar stamped at that session's regular close.
     pub fn read(sharpe: Sharpe, newest: SessionDate) -> Self {
         Self {
-            hundredths: (sharpe.annualized() * 100.0).round() as i64,
-            sessions: sharpe.sessions(),
+            hundredths: SharpeHundredths((sharpe.annualized() * 100.0).round() as i64),
             bars: newest.regular_close(),
         }
     }
 
-    pub fn hundredths(self) -> i64 {
+    pub fn hundredths(self) -> SharpeHundredths {
         self.hundredths
     }
 
-    /// The hundredths to price couplings at beside a covariance known at `covariance`, refused unless the bars are
-    /// strictly fresher, so the temperature never reads an index older than the risk it prices.
-    pub fn fresher_than(self, covariance: DateTime<Utc>) -> Result<i64, StaleIndex> {
-        match self.bars > covariance {
-            true => Ok(self.hundredths),
-            false => Err(StaleIndex {
+    /// The hundredths to price couplings at beside a covariance known at `covariance`, refused when the bars are older
+    /// than the covariance, so the temperature never reads an index older than the risk it prices.
+    pub fn no_older_than(self, covariance: DateTime<Utc>) -> Result<SharpeHundredths, StaleIndex> {
+        match self.bars < covariance {
+            true => Err(StaleIndex {
                 bars: self.bars,
                 covariance,
             }),
+            false => Ok(self.hundredths),
         }
     }
 }
@@ -172,7 +187,8 @@ pub struct NetBand(NetWidth);
 /// How wide a derived net band is, read off it for matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetWidth {
-    /// The error is too small for the band to bind before the largest limit, so the couplings alone price the net.
+    /// The error is too small for the band to bind before the largest limit, so the couplings price the net and only
+    /// the gross limit bounds it.
     Vanished,
     Bound(DollarLimit),
 }
@@ -186,10 +202,12 @@ pub struct NetBandRefusal {
 }
 
 impl NetBand {
-    /// The largest whole-dollar net worth `n` whose one-day variance under `error`, `n^2 x error / 10^12`, is at most
-    /// `daily_loss` squared, the loss floored to the dollar; it widens as the error shrinks and vanishes at zero.
+    /// The largest whole-dollar net worth `n` whose one-day variance under `error`, `n^2 x error / 10^12` with `10^12`
+    /// the squared-millionths scale, is at most `daily_loss` squared, the loss floored to the dollar; it widens as the
+    /// error shrinks and vanishes at zero.
     pub fn derived(daily_loss: DollarLimit, error: VarianceError) -> Result<Self, NetBandRefusal> {
-        const DOLLAR: u128 = 1_000_000_000_000;
+        const DOLLAR: u128 = CASH_PER_DOLLAR.unsigned_abs();
+        const SQUARED: u128 = SQUARED_RETURN_SCALE.unsigned_abs();
         let refused = NetBandRefusal { daily_loss, error };
         let Some(divisor) = std::num::NonZeroU128::new(u128::from(error.0)) else {
             return Ok(Self(NetWidth::Vanished));
@@ -198,8 +216,8 @@ impl NetBand {
         // `q = floor(loss^2 x 10^12 / error)`; past `u128` the band is past the largest limit too.
         let loss = daily_loss.units() / DOLLAR;
         let squared = loss * loss;
-        let whole = (squared / divisor).checked_mul(DOLLAR);
-        let part = squared % divisor * DOLLAR / divisor;
+        let whole = (squared / divisor).checked_mul(SQUARED);
+        let part = squared % divisor * SQUARED / divisor;
         let Some(bound) = whole.and_then(|whole| whole.checked_add(part)) else {
             return Ok(Self(NetWidth::Vanished));
         };
@@ -483,23 +501,23 @@ mod tests {
     #[test]
     fn test_the_temperature_is_derived_from_the_targets_and_the_equity() {
         let equity = Cash::from_units(20_000 * 1_000_000_000_000);
-        let temperature = Temperature::derived(50, equity).unwrap();
+        let temperature = Temperature::derived(SharpeHundredths(50), equity).unwrap();
         assert_eq!(
             (temperature.numerator(), temperature.denominator()),
             (6_250_000, 8_064_000_000_000_000)
         );
         assert_eq!(
-            Temperature::derived(-200, equity),
+            Temperature::derived(SharpeHundredths(-200), equity),
             Err(TemperatureRefusal::TargetNotPositive { hundredths: 0 })
         );
         assert_eq!(
-            Temperature::derived(i64::MAX - 200, equity),
+            Temperature::derived(SharpeHundredths(i64::MAX - 200), equity),
             Err(TemperatureRefusal::TargetBeyondRange {
                 hundredths: i64::MAX
             })
         );
         assert_eq!(
-            Temperature::derived(50, Cash::from_units(999_999)),
+            Temperature::derived(SharpeHundredths(50), Cash::from_units(999_999)),
             Err(TemperatureRefusal::EquityNotPositive {
                 equity: Cash::from_units(999_999)
             })
@@ -557,7 +575,9 @@ mod tests {
     #[test]
     fn test_priced_couplings_must_cover_every_field() {
         let covariance = Covariance::new(vec![symbol("BBB")], vec![1]).unwrap();
-        let temperature = Temperature::derived(50, Cash::from_units(1_000_000_000_000)).unwrap();
+        let temperature =
+            Temperature::derived(SharpeHundredths(50), Cash::from_units(1_000_000_000_000))
+                .unwrap();
         let net = super::fixtures::band(1);
         assert_eq!(
             Energy::assemble([
@@ -613,6 +633,14 @@ mod tests {
                 .map(NetBand::width),
             Ok(NetWidth::Vanished)
         );
+        assert_eq!(
+            NetBand::derived(
+                largest,
+                VarianceError::from_squared_millionths(100_000_000_000)
+            )
+            .map(NetBand::width),
+            Ok(NetWidth::Vanished)
+        );
     }
 
     /// A band's width in dollars, the vanished one widest and a refused one none.
@@ -639,41 +667,45 @@ mod tests {
             };
             proptest::prop_assert!(width(band(smaller)) >= width(band(larger)));
             proptest::prop_assert_eq!(band(0), Ok(NetWidth::Vanished));
+            let within = |net: u128| {
+                net.checked_mul(net)
+                    .and_then(|squared| squared.checked_mul(u128::from(larger)))
+                    .is_some_and(|variance| variance <= loss * loss * 1_000_000_000_000)
+            };
             match band(larger) {
                 Ok(NetWidth::Bound(limit)) => {
                     let net = limit.units() / 1_000_000_000_000;
-                    let within = |net: u128| {
-                        net.checked_mul(net)
-                            .and_then(|squared| squared.checked_mul(u128::from(larger)))
-                            .is_some_and(|variance| variance <= loss * loss * 1_000_000_000_000)
-                    };
                     proptest::prop_assert!(within(net));
                     proptest::prop_assert!(!within(net + 1));
                 }
-                Ok(NetWidth::Vanished) | Err(_) => {}
+                // Within these losses only no error at all leaves the band past the largest limit.
+                Ok(NetWidth::Vanished) => proptest::prop_assert_eq!(larger, 0),
+                Err(_) => proptest::prop_assert!(!within(1)),
             }
         }
     }
 
-    /// Couplings are priced only at bars strictly fresher than the covariance, and the refusal names both instants.
+    /// Couplings are priced at bars read through the covariance's own close or later, and refused at bars older than
+    /// it, the refusal naming both instants.
     #[test]
-    fn test_an_index_sharpe_no_fresher_than_the_covariance_is_refused() {
+    fn test_an_index_sharpe_older_than_the_covariance_is_refused() {
         let close: DateTime<Utc> = "2027-07-01T20:00:00Z".parse().unwrap();
         let read = IndexSharpe {
-            hundredths: 123,
-            sessions: 60,
+            hundredths: SharpeHundredths(123),
             bars: close,
         };
-        assert_eq!(read.hundredths(), 123);
+        assert_eq!(read.hundredths(), SharpeHundredths(123));
+        assert_eq!(read.no_older_than(close), Ok(SharpeHundredths(123)));
         assert_eq!(
-            read.fresher_than(close - chrono::TimeDelta::seconds(1)),
-            Ok(123)
+            read.no_older_than(close - chrono::TimeDelta::seconds(1)),
+            Ok(SharpeHundredths(123))
         );
+        let newer = close + chrono::TimeDelta::seconds(1);
         assert_eq!(
-            read.fresher_than(close),
+            read.no_older_than(newer),
             Err(StaleIndex {
                 bars: close,
-                covariance: close
+                covariance: newer
             })
         );
     }

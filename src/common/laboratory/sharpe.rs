@@ -775,7 +775,8 @@ mod tests {
         assert!((readings[3].unwrap() + 0.0025062656641604).abs() < 1e-12);
     }
 
-    /// Shipped sessions 1 and 3 fetch closes 0 and 2 too, so neither the first nor the one after a gap goes unmeasured.
+    /// Shipped sessions 1 and 3 fetch closes 0 and 2 too, so neither the first nor the one after a gap goes unmeasured,
+    /// and shipped session 5, which has no bar, is kept unmeasured rather than dropped.
     #[test]
     fn test_a_shipped_session_s_return_reads_the_close_before_it() {
         let spy = Symbol::new("SPY").unwrap();
@@ -790,12 +791,20 @@ mod tests {
             SessionRange::new(session(0), session(6)).unwrap(),
         )
         .unwrap();
-        let shipped = [session(1), session(3)];
+        let shipped = [session(1), session(3), session(5)];
         let fetched = index_sessions(&shipped, &calendar);
         assert_eq!(
             fetched,
-            vec![session(0), session(1), session(2), session(3)]
+            vec![
+                session(0),
+                session(1),
+                session(2),
+                session(3),
+                session(4),
+                session(5)
+            ]
         );
+        assert_eq!(index_sessions(&[session(0)], &calendar), vec![session(0)]);
         let bars: BTreeMap<SessionDate, Partition<TradeBar>> = [400.0, 404.0, 402.0, 399.0]
             .into_iter()
             .zip(&fetched)
@@ -806,16 +815,13 @@ mod tests {
             .collect();
         let returns = index_returns(&bars, &spy, &calendar)
             .unwrap()
-            .restricted_to(&shipped.into_iter().collect());
+            .over(&shipped.into_iter().collect());
         let sessions: Vec<SessionDate> = returns.readings().keys().copied().collect();
-        assert_eq!(sessions, vec![session(1), session(3)]);
-        let readings: Vec<f64> = returns
-            .readings()
-            .values()
-            .map(|reading| reading.unwrap())
-            .collect();
-        assert!((readings[0] - 0.01).abs() < 1e-12);
-        assert!((readings[1] + 0.007462686567164).abs() < 1e-12);
+        assert_eq!(sessions, vec![session(1), session(3), session(5)]);
+        let readings: Vec<Option<f64>> = returns.readings().values().copied().collect();
+        assert!((readings[0].unwrap() - 0.01).abs() < 1e-12);
+        assert!((readings[1].unwrap() + 0.007462686567164).abs() < 1e-12);
+        assert_eq!(readings[2], None);
     }
 
     /// Only a listed file is fetched: session 1 under both providers in order, session 2 under Alpaca alone, and

@@ -300,8 +300,8 @@ impl Decided {
         self.forecast
     }
 
-    /// The decision without the entries whose candidate does not clear its own floor, which a roll never blends, so a
-    /// roll trades only what each decision would trade alone.
+    /// The decision without the entries whose candidate does not clear its own floor, so a roll offers the delta only
+    /// what each decision cleared alone; this is the declared-couplings reading, to revisit at the priced switch.
     fn clearing(&self) -> Self {
         let mut cleared = self.clone();
         cleared.wants.retain(|_, want| match want {
@@ -1258,6 +1258,15 @@ mod tests {
             let decided = Decided::flat()
                 .enter(&book, symbol("AAA"), Shares::whole(9).unwrap(), expected)
                 .unwrap();
+            // The strategy wants the entry either way, so a flat target is the solve's, never a missing want.
+            assert!(
+                matches!(decided.wants()[&symbol("AAA")], Want::Enter { .. }),
+                "{decided:?}"
+            );
+            assert_eq!(
+                Energy::of(&decided).clears(&symbol("AAA")),
+                imbalance == 1.0
+            );
             let problem = formulate(
                 &limits,
                 SessionPhase::Open {
@@ -1288,7 +1297,8 @@ mod tests {
     }
 
     /// A roll from an admitted entry into a candidate inside its floor blends the entry toward flat, 49.950050 of its
-    /// 99.900099 shares at half progress, as it did before inside-floor candidates were passed to the solve.
+    /// 99.900099 shares at half progress, as it did before inside-floor candidates were passed to the solve, and a roll
+    /// the other way blends flat toward the entry, 49.950049 shares; either way the admitted candidate licenses it.
     #[test]
     fn test_a_roll_does_not_blend_an_inside_floor_candidate() {
         use crate::common::decision::assessed;
@@ -1311,18 +1321,34 @@ mod tests {
                 )
                 .unwrap()
         };
-        let rolled = roll_decided(
-            &decided(1.0),
-            &decided(0.1),
-            &Book::default(),
-            Progress::new(500_000).unwrap(),
+        let rolled = |from: f64, to: f64| {
+            let rolled = roll_decided(
+                &decided(from),
+                &decided(to),
+                &Book::default(),
+                Progress::new(500_000).unwrap(),
+            );
+            match rolled.wants()[&symbol("AAA")].clone() {
+                Want::Enter { holding, expected } => (holding, expected),
+                other @ (Want::Keep(_) | Want::Exercise { .. }) => panic!("{other:?}"),
+            }
+        };
+        let Want::Enter {
+            expected: admitted, ..
+        } = decided(1.0).wants()[&symbol("AAA")].clone()
+        else {
+            panic!("an entry");
+        };
+        assert_eq!(
+            rolled(1.0, 0.1),
+            (
+                Holding::Long(Shares::from_units(49_950_050)),
+                admitted.clone()
+            )
         );
-        assert!(
-            matches!(
-                rolled.wants()[&symbol("AAA")],
-                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(49_950_050))
-            ),
-            "{rolled:?}"
+        assert_eq!(
+            rolled(0.1, 1.0),
+            (Holding::Long(Shares::from_units(49_950_049)), admitted)
         );
     }
 

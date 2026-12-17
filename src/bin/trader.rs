@@ -34,8 +34,8 @@ use fund::common::laboratory::experiment::SourceDigest;
 use fund::common::laboratory::risk_free::{AnnualYield, MAXIMUM_YIELD_AGE_DAYS, daily_rates};
 use fund::common::laboratory::series::Series;
 use fund::common::laboratory::sharpe::{
-    INDEX, INDEX_PROVIDERS, IndexReadRefusal, MINIMUM_SESSIONS, SharpeRefusal, index_bars,
-    index_files, index_returns, index_sessions,
+    INDEX, INDEX_PROVIDERS, IndexReadRefusal, index_bars, index_files, index_returns,
+    index_sessions,
 };
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -717,9 +717,10 @@ async fn trade(
     );
     // A run after another run's opening or decision resumes the session from the records the earlier runs journaled,
     // read beside any copy a replaced host shipped.
+    let shipped = shipped_sessions(profile, Host::Trader).await;
     let (carried, coverage) = carry(
         journal,
-        shipped_sessions(profile, Host::Trader).await,
+        shipped.clone(),
         today,
         started,
         &fills,
@@ -728,7 +729,7 @@ async fn trade(
         },
     )
     .await;
-    journal_index_sharpe(profile, archive, &rest, today, journal).await;
+    journal_index_sharpe(&shipped, archive, &rest, today, journal).await;
     // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
     // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
     let tape = Arc::new(StreamedTape::new(open));
@@ -1285,19 +1286,23 @@ async fn journal_live_record(
 /// daily bars and the 3-month Treasury rate as the live record reads them; a refusal is journaled and warned of but
 /// never fails the run, since under declared couplings no temperature is priced.
 async fn journal_index_sharpe(
-    profile: &Bucket,
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
     archive: &Bucket,
     rest: &Alpaca,
     today: SessionDate,
     journal: &mut Journal,
 ) {
     let (reading, yields) =
-        read_index_sharpe(profile, archive, rest, today, journal.directory()).await;
+        read_index_sharpe(shipped, archive, rest, today, journal.directory()).await;
     match &reading {
         IndexSharpeReading::Read(read) => {
-            tracing::info!(hundredths = read.hundredths(), "Index Sharpe read");
+            tracing::info!(
+                hundredths = read.hundredths().hundredths(),
+                "Index Sharpe read"
+            );
         }
         IndexSharpeReading::SessionsUnlisted { .. }
+        | IndexSharpeReading::NoSessions
         | IndexSharpeReading::CalendarUnread { .. }
         | IndexSharpeReading::IndexUnread { .. }
         | IndexSharpeReading::RiskFreeUnread { .. }
@@ -1315,15 +1320,16 @@ async fn journal_index_sharpe(
 /// The index's Sharpe over the sessions traded before `today`, with the digest of the yields response kept in
 /// `records`; the calendar is read back to the first of them, so each session's previous close is on it.
 async fn read_index_sharpe(
-    profile: &Bucket,
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
     archive: &Bucket,
     rest: &Alpaca,
     today: SessionDate,
     records: &std::path::Path,
 ) -> (IndexSharpeReading, Option<SourceDigest>) {
-    let sessions: Vec<SessionDate> = match shipped_sessions(profile, Host::Trader).await {
+    let sessions: Vec<SessionDate> = match shipped {
         Ok(shipped) => shipped
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|session| *session < today)
             .collect(),
         Err(error) => {
@@ -1332,20 +1338,13 @@ async fn read_index_sharpe(
         }
     };
     let Some(first) = sessions.first() else {
-        let cause = SharpeRefusal::TooFewSessions {
-            count: 0,
-            minimum: MINIMUM_SESSIONS,
-        };
-        return (IndexSharpeReading::Refused { cause }, None);
+        return (IndexSharpeReading::NoSessions, None);
     };
     let range =
         SessionRange::single(today).reaching_back_to(first.plus_calendar_days(-CALENDAR_DAYS_BACK));
     let calendar = match rest.calendar(range).await {
         Ok(calendar) => calendar,
-        Err(error) => {
-            let cause = error.to_string();
-            return (IndexSharpeReading::CalendarUnread { cause }, None);
-        }
+        Err(cause) => return (IndexSharpeReading::CalendarUnread { cause }, None),
     };
     let index = match index_series(archive, &sessions, &calendar).await {
         Ok(index) => index,
@@ -1450,7 +1449,7 @@ async fn index_series(
     }
     let shipped = sessions.iter().copied().collect();
     index_returns(&bars, &symbol, calendar)
-        .map(|returns| returns.restricted_to(&shipped))
+        .map(|returns| returns.over(&shipped))
         .map_err(IndexUnread::Series)
 }
 

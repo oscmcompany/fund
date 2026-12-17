@@ -146,6 +146,37 @@ fn held_want(decided: Decided, book: &Book, symbol: &Symbol, opened: &Opened) ->
     }
 }
 
+/// What a name is on a read's side: held and opened by this strategy, held but never opened, opened but not yet held,
+/// or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnSide {
+    Opened(Shares),
+    Unopened,
+    Resting,
+    Unheld,
+}
+
+impl OnSide {
+    fn of(book: &Book, symbol: &Symbol, opened: Option<&Opened>, side: Side) -> Self {
+        let opened = opened.filter(|opened| opened.side() == side);
+        match (holds_on(book.position(symbol), side), opened) {
+            (true, Some(opened)) => Self::Opened(opened.shares()),
+            (true, None) => Self::Unopened,
+            (false, Some(_)) => Self::Resting,
+            (false, None) => Self::Unheld,
+        }
+    }
+}
+
+/// What licenses an entry: its candidate admitted alone, or only the whole delta's admission, beside a resting
+/// admitted entry on its side or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Licence {
+    Alone,
+    Delta,
+    DeltaBesideResting,
+}
+
 /// Why a read entered nothing, by kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unentered {
@@ -221,18 +252,17 @@ impl Forecasting {
         let floor = expected.priced().floor();
         let symbol = read.symbol().clone();
         let until = Until::from(read.at(), self.horizon);
-        // Only a holding the book has renews, topping up to the entered size under the fresh admission; an entry left
-        // unfilled enters again under it.
-        let held_on_side = holds_on(decision.book.position(&symbol), expected.side());
-        let open_on_side = held_on_side
-            && self
-                .open
-                .get(&symbol)
-                .is_some_and(|opened| opened.side() == expected.side());
-        let cleared = match (expected.clone().admit(), open_on_side, held_on_side) {
-            (Ok(_), true, _) => {
+        let on_side = OnSide::of(
+            decision.book,
+            &symbol,
+            self.open.get(&symbol),
+            expected.side(),
+        );
+        let licence = match (expected.clone().admit(), on_side) {
+            // Only a holding the book has renews, topping up to the entered size under the fresh admission.
+            (Ok(_), OnSide::Opened(shares)) => {
                 let opened = Opened::ToppingUp {
-                    shares: self.open[&symbol].shares(),
+                    shares,
                     expected,
                     until,
                 };
@@ -241,18 +271,25 @@ impl Forecasting {
                 return renewed.priced(floor);
             }
             // On a held name a field inside its floor would keep the book where it is rather than let it go.
-            (Err(AdmissionRefusal::InsideFloor { .. }), _, true) => {
+            (Err(AdmissionRefusal::InsideFloor { .. }), OnSide::Opened(_) | OnSide::Unopened) => {
                 self.unentered.add(Unentered::Declined);
                 return decided.priced(floor);
             }
-            (Err(AdmissionRefusal::OutOfRange(_)), _, _) => {
+            (
+                Err(AdmissionRefusal::OutOfRange(_)),
+                OnSide::Opened(_) | OnSide::Unopened | OnSide::Resting | OnSide::Unheld,
+            ) => {
                 self.unentered.add(Unentered::Declined);
                 return decided;
             }
-            (Ok(_), false, _) => true,
-            (Err(AdmissionRefusal::InsideFloor { .. }), _, false) => {
+            (Ok(_), OnSide::Unopened | OnSide::Resting | OnSide::Unheld) => Licence::Alone,
+            (Err(AdmissionRefusal::InsideFloor { .. }), OnSide::Resting) => {
                 self.unentered.add(Unentered::Declined);
-                false
+                Licence::DeltaBesideResting
+            }
+            (Err(AdmissionRefusal::InsideFloor { .. }), OnSide::Unheld) => {
+                self.unentered.add(Unentered::Declined);
+                Licence::Delta
             }
         };
         let touch = read
@@ -273,8 +310,9 @@ impl Forecasting {
             })
             .filter(|shares| !shares.is_zero());
         let Some(shares) = shares else {
-            if cleared {
-                self.unentered.add(Unentered::Unsized);
+            match licence {
+                Licence::Alone => self.unentered.add(Unentered::Unsized),
+                Licence::Delta | Licence::DeltaBesideResting => {}
             }
             return decided.priced(floor);
         };
@@ -283,19 +321,24 @@ impl Forecasting {
             .enter(decision.book, symbol.clone(), shares, expected.clone())
         {
             Ok(entered) => {
-                self.open.insert(
-                    symbol,
-                    Opened::ToppingUp {
-                        shares,
-                        expected,
-                        until,
-                    },
-                );
+                let opened = Opened::ToppingUp {
+                    shares,
+                    expected,
+                    until,
+                };
+                // An entry only the delta licenses leaves a resting admitted entry on its side as it is.
+                match licence {
+                    Licence::Alone | Licence::Delta => {
+                        self.open.insert(symbol, opened);
+                    }
+                    Licence::DeltaBesideResting => {}
+                }
                 entered
             }
             Err(_) => {
-                if cleared {
-                    self.unentered.add(Unentered::Refused);
+                match licence {
+                    Licence::Alone => self.unentered.add(Unentered::Refused),
+                    Licence::Delta | Licence::DeltaBesideResting => {}
                 }
                 decided.priced(floor)
             }
@@ -532,6 +575,83 @@ mod tests {
         assert_eq!(strategy.unentered().total(), 1);
         let later = on_read(&mut strategy, &held, "BBB", 2, 0.0);
         assert!(!later.wants().contains_key(&symbol("AAA")), "{later:?}");
+    }
+
+    /// A read inside the floor on a name whose admitted entry is still resting leaves that entry's record alone, so a
+    /// late fill is kept to the admitted horizon and let go there, never held to one no admission set.
+    #[test]
+    fn test_an_inside_floor_read_leaves_a_resting_admitted_entry_s_horizon() {
+        let mut strategy = forecasting();
+        on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
+        let inside = on_read(&mut strategy, &book(&[]), "AAA", 30, 0.1);
+        assert!(
+            matches!(inside.wants()[&symbol("AAA")], Want::Enter { .. }),
+            "{inside:?}"
+        );
+        let filled = book(&[("AAA", 99_900_099)]);
+        let kept = on_read(&mut strategy, &filled, "BBB", 40, 0.0);
+        assert_eq!(
+            kept.wants()[&symbol("AAA")],
+            Want::Keep(Holding::Long(Shares::from_units(99_900_099)))
+        );
+        let entered_at = read("AAA", 0, 1.0).at();
+        assert_eq!(
+            strategy.held(),
+            Held(BTreeMap::from([(
+                symbol("AAA"),
+                HeldToHorizon {
+                    side: Side::Buy,
+                    shares: Shares::from_units(99_900_099),
+                    until: Until::Instant(entered_at + TimeDelta::seconds(60)),
+                }
+            )]))
+        );
+        let expired = on_read(&mut strategy, &filled, "BBB", 60, 0.0);
+        assert!(!expired.wants().contains_key(&symbol("AAA")), "{expired:?}");
+    }
+
+    /// An inside-floor buy against a short is refused by the book, which counts the read once, as declined, and never
+    /// as refused, since no admission licensed it.
+    #[test]
+    fn test_an_inside_floor_read_against_an_opposing_holding_counts_once() {
+        let mut strategy = forecasting();
+        let opposed = on_read(&mut strategy, &book(&[("AAA", -50_000_000)]), "AAA", 1, 0.1);
+        assert_eq!(opposed.tally().floor().unwrap().candidates().get(), 1);
+        assert_eq!(
+            strategy.unentered().counts().keys().collect::<Vec<_>>(),
+            [&Unentered::Declined]
+        );
+        assert_eq!(strategy.unentered().total(), 1);
+    }
+
+    /// An entry's field is its forecast net plus the entry cost, floored at nothing, and its transition the entry cost
+    /// plus the floor: a read whose net falls 0.8 cents short of its entry cost pulls with no value, and one netting
+    /// 0.01 cents, inside its 0.0214-cent floor, pulls 1.01 cents and pays 1.0214 cents to enter.
+    #[test]
+    fn test_an_entry_s_energy_prices_its_net_and_its_transition() {
+        use crate::common::cost::PerShare;
+        use crate::common::energy::{Energy, Pull};
+        let energy = |imbalance: f64| {
+            let decided = on_read(&mut forecasting(), &book(&[]), "AAA", 1, imbalance);
+            assert!(
+                matches!(decided.wants()[&symbol("AAA")], Want::Enter { .. }),
+                "{decided:?}"
+            );
+            let energy = Energy::of(&decided);
+            (
+                energy.fields()[&symbol("AAA")].pull(),
+                energy.transition(&symbol("AAA")),
+            )
+        };
+        let per_share = |millionths| PerShare::from_millionths(millionths).unwrap();
+        assert_eq!(
+            energy(0.01),
+            (Pull::Priced(PerShare::ZERO), per_share(10_214))
+        );
+        assert_eq!(
+            energy(0.1005),
+            (Pull::Priced(per_share(10_100)), per_share(10_214))
+        );
     }
 
     /// An entry the book never filled is not renewed by the next admission on its side, which enters again.

@@ -884,7 +884,7 @@ mod tests {
     use crate::common::book::Book;
     use crate::common::cost::PerShare;
     use crate::common::energy::fixtures::{band, field, held};
-    use crate::common::energy::{Couplings, Energy, Temperature, Term};
+    use crate::common::energy::{Couplings, Energy, SharpeHundredths, Temperature, Term};
     use crate::common::fold::halt::HaltSignal;
     use crate::common::guard::{Tradability, TradabilityRead};
     use crate::common::market::Shares;
@@ -979,7 +979,11 @@ mod tests {
     fn priced(correlation: i64, net: i128) -> Couplings {
         Couplings::Priced {
             covariance: covariance(correlation),
-            temperature: Temperature::derived(50, Cash::from_units(20_000 * DOLLAR)).unwrap(),
+            temperature: Temperature::derived(
+                SharpeHundredths::new(50),
+                Cash::from_units(20_000 * DOLLAR),
+            )
+            .unwrap(),
             net: band(net),
         }
     }
@@ -1126,7 +1130,11 @@ mod tests {
     fn test_a_relax_past_the_integer_range_adds_no_exposure() {
         let couplings = Couplings::Priced {
             covariance: covariance(50),
-            temperature: Temperature::derived(50, Cash::from_units(i128::MAX)).unwrap(),
+            temperature: Temperature::derived(
+                SharpeHundredths::new(50),
+                Cash::from_units(i128::MAX),
+            )
+            .unwrap(),
             net: band(100_000),
         };
         let energy = energy(&[("AAA", whole(10), 10_000, 0)], couplings);
@@ -1354,7 +1362,11 @@ mod tests {
     fn test_a_relaxation_stopped_by_the_cap_is_journaled_capped() {
         let couplings = Couplings::Priced {
             covariance: covariance(90),
-            temperature: Temperature::derived(2_000, Cash::from_units(20_000 * DOLLAR)).unwrap(),
+            temperature: Temperature::derived(
+                SharpeHundredths::new(2_000),
+                Cash::from_units(20_000 * DOLLAR),
+            )
+            .unwrap(),
             net: band(100_000),
         };
         let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
@@ -1792,7 +1804,7 @@ mod tests {
             prop_assert_eq!(&with, &without);
             let zero = Couplings::Priced {
                 covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), vec![0; 16]).unwrap(),
-                temperature: Temperature::derived(50, Cash::from_units(20_000 * DOLLAR)).unwrap(),
+                temperature: Temperature::derived(SharpeHundredths::new(50), Cash::from_units(20_000 * DOLLAR)).unwrap(),
                 net: band(1_000_000),
             };
             let declared = solve(assemble(with_couplings(Couplings::Declared)));

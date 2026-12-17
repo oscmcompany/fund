@@ -24,7 +24,7 @@ const SHARED_OBSERVATIONS: usize = 4;
 const RETURN_SCALE: f64 = 1_000_000.0;
 
 /// A covariance entry's units in one squared return, which a dollar variance divides out.
-const SQUARED_RETURN_SCALE: i128 = 1_000_000_000_000;
+pub const SQUARED_RETURN_SCALE: i128 = 1_000_000_000_000;
 
 /// One period's returns, known at `known_at`: the market's and each name's that traded through it.
 #[derive(Debug, Clone, PartialEq)]

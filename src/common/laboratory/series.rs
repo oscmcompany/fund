@@ -41,13 +41,12 @@ impl Series {
         &self.readings
     }
 
-    /// The readings of `sessions` alone, so a reading fetched only to measure its neighbour is left out.
-    pub fn restricted_to(&self, sessions: &BTreeSet<SessionDate>) -> Self {
-        let readings = self
-            .readings
+    /// The readings of exactly `sessions`: a reading fetched only to measure its neighbour is left out, and a session
+    /// with no reading is kept unmeasured.
+    pub fn over(&self, sessions: &BTreeSet<SessionDate>) -> Self {
+        let readings = sessions
             .iter()
-            .filter(|(session, _)| sessions.contains(session))
-            .map(|(session, reading)| (*session, *reading))
+            .map(|session| (*session, self.readings.get(session).copied().flatten()))
             .collect();
         Self { readings }
     }
