@@ -1,6 +1,6 @@
 ---
 name: review-changes
-description: Antagonistic review of a pull request, branch, worktree, or uncommitted diff in oscmcompany/fund, reported as Overview, Functionality, Architecture (with its organic alignment), Fixes and a graded Summary, then optionally written as a handoff under .scratchpad/ for another session to land as one change.
+description: Antagonistic review of a pull request, branch, worktree, or uncommitted diff in oscmcompany/fund, reported as Overview, Functionality, Architecture (with its organic alignment), Fixes, Recommendations and a graded Summary, then optionally written as a handoff under .scratchpad/ for another session to land as one change.
 ---
 
 # review-changes
@@ -102,23 +102,28 @@ picks the recipient.
 
 ## Reply shape
 
-No heading in the reply; the five labels are bold lines.
+No heading in the reply; the six labels are bold lines, each a paragraph of two or three sentences except Overview
+and Summary.
 
 - **Overview**: one line, what the change is and the branch or pull request it targets; the bot state if pull
   request reviews are pending.
 - **Functionality**: two or three sentences on intent and what now happens that did not before.
 - **Architecture**: two or three sentences on the structure, then a short paragraph on how it is and is not
   organic: which values are settings that the thesis says should be outputs, which state is stored that the
-  records could derive, and what the change moves toward or away from. A finding that is a redesign rather than
-  a fix is named here, not under Fixes.
-- **Fixes**: one bullet per finding, one sentence each, highlighting the relevant functions, types, or modules
-  without spelling out `path:~line` (name a file only when needed to disambiguate; exact paths and line numbers
-  belong in the handoff, not the conversation reply). Order bugs first, then type and rule violations, then
-  refactors; when reviewing a pull request, list open threads and actionable review-body or pull request comment
-  items with one bullet each saying valid, answered by which commit, or wrong, and never repeat in new findings
-  anything a reviewer or bot already posted. Every finding here folds into the active change; when one seems to
-  merit a separate pull request or a plan item instead, say so in the Summary as an option and let the user
-  decide.
+  records could derive, and what the change moves toward or away from. Describe here; a proposed redesign goes
+  under Recommendations.
+- **Fixes**: two or three sentences naming the notable errors worth addressing, bugs first, then type and rule
+  violations, highlighting the relevant functions, types, or modules without spelling out `path:~line` (name a
+  file only when needed to disambiguate; exact paths, line numbers and the lesser findings belong in the
+  handoff, not the conversation reply). When reviewing a pull request, add one sentence tallying the open
+  threads and actionable review-body or pull request comment items as valid, answered or wrong, and never repeat
+  in new findings anything a reviewer or bot already posted. Every finding here folds into the active change;
+  when one seems to merit a separate pull request or a plan item instead, say so in the Summary as an option and
+  let the user decide.
+- **Recommendations**: two or three sentences on what would take the design from good to great: a redesign the
+  architecture pass surfaced, a setting that could become an output, state that could be derived, a seam that
+  could be simpler. Nothing here is an error; an error is a Fix. Each is a proposal the user picks or declines,
+  so say what the change would be and what it buys, not that it is required.
 - **Summary**: a grade from `ship`, `ship after fixes` or `rework`; the effort as a count of changes and rough
   hours; one sentence of why.
 
@@ -151,7 +156,7 @@ or checks are failing.>
 
 ## Open threads and review comments (answer each)
 <one item per open thread or actionable review-body/pull request comment: valid and what fixes it, answered by
-which commit, or wrong and why; omit when none>
+which commit, or wrong and why; the reply gave only the tally, so every item is listed here; omit when none>
 
 ## Bugs (fix, with a reproducing test each)
 <numbered, bold label, the mechanism with `path ~line`, the consequence, the recommended fix>
@@ -162,9 +167,14 @@ which commit, or wrong and why; omit when none>
 ## Refactors (fix in the same change)
 <bulleted, same form; omit when none>
 
+## Recommendations (land only those the user picks)
+<bulleted, same form, each marked picked or declined once the user has chosen; omit when none>
+
 ## Summary
 <the grade, the effort and the one sentence from the reply>
 ```
 
-The handoff is the long form of the reply: the same findings, each with its mechanism, consequence, exact
-`path ~line`, and recommended fix, and nothing the reply did not name.
+The handoff is the long form of the reply: every finding the review verified, each with its mechanism,
+consequence, exact `path ~line`, and recommended fix. The reply names only the notable fixes and the thread
+tally, so the handoff holds findings the reply did not name, but never a finding the review did not verify, and
+its Recommendations section carries only what the reply's Recommendations proposed.
