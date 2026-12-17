@@ -399,6 +399,18 @@ fn greater_separation(
 /// The normal's 5% two-sided point in millionths of a standard error, below every Bonferroni bar on Student's t.
 const LEAST_BAR: u128 = 1_959_963;
 
+/// Whether `difference` passes `haircut`'s bar rounded up to whole millionths of `combined_error`, a nonzero error.
+fn clears_rounded_up(
+    haircut: Haircut,
+    difference: u128,
+    combined_error: u128,
+    degrees: DegreesOfFreedom,
+) -> bool {
+    // The most whole millionths of the error the difference strictly exceeds, which the rounded-up bar must not pass.
+    let exceeded = difference.saturating_mul(1_000_000).saturating_sub(1) / combined_error;
+    haircut.clears(exceeded as f64 / 1_000_000.0, degrees)
+}
+
 /// Splits `groups` at the distinct spread whose halves, each holding `MINIMUM_SPLIT_FILLS`, separate furthest past the
 /// standard error of their difference, recursing on each side until no split clears the bar or `limit` bins would be
 /// passed, counting one for each of the `pending` sides to its right. A split clears at the Bonferroni bar over every
@@ -459,8 +471,7 @@ fn split_by_error(
         }
         let degrees = DegreesOfFreedom::new(freedom as f64)
             .expect("a side of at least four fills leaves three degrees of freedom");
-        // Identical fills are refused an error and any other error rounds up to at least one, so the ratio is finite.
-        if !haircut.clears(difference as f64 / combined_error as f64, degrees) {
+        if !clears_rounded_up(haircut, difference, combined_error, degrees) {
             continue;
         }
         let better = match best {
@@ -1721,6 +1732,28 @@ mod tests {
         let (mut lower_bounds, mut estimates) = (Vec::new(), Vec::new());
         split_by_error(&groups, whole, &mut lower_bounds, &mut estimates, 0, 64);
         assert_eq!((lower_bounds, estimates.len()), (vec![spread(2)], 2));
+    }
+
+    proptest! {
+        /// Clearing by the tail refuses every difference at or below the bar rounded up to whole millionths of the
+        /// error, as comparing against that bar in integers does; differences are drawn within a few units of it.
+        #[test]
+        fn test_a_split_clears_only_past_its_bar_rounded_up(
+            tests in 1u32..10_000,
+            freedom in 3u64..100_000,
+            combined_error in 1u128..10_000_000_000,
+            offset in -3i64..=3,
+        ) {
+            let haircut = Haircut::new(NonZeroU32::new(tests).unwrap());
+            let degrees = DegreesOfFreedom::new(freedom as f64).unwrap();
+            let bar = (haircut.required_standard_errors(degrees) * 1_000_000.0).ceil() as u128;
+            let at_bar = (combined_error * bar).div_ceil(1_000_000);
+            let difference = at_bar.saturating_add_signed(i128::from(offset)).max(1);
+            prop_assert_eq!(
+                clears_rounded_up(haircut, difference, combined_error, degrees),
+                difference * 1_000_000 > combined_error * bar,
+            );
+        }
     }
 
     /// The least bar a split is first held to lies at or below the haircut of a single split at any degrees of freedom.
