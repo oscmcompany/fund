@@ -1,6 +1,6 @@
 //! One reading per session, the object every study reduces its data to before anything is estimated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::laboratory::READING_BOUND;
 use crate::common::time::SessionDate;
@@ -39,6 +39,16 @@ impl Series {
 
     pub fn readings(&self) -> &BTreeMap<SessionDate, Option<f64>> {
         &self.readings
+    }
+
+    /// The readings of exactly `sessions`: a reading fetched only to measure its neighbour is left out, and a session
+    /// with no reading is kept unmeasured.
+    pub fn over(&self, sessions: &BTreeSet<SessionDate>) -> Self {
+        let readings = sessions
+            .iter()
+            .map(|session| (*session, self.readings.get(session).copied().flatten()))
+            .collect();
+        Self { readings }
     }
 
     /// Applies `function` to every measured reading; an unmeasured session stays unmeasured.

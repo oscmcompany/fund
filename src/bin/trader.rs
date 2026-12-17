@@ -35,6 +35,7 @@ use fund::common::laboratory::risk_free::{AnnualYield, MAXIMUM_YIELD_AGE_DAYS, d
 use fund::common::laboratory::series::Series;
 use fund::common::laboratory::sharpe::{
     INDEX, INDEX_PROVIDERS, IndexReadRefusal, index_bars, index_files, index_returns,
+    index_sessions,
 };
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -49,7 +50,8 @@ use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
 use fund::common::order::MarkoutRead;
 use fund::common::performance::{
-    LedgerAccount, LiveRecordRead, LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, recorded,
+    IndexSharpeRead, IndexSharpeReading, IndexUnread, LedgerAccount, LiveRecordRead,
+    LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, index_sharpe, recorded,
 };
 use fund::common::playbook::{
     ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
@@ -715,9 +717,10 @@ async fn trade(
     );
     // A run after another run's opening or decision resumes the session from the records the earlier runs journaled,
     // read beside any copy a replaced host shipped.
+    let shipped = shipped_sessions(profile, Host::Trader).await;
     let (carried, coverage) = carry(
         journal,
-        shipped_sessions(profile, Host::Trader).await,
+        shipped.clone(),
         today,
         started,
         &fills,
@@ -726,6 +729,7 @@ async fn trade(
         },
     )
     .await;
+    journal_index_sharpe(&shipped, archive, &rest, today, journal).await;
     // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
     // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
     let tape = Arc::new(StreamedTape::new(open));
@@ -1278,6 +1282,82 @@ async fn journal_live_record(
     append_live_record(journal, record);
 }
 
+/// Journals the index's Sharpe over every session the trader shipped a journal for before `today`, from the archive's
+/// daily bars and the 3-month Treasury rate as the live record reads them; a refusal is journaled and warned of but
+/// never fails the run, since under declared couplings no temperature is priced.
+async fn journal_index_sharpe(
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    archive: &Bucket,
+    rest: &Alpaca,
+    today: SessionDate,
+    journal: &mut Journal,
+) {
+    let (reading, yields) =
+        read_index_sharpe(shipped, archive, rest, today, journal.directory()).await;
+    match &reading {
+        IndexSharpeReading::Read(read) => {
+            tracing::info!(
+                hundredths = read.hundredths().hundredths(),
+                "Index Sharpe read"
+            );
+        }
+        IndexSharpeReading::SessionsUnlisted { .. }
+        | IndexSharpeReading::NoSessions
+        | IndexSharpeReading::CalendarUnread { .. }
+        | IndexSharpeReading::IndexUnread { .. }
+        | IndexSharpeReading::RiskFreeUnread { .. }
+        | IndexSharpeReading::Refused { .. } => {
+            tracing::warn!(?reading, "Index Sharpe not read");
+        }
+    }
+    let known_at = Utc::now();
+    let record = IndexSharpeRead::new(known_at, yields, reading);
+    if let Err(error) = journal.append(known_at, Observation::IndexSharpeRead(Box::new(record))) {
+        tracing::error!(%error, "Index Sharpe was not journaled");
+    }
+}
+
+/// The index's Sharpe over the sessions traded before `today`, with the digest of the yields response kept in
+/// `records`; the calendar is read back to the first of them, so each session's previous close is on it.
+async fn read_index_sharpe(
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    archive: &Bucket,
+    rest: &Alpaca,
+    today: SessionDate,
+    records: &std::path::Path,
+) -> (IndexSharpeReading, Option<SourceDigest>) {
+    let sessions: Vec<SessionDate> = match shipped {
+        Ok(shipped) => shipped
+            .iter()
+            .copied()
+            .filter(|session| *session < today)
+            .collect(),
+        Err(error) => {
+            let cause = error.to_string();
+            return (IndexSharpeReading::SessionsUnlisted { cause }, None);
+        }
+    };
+    let Some(first) = sessions.first() else {
+        return (IndexSharpeReading::NoSessions, None);
+    };
+    let range =
+        SessionRange::single(today).reaching_back_to(first.plus_calendar_days(-CALENDAR_DAYS_BACK));
+    let calendar = match rest.calendar(range).await {
+        Ok(calendar) => calendar,
+        Err(cause) => return (IndexSharpeReading::CalendarUnread { cause }, None),
+    };
+    let index = match index_series(archive, &sessions, &calendar).await {
+        Ok(index) => index,
+        Err(cause) => return (IndexSharpeReading::IndexUnread { cause }, None),
+    };
+    let (rates, yields) = risk_free_rates(&sessions, records).await;
+    let reading = match rates {
+        Ok(rates) => index_sharpe(&index, &rates),
+        Err(cause) => IndexSharpeReading::RiskFreeUnread { cause },
+    };
+    (reading, yields)
+}
+
 /// Logs `record` and journals it, logging rather than failing when the journal refuses it.
 fn append_live_record(journal: &mut Journal, record: LiveRecordRead) {
     match record.reading() {
@@ -1311,7 +1391,11 @@ async fn read_live_record(
     let sessions: Vec<SessionDate> = rows.iter().map(LedgerRow::session).collect();
     let index = match index_series(archive, &sessions, calendar).await {
         Ok(index) => index,
-        Err(unread) => return (unread, None),
+        Err(IndexUnread::Bars(cause)) => return (LiveRecordReading::IndexUnread { cause }, None),
+        Err(IndexUnread::Series(refusal)) => {
+            let cause = LiveRecordUnread::Series(refusal);
+            return (LiveRecordReading::Unread { cause }, None);
+        }
     };
     let (rates, yields) = risk_free_rates(&sessions, records).await;
     let reading = match rates {
@@ -1325,13 +1409,14 @@ async fn read_live_record(
 }
 
 /// The index's returns over `sessions` from the archive's daily bars: each provider's sessions listed once, since the
-/// trader's grant answers a read of a missing key refused rather than absent, and only listed files read.
+/// trader's grant answers a read of a missing key refused rather than absent, and only listed files read; a session
+/// whose previous trading day `calendar` does not hold stays unmeasured.
 async fn index_series(
     archive: &Bucket,
     sessions: &[SessionDate],
     calendar: &TradingCalendar,
-) -> Result<Series, LiveRecordReading> {
-    let unread = |cause: IndexReadRefusal| LiveRecordReading::IndexUnread { cause };
+) -> Result<Series, IndexUnread> {
+    let unread = IndexUnread::Bars;
     let mut listed = Vec::new();
     for provider in INDEX_PROVIDERS {
         let series = Key::from(TradesKey::new(
@@ -1348,7 +1433,8 @@ async fn index_series(
     }
     let symbol = INDEX.symbol();
     let mut bars = BTreeMap::new();
-    for (session, providers) in index_files(sessions, &listed) {
+    let fetched = index_sessions(sessions, calendar);
+    for (session, providers) in index_files(&fetched, &listed) {
         // One file at a time, so a later provider's file is fetched only when the earlier lacks the bar.
         for provider in providers {
             let file = index_file(archive, session, provider).await;
@@ -1361,9 +1447,10 @@ async fn index_series(
             }
         }
     }
-    index_returns(&bars, &symbol, calendar).map_err(|refusal| LiveRecordReading::Unread {
-        cause: LiveRecordUnread::Series(refusal),
-    })
+    let shipped = sessions.iter().copied().collect();
+    index_returns(&bars, &symbol, calendar)
+        .map(|returns| returns.over(&shipped))
+        .map_err(IndexUnread::Series)
 }
 
 /// The session of each daily trade bar key among `paths`, every other path left out.

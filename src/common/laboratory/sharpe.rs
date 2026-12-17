@@ -220,6 +220,15 @@ pub enum IndexReadRefusal {
     },
 }
 
+/// Each of `sessions` with the trading day before it, since a session's return is read from the previous close.
+pub fn index_sessions(sessions: &[SessionDate], calendar: &TradingCalendar) -> Vec<SessionDate> {
+    let previous = sessions
+        .iter()
+        .filter_map(|session| calendar.previous_trading_day(*session));
+    let wanted: BTreeSet<SessionDate> = sessions.iter().copied().chain(previous).collect();
+    wanted.into_iter().collect()
+}
+
 /// Each of `sessions`' providers to fetch the daily bars of, in `listed`'s order, among those whose listing holds it;
 /// a session no listing holds is left out, so no file the archive lacks is ever read.
 pub fn index_files(
@@ -764,6 +773,55 @@ mod tests {
         assert!((readings[0].unwrap() - 0.01).abs() < 1e-12);
         assert_eq!((readings[1], readings[2], readings[4]), (None, None, None));
         assert!((readings[3].unwrap() + 0.0025062656641604).abs() < 1e-12);
+    }
+
+    /// Shipped sessions 1 and 3 fetch closes 0 and 2 too, so neither the first nor the one after a gap goes unmeasured,
+    /// and shipped session 5, which has no bar, is kept unmeasured rather than dropped.
+    #[test]
+    fn test_a_shipped_session_s_return_reads_the_close_before_it() {
+        let spy = Symbol::new("SPY").unwrap();
+        let (open, close) = (
+            chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+            chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+        );
+        let calendar = TradingCalendar::new(
+            (0..=6)
+                .map(|offset| TradingSession::new(session(offset), open, close).unwrap())
+                .collect(),
+            SessionRange::new(session(0), session(6)).unwrap(),
+        )
+        .unwrap();
+        let shipped = [session(1), session(3), session(5)];
+        let fetched = index_sessions(&shipped, &calendar);
+        assert_eq!(
+            fetched,
+            vec![
+                session(0),
+                session(1),
+                session(2),
+                session(3),
+                session(4),
+                session(5)
+            ]
+        );
+        assert_eq!(index_sessions(&[session(0)], &calendar), vec![session(0)]);
+        let bars: BTreeMap<SessionDate, Partition<TradeBar>> = [400.0, 404.0, 402.0, 399.0]
+            .into_iter()
+            .zip(&fetched)
+            .map(|(close, day)| {
+                let rows = vec![daily_bar(&spy, *day, close)];
+                (*day, Partition::try_from(rows).unwrap())
+            })
+            .collect();
+        let returns = index_returns(&bars, &spy, &calendar)
+            .unwrap()
+            .over(&shipped.into_iter().collect());
+        let sessions: Vec<SessionDate> = returns.readings().keys().copied().collect();
+        assert_eq!(sessions, vec![session(1), session(3), session(5)]);
+        let readings: Vec<Option<f64>> = returns.readings().values().copied().collect();
+        assert!((readings[0].unwrap() - 0.01).abs() < 1e-12);
+        assert!((readings[1].unwrap() + 0.007462686567164).abs() < 1e-12);
+        assert_eq!(readings[2], None);
     }
 
     /// Only a listed file is fetched: session 1 under both providers in order, session 2 under Alpaca alone, and

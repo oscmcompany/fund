@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::capital::LedgerRow;
+use crate::common::energy::IndexSharpe;
 use crate::common::fetch::FetchError;
 use crate::common::laboratory::blocks::{
     BlocksRefusal, Clustered, Coarsening, Grouping, Observations, QuotedRefusal, coarsen,
@@ -17,7 +18,7 @@ use crate::common::laboratory::haircut::Haircut;
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{
     BesideIndex, BesideIndexRefusal, IndexReadRefusal, IndexReading, SESSIONS_PER_YEAR,
-    beside_index,
+    SharpeRefusal, beside_index, sharpe,
 };
 use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
@@ -197,6 +198,85 @@ impl LiveRecordRead {
 
     pub fn reading(&self) -> &LiveRecordReading {
         &self.reading
+    }
+}
+
+/// The index's Sharpe the trader read at boot over the sessions it traded, journaled for a temperature to be derived
+/// from, stamped with the instant its inputs were read and the digest of the yields response kept beside the journal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexSharpeRead {
+    known_at: DateTime<Utc>,
+    /// `None` when no response was received or it could not be kept.
+    yields: Option<SourceDigest>,
+    reading: IndexSharpeReading,
+}
+
+impl IndexSharpeRead {
+    pub fn new(
+        known_at: DateTime<Utc>,
+        yields: Option<SourceDigest>,
+        reading: IndexSharpeReading,
+    ) -> Self {
+        Self {
+            known_at,
+            yields,
+            reading,
+        }
+    }
+
+    pub fn reading(&self) -> &IndexSharpeReading {
+        &self.reading
+    }
+}
+
+/// The index's Sharpe, or why it was not read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexSharpeReading {
+    Read(IndexSharpe),
+    /// The sessions the trader journaled could not be listed; the bucket's cause is the store's own text, untyped there.
+    SessionsUnlisted {
+        cause: String,
+    },
+    /// The trader has journaled no session before today.
+    NoSessions,
+    CalendarUnread {
+        cause: FetchError,
+    },
+    IndexUnread {
+        cause: IndexUnread,
+    },
+    RiskFreeUnread {
+        cause: RiskFreeRefusal,
+    },
+    Refused {
+        cause: SharpeRefusal,
+    },
+}
+
+/// Why the index's returns were not read: its archived bars, or the series they fold into.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexUnread {
+    #[error("{0}")]
+    Bars(IndexReadRefusal),
+    #[error("{0}")]
+    Series(SeriesRefusal),
+}
+
+/// The index's Sharpe over `risk_free` on the sessions `index` measured, the bars dated by its newest measured session.
+pub fn index_sharpe(index: &Series, risk_free: &Series) -> IndexSharpeReading {
+    match sharpe(index, risk_free) {
+        Ok(read) => {
+            let newest = index
+                .readings()
+                .iter()
+                .rev()
+                .find_map(|(session, reading)| reading.map(|_| *session))
+                .expect("a Sharpe is read over measured sessions");
+            IndexSharpeReading::Read(IndexSharpe::read(read, newest))
+        }
+        Err(cause) => IndexSharpeReading::Refused { cause },
     }
 }
 
@@ -594,6 +674,7 @@ mod tests {
     use super::*;
     use crate::common::book::Cash;
     use crate::common::capital::Units;
+    use crate::common::energy::SharpeHundredths;
     use crate::common::laboratory::sharpe::{BesideIndexRefusal, SharpeRefusal};
 
     fn day(of: u64) -> SessionDate {
@@ -1065,6 +1146,109 @@ mod tests {
             LedgerAccount::Paper
         );
         assert_eq!(LedgerAccount::of(None), LedgerAccount::Live);
+    }
+
+    /// Sixty index sessions alternating +30bp and -10bp at a zero rate read a Sharpe of 7.87, its bars stamped at the
+    /// 16:00 Eastern close of the newest measured session, a trailing unmeasured one left out; fifty-nine are refused.
+    #[test]
+    fn test_the_index_sharpe_is_read_through_its_newest_measured_session() {
+        let alternate: Vec<f64> = (0..60)
+            .map(|index| if index % 2 == 0 { 0.003 } else { -0.001 })
+            .collect();
+        let index = Series::new(
+            alternate
+                .iter()
+                .enumerate()
+                .map(|(at, reading)| (day(at as u64), Some(*reading)))
+                .chain([(day(60), None)]),
+        )
+        .unwrap();
+        let reading = index_sharpe(&index, &series(&[0.0; 61]));
+        let IndexSharpeReading::Read(read) = reading else {
+            panic!("{reading:?}");
+        };
+        assert_eq!(read.hundredths(), SharpeHundredths::new(787));
+        assert_eq!(
+            read.no_older_than("2027-03-01T21:00:00Z".parse().unwrap()),
+            Ok(SharpeHundredths::new(787))
+        );
+        assert!(
+            read.no_older_than("2027-03-01T21:00:01Z".parse().unwrap())
+                .is_err()
+        );
+        assert_eq!(
+            index_sharpe(&series(&alternate[..59]), &series(&[0.0; 59])),
+            IndexSharpeReading::Refused {
+                cause: SharpeRefusal::TooFewSessions {
+                    count: 59,
+                    minimum: 60
+                }
+            }
+        );
+        let journaled = serde_json::to_string(&IndexSharpeRead::new(
+            "2027-03-02T13:00:00Z".parse().unwrap(),
+            None,
+            reading,
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<IndexSharpeRead>(&journaled)
+                .unwrap()
+                .reading(),
+            &IndexSharpeReading::Read(read)
+        );
+    }
+
+    /// A negative Sharpe of -14.726 annualized reads as -1473 hundredths, rounded to the nearest rather than toward zero.
+    #[test]
+    fn test_an_index_sharpe_rounds_to_the_nearest_hundredth() {
+        let readings: Vec<f64> = (0..60)
+            .map(|index| if index % 2 == 0 { -0.003 } else { 0.0001 })
+            .collect();
+        let reading = index_sharpe(&series(&readings), &series(&[0.0; 60]));
+        let IndexSharpeReading::Read(read) = reading else {
+            panic!("{reading:?}");
+        };
+        assert_eq!(read.hundredths(), SharpeHundredths::new(-1473));
+        assert_eq!(read.hundredths().hundredths(), -1473);
+    }
+
+    /// Every unread index Sharpe keeps its typed cause through the journal.
+    #[test]
+    fn test_every_unread_index_sharpe_round_trips() {
+        for reading in [
+            IndexSharpeReading::SessionsUnlisted {
+                cause: "listing failed".to_string(),
+            },
+            IndexSharpeReading::NoSessions,
+            IndexSharpeReading::CalendarUnread {
+                cause: FetchError::Exhausted {
+                    attempts: 3,
+                    last: "timed out".to_string(),
+                },
+            },
+            IndexSharpeReading::IndexUnread {
+                cause: IndexUnread::Bars(IndexReadRefusal::Unlisted {
+                    provider: crate::common::storage::Provider::Massive,
+                }),
+            },
+            IndexSharpeReading::IndexUnread {
+                cause: IndexUnread::Series(SeriesRefusal::ReadTwice { session: day(3) }),
+            },
+            IndexSharpeReading::RiskFreeUnread {
+                cause: RiskFreeRefusal::NoSessions,
+            },
+            IndexSharpeReading::Refused {
+                cause: SharpeRefusal::NoDispersion { sessions: 60 },
+            },
+        ] {
+            let read = IndexSharpeRead::new("2027-01-05T13:00:00Z".parse().unwrap(), None, reading);
+            let journaled = serde_json::to_string(&read).unwrap();
+            assert_eq!(
+                serde_json::from_str::<IndexSharpeRead>(&journaled).unwrap(),
+                read
+            );
+        }
     }
 
     /// An unread record keeps its typed cause, its account and its digest through the journal.

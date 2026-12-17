@@ -2891,6 +2891,7 @@ mod tests {
                 | Observation::CapitalFlowsRead(_)
                 | Observation::LedgerFolded(_)
                 | Observation::LedgerRefused(_)
+                | Observation::IndexSharpeRead(_)
                 | Observation::LiveRecordRead(_) => None,
             })
             .unwrap();

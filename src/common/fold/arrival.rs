@@ -380,6 +380,7 @@ pub fn session_arrival_lag(lines: &[ReadLine]) -> ArrivalLag {
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_)
+        | Observation::IndexSharpeRead(_)
         | Observation::LiveRecordRead(_) => {}
     });
     session

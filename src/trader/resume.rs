@@ -180,6 +180,7 @@ pub fn carried(lines: &[ReadLine], this_run: RunId, started: DateTime<Utc>) -> C
             | Observation::CapitalFlowsRead(_)
             | Observation::LedgerFolded(_)
             | Observation::LedgerRefused(_)
+            | Observation::IndexSharpeRead(_)
             | Observation::LiveRecordRead(_) => {}
         }
     });

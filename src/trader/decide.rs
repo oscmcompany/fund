@@ -685,7 +685,7 @@ fn journal_unmatched(journal: &mut Journal, unmatched: OrderFillsUnmatched) {
     }
 }
 
-/// The spread each entry `decided` wants keys its exit by: the one its admission priced, or for an entry on the paper
+/// The spread each entry `decided` wants keys its exit by: the one its candidate priced, or for an entry on the paper
 /// account's licence the one `measured` reads at the decision, or that it measured none.
 fn entry_spreads(
     decided: &Decided,
@@ -696,7 +696,7 @@ fn entry_spreads(
         .iter()
         .filter_map(|(symbol, want)| {
             let spread = match want {
-                Want::Enter { admitted, .. } => EntrySpread::admitted(admitted),
+                Want::Enter { expected, .. } => EntrySpread::admitted(expected),
                 Want::Exercise { .. } => {
                     measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
                 }
@@ -865,7 +865,7 @@ mod tests {
                 &Book::default(),
                 name.clone(),
                 Shares::whole(1).unwrap(),
-                admitted,
+                admitted.expected().clone(),
             )
             .unwrap();
         let admitted = entry_spreads(&decided, |_| None);

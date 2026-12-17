@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::book::{Book, Cash, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
-use crate::common::energy::{Couplings, Energy};
+use crate::common::energy::{Couplings, Energy, NetWidth};
 use crate::common::fold::halt::HaltSignal;
 use crate::common::guard::{Shortability, Tradability, TradabilityRead};
 use crate::common::market::{Price, SHARE_SCALE, Symbol};
@@ -171,7 +171,10 @@ impl Problem {
     pub fn constraints(&self) -> Constraints {
         let net = match &self.objective {
             Objective::Joint(energy) => match energy.couplings() {
-                Couplings::Priced { net, .. } => Constraints::from(Constraint::Net(*net)),
+                Couplings::Priced { net, .. } => match net.width() {
+                    NetWidth::Bound(net) => Constraints::from(Constraint::Net(net)),
+                    NetWidth::Vanished => Constraints::empty(),
+                },
                 Couplings::Declared => Constraints::empty(),
             },
             Objective::Nearest(_) => Constraints::empty(),

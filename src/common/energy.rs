@@ -3,15 +3,18 @@
 
 use std::collections::BTreeMap;
 
-use crate::common::book::Cash;
+use chrono::{DateTime, Utc};
+
+use crate::common::book::{CASH_PER_DOLLAR, Cash};
 use crate::common::cost::PerShare;
-use crate::common::covariance::Covariance;
+use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE};
 use crate::common::laboratory::sharpe::{
-    DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX,
+    DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
 };
 use crate::common::market::Symbol;
-use crate::common::risk::DollarLimit;
+use crate::common::risk::{DollarLimit, DollarLimitRefusal};
 use crate::common::strategy::{Decided, Holding, Target, Want};
+use crate::common::time::SessionDate;
 
 /// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says; a share past
 /// `wanted` or on the other side is worth nothing.
@@ -61,11 +64,30 @@ pub enum TemperatureRefusal {
     EquityNotPositive { equity: Cash },
 }
 
+/// An annualized Sharpe in whole hundredths, as the index's is read and a temperature takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct SharpeHundredths(i64);
+
+impl SharpeHundredths {
+    pub fn new(hundredths: i64) -> Self {
+        Self(hundredths)
+    }
+
+    pub fn hundredths(self) -> i64 {
+        self.0
+    }
+}
+
 impl Temperature {
-    /// The temperature at the target Sharpe, `index_sharpe_hundredths` plus the margin over it, and `equity`: a mean
+    /// The temperature at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean
     /// `m` and variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k`
     /// times the target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`; the same over any horizon.
-    pub fn derived(index_sharpe_hundredths: i64, equity: Cash) -> Result<Self, TemperatureRefusal> {
+    pub fn derived(
+        index_sharpe: SharpeHundredths,
+        equity: Cash,
+    ) -> Result<Self, TemperatureRefusal> {
+        let SharpeHundredths(index_sharpe_hundredths) = index_sharpe;
         // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
         let margin = (SHARPE_MARGIN_OVER_INDEX * 100.0).round() as i64;
         let target = index_sharpe_hundredths.checked_add(margin).ok_or(
@@ -106,8 +128,116 @@ impl Temperature {
     }
 }
 
+/// The index's annualized Sharpe in hundredths, read over the sessions traded from daily bars stamped through `bars`,
+/// the input `Temperature::derived` adds the margin to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexSharpe {
+    hundredths: SharpeHundredths,
+    bars: DateTime<Utc>,
+}
+
+/// Why couplings were not priced at an index Sharpe, with both instants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the index's bars through {bars} are older than the covariance known at {covariance}")]
+pub struct StaleIndex {
+    bars: DateTime<Utc>,
+    covariance: DateTime<Utc>,
+}
+
+impl IndexSharpe {
+    /// `sharpe` rounded to the hundredth, its newest session's bar stamped at that session's regular close.
+    pub fn read(sharpe: Sharpe, newest: SessionDate) -> Self {
+        Self {
+            hundredths: SharpeHundredths((sharpe.annualized() * 100.0).round() as i64),
+            bars: newest.regular_close(),
+        }
+    }
+
+    pub fn hundredths(self) -> SharpeHundredths {
+        self.hundredths
+    }
+
+    /// The hundredths to price couplings at beside a covariance known at `covariance`, refused when the bars are older
+    /// than the covariance, so the temperature never reads an index older than the risk it prices.
+    pub fn no_older_than(self, covariance: DateTime<Utc>) -> Result<SharpeHundredths, StaleIndex> {
+        match self.bars < covariance {
+            true => Err(StaleIndex {
+                bars: self.bars,
+                covariance,
+            }),
+            false => Ok(self.hundredths),
+        }
+    }
+}
+
+/// The standard error of a covariance's market variance, in squared millionths of a return as its entries are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VarianceError(u64);
+
+impl VarianceError {
+    pub fn from_squared_millionths(squared_millionths: u64) -> Self {
+        Self(squared_millionths)
+    }
+}
+
+/// The band on a priced book's net worth, derived from the daily loss limit and the covariance's error, never asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetBand(NetWidth);
+
+/// How wide a derived net band is, read off it for matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetWidth {
+    /// The error is too small for the band to bind before the largest limit, so the couplings price the net and only
+    /// the gross limit bounds it.
+    Vanished,
+    Bound(DollarLimit),
+}
+
+/// Why no net band was derived, with the values that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a daily loss of {} units under an error of {} leaves no whole dollar of net", .daily_loss.units(), .error.0)]
+pub struct NetBandRefusal {
+    daily_loss: DollarLimit,
+    error: VarianceError,
+}
+
+impl NetBand {
+    /// The largest whole-dollar net worth `n` whose one-day variance under `error`, `n^2 x error / 10^12` with `10^12`
+    /// the squared-millionths scale, is at most `daily_loss` squared, the loss floored to the dollar; it widens as the
+    /// error shrinks and vanishes at zero.
+    pub fn derived(daily_loss: DollarLimit, error: VarianceError) -> Result<Self, NetBandRefusal> {
+        const DOLLAR: u128 = CASH_PER_DOLLAR.unsigned_abs();
+        const SQUARED: u128 = SQUARED_RETURN_SCALE.unsigned_abs();
+        let refused = NetBandRefusal { daily_loss, error };
+        let Some(divisor) = std::num::NonZeroU128::new(u128::from(error.0)) else {
+            return Ok(Self(NetWidth::Vanished));
+        };
+        // A limit is at most `u128::MAX / 10^8` units, so its dollars square within `u128`, and `n^2 <= q` where
+        // `q = floor(loss^2 x 10^12 / error)`; past `u128` the band is past the largest limit too.
+        let loss = daily_loss.units() / DOLLAR;
+        let squared = loss * loss;
+        let whole = (squared / divisor).checked_mul(SQUARED);
+        let part = squared % divisor * SQUARED / divisor;
+        let Some(bound) = whole.and_then(|whole| whole.checked_add(part)) else {
+            return Ok(Self(NetWidth::Vanished));
+        };
+        let net = i128::try_from(bound.isqrt() * DOLLAR).map(Cash::from_units);
+        match net.map(DollarLimit::new) {
+            Err(_) | Ok(Err(DollarLimitRefusal::BeyondRange { .. })) => {
+                Ok(Self(NetWidth::Vanished))
+            }
+            Ok(Ok(limit)) => Ok(Self(NetWidth::Bound(limit))),
+            Ok(Err(DollarLimitRefusal::NotPositive { .. })) => Err(refused),
+        }
+    }
+
+    pub fn width(self) -> NetWidth {
+        self.0
+    }
+}
+
 /// How holdings couple: declared none by a strategy whose names it holds independent, or priced by a covariance at a
-/// temperature with a loose band on the net worth as the backstop to it.
+/// temperature with a band on the net worth as the backstop to the covariance's error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Couplings {
     /// A declaration that the strategy prices no risk between names, never a covariance left unmeasured.
@@ -115,7 +245,7 @@ pub enum Couplings {
     Priced {
         covariance: Covariance,
         temperature: Temperature,
-        net: DollarLimit,
+        net: NetBand,
     },
 }
 
@@ -229,24 +359,24 @@ impl Energy {
         })
     }
 
-    /// The energy a live decision's wants set, couplings declared none: an admitted entry's field is its forecast net
-    /// of the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears
-    /// the transition exactly when the net clears the floor; a keep or a paper exercise is held at its holding with no
-    /// transition. A rebate that would make either negative is held at zero, which keeps that order.
+    /// The energy a live decision's wants set, couplings declared none: a priced entry's field is its forecast net of
+    /// the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears the
+    /// transition exactly when the net clears the floor; a keep or a paper exercise is held at its holding with no
+    /// transition. A rebate or a loss that would make either negative is held at zero, which keeps that order.
     pub fn of(decided: &Decided) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
             let pull = match want {
                 Want::Keep(_) | Want::Exercise { .. } => Pull::Held,
-                Want::Enter { admitted, .. } => {
-                    let entry = admitted.expected().entry();
-                    let value = admitted
+                Want::Enter { expected, .. } => {
+                    let entry = expected.entry();
+                    let value = expected
                         .net()
                         .plus(entry)
                         .expect("a net and its entry cost lie within a price");
                     let cost = entry
-                        .plus(admitted.floor())
+                        .plus(expected.priced().floor())
                         .expect("an entry cost and a floor lie within a price");
                     transitions.insert(symbol.clone(), cost.max(PerShare::ZERO));
                     Pull::Priced(value.max(PerShare::ZERO))
@@ -325,7 +455,13 @@ impl Energy {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::{Field, Holding, PerShare, Pull};
+    use super::{Cash, DollarLimit, Field, Holding, NetBand, PerShare, Pull, VarianceError};
+
+    /// A band of exactly `dollars`, derived from a daily loss of `dollars` under an error of one squared return.
+    pub fn band(dollars: i128) -> NetBand {
+        let daily_loss = DollarLimit::new(Cash::from_units(dollars * 1_000_000_000_000)).unwrap();
+        NetBand::derived(daily_loss, VarianceError(1_000_000_000_000)).unwrap()
+    }
 
     pub fn field(wanted: Holding, value: i64) -> Field {
         Field {
@@ -365,23 +501,23 @@ mod tests {
     #[test]
     fn test_the_temperature_is_derived_from_the_targets_and_the_equity() {
         let equity = Cash::from_units(20_000 * 1_000_000_000_000);
-        let temperature = Temperature::derived(50, equity).unwrap();
+        let temperature = Temperature::derived(SharpeHundredths(50), equity).unwrap();
         assert_eq!(
             (temperature.numerator(), temperature.denominator()),
             (6_250_000, 8_064_000_000_000_000)
         );
         assert_eq!(
-            Temperature::derived(-200, equity),
+            Temperature::derived(SharpeHundredths(-200), equity),
             Err(TemperatureRefusal::TargetNotPositive { hundredths: 0 })
         );
         assert_eq!(
-            Temperature::derived(i64::MAX - 200, equity),
+            Temperature::derived(SharpeHundredths(i64::MAX - 200), equity),
             Err(TemperatureRefusal::TargetBeyondRange {
                 hundredths: i64::MAX
             })
         );
         assert_eq!(
-            Temperature::derived(50, Cash::from_units(999_999)),
+            Temperature::derived(SharpeHundredths(50), Cash::from_units(999_999)),
             Err(TemperatureRefusal::EquityNotPositive {
                 equity: Cash::from_units(999_999)
             })
@@ -439,8 +575,10 @@ mod tests {
     #[test]
     fn test_priced_couplings_must_cover_every_field() {
         let covariance = Covariance::new(vec![symbol("BBB")], vec![1]).unwrap();
-        let temperature = Temperature::derived(50, Cash::from_units(1_000_000_000_000)).unwrap();
-        let net = DollarLimit::new(Cash::from_units(1_000_000_000_000)).unwrap();
+        let temperature =
+            Temperature::derived(SharpeHundredths(50), Cash::from_units(1_000_000_000_000))
+                .unwrap();
+        let net = super::fixtures::band(1);
         assert_eq!(
             Energy::assemble([
                 Term::Field {
@@ -455,6 +593,119 @@ mod tests {
             ]),
             Err(AssemblyRefusal::Uncovered {
                 symbol: symbol("AAA")
+            })
+        );
+    }
+
+    fn dollars(count: u128) -> DollarLimit {
+        DollarLimit::new(Cash::from_units(
+            i128::try_from(count).unwrap() * 1_000_000_000_000,
+        ))
+        .unwrap()
+    }
+
+    /// A $1,000 daily loss under an error of 10^8 squared millionths, a deviation of 1%, bands $100,000 of net; under
+    /// 3 it bands the floor of 10^9 / sqrt(3) dollars; a loss under a dollar leaves none.
+    #[test]
+    fn test_the_net_band_is_the_net_whose_error_variance_is_the_daily_loss_squared() {
+        let band = |loss: u128, error: u64| {
+            NetBand::derived(dollars(loss), VarianceError::from_squared_millionths(error))
+                .map(NetBand::width)
+        };
+        assert_eq!(
+            band(1_000, 100_000_000),
+            Ok(NetWidth::Bound(dollars(100_000)))
+        );
+        assert_eq!(band(1_000, 3), Ok(NetWidth::Bound(dollars(577_350_269))));
+        assert_eq!(band(1_000, 0), Ok(NetWidth::Vanished));
+        let cents = DollarLimit::new(Cash::from_units(10_000_000_000)).unwrap();
+        let error = VarianceError::from_squared_millionths(1);
+        assert_eq!(
+            NetBand::derived(cents, error),
+            Err(NetBandRefusal {
+                daily_loss: cents,
+                error
+            })
+        );
+        let largest = DollarLimit::new(Cash::from_units(i128::MAX / 100_000_000)).unwrap();
+        assert_eq!(
+            NetBand::derived(largest, VarianceError::from_squared_millionths(1))
+                .map(NetBand::width),
+            Ok(NetWidth::Vanished)
+        );
+        assert_eq!(
+            NetBand::derived(
+                largest,
+                VarianceError::from_squared_millionths(100_000_000_000)
+            )
+            .map(NetBand::width),
+            Ok(NetWidth::Vanished)
+        );
+    }
+
+    /// A band's width in dollars, the vanished one widest and a refused one none.
+    fn width(band: Result<NetWidth, NetBandRefusal>) -> u128 {
+        match band {
+            Ok(NetWidth::Vanished) => u128::MAX,
+            Ok(NetWidth::Bound(limit)) => limit.units() / 1_000_000_000_000,
+            Err(_) => 0,
+        }
+    }
+
+    proptest::proptest! {
+        /// The band never narrows as the error shrinks and vanishes at none, and a bound band is the widest whole-dollar
+        /// net whose variance under the error stays within the loss squared.
+        #[test]
+        fn property_the_net_band_widens_as_the_error_shrinks(
+            loss in 1_u128..=1_000_000,
+            smaller in 0_u64..=u64::MAX,
+            larger in 0_u64..=u64::MAX,
+        ) {
+            let (smaller, larger) = (smaller.min(larger), smaller.max(larger));
+            let band = |error| {
+                NetBand::derived(dollars(loss), VarianceError::from_squared_millionths(error)).map(NetBand::width)
+            };
+            proptest::prop_assert!(width(band(smaller)) >= width(band(larger)));
+            proptest::prop_assert_eq!(band(0), Ok(NetWidth::Vanished));
+            let within = |net: u128| {
+                net.checked_mul(net)
+                    .and_then(|squared| squared.checked_mul(u128::from(larger)))
+                    .is_some_and(|variance| variance <= loss * loss * 1_000_000_000_000)
+            };
+            match band(larger) {
+                Ok(NetWidth::Bound(limit)) => {
+                    let net = limit.units() / 1_000_000_000_000;
+                    proptest::prop_assert!(within(net));
+                    proptest::prop_assert!(!within(net + 1));
+                }
+                // Within these losses only no error at all leaves the band past the largest limit.
+                Ok(NetWidth::Vanished) => proptest::prop_assert_eq!(larger, 0),
+                Err(_) => proptest::prop_assert!(!within(1)),
+            }
+        }
+    }
+
+    /// Couplings are priced at bars read through the covariance's own close or later, and refused at bars older than
+    /// it, the refusal naming both instants.
+    #[test]
+    fn test_an_index_sharpe_older_than_the_covariance_is_refused() {
+        let close: DateTime<Utc> = "2027-07-01T20:00:00Z".parse().unwrap();
+        let read = IndexSharpe {
+            hundredths: SharpeHundredths(123),
+            bars: close,
+        };
+        assert_eq!(read.hundredths(), SharpeHundredths(123));
+        assert_eq!(read.no_older_than(close), Ok(SharpeHundredths(123)));
+        assert_eq!(
+            read.no_older_than(close - chrono::TimeDelta::seconds(1)),
+            Ok(SharpeHundredths(123))
+        );
+        let newer = close + chrono::TimeDelta::seconds(1);
+        assert_eq!(
+            read.no_older_than(newer),
+            Err(StaleIndex {
+                bars: close,
+                covariance: newer
             })
         );
     }

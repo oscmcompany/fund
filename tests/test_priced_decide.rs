@@ -234,8 +234,8 @@ fn test_only_the_admission_builds_an_admitted_and_only_the_broker_attests_paper(
     assert_eq!(attested, [(BROKER.to_string(), 1)]);
 }
 
-/// An admission is bound to the name it priced: `Expected` holds that name in a private field, so an `Admitted` built
-/// from it carries the name, and the entry path refuses an admission of another name.
+/// A candidate is bound to the name it priced: `Expected` holds that name in a private field, so an `Admitted` or an
+/// `AdmittedDelta` built from it carries the name, and the entry path refuses a candidate of another name.
 #[test]
 fn test_an_admission_is_bound_to_the_name_it_priced() {
     let admission = source(ADMISSION);
@@ -324,7 +324,8 @@ fn test_admitted_and_paper_hold_only_private_fields() {
     assert!(private(&source("common/strategy.rs"), "Paper"));
 }
 
-/// Every want but a keep carries the admission or the paper attestation that licenses the exposure it adds.
+/// Every want but a keep carries the priced candidate the whole delta's admission reads, or the paper attestation, for
+/// the exposure it adds.
 #[test]
 fn test_every_want_that_adds_exposure_carries_its_licence() {
     let strategy = source("common/strategy.rs");
@@ -356,7 +357,7 @@ fn test_every_want_that_adds_exposure_carries_its_licence() {
             ("Keep".to_string(), vec!["Holding".to_string()]),
             (
                 "Enter".to_string(),
-                vec!["Holding".to_string(), "Admitted".to_string()]
+                vec!["Holding".to_string(), "Expected".to_string()]
             ),
             (
                 "Exercise".to_string(),
