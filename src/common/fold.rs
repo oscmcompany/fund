@@ -271,6 +271,9 @@ pub enum ReadRefusal {
     NotTraded { symbol: Symbol },
     #[error("{symbol} has held no valid quote")]
     NoQuoteYet { symbol: Symbol },
+    /// A scheduled read of the name's latest valid update at the instant would not have been taken.
+    #[error("a scheduled read would not be taken: {0:?}")]
+    Unscheduled(Unread),
 }
 
 /// The whole session's fold: every member's state and the reads not yet due.
@@ -671,6 +674,33 @@ impl EventFold {
             features,
             name.halt().at(at, self.halts),
         ))
+    }
+
+    /// `symbol`'s state read at `at` as `read` takes it, refused where a scheduled read at `at` of the quote setting its
+    /// touch would be: outside the entry window or after the session's last read.
+    pub fn read_gated(&self, symbol: &Symbol, at: DateTime<Utc>) -> Result<Read, ReadRefusal> {
+        let read = self.read(symbol, at)?;
+        let known_at = match read.touch() {
+            DecisionQuote::Quoted(quote) => quote.quoted_at(),
+            DecisionQuote::OneSided { quoted_at } | DecisionQuote::Crossed { quoted_at, .. } => {
+                quoted_at
+            }
+            DecisionQuote::Unquoted { .. } => {
+                return Err(ReadRefusal::NoQuoteYet {
+                    symbol: symbol.clone(),
+                });
+            }
+        };
+        match self.unread(symbol, known_at, at) {
+            Some(
+                unread @ (Unread::NotTraded
+                | Unread::OutsideEntryWindow { .. }
+                | Unread::AfterLastRead { .. }
+                | Unread::InvalidQuote(_)),
+            ) => Err(ReadRefusal::Unscheduled(unread)),
+            // A read off the schedule never repeats one released, so only the schedule's own gates refuse it.
+            Some(Unread::AlreadyReleased { .. }) | None => Ok(read),
+        }
     }
 
     /// Emits the reads still due and ends the fold.
@@ -1582,6 +1612,21 @@ mod tests {
         assert_eq!(
             fold.read(&symbol("AAA"), instant(12_000)).unwrap().quote(),
             EventNumber::FIRST
+        );
+        assert_eq!(
+            fold.read_gated(&symbol("AAA"), instant(12_000))
+                .map(|read| read.quote()),
+            Ok(EventNumber::FIRST)
+        );
+        // The window here runs a minute from the open, so a read at the close is one no schedule would take.
+        assert_eq!(
+            fold.read_gated(&symbol("AAA"), instant(23_400_000)),
+            Err(ReadRefusal::Unscheduled(Unread::OutsideEntryWindow {
+                known_at: instant(10_000),
+                at: instant(23_400_000),
+                start: instant(0),
+                end: instant(60_000),
+            }))
         );
         assert_eq!(fold.next_due(), Some(instant(10_500)));
         let squeezed = PointInTime::new(

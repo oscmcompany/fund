@@ -59,6 +59,11 @@ impl PerShare {
         self.0
     }
 
+    /// The amount on the other side of zero, within range since the range is symmetric.
+    pub fn negated(self) -> Self {
+        Self(-self.0)
+    }
+
     /// The amount in cents, for presentation only.
     pub fn cents(self) -> f64 {
         self.0 as f64 / (PRICE_SCALE / 100) as f64
@@ -428,6 +433,14 @@ mod tests {
             proptest::prop_assert_eq!(amount.plus(PerShare::ZERO), Ok(amount));
             proptest::prop_assert_eq!(PerShare::ZERO.plus(amount), Ok(amount));
             proptest::prop_assert_eq!(amount.minus(PerShare::ZERO), Ok(amount));
+        }
+
+        /// Negation is an involution that lands in range and is the difference from `ZERO`, so the sum with it is `ZERO`.
+        #[test]
+        fn test_negation_is_the_difference_from_zero(amount in any_per_share()) {
+            proptest::prop_assert_eq!(amount.negated().negated(), amount);
+            proptest::prop_assert_eq!(PerShare::ZERO.minus(amount), Ok(amount.negated()));
+            proptest::prop_assert_eq!(amount.plus(amount.negated()), Ok(PerShare::ZERO));
         }
 
         /// The sum commutes, regroups to the same amount wherever both groupings are in range, and the difference

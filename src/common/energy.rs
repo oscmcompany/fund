@@ -493,9 +493,10 @@ impl Energy {
 
     /// The energy a live decision's wants set under `couplings`: a priced entry's field is its forecast net of
     /// the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears the
-    /// transition exactly when the net clears the floor; a keep scored live is kept at its forecast net of the exit, and
-    /// an unscored keep or a paper exercise held at its holding, with no transition. A rebate, a loss or a forecast that
-    /// would make a field or a transition negative is held at zero, which keeps that order.
+    /// transition exactly when the net clears the floor; a keep scored live is kept at its forecast along its holding,
+    /// whose exit is paid whether it is sold now or later, and an unscored keep or a paper exercise held at its holding,
+    /// with no transition. A rebate, a loss or a forecast that would make a field or a transition negative is held at
+    /// zero, which keeps that order.
     pub fn of(decided: &Decided, couplings: Couplings) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();

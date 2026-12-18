@@ -2639,34 +2639,75 @@ mod tests {
         }
     }
 
-    /// A decision is offered a read of each name the book holds from the live fold, refused with the fold's cause when
-    /// the fold has none, and of no name the book does not hold.
-    #[tokio::test(start_paused = true)]
-    async fn test_a_decision_is_offered_a_read_of_each_held_name() {
+    /// What a decision at 14:10:01 holding AAA was offered of AAA and SPY, with an AAA quote stamped `quoted` folded
+    /// first, or none.
+    async fn offered_with(quoted: Option<&str>) -> OfferedReads {
+        use crate::common::fold::event::{QuoteSides, QuoteUpdate};
+        let aaa = Symbol::new("AAA").unwrap();
         let book = Book::reported(
             Cash::from_units(10_000 * DOLLAR),
-            [(
-                Symbol::new("AAA").unwrap(),
-                Position::from_units(100_000_000),
-            )],
+            [(aaa.clone(), Position::from_units(100_000_000))],
         );
         let offered = std::sync::Arc::default();
-        let session = session_watching(
+        let mut session = session_watching(
             Offered(std::sync::Arc::clone(&offered)),
             book.clone(),
             &[("SPY", 700_000_000), ("AAA", 10_000_000)],
         );
+        if let Some(quoted) = quoted {
+            let sides = QuoteSides::of(
+                Some(Price::from_ticks(9_990_000).unwrap()),
+                Some(Price::from_ticks(10_010_000).unwrap()),
+                Shares::whole(100).unwrap(),
+                Shares::whole(100).unwrap(),
+            );
+            let update = QuoteUpdate::new(aaa, at(quoted), at(quoted), sides).unwrap();
+            let event = live::keyed(crate::common::fold::FoldEvent::Quote(update));
+            session.receive(at(quoted), [Streamed::Events(vec![event])]);
+            session.tick(at(quoted) + TimeDelta::seconds(5));
+        }
         decided_couplings(session, None, &Filling::new(10_000_000, book)).await;
+        offered.lock().unwrap().clone()
+    }
+
+    /// A decision is offered a read of each name the book holds from the live fold, and of no name it does not hold: a
+    /// read taken when a quote stamped past the decision's clock, or a moment behind it, is folded, the fold's cause when
+    /// it has folded none, and stale when the fold trails the decision past the bound a triggering read is decided within.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_decision_is_offered_a_read_of_each_held_name() {
+        let aaa = Symbol::new("AAA").unwrap();
+        let unheld = (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered));
         assert_eq!(
-            *offered.lock().unwrap(),
+            offered_with(Some("14:10:01.200")).await,
+            [(aaa.clone(), Ok(())), unheld.clone()]
+        );
+        assert_eq!(
+            offered_with(Some("14:10:00.500")).await,
+            [(aaa.clone(), Ok(())), unheld.clone()]
+        );
+        assert_eq!(
+            offered_with(None).await,
             [
                 (
-                    Symbol::new("AAA").unwrap(),
+                    aaa.clone(),
                     Err(Unscored::Unread(ReadRefusal::NoQuoteYet {
-                        symbol: Symbol::new("AAA").unwrap()
+                        symbol: aaa.clone()
                     }))
                 ),
-                (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered)),
+                unheld.clone(),
+            ]
+        );
+        assert_eq!(
+            offered_with(Some("14:09:00")).await,
+            [
+                (
+                    aaa,
+                    Err(Unscored::Stale {
+                        lag: TimeDelta::seconds(61),
+                        bound: TimeDelta::milliseconds(1_500),
+                    })
+                ),
+                unheld,
             ]
         );
     }

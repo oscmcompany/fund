@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::book::{Book, Position, Side};
 use crate::common::cost::admission::Expected;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
-use crate::common::decision::{ForecastModel, Sizing, assessed};
+use crate::common::decision::{ForecastModel, Sizing, assessed, forecast_along};
 use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
@@ -359,18 +359,17 @@ impl Decide for Forecasting {
                 held_want(decided, decision.book, symbol, opened)
             });
         let decided = self.on_read(decision, cost, kept);
-        // Each name the book holds is scored at the decision, so a priced solve may weigh keeping more of it.
+        // Each name the book holds is scored along its side at the decision, so a priced solve may weigh keeping more.
         let decided = decision
             .book
             .positions()
             .keys()
             .fold(decided, |decided, symbol| {
-                let scored = decision.held.get(symbol).and_then(|read| {
-                    assessed(&self.model, cost, read, &mut self.buffer)
-                        .priced
+                decided.rescored(decision.book, symbol, |held| {
+                    let read = decision.held.get(symbol)?;
+                    forecast_along(&self.model, read, held, &mut self.buffer)
                         .map_err(Unscored::Declined)
-                });
-                decided.rescored(decision.book, symbol, scored.as_ref().map_err(Clone::clone))
+                })
             });
         // A position the book no longer holds was exited by risk or the broker, so it is no longer open.
         self.open.retain(|symbol, _| {
@@ -562,7 +561,7 @@ mod tests {
         let renewed = on_read(&mut strategy, &held, "BBB", 80, 0.0);
         assert!(renewed.wants().contains_key(&symbol("AAA")));
         let expired = on_read(&mut strategy, &held, "BBB", 90, 0.0);
-        assert!(!expired.wants().contains_key(&symbol("AAA")));
+        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0));
         assert!(expired.target().holdings().is_empty());
     }
 
@@ -577,7 +576,7 @@ mod tests {
         assert_eq!(inside.wants()[&symbol("AAA")], unoffered(99_900_099));
         assert_eq!(inside.tally().floor().unwrap().candidates().get(), 1);
         let expired = on_read(&mut strategy, &held, "BBB", 61, 0.0);
-        assert!(!expired.wants().contains_key(&symbol("AAA")));
+        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0));
     }
 
     /// A read inside the floor on a name the book holds but the strategy never opened adopts nothing: the name is still
@@ -587,11 +586,11 @@ mod tests {
         let mut strategy = forecasting();
         let held = book(&[("AAA", 50_000_000)]);
         let inside = on_read(&mut strategy, &held, "AAA", 1, 0.1);
-        assert!(!inside.wants().contains_key(&symbol("AAA")), "{inside:?}");
+        assert_eq!(inside.wants()[&symbol("AAA")], unoffered(0), "{inside:?}");
         assert_eq!(inside.tally().floor().unwrap().candidates().get(), 1);
         assert_eq!(strategy.unentered().total(), 1);
         let later = on_read(&mut strategy, &held, "BBB", 2, 0.0);
-        assert!(!later.wants().contains_key(&symbol("AAA")), "{later:?}");
+        assert_eq!(later.wants()[&symbol("AAA")], unoffered(0), "{later:?}");
     }
 
     /// A read inside the floor on a name whose admitted entry is still resting leaves that entry's record alone, so a
@@ -621,7 +620,7 @@ mod tests {
             )]))
         );
         let expired = on_read(&mut strategy, &filled, "BBB", 60, 0.0);
-        assert!(!expired.wants().contains_key(&symbol("AAA")), "{expired:?}");
+        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0), "{expired:?}");
     }
 
     /// An inside-floor buy against a short is refused by the book, which counts the read once, as declined, and never
@@ -668,9 +667,9 @@ mod tests {
         );
     }
 
-    /// A name the book holds is scored at each decision along its holding, net of its exit's 1-cent priced cost: one
-    /// nothing wants is kept at flat with that field, a forecast against it keeps it at a field of nothing, and one
-    /// unread carries no field, so nothing wants it.
+    /// A name the book holds is scored at each decision by its forecast along its holding, with no exit netted: one
+    /// nothing wants is kept at flat with that field, a forecast against it or of nothing keeps it at a field of
+    /// nothing, and one unread is kept at flat with its cause.
     #[test]
     fn test_a_held_name_is_scored_along_its_holding() {
         use crate::common::cost::PerShare;
@@ -702,7 +701,7 @@ mod tests {
             toward.wants()[&symbol("AAA")],
             Want::Keep {
                 holding: flat,
-                rescore: Rescore::Priced(per_share(90_000)),
+                rescore: Rescore::Priced(per_share(100_000)),
             }
         );
         let against = scored(-0.5);
@@ -710,20 +709,36 @@ mod tests {
             against.wants()[&symbol("AAA")],
             Want::Keep {
                 holding: flat,
-                rescore: Rescore::Priced(per_share(-110_000)),
+                rescore: Rescore::Priced(per_share(-100_000)),
             }
         );
         let pull = |decided: &Decided| {
             Energy::of(decided, Couplings::Declared).fields()[&symbol("AAA")].pull()
         };
-        assert_eq!(pull(&toward), Pull::Kept(per_share(90_000)));
+        assert_eq!(pull(&toward), Pull::Kept(per_share(100_000)));
         assert_eq!(pull(&against), Pull::Kept(PerShare::ZERO));
-        let unread = decide(HeldReads::new([&symbol("AAA")], |raw| {
-            Err(ReadRefusal::NoQuoteYet {
-                symbol: raw.clone(),
-            })
+        let still = scored(0.0);
+        assert_eq!(
+            still.wants()[&symbol("AAA")],
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Priced(PerShare::ZERO),
+            }
+        );
+        assert_eq!(pull(&still), Pull::Kept(PerShare::ZERO));
+        let refusal = ReadRefusal::NoQuoteYet {
+            symbol: symbol("AAA"),
+        };
+        let unread = decide(HeldReads::new([&symbol("AAA")], |_| {
+            Err(Unscored::Unread(refusal.clone()))
         }));
-        assert!(!unread.wants().contains_key(&symbol("AAA")), "{unread:?}");
+        assert_eq!(
+            unread.wants()[&symbol("AAA")],
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Unscored(Unscored::Unread(refusal)),
+            }
+        );
     }
 
     /// An entry the book never filled is not renewed by the next admission on its side, which enters again.
@@ -809,7 +824,7 @@ mod tests {
         let after = on_read(&mut strategy, &partial, "BBB", 2, 0.0);
         assert_eq!(after.wants()[&symbol("AAA")], held);
         let expired = on_read(&mut strategy, &partial, "BBB", 61, 0.0);
-        assert!(!expired.wants().contains_key(&symbol("AAA")));
+        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0));
     }
 
     /// A same-side admission while the entry is partly filled renews its licence at the fresh read's admission and
@@ -862,15 +877,13 @@ mod tests {
             ),
             "{renewed:?}"
         );
-        assert!(
-            !on_read(&mut resumed, &partial, "BBB", 101, 0.0)
-                .wants()
-                .contains_key(&symbol("AAA"))
+        assert_eq!(
+            on_read(&mut resumed, &partial, "BBB", 101, 0.0).wants()[&symbol("AAA")],
+            unoffered(0)
         );
-        assert!(
-            !on_read(&mut forecasting(), &partial, "BBB", 30, 0.0)
-                .wants()
-                .contains_key(&symbol("AAA"))
+        assert_eq!(
+            on_read(&mut forecasting(), &partial, "BBB", 30, 0.0).wants()[&symbol("AAA")],
+            unoffered(0)
         );
     }
 }

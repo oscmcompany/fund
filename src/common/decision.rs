@@ -274,6 +274,32 @@ pub struct Assessed {
     pub priced: Result<Expected, Declined>,
 }
 
+/// What a read scores before any candidate is priced: its touch, trailing spread and forecast per share, up positive.
+struct Scored {
+    touch: StandingQuote,
+    trailing: Spread,
+    forecast: PerShare,
+}
+
+/// Scores `read` with `model` at its standing touch, refused when the name was halted, the touch or trailing spread
+/// unmeasured, or the model's forecast unscored or out of range.
+fn scored(model: &ForecastModel, read: &Read, buffer: &mut Vec<f64>) -> Result<Scored, Declined> {
+    match read.halted() {
+        HaltState::Halted(signal) => return Err(Declined::Halted { signal }),
+        HaltState::Trading => {}
+    }
+    let touch = read.touch().standing().ok_or(Declined::Untouched)?;
+    let trailing = read_trailing_spread(read, &touch).ok_or(Declined::UnmeasuredTrailingSpread)?;
+    let basis_points = model.score(read, buffer).ok_or(Declined::Unscored)?;
+    let forecast = forecast_per_share(basis_points, &touch)
+        .ok_or(Declined::ForecastOutOfRange { basis_points })?;
+    Ok(Scored {
+        touch,
+        trailing,
+        forecast,
+    })
+}
+
 /// The forecast and the priced candidate `assess` reads, before its single-name admission.
 pub fn assessed(
     model: &ForecastModel,
@@ -281,25 +307,18 @@ pub fn assessed(
     read: &Read,
     buffer: &mut Vec<f64>,
 ) -> Assessed {
-    let unscored = |declined: Declined| Assessed {
-        forecast: None,
-        priced: Err(declined),
-    };
-    match read.halted() {
-        HaltState::Halted(signal) => return unscored(Declined::Halted { signal }),
-        HaltState::Trading => {}
-    }
-    let Some(touch) = read.touch().standing() else {
-        return unscored(Declined::Untouched);
-    };
-    let Some(trailing) = read_trailing_spread(read, &touch) else {
-        return unscored(Declined::UnmeasuredTrailingSpread);
-    };
-    let Some(basis_points) = model.score(read, buffer) else {
-        return unscored(Declined::Unscored);
-    };
-    let Some(forecast) = forecast_per_share(basis_points, &touch) else {
-        return unscored(Declined::ForecastOutOfRange { basis_points });
+    let Scored {
+        touch,
+        trailing,
+        forecast,
+    } = match scored(model, read, buffer) {
+        Ok(scored) => scored,
+        Err(declined) => {
+            return Assessed {
+                forecast: None,
+                priced: Err(declined),
+            };
+        }
     };
     match expect(cost, read.symbol(), &touch, trailing, forecast) {
         Ok(expected) => Assessed {
@@ -311,6 +330,21 @@ pub fn assessed(
             priced: Err(Declined::from(refusal)),
         },
     }
+}
+
+/// `read`'s forecast per share along a holding on `held`, a forecast against the holding negative, with no cost
+/// netted, since a kept share pays its exit whether sold now or later; refused as `assessed` refuses before pricing.
+pub fn forecast_along(
+    model: &ForecastModel,
+    read: &Read,
+    held: Side,
+    buffer: &mut Vec<f64>,
+) -> Result<PerShare, Declined> {
+    let forecast = scored(model, read, buffer)?.forecast;
+    Ok(match held {
+        Side::Buy => forecast,
+        Side::Sell => forecast.negated(),
+    })
 }
 
 /// Fixtures for the live decision's tests: a ridge reading quote imbalance, a cost model and a read at a quoted touch.
