@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::common::book::{Cash, Position};
 use crate::common::constraint::Constraints;
 use crate::common::covariance::Covariance;
-use crate::common::energy::{Couplings, Energy, Pull, Temperature};
+use crate::common::energy::{Couplings, Energy, HorizonScale, Pull, Temperature};
 use crate::common::guard::Shortability;
 use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Symbol};
 use crate::common::problem::{Problem, Trading};
@@ -338,6 +338,7 @@ fn quadratic(problem: &Problem) -> Solution {
                 Couplings::Priced {
                     covariance,
                     temperature,
+                    horizon,
                     ..
                 } => {
                     let coupled = Coupled {
@@ -345,6 +346,7 @@ fn quadratic(problem: &Problem) -> Solution {
                         energy: &energy,
                         covariance,
                         temperature: *temperature,
+                        horizon: *horizon,
                     };
                     match coupled.relax(&rooms, &placed) {
                         Ok(relaxed) => {
@@ -408,6 +410,7 @@ struct Coupled<'a> {
     energy: &'a Energy,
     covariance: &'a Covariance,
     temperature: Temperature,
+    horizon: HorizonScale,
 }
 
 /// Each name a relax moved: its symbol, where it stood alone and where it was kept, and how the sweeps ended.
@@ -535,12 +538,17 @@ impl Coupled<'_> {
     }
 
     /// A step of the inverse of a coordinate's own curvature, `2 x temperature x variance / 1e12` per millionth of a
-    /// dollar, on `per_share` at `price`, floored once so a field below its threshold stays at or below it.
+    /// dollar at the temperature over the horizon, on `per_share` at `price`, floored once so a field below its
+    /// threshold stays at or below it.
     fn step(&self, per_share: i128, variance: i128, price: Price) -> Result<i128, Uncoupled> {
+        let temperature = self
+            .temperature
+            .over(self.horizon)
+            .map_err(|_| Uncoupled::BeyondRange)?;
         let numerator =
-            i128::try_from(self.temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
+            i128::try_from(temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
         let denominator =
-            i128::try_from(self.temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
+            i128::try_from(temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
         let scaled = per_share
             .checked_mul(1_000_000_000_000)
             .and_then(|scaled| scaled.checked_mul(denominator));
@@ -892,7 +900,9 @@ mod tests {
     use crate::common::book::Book;
     use crate::common::cost::PerShare;
     use crate::common::energy::fixtures::{band, field, held};
-    use crate::common::energy::{Couplings, Energy, SharpeHundredths, Temperature, Term};
+    use crate::common::energy::{
+        Couplings, Energy, HorizonScale, SharpeHundredths, Temperature, Term,
+    };
     use crate::common::fold::halt::HaltSignal;
     use crate::common::guard::{Tradability, TradabilityRead};
     use crate::common::market::Shares;
@@ -992,6 +1002,7 @@ mod tests {
                 Cash::from_units(20_000 * DOLLAR),
             )
             .unwrap(),
+            horizon: HorizonScale::day(),
             net: band(net),
         }
     }
@@ -1143,6 +1154,7 @@ mod tests {
                 Cash::from_units(i128::MAX),
             )
             .unwrap(),
+            horizon: HorizonScale::day(),
             net: band(100_000),
         };
         let energy = energy(&[("AAA", whole(10), 10_000, 0)], couplings);
@@ -1391,6 +1403,7 @@ mod tests {
                     Cash::from_units(20_000 * DOLLAR),
                 )
                 .unwrap(),
+                horizon: HorizonScale::day(),
                 net: band(100_000),
             };
             let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
@@ -1433,6 +1446,7 @@ mod tests {
                 Cash::from_units(20_000 * DOLLAR),
             )
             .unwrap(),
+            horizon: HorizonScale::day(),
             net: band(100_000),
         };
         let book = Book::reported(
@@ -1886,6 +1900,7 @@ mod tests {
             let zero = Couplings::Priced {
                 covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), vec![0; 16]).unwrap(),
                 temperature: Temperature::derived(SharpeHundredths::new(50), Cash::from_units(20_000 * DOLLAR)).unwrap(),
+                horizon: HorizonScale::day(),
                 net: band(1_000_000),
             };
             let declared = solve(assemble(with_couplings(Couplings::Declared)));

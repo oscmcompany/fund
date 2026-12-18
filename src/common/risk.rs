@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
+use crate::common::couplings::CouplingsReading;
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
 use crate::common::guard::Shortability;
@@ -156,6 +157,11 @@ impl Limits {
 
     pub fn per_name(&self) -> DollarLimit {
         self.per_name
+    }
+
+    /// The day's loss limit, which a priced book's net band is derived under.
+    pub fn daily_loss(&self) -> DollarLimit {
+        self.daily_loss
     }
 
     pub fn dollars(&self, limit: Limit) -> Cash {
@@ -386,6 +392,9 @@ pub struct TargetDecided {
     /// were, or when risk could not price the book.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     licensed: Option<Box<LicensedRecord>>,
+    /// The couplings the decision's energy read, `Predated` on a record journaled before couplings were.
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    couplings: SinceSchema<Box<CouplingsReading>>,
 }
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
@@ -446,6 +455,21 @@ impl TargetDecided {
             decision,
             forecast: None,
             licensed: None,
+            couplings: SinceSchema::Predated,
+        }
+    }
+
+    /// This decision with the couplings its energy read.
+    pub fn with_couplings(mut self, couplings: CouplingsReading) -> Self {
+        self.couplings = SinceSchema::Recorded(Box::new(couplings));
+        self
+    }
+
+    /// The couplings the decision's energy read, `None` on a record journaled before couplings were.
+    pub fn couplings(&self) -> Option<&CouplingsReading> {
+        match &self.couplings {
+            SinceSchema::Recorded(couplings) => Some(couplings),
+            SinceSchema::Predated => None,
         }
     }
 
@@ -1626,6 +1650,55 @@ mod tests {
             read_back.trigger,
             SinceSchema::Recorded(DecisionTrigger::Bar)
         );
+    }
+
+    /// A decision's couplings ride on its record through the journal's tagged envelope, a priced reading's cash and
+    /// limit included, and a record without them reads as predating them.
+    #[test]
+    fn test_a_decision_journals_the_couplings_its_energy_read() {
+        use crate::common::book::CASH_PER_DOLLAR;
+        use crate::common::couplings::PricingRefusal;
+        use crate::common::energy::{HorizonScale, NetWidth, SharpeHundredths};
+        use crate::common::journal::Observation;
+        let decided = || {
+            TargetDecided::new(
+                DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
+                None,
+                Target::default(),
+                Vec::new(),
+                Solver::Quadratic,
+                Err(ValuationRefusal::Unpriced {
+                    symbol: symbol("SPY"),
+                }),
+            )
+        };
+        assert_eq!(decided().couplings(), None);
+        let readings = [
+            CouplingsReading::Declared,
+            CouplingsReading::Priced {
+                names: vec![symbol("AAPL"), symbol("MSFT")],
+                index_sharpe: SharpeHundredths::new(150),
+                equity: Cash::from_units(20_000 * CASH_PER_DOLLAR),
+                horizon: HorizonScale::try_from(120).unwrap(),
+                net: NetWidth::Bound(
+                    DollarLimit::new(Cash::from_units(9_000 * CASH_PER_DOLLAR)).unwrap(),
+                ),
+            },
+            CouplingsReading::Fallback {
+                cause: PricingRefusal::IndexUnread,
+            },
+        ];
+        for reading in readings {
+            let observation = Observation::TargetDecided(decided().with_couplings(reading.clone()));
+            let line = serde_json::to_string(&observation).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Observation>(&line).unwrap(),
+                observation,
+                "{line}"
+            );
+        }
     }
 
     const SYMBOLS: [&str; 4] = ["AAPL", "MSFT", "SPY", "QQQ"];

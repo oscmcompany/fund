@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::cost::lineage::CostRule;
 use crate::common::cost::model::CostModel;
+use crate::common::couplings::CouplingsRule;
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
@@ -157,6 +158,7 @@ pub struct Playbook {
     entries: Vec<Entry>,
     models: Vec<ModelPin>,
     cost: CostRule,
+    couplings: CouplingsRule,
 }
 
 /// Why a playbook was refused, with the times or values that refused it.
@@ -324,6 +326,8 @@ struct PlaybookFields {
     #[serde(default)]
     models: Vec<ModelPin>,
     cost: Option<CostRule>,
+    #[serde(default)]
+    couplings: CouplingsRule,
 }
 
 #[derive(Deserialize)]
@@ -460,6 +464,7 @@ impl Playbook {
                 entries,
                 models: fields.models,
                 cost: fields.cost.ok_or(PlaybookRefusal::MissingCost)?,
+                couplings: fields.couplings,
             }),
         }
     }
@@ -483,6 +488,11 @@ impl Playbook {
     /// How the playbook names the cost model every decision under it is priced with.
     pub fn cost(&self) -> &CostRule {
         &self.cost
+    }
+
+    /// How the playbook couples the names a decision holds: declared, or priced by a covariance fitted at boot.
+    pub fn couplings(&self) -> CouplingsRule {
+        self.couplings
     }
 
     /// The notional the first forecast entry sizes a trade at, `None` when no entry sizes one.
@@ -808,7 +818,8 @@ impl<S> Played<S> {
 
 impl<D: Decide> Decide for Played<D> {
     /// Decides with the stretch at the state's clock, rolled from the stretch before it by the stretch's progress, and
-    /// wants every name flat before any clock; a stretch rolled whole no longer asks the one before it.
+    /// wants every name flat before any clock; a stretch rolled whole no longer asks the one before it. A roll offers
+    /// its entries jointly only when the decision's couplings price every name either stretch wants or the book holds.
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         let Some((index, stretch)) = self.indexed_stretch_at(decision.state) else {
             return Decided::flat();
@@ -820,12 +831,23 @@ impl<D: Decide> Decide for Played<D> {
         };
         match rolling {
             None => decided,
-            Some(previous) => roll_decided(
-                &self.stretches[previous].1.decide(decision, cost),
-                &decided,
-                decision.book,
-                stretch.progress,
-            ),
+            Some(previous) => {
+                let outgoing = self.stretches[previous].1.decide(decision, cost);
+                let names: BTreeSet<Symbol> = outgoing
+                    .wants()
+                    .keys()
+                    .chain(decided.wants().keys())
+                    .chain(decision.book.positions().keys())
+                    .cloned()
+                    .collect();
+                roll_decided(
+                    &outgoing,
+                    &decided,
+                    decision.book,
+                    stretch.progress,
+                    decision.couplings.clearing_for(&names),
+                )
+            }
         }
     }
 
@@ -891,6 +913,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::cost::model::CostPin;
+    use crate::common::couplings::{CouplingsSource, LookbackSessions, UniverseSize};
     use crate::common::decision::fixtures::cost;
     use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
@@ -921,6 +944,7 @@ mod tests {
                     state,
                     book,
                     trigger: Trigger::Bar { end },
+                    couplings: &CouplingsSource::declared(),
                 },
                 &cost(),
             )
@@ -1020,6 +1044,7 @@ sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 ],
                 models: vec![],
                 cost: CostRule::Pinned(cost_pin()),
+                couplings: CouplingsRule::Declared,
             }
         );
         let reversed = written(&[
@@ -1357,11 +1382,91 @@ note = "Exercise the afternoon on paper"
                     state: &state,
                     book: &book,
                     trigger: Trigger::Bar { end },
+                    couplings: &CouplingsSource::declared(),
                 },
                 &cost(),
             );
         }
         assert_eq!((played.stretches[0].1.0, played.stretches[1].1.0), (1, 3));
+    }
+
+    /// Wants what it was built with, whatever it is asked.
+    #[derive(Debug)]
+    struct Fixed(Decided);
+
+    impl Decide for Fixed {
+        fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
+            self.0.clone()
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
+        }
+    }
+
+    /// Halfway through a roll from an admitted entry in AAA into a candidate inside its floor, a run whose fit prices
+    /// AAA offers both whole and holds the 99.900099 shares both wanted, while one whose fit never saw AAA offers only
+    /// the admitted entry and blends it toward flat, 49.950050 shares.
+    #[test]
+    fn test_a_played_roll_offers_jointly_only_what_the_fit_prices() {
+        use crate::common::couplings::fixtures::priced_source;
+        use crate::common::decision::assessed;
+        use crate::common::decision::fixtures::{model, read};
+        use crate::common::strategy::Want;
+        let aaa = Symbol::new("AAA").unwrap();
+        let entered = |imbalance: f64| {
+            let expected = assessed(
+                &model(),
+                &cost(),
+                &read("AAA", 1, imbalance),
+                &mut Vec::new(),
+            )
+            .priced
+            .unwrap();
+            Decided::flat()
+                .enter(
+                    &Book::default(),
+                    aaa.clone(),
+                    Shares::from_units(99_900_099),
+                    expected,
+                )
+                .unwrap()
+        };
+        let state = at(time(12, 5));
+        let end = state.clock().unwrap();
+        let book = Book::default();
+        let rolled = |couplings: &CouplingsSource| {
+            let mut played = Played {
+                roll_off: TimeDelta::minutes(10),
+                stretches: vec![
+                    (time(9, 30), Fixed(entered(1.0))),
+                    (time(12, 0), Fixed(entered(0.1))),
+                ],
+            };
+            let decided = played.decide(
+                Decision {
+                    state: &state,
+                    book: &book,
+                    trigger: Trigger::Bar { end },
+                    couplings,
+                },
+                &cost(),
+            );
+            match decided.wants()[&aaa] {
+                Want::Enter { holding, .. } => holding.position().units(),
+                Want::Keep(_) | Want::Exercise { .. } => panic!("{decided:?}"),
+            }
+        };
+        let measured = priced_source(&["AAA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"], 150);
+        let unseen = priced_source(&["NA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"], 150);
+        assert_eq!(
+            (
+                rolled(&measured),
+                rolled(&unseen),
+                rolled(&CouplingsSource::declared())
+            ),
+            (99_900_099, 49_950_050, 49_950_050)
+        );
     }
 
     /// Wants nothing and forecasts over its horizon, if any.
@@ -1738,6 +1843,45 @@ note = "Exercise the afternoon on paper"
             Playbook::parse(TWO_ENTRIES).unwrap().cost(),
             &CostRule::Pinned(cost_pin())
         );
+    }
+
+    /// A playbook without a `[couplings]` table declares its couplings, one with both counts prices them, and a table
+    /// missing a count, naming another, or below a count's least is refused.
+    #[test]
+    fn test_a_playbook_declares_or_prices_its_couplings() {
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().couplings(),
+            CouplingsRule::Declared
+        );
+        let priced = format!("{TWO_ENTRIES}\n[couplings]\nsize = 200\nlookback = 120\n");
+        assert_eq!(
+            Playbook::parse(&priced).unwrap().couplings(),
+            CouplingsRule::Priced {
+                size: UniverseSize::try_from(200).unwrap(),
+                lookback: LookbackSessions::try_from(120).unwrap(),
+            }
+        );
+        for (table, cause) in [
+            ("size = 200", "missing field `lookback`"),
+            (
+                "size = 200\nlookback = 120\nseed = 7",
+                "unknown field `seed`",
+            ),
+            (
+                "size = 1\nlookback = 120",
+                "`size = 1` couples fewer than two names",
+            ),
+            (
+                "size = 200\nlookback = 2",
+                "`lookback = 2` reads fewer than 3 periods",
+            ),
+        ] {
+            let refused = Playbook::parse(&format!("{TWO_ENTRIES}\n[couplings]\n{table}\n"));
+            assert!(
+                matches!(&refused, Err(PlaybookRefusal::Unreadable { cause: read }) if read.contains(cause)),
+                "{table}: {refused:?}"
+            );
+        }
     }
 
     /// A forecast reading an unpinned model, two entries reading one model as different families, and a playbook with

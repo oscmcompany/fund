@@ -982,6 +982,8 @@ pub(crate) mod tests {
                         | Observation::LedgerFolded(_)
                         | Observation::LedgerRefused(_)
                         | Observation::IndexSharpeRead(_)
+                        | Observation::CouplingsFitted(_)
+                        | Observation::TradedSessionsCompared(_)
                         | Observation::LiveRecordRead(_)
                         | Observation::CostModelRefitted(_)
                         | Observation::CostModelRefitRefused(_)

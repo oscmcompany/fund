@@ -320,6 +320,50 @@ FROM sessions('profile_bucket', 'records/journal/producer=trader/')
 WHERE event_type = 'target_decided' AND (payload -> '$.solution') IS NOT NULL
 GROUP BY session;
 
+-- Each trading session's couplings: how its latest run fitted them at boot, its factor model's measured names and
+-- periods, with the null's margin and spread even when the null refused the fit, and how many decisions priced them,
+-- declared them or fell back to declared, with the commonest fallback's cause; a decision journaled before couplings
+-- were is predated.
+CREATE OR REPLACE VIEW couplings AS
+WITH fitted AS (
+    SELECT
+        session,
+        payload ->> '$.reading.reading' AS fit,
+        CAST(payload ->> '$.duration_milliseconds' AS UBIGINT) AS fit_milliseconds,
+        CAST(len(json_keys(payload -> '$.reading.model.loadings')) AS UINTEGER) AS names,
+        CAST(payload ->> '$.reading.model.periods' AS UINTEGER) AS periods,
+        CAST(payload ->> '$.reading.explained' AS BIGINT) / 1000000 AS explained,
+        CAST(coalesce(
+            payload ->> '$.reading.clearance.cleared.margin',
+            payload ->> '$.reading.clearance.uncleared.margin',
+            payload ->> '$.reading.cause.clearance.uncleared.margin'
+        ) AS DOUBLE) AS null_margin,
+        CAST(coalesce(
+            payload ->> '$.reading.clearance.cleared.error',
+            payload ->> '$.reading.clearance.uncleared.error',
+            payload ->> '$.reading.cause.clearance.uncleared.error'
+        ) AS DOUBLE) AS null_spread,
+        CAST(payload ->> '$.reading.model.market_variance_error' AS UBIGINT) AS market_variance_error,
+        payload ->> '$.reading.cause.refusal' AS fit_refusal
+    FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type = 'couplings_fitted'
+    QUALIFY row_number() OVER (PARTITION BY session ORDER BY timestamp DESC) = 1
+),
+decided AS (
+    SELECT
+        session,
+        count(*) AS decisions,
+        count(*) FILTER (WHERE (payload -> '$.couplings') IS NULL) AS predated,
+        count(*) FILTER (WHERE payload ->> '$.couplings.couplings' = 'declared') AS declared,
+        count(*) FILTER (WHERE payload ->> '$.couplings.couplings' = 'priced') AS priced,
+        count(*) FILTER (WHERE payload ->> '$.couplings.couplings' = 'fallback') AS fallback,
+        mode(payload ->> '$.couplings.cause.refusal') AS commonest_fallback
+    FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type = 'target_decided'
+    GROUP BY session
+)
+SELECT * FROM fitted FULL OUTER JOIN decided USING (session);
+
 -- Every service's logs, one row per line; a file holds the runs that started in its session.
 CREATE OR REPLACE VIEW logs AS
 SELECT * FROM sessions('profile_bucket', 'records/logs/producer=*/service=*/');

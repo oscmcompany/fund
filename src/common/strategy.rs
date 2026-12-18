@@ -16,6 +16,7 @@ use crate::common::cost::admission::{
     AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, Expected, admit_delta,
 };
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::couplings::CouplingsSource;
 use crate::common::drift::Forecast;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::Horizon;
@@ -39,12 +40,14 @@ impl<S: Strategy + ?Sized> Strategy for &S {
     }
 }
 
-/// What a live decision reads: the market state, the book, and what woke it.
+/// What a live decision reads: the market state, the book, what woke it, and what its couplings are priced from, which
+/// decides whether a roll offers the solve its entries jointly.
 #[derive(Debug, Clone, Copy)]
 pub struct Decision<'a> {
     pub state: &'a MarketState,
     pub book: &'a Book,
     pub trigger: Trigger<'a>,
+    pub couplings: &'a CouplingsSource,
 }
 
 /// What woke a live decision.
@@ -300,13 +303,16 @@ impl Decided {
         self.forecast
     }
 
-    /// The decision without the entries whose candidate does not clear its own floor, so a roll offers the delta only
-    /// what each decision cleared alone; this is the declared-couplings reading, to revisit at the priced switch.
-    fn clearing(&self) -> Self {
+    /// The decision a roll offers the delta under `clearing`: alone, without the entries whose candidate does not clear
+    /// its own floor; jointly, whole.
+    fn clearing(&self, clearing: Clearing) -> Self {
         let mut cleared = self.clone();
-        cleared.wants.retain(|_, want| match want {
-            Want::Enter { expected, .. } => expected.clone().admit().is_ok(),
-            Want::Keep(_) | Want::Exercise { .. } => true,
+        cleared.wants.retain(|_, want| match (clearing, want) {
+            (Clearing::Alone, Want::Enter { expected, .. }) => expected.clone().admit().is_ok(),
+            (Clearing::Alone, Want::Keep(_) | Want::Exercise { .. })
+            | (Clearing::Jointly, Want::Enter { .. } | Want::Keep(_) | Want::Exercise { .. }) => {
+                true
+            }
         });
         cleared
     }
@@ -336,11 +342,27 @@ pub(crate) fn capped_to(held: Position, wanted: Holding) -> Holding {
     }
 }
 
-/// The decision `progress` of the way from `from` to `to`, each name rolled as `roll` rolls a target; a rolled holding
-/// past what `book` holds keeps the candidate or attestation of whichever decision wanted at least as much on that side,
-/// the incoming one first, so a candidate never prices more than it sized, and is capped to the book when neither did.
-pub fn roll_decided(from: &Decided, to: &Decided, book: &Book, progress: Progress) -> Decided {
-    let (from, to) = (&from.clearing(), &to.clearing());
+/// Which entries a roll offers the solve: under declared couplings only those each clearing its own floor, since no
+/// leg can lower the energy but by its own field; under priced couplings every one, since a leg short of its floor may
+/// lower the energy as a hedge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clearing {
+    Alone,
+    Jointly,
+}
+
+/// The decision `progress` of the way from `from` to `to` with the entries `clearing` offers, each name rolled as `roll`
+/// rolls a target; a rolled holding past what `book` holds keeps the candidate or attestation of whichever decision
+/// wanted at least as much on that side, the incoming one first, so a candidate never prices more than it sized, and
+/// is capped to the book when neither did.
+pub fn roll_decided(
+    from: &Decided,
+    to: &Decided,
+    book: &Book,
+    progress: Progress,
+    clearing: Clearing,
+) -> Decided {
+    let (from, to) = (&from.clearing(clearing), &to.clearing(clearing));
     let rolled = roll(&from.target(), &to.target(), progress);
     let symbols: BTreeSet<&Symbol> = from.wants.keys().chain(to.wants.keys()).collect();
     let wants = symbols
@@ -887,9 +909,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        BTreeMap, Book, Decided, EntryRefusal, Holding, HoldingRefusal, Leg, OpposesHolding, Order,
-        Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol, Target, TimeDelta, Want,
-        capped_to, orders, roll, roll_decided,
+        BTreeMap, Book, Clearing, Decided, EntryRefusal, Holding, HoldingRefusal, Leg,
+        OpposesHolding, Order, Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol,
+        Target, TimeDelta, Want, capped_to, orders, roll, roll_decided,
     };
     use crate::common::book::{Cash, Fill};
     use crate::common::cost::admission::Expected;
@@ -1154,7 +1176,7 @@ mod tests {
     #[test]
     fn test_a_refused_delta_is_solved_again_with_its_additions_held() {
         use super::{DeltaLicence, Unlicensed, solve_licensed};
-        use crate::common::energy::Energy;
+        use crate::common::energy::{Couplings, Energy};
         use crate::common::market::Price;
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{Limits, NameLosses};
@@ -1206,7 +1228,7 @@ mod tests {
             &book,
             Ok(&NameLosses::default()),
             ten,
-            Objective::Joint(Energy::of(&decided)),
+            Objective::Joint(Energy::of(&decided, Couplings::Declared)),
             &Venue::Unrestricted,
         )
         .unwrap();
@@ -1229,7 +1251,7 @@ mod tests {
         use super::{DeltaLicence, solve_licensed};
         use crate::common::decision::assessed;
         use crate::common::decision::fixtures::{cost, model, read};
-        use crate::common::energy::Energy;
+        use crate::common::energy::{Couplings, Energy};
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{Limits, NameLosses};
         use crate::common::solver::Solver;
@@ -1264,7 +1286,7 @@ mod tests {
                 "{decided:?}"
             );
             assert_eq!(
-                Energy::of(&decided).clears(&symbol("AAA")),
+                Energy::of(&decided, Couplings::Declared).clears(&symbol("AAA")),
                 imbalance == 1.0
             );
             let problem = formulate(
@@ -1276,7 +1298,7 @@ mod tests {
                 &book,
                 Ok(&NameLosses::default()),
                 ten,
-                Objective::Joint(Energy::of(&decided)),
+                Objective::Joint(Energy::of(&decided, Couplings::Declared)),
                 &Venue::Unrestricted,
             )
             .unwrap();
@@ -1296,11 +1318,134 @@ mod tests {
         );
     }
 
-    /// A roll from an admitted entry into a candidate inside its floor blends the entry toward flat, 49.950050 of its
-    /// 99.900099 shares at half progress, as it did before inside-floor candidates were passed to the solve, and a roll
-    /// the other way blends flat toward the entry, 49.950049 shares; either way the admitted candidate licenses it.
+    /// An admitted entry in AAA beside a candidate in BBB inside its own floor: declared, BBB fails its transition and
+    /// the book buys AAA alone; priced over the day with the two moving opposite at -0.99, BBB lowers the energy as a
+    /// hedge, the solve buys 8.790160 of its 9 shares beside AAA's 9, and the whole delta is admitted. Over a two-minute
+    /// horizon the pair's variance is 120 of the day's 23,400 seconds', too little for the hedge to pay.
     #[test]
-    fn test_a_roll_does_not_blend_an_inside_floor_candidate() {
+    fn test_priced_couplings_admit_a_hedge_the_declared_reading_refuses() {
+        use super::{DeltaLicence, solve_licensed};
+        use crate::common::covariance::{Covariance, VarianceError};
+        use crate::common::decision::assessed;
+        use crate::common::decision::fixtures::{cost, model, read};
+        use crate::common::energy::{
+            Couplings, Energy, HorizonScale, NetBand, SharpeHundredths, Temperature,
+        };
+        use crate::common::problem::{Objective, Venue, formulate};
+        use crate::common::risk::{DollarLimit, Limits, NameLosses};
+        use crate::common::solver::Solver;
+        use crate::common::time::calendar::SessionPhase;
+
+        let dollars = |count: i128| Cash::from_units(count * 1_000_000_000_000);
+        let book = Book::reported(dollars(1_000), []);
+        let ten = |_: &Symbol| Price::from_ticks(10_000_000).ok();
+        let limits = Limits::new(
+            dollars(1_000),
+            dollars(1_000),
+            dollars(1_000),
+            dollars(1_000),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let expected = |name: &str, imbalance: f64| {
+            assessed(
+                &model(),
+                &cost(),
+                &read(name, 1, imbalance),
+                &mut Vec::new(),
+            )
+            .priced
+            .unwrap()
+        };
+        assert!(expected("BBB", 0.1).admit().is_err());
+        let decided = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(9).unwrap(),
+                expected("AAA", 1.0),
+            )
+            .unwrap()
+            .enter(
+                &book,
+                symbol("BBB"),
+                Shares::whole(9).unwrap(),
+                expected("BBB", 0.1),
+            )
+            .unwrap();
+        let priced = Couplings::Priced {
+            covariance: Covariance::new(
+                vec![symbol("AAA"), symbol("BBB")],
+                vec![400_000_000, -396_000_000, -396_000_000, 400_000_000],
+            )
+            .unwrap(),
+            temperature: Temperature::derived(SharpeHundredths::new(100), dollars(1_000)).unwrap(),
+            horizon: HorizonScale::day(),
+            net: NetBand::derived(
+                DollarLimit::new(dollars(100)).unwrap(),
+                VarianceError::from_squared_millionths(1),
+            )
+            .unwrap(),
+        };
+        let solved = |couplings: Couplings| {
+            let problem = formulate(
+                &limits,
+                SessionPhase::Open {
+                    until_close: TimeDelta::hours(2),
+                },
+                book.value(ten).unwrap(),
+                &book,
+                Ok(&NameLosses::default()),
+                ten,
+                Objective::Joint(Energy::of(&decided, couplings)),
+                &Venue::Unrestricted,
+            )
+            .unwrap();
+            solve_licensed(Solver::Quadratic, &problem, &book, &decided).1
+        };
+        let declared = solved(Couplings::Declared);
+        assert_eq!(
+            declared.target(),
+            &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(9).unwrap())]))
+        );
+        let hedged = solved(priced.clone());
+        assert_eq!(
+            hedged.target(),
+            &Target::new(BTreeMap::from([
+                (symbol("AAA"), Shares::whole(9).unwrap()),
+                (symbol("BBB"), Shares::from_units(8_790_160)),
+            ]))
+        );
+        assert!(
+            matches!(hedged.licence(), Ok(DeltaLicence::Admitted(_))),
+            "{hedged:?}"
+        );
+        let Couplings::Priced {
+            covariance,
+            temperature,
+            net,
+            ..
+        } = priced
+        else {
+            panic!("priced couplings");
+        };
+        let two_minutes = solved(Couplings::Priced {
+            covariance,
+            temperature,
+            horizon: HorizonScale::try_from(120).unwrap(),
+            net,
+        });
+        assert_eq!(
+            two_minutes.target(),
+            &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(9).unwrap())]))
+        );
+    }
+
+    /// Alone, a roll from an admitted entry into a candidate inside its floor blends the entry toward flat, 49.950050 of
+    /// its 99.900099 shares at half progress, and a roll the other way blends flat toward the entry, 49.950049 shares;
+    /// either way the admitted candidate licenses it. Jointly, both are offered whole, so the roll holds all 99.900099.
+    #[test]
+    fn test_a_roll_offers_an_inside_floor_candidate_only_jointly() {
         use crate::common::decision::assessed;
         use crate::common::decision::fixtures::{cost, model, read};
         let decided = |imbalance: f64| {
@@ -1321,12 +1466,13 @@ mod tests {
                 )
                 .unwrap()
         };
-        let rolled = |from: f64, to: f64| {
+        let rolled = |from: f64, to: f64, clearing: Clearing| {
             let rolled = roll_decided(
                 &decided(from),
                 &decided(to),
                 &Book::default(),
                 Progress::new(500_000).unwrap(),
+                clearing,
             );
             match rolled.wants()[&symbol("AAA")].clone() {
                 Want::Enter { holding, expected } => (holding, expected),
@@ -1340,15 +1486,35 @@ mod tests {
             panic!("an entry");
         };
         assert_eq!(
-            rolled(1.0, 0.1),
+            rolled(1.0, 0.1, Clearing::Alone),
             (
                 Holding::Long(Shares::from_units(49_950_050)),
                 admitted.clone()
             )
         );
         assert_eq!(
-            rolled(0.1, 1.0),
-            (Holding::Long(Shares::from_units(49_950_049)), admitted)
+            rolled(0.1, 1.0, Clearing::Alone),
+            (
+                Holding::Long(Shares::from_units(49_950_049)),
+                admitted.clone()
+            )
+        );
+        // Jointly, the inside-floor candidate is offered whole: the roll holds the size both wanted, licensed by the
+        // incoming decision's candidate whichever side of its floor it lies.
+        let Want::Enter {
+            expected: inside, ..
+        } = decided(0.1).wants()[&symbol("AAA")].clone()
+        else {
+            panic!("an entry");
+        };
+        assert!(inside.clone().admit().is_err());
+        assert_eq!(
+            rolled(1.0, 0.1, Clearing::Jointly),
+            (Holding::Long(Shares::from_units(99_900_099)), inside)
+        );
+        assert_eq!(
+            rolled(0.1, 1.0, Clearing::Jointly),
+            (Holding::Long(Shares::from_units(99_900_099)), admitted)
         );
     }
 
@@ -1466,7 +1632,7 @@ mod tests {
             )
             .unwrap();
         let half = Progress(500_000);
-        let rolled = roll_decided(&entry, &Decided::flat(), &book, half);
+        let rolled = roll_decided(&entry, &Decided::flat(), &book, half, Clearing::Alone);
         assert!(matches!(
             rolled.wants()[&symbol("AAA")],
             Want::Enter { holding, .. } if holding == Holding::from(Shares::whole(2).unwrap())
@@ -1477,7 +1643,8 @@ mod tests {
             Holding::from(Shares::whole(1).unwrap()),
         );
         assert_eq!(
-            roll_decided(&Decided::flat(), &keep, &book, half).wants()[&symbol("AAA")],
+            roll_decided(&Decided::flat(), &keep, &book, half, Clearing::Alone).wants()
+                [&symbol("AAA")],
             Want::Keep(Holding::from(Shares::from_units(500_000)))
         );
         let paper = Decided::exercised(
@@ -1485,7 +1652,8 @@ mod tests {
             Paper::attested(),
         );
         assert!(matches!(
-            roll_decided(&Decided::flat(), &paper, &book, half).wants()[&symbol("AAA")],
+            roll_decided(&Decided::flat(), &paper, &book, half, Clearing::Alone).wants()
+                [&symbol("AAA")],
             Want::Exercise { .. }
         ));
         let small_entry = Decided::flat()
@@ -1497,7 +1665,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            roll_decided(&paper, &small_entry, &Book::default(), half).wants()[&symbol("AAA")],
+            roll_decided(&paper, &small_entry, &Book::default(), half, Clearing::Alone).wants()[&symbol("AAA")],
             Want::Exercise { holding, .. } if holding == Holding::from(Shares::from_units(2_500_000))
         ));
     }
@@ -1630,7 +1798,7 @@ mod tests {
                 wants.into_iter().fold(Decided::flat(), |decided, (symbol, wanted)| decided.keep(&book, symbol, wanted))
             };
             let paper = Decided::exercised(&Target::new(to), Paper::attested());
-            let rolled = roll_decided(&decided(from), &paper, &book, Progress(parts));
+            let rolled = roll_decided(&decided(from), &paper, &book, Progress(parts), Clearing::Alone);
             for (symbol, want) in rolled.wants() {
                 match want {
                     Want::Keep(kept) => {

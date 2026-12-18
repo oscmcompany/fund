@@ -9,9 +9,10 @@ use tokio::time::Instant;
 
 use crate::broker::Broker;
 use crate::common::book::Book;
+use crate::common::couplings::CouplingsPriced;
 use crate::common::decision::read_trailing_spread;
 use crate::common::drift::{ForecastJournaled, ForecastRead};
-use crate::common::energy::Energy;
+use crate::common::energy::{Energy, HorizonScale};
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::Horizon;
 use crate::common::guard::{OrderGuarded, TradabilityRead, guard};
@@ -218,6 +219,7 @@ impl<D: Decide> Session<D> {
                 state: &self.state,
                 book: &self.book,
                 trigger,
+                couplings: &self.couplings,
             },
             &self.cost,
         );
@@ -257,6 +259,25 @@ impl<D: Decide> Session<D> {
             }
         };
         let halted = self.live.fold().halted(now);
+        let priced: BTreeSet<Symbol> = decided
+            .wants()
+            .keys()
+            .chain(self.book.positions().keys())
+            .cloned()
+            .collect();
+        let horizon = HorizonScale::of(forecast, self.close - now);
+        let couplings = self.couplings.price(
+            &priced,
+            self.opening,
+            self.settings.limits.daily_loss(),
+            horizon,
+        );
+        match &couplings {
+            CouplingsPriced::Fallback { cause } => {
+                tracing::warn!(%cause, "Couplings declared for this decision");
+            }
+            CouplingsPriced::Declared | CouplingsPriced::Priced { .. } => {}
+        }
         let solver = Solver::Quadratic;
         let solved = formulate(
             &self.settings.limits,
@@ -265,7 +286,7 @@ impl<D: Decide> Session<D> {
             &self.book,
             Ok(&self.losses),
             |symbol| self.fresh_price(symbol, now),
-            Objective::Joint(Energy::of(&decided)),
+            Objective::Joint(Energy::of(&decided, couplings.couplings())),
             &Venue::Read {
                 tradability: &tradability,
                 halted: &halted,
@@ -307,7 +328,8 @@ impl<D: Decide> Session<D> {
         let record = match &licensed {
             Some(licensed) => record.licensed(licensed.record()),
             None => record,
-        };
+        }
+        .with_couplings(couplings.reading());
         let repeated = self
             .last_journaled
             .as_ref()

@@ -14,7 +14,7 @@ use crate::common::market::industry::Industry;
 const FACTORS: usize = 1 + Industry::COUNT;
 
 /// The fewest periods a name is measured over: a mean and a beta leave one degree of freedom for its residual.
-const LEAST_OBSERVATIONS: usize = 3;
+pub const LEAST_OBSERVATIONS: usize = 3;
 
 /// The fewest periods a name shares with an industry peer for an industry loading: a mean, a beta and the loading leave
 /// one degree of freedom for its residual.
@@ -50,10 +50,25 @@ impl Period {
             returns,
         }
     }
+
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.known_at
+    }
+
+    pub fn market(&self) -> SimpleReturn {
+        self.market
+    }
+
+    pub fn returns(&self) -> &BTreeMap<Symbol, SimpleReturn> {
+        &self.returns
+    }
 }
 
 /// Why no covariance was fitted, with the count that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum CovarianceRefusal {
     #[error("{periods} periods were known by then, fewer than {LEAST_OBSERVATIONS}")]
     TooFewPeriods { periods: usize },
@@ -64,7 +79,10 @@ pub enum CovarianceRefusal {
 }
 
 /// Why a name has no loading, with the observations it had.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Unmeasured {
     #[error("{observations} observations, fewer than {LEAST_OBSERVATIONS}")]
     TooFewObservations { observations: usize },
@@ -77,7 +95,10 @@ pub enum Unmeasured {
 }
 
 /// A share of a name's variance the factors explain, in millionths, negative when they fit worse than its mean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct ExplainedShare(i64);
 
 impl ExplainedShare {
@@ -98,7 +119,10 @@ impl std::fmt::Display for ExplainedShare {
 }
 
 /// Why a measured name has no loading on its industry's factor, with the observations it shared with a peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum NoIndustryLoading {
     #[error("no other measured name shares the industry")]
     Alone,
@@ -112,7 +136,7 @@ pub enum NoIndustryLoading {
 
 /// One name's exposure: its market beta, its loading on its industry's factor, and its residual variance, each shrunk,
 /// with the standard errors they were shrunk by.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Loading {
     industry: Industry,
     market: f64,
@@ -126,7 +150,7 @@ pub struct Loading {
 }
 
 /// A shrunk industry loading and the standard error it was shrunk by.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct IndustryLoading {
     loading: f64,
     error: f64,
@@ -162,14 +186,115 @@ impl Loading {
     }
 }
 
-/// A fitted covariance: known once its latest period was, each measured name's loading, the factors' covariance, and
-/// why each unmeasured name has none.
-#[derive(Debug, Clone, PartialEq)]
+/// A fitted covariance: known once its latest period was, read over `periods` periods, each measured name's loading,
+/// the factors' covariance, why each unmeasured name has none, and the market's own symbol once it is priced.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "CovarianceModelFields", try_from = "CovarianceModelFields")]
 pub struct CovarianceModel {
     known_at: DateTime<Utc>,
+    periods: usize,
     loadings: BTreeMap<Symbol, Loading>,
     factors: [[f64; FACTORS]; FACTORS],
     unmeasured: BTreeMap<Symbol, Unmeasured>,
+    market: Option<Symbol>,
+}
+
+/// A journaled model's fields, its market variance error written for a reader and read back only when it is the one
+/// the factors derive.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CovarianceModelFields {
+    known_at: DateTime<Utc>,
+    periods: usize,
+    market_variance_error: VarianceError,
+    factors: [[f64; FACTORS]; FACTORS],
+    loadings: BTreeMap<Symbol, Loading>,
+    unmeasured: BTreeMap<Symbol, Unmeasured>,
+    market: Option<Symbol>,
+}
+
+impl From<CovarianceModel> for CovarianceModelFields {
+    fn from(model: CovarianceModel) -> Self {
+        Self {
+            market_variance_error: model.market_variance_error(),
+            known_at: model.known_at,
+            periods: model.periods,
+            factors: model.factors,
+            loadings: model.loadings,
+            unmeasured: model.unmeasured,
+            market: model.market,
+        }
+    }
+}
+
+/// A journaled model read over fewer periods than a fit reads, or whose market variance error is not its factors'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CovarianceModelShape {
+    #[error("{periods} periods, fewer than {LEAST_OBSERVATIONS}")]
+    TooFewPeriods { periods: usize },
+    #[error(
+        "a market variance error of {journaled} squared millionths where the factors derive {derived}"
+    )]
+    MarketVarianceError { journaled: u64, derived: u64 },
+}
+
+impl TryFrom<CovarianceModelFields> for CovarianceModel {
+    type Error = CovarianceModelShape;
+
+    fn try_from(fields: CovarianceModelFields) -> Result<Self, Self::Error> {
+        if fields.periods < LEAST_OBSERVATIONS {
+            return Err(CovarianceModelShape::TooFewPeriods {
+                periods: fields.periods,
+            });
+        }
+        let model = Self {
+            known_at: fields.known_at,
+            periods: fields.periods,
+            loadings: fields.loadings,
+            factors: fields.factors,
+            unmeasured: fields.unmeasured,
+            market: fields.market,
+        };
+        let derived = model.market_variance_error();
+        match derived == fields.market_variance_error {
+            true => Ok(model),
+            false => Err(CovarianceModelShape::MarketVarianceError {
+                journaled: fields.market_variance_error.squared_millionths(),
+                derived: derived.squared_millionths(),
+            }),
+        }
+    }
+}
+
+/// What a priced name is exposed to the factors through: the market itself, or a measured name's loading.
+#[derive(Debug, Clone, Copy)]
+enum Exposure<'a> {
+    Market,
+    Name(&'a Loading),
+}
+
+/// The standard error of a covariance's market variance, in squared millionths of a return as its entries are.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct VarianceError(u64);
+
+impl VarianceError {
+    pub fn from_squared_millionths(squared_millionths: u64) -> Self {
+        Self(squared_millionths)
+    }
+
+    pub fn squared_millionths(self) -> u64 {
+        self.0
+    }
+
+    /// The normal-theory error of a sample variance `variance` over `periods`, `variance x sqrt(2 / (periods - 1))`,
+    /// rounded up to the squared millionth and at least one, so a quiet market never reads zero; a net band derived
+    /// from it is the widest the loss limit allows under this error, and a larger error narrows it.
+    fn of_sample_variance(variance: f64, periods: usize) -> Self {
+        let error = variance * (2.0 / (periods - 1) as f64).sqrt() * RETURN_SCALE * RETURN_SCALE;
+        Self(error.ceil().clamp(1.0, u64::MAX as f64) as u64)
+    }
 }
 
 /// A name's industry factor's index among `FACTORS`, after the market's.
@@ -505,15 +630,57 @@ impl CovarianceModel {
             .collect();
         Ok(Self {
             known_at,
+            periods: known.len(),
             loadings,
             factors,
             unmeasured,
+            market: None,
         })
+    }
+
+    /// This model with `market` priced as the market factor itself: a beta of one, no industry and no residual, so its
+    /// variance is the market's and it covaries with a name through that name's exposures; it is priced so in place
+    /// of any loading fitted for it.
+    pub fn with_market(mut self, market: Symbol) -> Self {
+        self.market = Some(market);
+        self
+    }
+
+    /// How many periods the model read, which its market variance error is derived over.
+    pub fn periods(&self) -> usize {
+        self.periods
     }
 
     /// The instant the latest period read was known, before which the model could not have been fitted.
     pub fn known_at(&self) -> DateTime<Utc> {
         self.known_at
+    }
+
+    /// The standard error of the market variance the covariance prices, its factors' first entry, over its periods.
+    pub fn market_variance_error(&self) -> VarianceError {
+        VarianceError::of_sample_variance(self.factors[0][0], self.periods)
+    }
+
+    /// Each name seen but given no loading, with why.
+    pub fn unmeasured(&self) -> &BTreeMap<Symbol, Unmeasured> {
+        &self.unmeasured
+    }
+
+    /// The names given a loading, the market's own symbol not among them.
+    pub fn measured(&self) -> impl Iterator<Item = &Symbol> {
+        self.loadings.keys()
+    }
+
+    /// Whether `priced` prices `symbol`, the market's own symbol or a measured name, or why not.
+    pub fn priceable(&self, symbol: &Symbol) -> Result<(), CovarianceAbsence> {
+        self.exposure(symbol).map(|_| ())
+    }
+
+    fn exposure(&self, symbol: &Symbol) -> Result<Exposure<'_>, CovarianceAbsence> {
+        match self.market.as_ref() == Some(symbol) {
+            true => Ok(Exposure::Market),
+            false => self.loading(symbol).map(Exposure::Name),
+        }
     }
 
     pub fn loading(&self, symbol: &Symbol) -> Result<&Loading, CovarianceAbsence> {
@@ -534,26 +701,31 @@ impl CovarianceModel {
         mean(self.loadings.values().map(|loading| loading.explained))
     }
 
-    /// The covariance of two measured names' returns.
-    fn between(&self, first: &Loading, second: &Loading, same: bool) -> f64 {
-        let exposure = |loading: &Loading| {
+    /// The covariance of two priced names' returns.
+    fn between(&self, first: Exposure<'_>, second: Exposure<'_>, same: bool) -> f64 {
+        let row = |exposure: Exposure<'_>| {
             let mut row = [0.0; FACTORS];
-            row[0] = loading.market;
-            if let Ok(industry) = loading.industry_loading {
-                row[factor_index(loading.industry)] = industry.loading;
+            match exposure {
+                Exposure::Market => row[0] = 1.0,
+                Exposure::Name(loading) => {
+                    row[0] = loading.market;
+                    if let Ok(industry) = loading.industry_loading {
+                        row[factor_index(loading.industry)] = industry.loading;
+                    }
+                }
             }
             row
         };
-        let (left, right) = (exposure(first), exposure(second));
+        let (left, right) = (row(first), row(second));
         let mut covariance = 0.0;
         for (row, left) in left.iter().enumerate() {
             for (column, right) in right.iter().enumerate() {
                 covariance += left * self.factors[row][column] * right;
             }
         }
-        match same {
-            true => covariance + first.residual,
-            false => covariance,
+        match (same, first) {
+            (true, Exposure::Name(loading)) => covariance + loading.residual,
+            (true, Exposure::Market) | (false, Exposure::Market | Exposure::Name(_)) => covariance,
         }
     }
 
@@ -567,7 +739,7 @@ impl CovarianceModel {
         sorted.dedup();
         let loadings = sorted
             .iter()
-            .map(|symbol| self.loading(symbol))
+            .map(|symbol| self.exposure(symbol))
             .collect::<Result<Vec<_>, _>>()?;
         let count = loadings.len();
         let rounding = i64::try_from(count / 2 + 1).unwrap_or(i64::MAX);
@@ -575,7 +747,7 @@ impl CovarianceModel {
         for (row, first) in loadings.iter().enumerate() {
             for (column, second) in loadings.iter().enumerate().skip(row) {
                 let value =
-                    self.between(first, second, row == column) * RETURN_SCALE * RETURN_SCALE;
+                    self.between(*first, *second, row == column) * RETURN_SCALE * RETURN_SCALE;
                 // A covariance past the integer range is no return any book holds.
                 let rounded = value.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64;
                 let entry = match row == column {
@@ -591,7 +763,8 @@ impl CovarianceModel {
 }
 
 /// Why a name has no covariance, with the name and, when it was seen, why it went unmeasured.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum CovarianceAbsence {
     #[error("{symbol} was seen but unmeasured: {cause}")]
     Unmeasured { symbol: Symbol, cause: Unmeasured },
@@ -745,7 +918,8 @@ pub struct NullReading {
 
 /// The panel's share against its rotations': its margin over their mean, their standard deviation as its error, and,
 /// when uncleared, how many rotations reached it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Clearance {
     Cleared {
         margin: f64,
@@ -780,8 +954,9 @@ impl NullReading {
         Ok(Self { explained, rotated })
     }
 
-    pub fn explained(&self) -> f64 {
-        self.explained
+    /// The panel's own share, rounded as a record journals it.
+    pub fn explained(&self) -> ExplainedShare {
+        ExplainedShare::of(self.explained)
     }
 
     pub fn rotated(&self) -> &[f64] {
@@ -817,7 +992,8 @@ impl NullReading {
 
 /// Each name's returns moved forward by a nonzero offset, wrapping: the name at position `p` among the sorted names by
 /// `1 + (p + shift) % (periods - 1)`, so over the `periods - 1` shifts each name takes every offset once and none stays
-/// aligned with the market; deterministic, so a null reading replays.
+/// aligned with the market. Names whose positions differ by a multiple of `periods - 1` share an offset under every
+/// shift, so their co-movement survives the rotations; deterministic, so a null reading replays.
 fn rotate(periods: &[Period], shift: usize) -> Vec<Period> {
     let count = periods.len();
     let mut names: Vec<&Symbol> = periods
@@ -1323,15 +1499,18 @@ mod tests {
         );
         let model = CovarianceModel {
             known_at: at(0),
+            periods: 120,
             loadings: BTreeMap::from([(symbol("AAA"), first), (symbol("BBB"), second)]),
             factors,
             unmeasured: BTreeMap::new(),
+            market: None,
         };
         let scaled = |value: f64| value * RETURN_SCALE * RETURN_SCALE;
+        let (first, second) = (Exposure::Name(&first), Exposure::Name(&second));
         assert_eq!(
             (
-                scaled(model.between(&first, &second, false)).round(),
-                scaled(model.between(&second, &first, false)).round(),
+                scaled(model.between(first, second, false)).round(),
+                scaled(model.between(second, first, false)).round(),
             ),
             (112_485_328.0, 112_485_329.0)
         );
@@ -1339,6 +1518,227 @@ mod tests {
         assert_eq!(
             (covariance.entry(0, 1), covariance.entry(1, 0)),
             (112_485_328, 112_485_328)
+        );
+    }
+
+    /// A market alternating 0.01 and -0.01 over four periods and flat on a fifth varies by 1e-4 around a zero mean, so
+    /// its variance's error is 1e-4 x sqrt(2 / 4), 70,710,678.1 squared millionths, rounded up to the next.
+    #[test]
+    fn test_the_market_variance_error_is_the_sample_variance_s_rounded_up() {
+        let markets = [0.01, -0.01, 0.01, -0.01, 0.0];
+        let periods: Vec<Period> = markets
+            .iter()
+            .enumerate()
+            .map(|(index, market)| {
+                let wobble = 0.001 * (index as f64 - 2.0);
+                period(index as i64, *market, &[("AAA", 2.0 * market + wobble)])
+            })
+            .collect();
+        let industries = BTreeMap::from([(symbol("AAA"), Industry::Energy)]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(4)).unwrap();
+        assert_eq!(
+            model.factors[0][0] * RETURN_SCALE * RETURN_SCALE,
+            100_000_000.0
+        );
+        assert_eq!(
+            model.market_variance_error().squared_millionths(),
+            70_710_679
+        );
+    }
+
+    /// A market that barely moves, or not at all, still has an error of at least one squared millionth, so a band
+    /// never vanishes on rounding.
+    #[test]
+    fn test_a_quiet_market_s_variance_error_rounds_up_to_one() {
+        assert_eq!(
+            VarianceError::of_sample_variance(1e-20, 120).squared_millionths(),
+            1
+        );
+        assert_eq!(
+            VarianceError::of_sample_variance(0.0, 120).squared_millionths(),
+            1
+        );
+    }
+
+    /// AAA alone is priced as the four names' matrix's first entry with its own one-name margin in place of theirs.
+    #[test]
+    fn test_one_name_s_variance_carries_its_own_rounding_margin() {
+        let (periods, industries) = panel(40);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(40)).unwrap();
+        let all = [symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD")];
+        assert_eq!(
+            (
+                model.priced(&all).unwrap().entry(0, 0),
+                model.priced(&all[..1]).unwrap().entry(0, 0)
+            ),
+            (173_204_338, 173_204_336)
+        );
+    }
+
+    /// The market's own symbol is priced at the market's variance and covaries with a name the industries leave alone
+    /// by that name's beta times it, and the symbol is priced only once the model is told it.
+    #[test]
+    fn test_the_market_is_priced_as_its_own_factor() {
+        let (mut periods, mut industries) = panel(40);
+        for (index, period) in periods.iter_mut().enumerate() {
+            let step = u64::try_from(index).unwrap();
+            let market = period.market.get();
+            insert(period, "EEE", 2.0 * market + 0.002 * wobble(30, step));
+        }
+        industries.insert(symbol("EEE"), Industry::Utilities);
+        let fitted = CovarianceModel::fit(&periods, placed(&industries), at(40)).unwrap();
+        let spy = symbol("SPY");
+        assert_eq!(
+            fitted.priceable(&spy),
+            Err(CovarianceAbsence::Unseen {
+                symbol: spy.clone()
+            })
+        );
+        let model = fitted.with_market(spy.clone());
+        assert_eq!(model.priceable(&spy), Ok(()));
+        assert_eq!(model.measured().count(), 5);
+        let covariance = model.priced(&[symbol("EEE"), spy.clone()]).unwrap();
+        assert_eq!(covariance.symbols(), &[symbol("EEE"), spy]);
+        let market = model.factors[0][0] * RETURN_SCALE * RETURN_SCALE;
+        let beta = model.loading(&symbol("EEE")).unwrap().market();
+        assert_eq!(
+            model.loading(&symbol("EEE")).unwrap().industry_loading(),
+            Err(NoIndustryLoading::Alone)
+        );
+        assert_eq!(
+            (covariance.entry(1, 1), covariance.entry(0, 1)),
+            (35_437_630, 70_947_067)
+        );
+        assert_eq!(covariance.entry(1, 1), market.round() as i64 + 2);
+        assert_eq!(covariance.entry(0, 1), (beta * market).round() as i64);
+    }
+
+    /// A model journaled as its factors, loadings and market reads back to itself and prices any subset alike, and a
+    /// record whose market variance error is not its factors' is refused.
+    #[test]
+    fn test_a_journaled_model_reads_back_and_refuses_a_disagreeing_error() {
+        let (periods, industries) = panel(40);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(40))
+            .unwrap()
+            .with_market(symbol("SPY"));
+        let journaled = serde_json::to_value(&model).unwrap();
+        assert_eq!(
+            journaled
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "factors",
+                "known_at",
+                "loadings",
+                "market",
+                "market_variance_error",
+                "periods",
+                "unmeasured"
+            ]
+        );
+        assert_eq!(journaled["periods"], 40);
+        assert_eq!(
+            serde_json::from_value::<CovarianceModel>(journaled.clone()).unwrap(),
+            model
+        );
+        let mut disagreeing = journaled.clone();
+        disagreeing["market_variance_error"] = serde_json::json!(1);
+        let refused = serde_json::from_value::<CovarianceModel>(disagreeing).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("a market variance error of 1 squared millionths"),
+            "{refused}"
+        );
+        let mut short = journaled;
+        short["periods"] = serde_json::json!(2);
+        let refused = serde_json::from_value::<CovarianceModel>(short).unwrap_err();
+        assert!(
+            refused.to_string().contains("2 periods, fewer than 3"),
+            "{refused}"
+        );
+    }
+
+    proptest! {
+        /// A model read back from its journaled form prices any subset of its names, the market's among them, exactly
+        /// as the fitted one does.
+        #[test]
+        fn property_a_journaled_model_prices_as_the_fitted_one(mask in 1_u8..32, periods in 5_i64..60) {
+            let (periods, industries) = panel(periods);
+            let model = CovarianceModel::fit(&periods, placed(&industries), at(60))
+                .unwrap()
+                .with_market(symbol("SPY"));
+            let read: CovarianceModel =
+                serde_json::from_str(&serde_json::to_string(&model).unwrap()).unwrap();
+            let all = [symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD"), symbol("SPY")];
+            let subset: Vec<Symbol> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, name)| name.clone())
+                .collect();
+            prop_assert_eq!(read.priced(&subset).unwrap(), model.priced(&subset).unwrap());
+            prop_assert_eq!(read.market_variance_error(), model.market_variance_error());
+        }
+
+        /// A covariance priced over any subset of names is the full one's submatrix, each variance carrying its own
+        /// count's rounding margin in place of the full set's, so a replay rebuilds any decision's matrix from one.
+        #[test]
+        fn test_a_subset_is_priced_as_the_full_matrix_s_submatrix(mask in 1_u8..16) {
+            let (periods, industries) = panel(40);
+            let model = CovarianceModel::fit(&periods, placed(&industries), at(40)).unwrap();
+            let all = [symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD")];
+            let subset: Vec<Symbol> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, name)| name.clone())
+                .collect();
+            let full = model.priced(&all).unwrap();
+            let part = model.priced(&subset).unwrap();
+            prop_assert_eq!(part.symbols(), &subset[..]);
+            let margin = |count: usize| i64::try_from(count / 2 + 1).unwrap();
+            for (row, first) in subset.iter().enumerate() {
+                for (column, second) in subset.iter().enumerate() {
+                    let (full_row, full_column) = (
+                        all.iter().position(|name| name == first).unwrap(),
+                        all.iter().position(|name| name == second).unwrap(),
+                    );
+                    let expected = match row == column {
+                        true => full.entry(full_row, full_column) - margin(all.len()) + margin(subset.len()),
+                        false => full.entry(full_row, full_column),
+                    };
+                    prop_assert_eq!(part.entry(row, column), expected);
+                }
+            }
+        }
+    }
+
+    /// A journaled model fitted over the fewest periods a fit reads decodes, and the same record claiming one fewer is
+    /// refused with its count.
+    #[test]
+    fn test_a_journaled_model_over_the_fewest_periods_decodes_and_one_fewer_is_refused() {
+        let periods: Vec<Period> = [0.01, -0.01, 0.02]
+            .iter()
+            .enumerate()
+            .map(|(index, market)| period(index as i64, *market, &[("AAA", 2.0 * market)]))
+            .collect();
+        let industries = BTreeMap::from([(symbol("AAA"), Industry::Energy)]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(2)).unwrap();
+        let mut journaled = serde_json::to_value(&model).unwrap();
+        assert_eq!(journaled["periods"], serde_json::json!(3));
+        assert_eq!(
+            serde_json::from_value::<CovarianceModel>(journaled.clone()).unwrap(),
+            model
+        );
+        journaled["periods"] = serde_json::json!(2);
+        let refused = serde_json::from_value::<CovarianceModel>(journaled).unwrap_err();
+        assert!(
+            refused.to_string().contains("2 periods, fewer than 3"),
+            "{refused}"
         );
     }
 
@@ -1472,9 +1872,9 @@ mod tests {
             "{:?}",
             reading.clears()
         );
-        assert!(reading.explained() > 0.5, "{reading:?}");
+        assert!(reading.explained().millionths() > 500_000, "{reading:?}");
         let reading = NullReading::read(&noise(250), placed(&industries), at(1_000)).unwrap();
-        assert!(reading.explained() < 0.1, "{reading:?}");
+        assert!(reading.explained().millionths() < 100_000, "{reading:?}");
         assert!(
             matches!(reading.clears(), Clearance::Uncleared { .. }),
             "{:?}",

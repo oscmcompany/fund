@@ -187,14 +187,23 @@ pub fn index_returns(
         .collect();
     Series::new(closes.windows(2).map(|pair| {
         let ((previous_session, previous), (session, close)) = (pair[0], pair[1]);
-        // A missing partition would otherwise stretch one return across two sessions.
-        let adjacent = calendar.previous_trading_day(session) == Some(previous_session);
         let reading = previous
             .zip(close)
-            .filter(|_| adjacent)
-            .map(|(previous, close)| close.ticks() as f64 / previous.ticks() as f64 - 1.0);
+            .filter(|_| adjacent(calendar, previous_session, session))
+            .map(|(previous, close)| close_to_close(previous, close));
         (session, reading)
     }))
+}
+
+/// Whether `calendar` puts `previous` on the trading day before `session`, so a return read across a missing
+/// partition is never stretched over two sessions.
+pub fn adjacent(calendar: &TradingCalendar, previous: SessionDate, session: SessionDate) -> bool {
+    calendar.previous_trading_day(session) == Some(previous)
+}
+
+/// The simple return from the close `before` to the close `after`.
+pub fn close_to_close(before: Price, after: Price) -> f64 {
+    after.ticks() as f64 / before.ticks() as f64 - 1.0
 }
 
 /// Why the index's daily bars were not read from the archive, with the provider and session that refused.

@@ -186,6 +186,8 @@ pub fn carried(
             | Observation::LedgerFolded(_)
             | Observation::LedgerRefused(_)
             | Observation::IndexSharpeRead(_)
+            | Observation::CouplingsFitted(_)
+            | Observation::TradedSessionsCompared(_)
             | Observation::LiveRecordRead(_) => {}
         }
     });

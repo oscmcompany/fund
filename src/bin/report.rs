@@ -168,6 +168,8 @@ fn found(observation: Observation) -> Option<Found> {
         Observation::LedgerFolded(folded) => Some(Found::Ledger(folded)),
         Observation::ConfigurationResolved(_)
         | Observation::IndexSharpeRead(_)
+        | Observation::CouplingsFitted(_)
+        | Observation::TradedSessionsCompared(_)
         | Observation::PartitionWritten(_)
         | Observation::PartitionFailed(_)
         | Observation::ConditionsWritten(_)
