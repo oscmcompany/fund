@@ -282,8 +282,10 @@ pub struct Session<D: Decide> {
 }
 
 impl<D: Decide> Session<D> {
-    /// This session with each decision's couplings priced from `couplings`.
+    /// This session with each decision's couplings priced from `couplings`, its rolls offering the solve every entry
+    /// when they are priced.
     pub fn with_couplings(mut self, couplings: CouplingsSource) -> Self {
+        self.strategy = self.strategy.clearing(couplings.clearing());
         self.couplings = couplings;
         self
     }

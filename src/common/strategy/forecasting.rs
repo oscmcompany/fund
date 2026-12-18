@@ -715,6 +715,7 @@ mod tests {
             &kept,
             &half,
             Progress::new(600_000).unwrap(),
+            crate::common::strategy::Clearing::Alone,
         );
         assert_eq!(
             rolled.wants()[&symbol("AAA")].holding(),

@@ -28,7 +28,7 @@ use crate::common::storage::EntityTag;
 use crate::common::strategy::forecasting::{Forecasting, Held};
 use crate::common::strategy::noise::Noise;
 use crate::common::strategy::{
-    Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
+    Clearing, Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
 };
 use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, eastern_time};
 
@@ -614,6 +614,7 @@ impl Playbook {
         Ok(Played {
             roll_off: self.roll_off,
             stretches,
+            clearing: Clearing::Alone,
         })
     }
 }
@@ -739,6 +740,8 @@ impl Decide for Chosen {
 pub struct Played<S = Chosen> {
     roll_off: TimeDelta,
     stretches: Vec<(NaiveTime, S)>,
+    /// Which entries a roll offers the solve, alone unless the run prices its couplings.
+    clearing: Clearing,
 }
 
 /// What every stretch of a played playbook held to a horizon after a decision, journaled whenever it changes so a run
@@ -763,7 +766,14 @@ impl<S> Played<S> {
         Self {
             roll_off: TimeDelta::zero(),
             stretches: vec![(REGULAR_OPEN, strategy)],
+            clearing: Clearing::Alone,
         }
+    }
+
+    /// The playbook played with each roll offering the solve the entries `clearing` names.
+    pub fn clearing(mut self, clearing: Clearing) -> Self {
+        self.clearing = clearing;
+        self
     }
 
     /// The stretch deciding at the state's clock; before the open the first decides, after the close
@@ -835,6 +845,7 @@ impl<D: Decide> Decide for Played<D> {
                 &decided,
                 decision.book,
                 stretch.progress,
+                self.clearing,
             ),
         }
     }
@@ -1355,6 +1366,7 @@ note = "Exercise the afternoon on paper"
     fn test_the_outgoing_stretch_stops_deciding_once_rolled_whole() {
         let mut played = Played {
             roll_off: TimeDelta::minutes(10),
+            clearing: Clearing::Alone,
             stretches: vec![
                 (time(9, 30), Counted::default()),
                 (time(12, 0), Counted::default()),
@@ -1397,6 +1409,7 @@ note = "Exercise the afternoon on paper"
         let two_minutes = Horizon::After(std::num::NonZeroU32::new(120).unwrap());
         let played = Played {
             roll_off: TimeDelta::minutes(10),
+            clearing: Clearing::Alone,
             stretches: vec![
                 (time(9, 30), Over(Some(two_minutes))),
                 (time(12, 0), Over(None)),

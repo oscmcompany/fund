@@ -24,6 +24,7 @@ use crate::common::market::security_details::DetailsSnapshot;
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{Price, Symbol};
 use crate::common::risk::DollarLimit;
+use crate::common::strategy::Clearing;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
@@ -380,6 +381,14 @@ impl CouplingsSource {
         Self {
             fit: CouplingsFit::Declared,
             index_sharpe: None,
+        }
+    }
+
+    /// Which entries a roll offers the solve: jointly when the fit prices couplings, alone otherwise.
+    pub fn clearing(&self) -> Clearing {
+        match self.fit {
+            CouplingsFit::Priced { .. } => Clearing::Jointly,
+            CouplingsFit::Declared | CouplingsFit::Refused { .. } => Clearing::Alone,
         }
     }
 
@@ -926,6 +935,20 @@ mod tests {
         assert_eq!(
             CouplingsSource::declared().price(&names, dollars(20_000), limit(400)),
             CouplingsPriced::Declared
+        );
+        assert_eq!(
+            (
+                source.clearing(),
+                CouplingsSource::declared().clearing(),
+                CouplingsSource::new(
+                    CouplingsFit::Refused {
+                        cause: CouplingsRefusal::FiledCodesAbsent
+                    },
+                    None
+                )
+                .clearing()
+            ),
+            (Clearing::Jointly, Clearing::Alone, Clearing::Alone)
         );
     }
 
