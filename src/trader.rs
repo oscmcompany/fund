@@ -41,6 +41,7 @@ pub mod cost;
 pub mod live;
 pub mod parameters;
 
+pub mod couplings;
 mod decide;
 mod minute;
 mod resume;

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::common::book::{CASH_PER_DOLLAR, Cash};
 use crate::common::cost::PerShare;
-use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE};
+use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE, VarianceError};
 use crate::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
 };
@@ -170,16 +170,6 @@ impl IndexSharpe {
     }
 }
 
-/// The standard error of a covariance's market variance, in squared millionths of a return as its entries are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct VarianceError(u64);
-
-impl VarianceError {
-    pub fn from_squared_millionths(squared_millionths: u64) -> Self {
-        Self(squared_millionths)
-    }
-}
-
 /// The band on a priced book's net worth, derived from the daily loss limit and the covariance's error, never asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetBand(NetWidth);
@@ -195,7 +185,7 @@ pub enum NetWidth {
 
 /// Why no net band was derived, with the values that refused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a daily loss of {} units under an error of {} leaves no whole dollar of net", .daily_loss.units(), .error.0)]
+#[error("a daily loss of {} units under an error of {} leaves no whole dollar of net", .daily_loss.units(), .error.squared_millionths())]
 pub struct NetBandRefusal {
     daily_loss: DollarLimit,
     error: VarianceError,
@@ -209,7 +199,8 @@ impl NetBand {
         const DOLLAR: u128 = CASH_PER_DOLLAR.unsigned_abs();
         const SQUARED: u128 = SQUARED_RETURN_SCALE.unsigned_abs();
         let refused = NetBandRefusal { daily_loss, error };
-        let Some(divisor) = std::num::NonZeroU128::new(u128::from(error.0)) else {
+        let Some(divisor) = std::num::NonZeroU128::new(u128::from(error.squared_millionths()))
+        else {
             return Ok(Self(NetWidth::Vanished));
         };
         // A limit is at most `u128::MAX / 10^8` units, so its dollars square within `u128`, and `n^2 <= q` where
@@ -460,7 +451,11 @@ pub(crate) mod fixtures {
     /// A band of exactly `dollars`, derived from a daily loss of `dollars` under an error of one squared return.
     pub fn band(dollars: i128) -> NetBand {
         let daily_loss = DollarLimit::new(Cash::from_units(dollars * 1_000_000_000_000)).unwrap();
-        NetBand::derived(daily_loss, VarianceError(1_000_000_000_000)).unwrap()
+        NetBand::derived(
+            daily_loss,
+            VarianceError::from_squared_millionths(1_000_000_000_000),
+        )
+        .unwrap()
     }
 
     pub fn field(wanted: Holding, value: i64) -> Field {

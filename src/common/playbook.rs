@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::cost::lineage::CostRule;
 use crate::common::cost::model::CostModel;
+use crate::common::couplings::CouplingsRule;
 use crate::common::decision::{
     CalibrationSlope, DepthCap, ForecastModel, InvalidSlope, ModelRefusal, Sizing,
 };
@@ -157,6 +158,7 @@ pub struct Playbook {
     entries: Vec<Entry>,
     models: Vec<ModelPin>,
     cost: CostRule,
+    couplings: CouplingsRule,
 }
 
 /// Why a playbook was refused, with the times or values that refused it.
@@ -324,6 +326,8 @@ struct PlaybookFields {
     #[serde(default)]
     models: Vec<ModelPin>,
     cost: Option<CostRule>,
+    #[serde(default)]
+    couplings: CouplingsRule,
 }
 
 #[derive(Deserialize)]
@@ -460,6 +464,7 @@ impl Playbook {
                 entries,
                 models: fields.models,
                 cost: fields.cost.ok_or(PlaybookRefusal::MissingCost)?,
+                couplings: fields.couplings,
             }),
         }
     }
@@ -483,6 +488,11 @@ impl Playbook {
     /// How the playbook names the cost model every decision under it is priced with.
     pub fn cost(&self) -> &CostRule {
         &self.cost
+    }
+
+    /// How the playbook couples the names a decision holds: declared, or priced by a covariance fitted at boot.
+    pub fn couplings(&self) -> CouplingsRule {
+        self.couplings
     }
 
     /// The notional the first forecast entry sizes a trade at, `None` when no entry sizes one.
@@ -891,6 +901,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::cost::model::CostPin;
+    use crate::common::couplings::{LookbackSessions, UniverseSize};
     use crate::common::decision::fixtures::cost;
     use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
@@ -1020,6 +1031,7 @@ sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 ],
                 models: vec![],
                 cost: CostRule::Pinned(cost_pin()),
+                couplings: CouplingsRule::Declared,
             }
         );
         let reversed = written(&[
@@ -1738,6 +1750,45 @@ note = "Exercise the afternoon on paper"
             Playbook::parse(TWO_ENTRIES).unwrap().cost(),
             &CostRule::Pinned(cost_pin())
         );
+    }
+
+    /// A playbook without a `[couplings]` table declares its couplings, one with both counts prices them, and a table
+    /// missing a count, naming another, or below a count's least is refused.
+    #[test]
+    fn test_a_playbook_declares_or_prices_its_couplings() {
+        assert_eq!(
+            Playbook::parse(TWO_ENTRIES).unwrap().couplings(),
+            CouplingsRule::Declared
+        );
+        let priced = format!("{TWO_ENTRIES}\n[couplings]\nsize = 200\nlookback = 120\n");
+        assert_eq!(
+            Playbook::parse(&priced).unwrap().couplings(),
+            CouplingsRule::Priced {
+                size: UniverseSize::try_from(200).unwrap(),
+                lookback: LookbackSessions::try_from(120).unwrap(),
+            }
+        );
+        for (table, cause) in [
+            ("size = 200", "missing field `lookback`"),
+            (
+                "size = 200\nlookback = 120\nseed = 7",
+                "unknown field `seed`",
+            ),
+            (
+                "size = 1\nlookback = 120",
+                "`size = 1` couples fewer than two names",
+            ),
+            (
+                "size = 200\nlookback = 2",
+                "`lookback = 2` reads fewer than 3 periods",
+            ),
+        ] {
+            let refused = Playbook::parse(&format!("{TWO_ENTRIES}\n[couplings]\n{table}\n"));
+            assert!(
+                matches!(&refused, Err(PlaybookRefusal::Unreadable { cause: read }) if read.contains(cause)),
+                "{table}: {refused:?}"
+            );
+        }
     }
 
     /// A forecast reading an unpinned model, two entries reading one model as different families, and a playbook with

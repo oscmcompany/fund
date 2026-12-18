@@ -14,7 +14,7 @@ use crate::common::market::industry::Industry;
 const FACTORS: usize = 1 + Industry::COUNT;
 
 /// The fewest periods a name is measured over: a mean and a beta leave one degree of freedom for its residual.
-const LEAST_OBSERVATIONS: usize = 3;
+pub const LEAST_OBSERVATIONS: usize = 3;
 
 /// The fewest periods a name shares with an industry peer for an industry loading: a mean, a beta and the loading leave
 /// one degree of freedom for its residual.
@@ -50,10 +50,25 @@ impl Period {
             returns,
         }
     }
+
+    pub fn known_at(&self) -> DateTime<Utc> {
+        self.known_at
+    }
+
+    pub fn market(&self) -> SimpleReturn {
+        self.market
+    }
+
+    pub fn returns(&self) -> &BTreeMap<Symbol, SimpleReturn> {
+        &self.returns
+    }
 }
 
 /// Why no covariance was fitted, with the count that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum CovarianceRefusal {
     #[error("{periods} periods were known by then, fewer than {LEAST_OBSERVATIONS}")]
     TooFewPeriods { periods: usize },
@@ -64,7 +79,10 @@ pub enum CovarianceRefusal {
 }
 
 /// Why a name has no loading, with the observations it had.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Unmeasured {
     #[error("{observations} observations, fewer than {LEAST_OBSERVATIONS}")]
     TooFewObservations { observations: usize },
@@ -77,7 +95,10 @@ pub enum Unmeasured {
 }
 
 /// A share of a name's variance the factors explain, in millionths, negative when they fit worse than its mean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct ExplainedShare(i64);
 
 impl ExplainedShare {
@@ -169,7 +190,33 @@ pub struct CovarianceModel {
     known_at: DateTime<Utc>,
     loadings: BTreeMap<Symbol, Loading>,
     factors: [[f64; FACTORS]; FACTORS],
+    market_variance_error: VarianceError,
     unmeasured: BTreeMap<Symbol, Unmeasured>,
+}
+
+/// The standard error of a covariance's market variance, in squared millionths of a return as its entries are.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct VarianceError(u64);
+
+impl VarianceError {
+    pub fn from_squared_millionths(squared_millionths: u64) -> Self {
+        Self(squared_millionths)
+    }
+
+    pub fn squared_millionths(self) -> u64 {
+        self.0
+    }
+
+    /// The normal-theory error of a sample variance `variance` over `periods`, `variance x sqrt(2 / (periods - 1))`,
+    /// rounded up to the squared millionth so a quiet market never reads zero; daily returns' excess kurtosis makes it
+    /// an understatement, so a band derived from it is a floor on the band, not an estimate of it.
+    fn of_sample_variance(variance: f64, periods: usize) -> Self {
+        let error = variance * (2.0 / (periods - 1) as f64).sqrt() * RETURN_SCALE * RETURN_SCALE;
+        Self(error.ceil().clamp(1.0, u64::MAX as f64) as u64)
+    }
 }
 
 /// A name's industry factor's index among `FACTORS`, after the market's.
@@ -482,6 +529,7 @@ impl CovarianceModel {
             })
             .collect();
         let factors = factor_covariance(&factor_rows);
+        let market_variance_error = VarianceError::of_sample_variance(factors[0][0], known.len());
         let loadings = series
             .iter()
             .enumerate()
@@ -507,6 +555,7 @@ impl CovarianceModel {
             known_at,
             loadings,
             factors,
+            market_variance_error,
             unmeasured,
         })
     }
@@ -514,6 +563,21 @@ impl CovarianceModel {
     /// The instant the latest period read was known, before which the model could not have been fitted.
     pub fn known_at(&self) -> DateTime<Utc> {
         self.known_at
+    }
+
+    /// The standard error of the market variance the covariance prices, its factors' first entry.
+    pub fn market_variance_error(&self) -> VarianceError {
+        self.market_variance_error
+    }
+
+    /// Each name seen but given no loading, with why.
+    pub fn unmeasured(&self) -> &BTreeMap<Symbol, Unmeasured> {
+        &self.unmeasured
+    }
+
+    /// The names given a loading.
+    pub fn measured(&self) -> impl Iterator<Item = &Symbol> {
+        self.loadings.keys()
     }
 
     pub fn loading(&self, symbol: &Symbol) -> Result<&Loading, CovarianceAbsence> {
@@ -745,7 +809,8 @@ pub struct NullReading {
 
 /// The panel's share against its rotations': its margin over their mean, their standard deviation as its error, and,
 /// when uncleared, how many rotations reached it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Clearance {
     Cleared {
         margin: f64,
@@ -1325,6 +1390,7 @@ mod tests {
             known_at: at(0),
             loadings: BTreeMap::from([(symbol("AAA"), first), (symbol("BBB"), second)]),
             factors,
+            market_variance_error: VarianceError::from_squared_millionths(1),
             unmeasured: BTreeMap::new(),
         };
         let scaled = |value: f64| value * RETURN_SCALE * RETURN_SCALE;
@@ -1339,6 +1405,41 @@ mod tests {
         assert_eq!(
             (covariance.entry(0, 1), covariance.entry(1, 0)),
             (112_485_328, 112_485_328)
+        );
+    }
+
+    /// A market alternating 0.01 and -0.01 over four periods and flat on a fifth varies by 1e-4 around a zero mean, so
+    /// its variance's error is 1e-4 x sqrt(2 / 4), 70,710,678.1 squared millionths, rounded up to the next.
+    #[test]
+    fn test_the_market_variance_error_is_the_sample_variance_s_rounded_up() {
+        let markets = [0.01, -0.01, 0.01, -0.01, 0.0];
+        let periods: Vec<Period> = markets
+            .iter()
+            .enumerate()
+            .map(|(index, market)| {
+                let wobble = 0.001 * (index as f64 - 2.0);
+                period(index as i64, *market, &[("AAA", 2.0 * market + wobble)])
+            })
+            .collect();
+        let industries = BTreeMap::from([(symbol("AAA"), Industry::Energy)]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(4)).unwrap();
+        assert_eq!(
+            model.factors[0][0] * RETURN_SCALE * RETURN_SCALE,
+            100_000_000.0
+        );
+        assert_eq!(
+            model.market_variance_error().squared_millionths(),
+            70_710_679
+        );
+    }
+
+    /// A market that barely moves still has an error of at least one squared millionth, so a band never vanishes on
+    /// rounding.
+    #[test]
+    fn test_a_quiet_market_s_variance_error_rounds_up_to_one() {
+        assert_eq!(
+            VarianceError::of_sample_variance(1e-20, 120).squared_millionths(),
+            1
         );
     }
 

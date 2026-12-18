@@ -2892,6 +2892,7 @@ mod tests {
                 | Observation::LedgerFolded(_)
                 | Observation::LedgerRefused(_)
                 | Observation::IndexSharpeRead(_)
+                | Observation::CouplingsFitted(_)
                 | Observation::LiveRecordRead(_) => None,
             })
             .unwrap();

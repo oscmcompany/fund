@@ -334,6 +334,7 @@ fn cost_record(observation: Observation) -> Option<CostRecord> {
         | Observation::LedgerFolded(_)
         | Observation::LedgerRefused(_)
         | Observation::IndexSharpeRead(_)
+        | Observation::CouplingsFitted(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => None,
     }

@@ -21,6 +21,7 @@ use fund::common::capital::{
 use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::RefitRefusal;
+use fund::common::couplings::{CouplingsFit, CouplingsFitted, CouplingsRule};
 use fund::common::drift::drift;
 use fund::common::fold::arrival::{
     ArrivalBounds, ArrivalLag, fold_prior_arrival_lag, prior_sessions, session_arrival_lag,
@@ -42,7 +43,7 @@ use fund::common::learning::registry::{Model, ModelRefusal};
 use fund::common::learning::ridge::Ridge;
 use fund::common::market::quote_conditions::{LettersRefusal, QuoteLetters};
 use fund::common::market::ranking::{Admission, RankingRefusal, rank_session};
-use fund::common::market::record::{BarInterval, Partition};
+use fund::common::market::record::BarInterval;
 use fund::common::market::state::MarketState;
 use fund::common::market::ticks::RefusedCasts;
 use fund::common::market::trade_bars::TradeBar;
@@ -84,6 +85,7 @@ use fund::storage::{Bucket, BucketError, parquet, trade_bars};
 use fund::trader::cost::{
     CostChosen, CostFollowRefusal, follow_derived, follow_lineage, journal_refused, refit_and_write,
 };
+use fund::trader::couplings::{fit_at_boot, index_file, listed_bar_sessions};
 use fund::trader::live::{
     Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, crosses_warning, mounting,
     send_events,
@@ -731,6 +733,16 @@ async fn trade(
     )
     .await;
     journal_index_sharpe(&shipped, archive, &rest, today, journal).await;
+    let held: BTreeSet<Symbol> = book.positions().keys().cloned().collect();
+    let _couplings = journal_couplings_fit(
+        archive,
+        &calendar,
+        today,
+        &held,
+        playbook.couplings(),
+        journal,
+    )
+    .await;
     // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
     // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
     let tape = Arc::new(StreamedTape::new(open));
@@ -1285,6 +1297,41 @@ async fn journal_live_record(
     append_live_record(journal, record);
 }
 
+/// Fits the couplings the playbook asks for from the archive and journals the fit, its null and its duration; a
+/// refusal is journaled and warned of but never fails the run, which then prices its couplings declared.
+async fn journal_couplings_fit(
+    archive: &Bucket,
+    calendar: &TradingCalendar,
+    today: SessionDate,
+    held: &BTreeSet<Symbol>,
+    rule: CouplingsRule,
+    journal: &mut Journal,
+) -> CouplingsFit {
+    let started = std::time::Instant::now();
+    let (fit, periods) = fit_at_boot(archive, calendar, today, held, rule, Utc::now()).await;
+    let duration = started.elapsed();
+    let elapsed = TimeDelta::from_std(duration).unwrap_or(TimeDelta::MAX);
+    let record = CouplingsFitted::new(Utc::now(), elapsed, rule, &fit, periods);
+    match &fit {
+        CouplingsFit::Declared => tracing::info!("Couplings declared"),
+        CouplingsFit::Priced { model, null } => tracing::info!(
+            names = model.measured().count(),
+            unmeasured = model.unmeasured().len(),
+            periods,
+            explained = null.explained(),
+            seconds = duration.as_secs_f64(),
+            "Couplings fitted"
+        ),
+        CouplingsFit::Refused { cause } => {
+            tracing::warn!(%cause, seconds = duration.as_secs_f64(), "Couplings not fitted, run declared")
+        }
+    }
+    if let Err(error) = journal.append(Utc::now(), Observation::CouplingsFitted(Box::new(record))) {
+        tracing::error!(%error, "Couplings fit not journaled");
+    }
+    fit
+}
+
 /// Journals the index's Sharpe over every session the trader shipped a journal for before `today`, from the archive's
 /// daily bars and the 3-month Treasury rate as the live record reads them; a refusal is journaled and warned of but
 /// never fails the run, since under declared couplings no temperature is priced.
@@ -1454,54 +1501,6 @@ async fn index_series(
     index_returns(&bars, &symbol, calendar)
         .map(|returns| returns.over(&shipped))
         .map_err(IndexUnread::Series)
-}
-
-/// The session of each daily trade bar key among `paths`, every other path left out.
-fn listed_bar_sessions(paths: &[String]) -> BTreeSet<SessionDate> {
-    paths
-        .iter()
-        .filter_map(|path| match path.parse::<Key>() {
-            Ok(Key::Trades(key)) => match key.interval() {
-                BarInterval::OneDay => Some(key.session()),
-                BarInterval::OneMinute | BarInterval::FiveMinute => None,
-            },
-            Ok(
-                Key::Quotes(_)
-                | Key::Reference(_)
-                | Key::RawQuotes { .. }
-                | Key::RawTrades { .. }
-                | Key::RawReference(_)
-                | Key::Ticks(_)
-                | Key::Journal(_)
-                | Key::Logs(_),
-            )
-            | Err(_) => None,
-        })
-        .collect()
-}
-
-/// `provider`'s daily bars of `session`, a listed file, read and decoded.
-async fn index_file(
-    archive: &Bucket,
-    session: SessionDate,
-    provider: Provider,
-) -> Result<Partition<TradeBar>, IndexReadRefusal> {
-    let key = TradesKey::new(provider, BarInterval::OneDay, session);
-    let bytes = match archive.get(&Key::from(key)).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Err(IndexReadRefusal::Vanished { session, provider }),
-        Err(error) => {
-            tracing::warn!(%error, %session, %provider, "Daily bars not read");
-            return Err(IndexReadRefusal::Unfetched { session, provider });
-        }
-    };
-    match trade_bars::decode(&key, bytes) {
-        Ok((partition, _)) => Ok(partition),
-        Err(refusal) => {
-            tracing::warn!(%refusal, %session, %provider, "Daily bars did not decode");
-            Err(IndexReadRefusal::Undecoded { session, provider })
-        }
-    }
 }
 
 /// Each of `sessions`' daily risk-free rate from the yields Massive published since the oldest a session reads, with

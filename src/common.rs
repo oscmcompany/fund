@@ -4,6 +4,7 @@ pub mod book;
 pub mod capital;
 pub mod constraint;
 pub mod cost;
+pub mod couplings;
 pub mod covariance;
 pub mod decision;
 pub mod drift;

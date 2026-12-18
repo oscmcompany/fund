@@ -1,0 +1,671 @@
+//! How a playbook asks the trader to couple its holdings, and the covariance it fits at boot to price them: the panel,
+//! its one-day periods through yesterday's close, the fit read against its rotation null, and the record journaled.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::common::covariance::{
+    Clearance, CovarianceModel, CovarianceRefusal, LEAST_OBSERVATIONS, NullReading, Period,
+    Unmeasured, VarianceError,
+};
+use crate::common::laboratory::residual::SimpleReturn;
+use crate::common::laboratory::sharpe::IndexReadRefusal;
+use crate::common::market::industry::{FiledIndustryCodes, Industry, industry_at};
+use crate::common::market::record::Partition;
+use crate::common::market::security_details::DetailsSnapshot;
+use crate::common::market::trade_bars::TradeBar;
+use crate::common::market::{Price, Symbol};
+use crate::common::time::SessionDate;
+use crate::common::time::calendar::TradingCalendar;
+
+/// How many of the session's ranked names a priced covariance is fitted over, at least two so a pair can couple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct UniverseSize(NonZeroU16);
+
+/// How many one-day periods through yesterday a priced covariance reads, at least as many as a name is measured over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct LookbackSessions(NonZeroU16);
+
+/// Why a `[couplings]` count was refused, with the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CouplingsRuleRefusal {
+    #[error("`size = {size}` couples fewer than two names")]
+    TooFewNames { size: u16 },
+    #[error("`lookback = {lookback}` reads fewer than {LEAST_OBSERVATIONS} periods")]
+    TooShortLookback { lookback: u16 },
+}
+
+impl TryFrom<u16> for UniverseSize {
+    type Error = CouplingsRuleRefusal;
+
+    fn try_from(size: u16) -> Result<Self, Self::Error> {
+        NonZeroU16::new(size)
+            .filter(|size| size.get() >= 2)
+            .map(Self)
+            .ok_or(CouplingsRuleRefusal::TooFewNames { size })
+    }
+}
+
+impl From<UniverseSize> for u16 {
+    fn from(size: UniverseSize) -> Self {
+        size.0.get()
+    }
+}
+
+impl TryFrom<u16> for LookbackSessions {
+    type Error = CouplingsRuleRefusal;
+
+    fn try_from(lookback: u16) -> Result<Self, Self::Error> {
+        NonZeroU16::new(lookback)
+            .filter(|lookback| usize::from(lookback.get()) >= LEAST_OBSERVATIONS)
+            .map(Self)
+            .ok_or(CouplingsRuleRefusal::TooShortLookback { lookback })
+    }
+}
+
+impl From<LookbackSessions> for u16 {
+    fn from(lookback: LookbackSessions) -> Self {
+        lookback.0.get()
+    }
+}
+
+impl UniverseSize {
+    pub fn names(self) -> usize {
+        usize::from(self.0.get())
+    }
+}
+
+impl LookbackSessions {
+    pub fn periods(self) -> usize {
+        usize::from(self.0.get())
+    }
+}
+
+/// How a playbook couples the names a decision holds: declared independent, or priced by a covariance the trader fits
+/// at boot over the session's `size` largest names and `lookback` one-day periods; a playbook without a `[couplings]`
+/// table declares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "CouplingsRuleFields")]
+pub enum CouplingsRule {
+    #[default]
+    Declared,
+    Priced {
+        size: UniverseSize,
+        lookback: LookbackSessions,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CouplingsRuleFields {
+    size: UniverseSize,
+    lookback: LookbackSessions,
+}
+
+impl TryFrom<CouplingsRuleFields> for CouplingsRule {
+    type Error = CouplingsRuleRefusal;
+
+    fn try_from(fields: CouplingsRuleFields) -> Result<Self, Self::Error> {
+        Ok(Self::Priced {
+            size: fields.size,
+            lookback: fields.lookback,
+        })
+    }
+}
+
+/// The names a priced covariance is fitted over: the first `size` of `ranked`, in rank order, and every name of `held`
+/// beyond them, so no held name goes uncovered.
+pub fn panel<'a>(
+    ranked: impl IntoIterator<Item = &'a Symbol>,
+    size: UniverseSize,
+    held: &BTreeSet<Symbol>,
+) -> BTreeSet<Symbol> {
+    ranked
+        .into_iter()
+        .take(size.names())
+        .cloned()
+        .chain(held.iter().cloned())
+        .collect()
+}
+
+/// Each of `members`' industries at `at` from `details` and the filed codes, a name `details` does not describe or
+/// that no code places left out, so the fit records it unmeasured for having none.
+pub fn industries(
+    members: &BTreeSet<Symbol>,
+    details: &DetailsSnapshot,
+    filed: &FiledIndustryCodes,
+    at: DateTime<Utc>,
+) -> BTreeMap<Symbol, Industry> {
+    details
+        .details()
+        .iter()
+        .filter(|detail| members.contains(detail.symbol()))
+        .filter_map(|detail| {
+            industry_at(detail, filed, at)
+                .ok()
+                .map(|industry| (detail.symbol().clone(), industry))
+        })
+        .collect()
+}
+
+/// The last `lookback` one-day periods in `bars`, one session's partition each: a period is a session whose previous
+/// trading day `calendar` puts on the entry before it, with `market`'s close-to-close return as the index reads it,
+/// each of `members`' that closed both days, and its session's 16:00 close as when it was known.
+pub fn periods(
+    bars: &BTreeMap<SessionDate, Partition<TradeBar>>,
+    members: &BTreeSet<Symbol>,
+    market: &Symbol,
+    calendar: &TradingCalendar,
+    lookback: LookbackSessions,
+) -> Vec<Period> {
+    let closes: Vec<(SessionDate, BTreeMap<&Symbol, Price>)> = bars
+        .iter()
+        .map(|(session, partition)| {
+            let closes = partition
+                .rows()
+                .iter()
+                .filter(|bar| bar.symbol() == market || members.contains(bar.symbol()))
+                .filter_map(|bar| {
+                    bar.sums()
+                        .open_close()
+                        .map(|open_close| (bar.symbol(), open_close.close().price()))
+                })
+                .collect();
+            (*session, closes)
+        })
+        .collect();
+    let simple = |before: Price, after: Price| {
+        SimpleReturn::new(after.ticks() as f64 / before.ticks() as f64 - 1.0).ok()
+    };
+    let mut periods: Vec<Period> = closes
+        .windows(2)
+        .filter(|pair| calendar.previous_trading_day(pair[1].0) == Some(pair[0].0))
+        .filter_map(|pair| {
+            let ((_, before), (session, after)) = (&pair[0], &pair[1]);
+            let market_return = simple(*before.get(market)?, *after.get(market)?)?;
+            let returns = after
+                .iter()
+                .filter(|(symbol, _)| **symbol != market)
+                .filter_map(|(symbol, close)| {
+                    simple(*before.get(symbol)?, *close).map(|value| ((*symbol).clone(), value))
+                })
+                .collect();
+            Some(Period::new(session.regular_close(), market_return, returns))
+        })
+        .collect();
+    let excess = periods.len().saturating_sub(lookback.periods());
+    periods.drain(..excess);
+    periods
+}
+
+/// The instant a covariance fitted at boot on `today` is fitted as of: one second past the previous session's close,
+/// so every period through yesterday is read and none stamped at today's close can be.
+pub fn fit_as_of(yesterday: SessionDate) -> DateTime<Utc> {
+    yesterday.regular_close() + TimeDelta::seconds(1)
+}
+
+/// The covariance a run prices its couplings with, the null it cleared, or why it prices none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CouplingsFit {
+    /// The playbook declared couplings, so nothing was fitted.
+    Declared,
+    Priced {
+        model: Box<CovarianceModel>,
+        null: NullReading,
+    },
+    Refused {
+        cause: CouplingsRefusal,
+    },
+}
+
+impl CouplingsFit {
+    /// The covariance of `periods` as of `as_of`, kept only when the panel's share clears every rotation's, so the
+    /// couplings measure co-movement and not noise.
+    pub fn of(
+        periods: &[Period],
+        industries: &BTreeMap<Symbol, Industry>,
+        as_of: DateTime<Utc>,
+    ) -> Self {
+        let placed = |symbol: &Symbol, _: DateTime<Utc>| industries.get(symbol).copied();
+        let fitted = CovarianceModel::fit(periods, placed, as_of)
+            .and_then(|model| NullReading::read(periods, placed, as_of).map(|null| (model, null)));
+        match fitted {
+            Err(cause) => Self::Refused {
+                cause: CouplingsRefusal::Covariance { cause },
+            },
+            Ok((model, null)) => match null.clears() {
+                Clearance::Cleared { .. } => Self::Priced {
+                    model: Box::new(model),
+                    null,
+                },
+                clearance @ Clearance::Uncleared { .. } => Self::Refused {
+                    cause: CouplingsRefusal::Uncleared { clearance },
+                },
+            },
+        }
+    }
+}
+
+/// Why a run prices no couplings and runs declared, with the cause or the values that refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case", tag = "refusal")]
+pub enum CouplingsRefusal {
+    #[error("the calendar holds no session before {today}")]
+    NoPreviousSession { today: SessionDate },
+    #[error("the archive's daily bars were not read: {cause}")]
+    BarsUnread { cause: IndexReadRefusal },
+    #[error("no security details snapshot before {today}")]
+    DetailsAbsent { today: SessionDate },
+    /// The store's or the decoder's own text, untyped there.
+    #[error("the security details were not read: {cause}")]
+    DetailsUnread { cause: String },
+    #[error("no filed industry codes snapshot")]
+    FiledCodesAbsent,
+    /// The store's or the decoder's own text, untyped there.
+    #[error("the filed industry codes were not read: {cause}")]
+    FiledCodesUnread { cause: String },
+    /// The ranking's own text, since its refusal carries no serial form.
+    #[error("the session's names were not ranked: {cause}")]
+    Unranked { cause: String },
+    #[error("the covariance was not fitted: {cause}")]
+    Covariance { cause: CovarianceRefusal },
+    #[error("the panel's explained share did not clear its rotations: {clearance:?}")]
+    Uncleared { clearance: Clearance },
+}
+
+/// The couplings a run fitted at boot, journaled once with how long the fit took, so every decision's pricing traces
+/// to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CouplingsFitted {
+    known_at: DateTime<Utc>,
+    duration_milliseconds: u64,
+    reading: CouplingsFitReading,
+}
+
+/// What the fit found: nothing asked, the covariance and its null, or why none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "reading")]
+pub enum CouplingsFitReading {
+    Declared,
+    Priced {
+        size: UniverseSize,
+        lookback: LookbackSessions,
+        names: usize,
+        unmeasured: BTreeMap<Symbol, Unmeasured>,
+        periods: usize,
+        covariance_known_at: DateTime<Utc>,
+        explained: f64,
+        clearance: Clearance,
+        market_variance_error: VarianceError,
+    },
+    Refused {
+        size: UniverseSize,
+        lookback: LookbackSessions,
+        cause: CouplingsRefusal,
+    },
+}
+
+impl CouplingsFitted {
+    /// The record of `fit` under `rule`, fitted over `periods` and finished at `known_at` after `duration`.
+    pub fn new(
+        known_at: DateTime<Utc>,
+        duration: TimeDelta,
+        rule: CouplingsRule,
+        fit: &CouplingsFit,
+        periods: usize,
+    ) -> Self {
+        let reading = match (rule, fit) {
+            (CouplingsRule::Declared, _) | (_, CouplingsFit::Declared) => {
+                CouplingsFitReading::Declared
+            }
+            (CouplingsRule::Priced { size, lookback }, CouplingsFit::Priced { model, null }) => {
+                CouplingsFitReading::Priced {
+                    size,
+                    lookback,
+                    names: model.measured().count(),
+                    unmeasured: model.unmeasured().clone(),
+                    periods,
+                    covariance_known_at: model.known_at(),
+                    explained: null.explained(),
+                    clearance: null.clears(),
+                    market_variance_error: model.market_variance_error(),
+                }
+            }
+            (CouplingsRule::Priced { size, lookback }, CouplingsFit::Refused { cause }) => {
+                CouplingsFitReading::Refused {
+                    size,
+                    lookback,
+                    cause: cause.clone(),
+                }
+            }
+        };
+        Self {
+            known_at,
+            duration_milliseconds: u64::try_from(duration.num_milliseconds()).unwrap_or(0),
+            reading,
+        }
+    }
+
+    pub fn reading(&self) -> &CouplingsFitReading {
+        &self.reading
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{NaiveDate, NaiveTime};
+
+    use super::*;
+    use crate::common::laboratory::sharpe::index_returns;
+    use crate::common::market::aggregate::TradeTotals;
+    use crate::common::market::record::BarInterval;
+    use crate::common::market::trade_bars::{OpenClose, TradeSums};
+    use crate::common::market::{DollarVolume, Shares, StampedPrice, TradeCount};
+    use crate::common::time::SessionRange;
+    use crate::common::time::calendar::TradingSession;
+
+    fn symbol(raw: &str) -> Symbol {
+        Symbol::new(raw).unwrap()
+    }
+
+    /// Weekdays from Monday 2026-01-05, so consecutive offsets are consecutive trading days.
+    fn session(offset: u64) -> SessionDate {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let weeks = offset / 5;
+        SessionDate::from_date(start + chrono::Days::new(weeks * 7 + offset % 5))
+    }
+
+    fn calendar(sessions: u64) -> TradingCalendar {
+        let (open, close) = (
+            NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+        );
+        TradingCalendar::new(
+            (0..sessions)
+                .map(|offset| TradingSession::new(session(offset), open, close).unwrap())
+                .collect(),
+            SessionRange::new(session(0), session(sessions - 1)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn daily_bar(symbol: &Symbol, on: SessionDate, close_dollars: f64) -> TradeBar {
+        let close = StampedPrice::new(
+            on.regular_close(),
+            Price::from_dollars(close_dollars).unwrap(),
+        );
+        let sums = TradeSums::new(
+            TradeTotals::new(
+                TradeCount::new(1),
+                Shares::whole(1).unwrap(),
+                DollarVolume::from_units(0),
+            ),
+            Some(OpenClose::new(close, close).unwrap()),
+            None,
+        );
+        TradeBar::new(
+            symbol.clone(),
+            BarInterval::OneDay,
+            BarInterval::OneDay.bucket(on.regular_close()),
+            sums,
+        )
+        .unwrap()
+    }
+
+    /// Each session's partition of the given closes, a `None` leaving that name out of it.
+    fn partitions(
+        closes: &[(u64, &[(&str, Option<f64>)])],
+    ) -> BTreeMap<SessionDate, Partition<TradeBar>> {
+        closes
+            .iter()
+            .map(|(offset, row)| {
+                let bars = row
+                    .iter()
+                    .filter_map(|(raw, close)| {
+                        close.map(|close| daily_bar(&symbol(raw), session(*offset), close))
+                    })
+                    .collect::<Vec<_>>();
+                (session(*offset), Partition::try_from(bars).unwrap())
+            })
+            .collect()
+    }
+
+    fn lookback(periods: u16) -> LookbackSessions {
+        LookbackSessions::try_from(periods).unwrap()
+    }
+
+    #[test]
+    fn test_a_couplings_count_below_its_least_is_refused_with_the_count() {
+        assert_eq!(
+            (UniverseSize::try_from(1), UniverseSize::try_from(0)),
+            (
+                Err(CouplingsRuleRefusal::TooFewNames { size: 1 }),
+                Err(CouplingsRuleRefusal::TooFewNames { size: 0 })
+            )
+        );
+        assert_eq!(
+            LookbackSessions::try_from(2),
+            Err(CouplingsRuleRefusal::TooShortLookback { lookback: 2 })
+        );
+        assert_eq!(
+            (
+                UniverseSize::try_from(2).map(UniverseSize::names),
+                LookbackSessions::try_from(3).map(LookbackSessions::periods)
+            ),
+            (Ok(2), Ok(3))
+        );
+    }
+
+    #[test]
+    fn test_a_panel_is_the_largest_names_and_every_held_name() {
+        let ranked = [symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD")];
+        let held = BTreeSet::from([symbol("DDD"), symbol("ZZZ"), symbol("AAA")]);
+        assert_eq!(
+            panel(&ranked, UniverseSize::try_from(2).unwrap(), &held),
+            BTreeSet::from([symbol("AAA"), symbol("BBB"), symbol("DDD"), symbol("ZZZ")])
+        );
+    }
+
+    /// Session 2 lacks AAA and session 4 lacks its partition, so the market's returns are read exactly where the
+    /// index's are, AAA's only where it closed both days, and nothing reads across the missing session.
+    #[test]
+    fn test_a_period_s_market_return_is_the_index_s_for_its_session() {
+        let bars = partitions(&[
+            (0, &[("SPY", Some(400.0)), ("AAA", Some(10.0))]),
+            (1, &[("SPY", Some(404.0)), ("AAA", Some(10.5))]),
+            (2, &[("SPY", Some(402.0)), ("AAA", None)]),
+            (3, &[("SPY", Some(406.02)), ("AAA", Some(11.0))]),
+            (5, &[("SPY", Some(410.0)), ("AAA", Some(11.0))]),
+            (6, &[("SPY", Some(405.9)), ("AAA", Some(12.1))]),
+        ]);
+        let calendar = calendar(7);
+        let spy = symbol("SPY");
+        let read = periods(
+            &bars,
+            &BTreeSet::from([symbol("AAA")]),
+            &spy,
+            &calendar,
+            lookback(10),
+        );
+        let index: BTreeMap<DateTime<Utc>, f64> = index_returns(&bars, &spy, &calendar)
+            .unwrap()
+            .readings()
+            .iter()
+            .filter_map(|(session, reading)| reading.map(|value| (session.regular_close(), value)))
+            .collect();
+        let markets: BTreeMap<DateTime<Utc>, f64> = read
+            .iter()
+            .map(|period| (period.known_at(), period.market().get()))
+            .collect();
+        assert_eq!(markets, index);
+        assert_eq!(
+            markets.keys().copied().collect::<Vec<_>>(),
+            [1, 2, 3, 6].map(|offset| session(offset).regular_close())
+        );
+        let names: Vec<usize> = read.iter().map(|period| period.returns().len()).collect();
+        assert_eq!(names, vec![1, 0, 0, 1]);
+        assert!((read[3].returns()[&symbol("AAA")].get() - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_periods_keep_the_last_lookback() {
+        let rows: Vec<[(&str, Option<f64>); 1]> = (0..6)
+            .map(|offset| [("SPY", Some(100.0 + offset as f64))])
+            .collect();
+        let bars = partitions(
+            &rows
+                .iter()
+                .enumerate()
+                .map(|(offset, row)| (offset as u64, &row[..]))
+                .collect::<Vec<_>>(),
+        );
+        let read = periods(
+            &bars,
+            &BTreeSet::new(),
+            &symbol("SPY"),
+            &calendar(6),
+            lookback(3),
+        );
+        assert_eq!(
+            read.iter().map(Period::known_at).collect::<Vec<_>>(),
+            [3, 4, 5].map(|offset| session(offset).regular_close())
+        );
+    }
+
+    /// Fitted on the morning of session 5, the period stamped at session 5's close is not read, session 4's is.
+    #[test]
+    fn test_a_covariance_fitted_at_boot_never_reads_today_s_close() {
+        let as_of = fit_as_of(session(4));
+        assert!(session(4).regular_close() < as_of);
+        assert!(as_of < session(5).regular_close());
+        let periods: Vec<Period> = (0..6)
+            .map(|offset| {
+                let market = if offset % 2 == 0 { 0.01 } else { -0.01 };
+                let wobble = 0.001 * offset as f64;
+                Period::new(
+                    session(offset).regular_close(),
+                    SimpleReturn::new(market).unwrap(),
+                    BTreeMap::from([(symbol("AAA"), SimpleReturn::new(market + wobble).unwrap())]),
+                )
+            })
+            .collect();
+        let model = CovarianceModel::fit(
+            &periods,
+            |_: &Symbol, _: DateTime<Utc>| Some(Industry::Energy),
+            as_of,
+        )
+        .unwrap();
+        assert_eq!(model.known_at(), session(4).regular_close());
+    }
+
+    /// A one-factor panel: eight names on the market with their own noise, and its rotations.
+    fn co_moving(
+        names: usize,
+        sessions: u64,
+        beta: f64,
+    ) -> (Vec<Period>, BTreeMap<Symbol, Industry>) {
+        let noise = |seed: u64, index: u64| {
+            let mut mixed = (seed << 32 | index).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^= mixed >> 31;
+            (mixed >> 11) as f64 / (1_u64 << 53) as f64 * 2.0 - 1.0
+        };
+        let symbols: Vec<Symbol> = (0..names)
+            .map(|index| symbol(&format!("N{}", char::from(b'A' + index as u8))))
+            .collect();
+        let periods = (0..sessions)
+            .map(|index| {
+                let market = 0.01 * noise(1, index);
+                let returns = symbols
+                    .iter()
+                    .enumerate()
+                    .map(|(position, name)| {
+                        let own = 0.01 * noise(10 + position as u64, index);
+                        (
+                            name.clone(),
+                            SimpleReturn::new(beta * market + own).unwrap(),
+                        )
+                    })
+                    .collect();
+                Period::new(
+                    session(index).regular_close(),
+                    SimpleReturn::new(market).unwrap(),
+                    returns,
+                )
+            })
+            .collect();
+        let industries = symbols
+            .into_iter()
+            .map(|name| (name, Industry::Energy))
+            .collect();
+        (periods, industries)
+    }
+
+    #[test]
+    fn test_a_co_moving_panel_is_priced_and_noise_is_refused_with_its_clearance() {
+        let as_of = session(40).regular_close();
+        let (moving, industries) = co_moving(8, 40, 1.0);
+        assert!(matches!(
+            CouplingsFit::of(&moving, &industries, as_of),
+            CouplingsFit::Priced { .. }
+        ));
+        let (noise, industries) = co_moving(8, 40, 0.0);
+        assert!(matches!(
+            CouplingsFit::of(&noise, &industries, as_of),
+            CouplingsFit::Refused {
+                cause: CouplingsRefusal::Uncleared {
+                    clearance: Clearance::Uncleared { .. }
+                }
+            }
+        ));
+        assert_eq!(
+            CouplingsFit::of(&moving[..2], &industries, as_of),
+            CouplingsFit::Refused {
+                cause: CouplingsRefusal::Covariance {
+                    cause: CovarianceRefusal::TooFewPeriods { periods: 2 }
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn test_a_couplings_fitted_record_round_trips() {
+        let as_of = session(40).regular_close();
+        let (moving, industries) = co_moving(8, 40, 1.0);
+        let fit = CouplingsFit::of(&moving, &industries, as_of);
+        let rule = CouplingsRule::Priced {
+            size: UniverseSize::try_from(8).unwrap(),
+            lookback: lookback(40),
+        };
+        for (rule, fit) in [
+            (rule, fit),
+            (CouplingsRule::Declared, CouplingsFit::Declared),
+            (
+                rule,
+                CouplingsFit::Refused {
+                    cause: CouplingsRefusal::DetailsAbsent { today: session(41) },
+                },
+            ),
+        ] {
+            let record = CouplingsFitted::new(
+                as_of,
+                TimeDelta::milliseconds(1_234),
+                rule,
+                &fit,
+                40,
+            );
+            let journaled = serde_json::to_string(&record).unwrap();
+            assert_eq!(
+                serde_json::from_str::<CouplingsFitted>(&journaled).unwrap(),
+                record,
+                "{journaled}"
+            );
+        }
+    }
+}
