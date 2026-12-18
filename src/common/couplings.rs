@@ -794,6 +794,49 @@ mod tests {
         );
     }
 
+    /// A name whose series jumps by its own price on one session, beside one healthy peer in its industry, is refused
+    /// by the guard, and the record journals it with the share that refused it beside the names the fit kept.
+    #[test]
+    fn test_the_guard_s_refusals_ride_on_the_fit_s_record() {
+        let as_of = session(40).regular_close();
+        let (mut moving, mut industries) = co_moving(8, 40, 1.0);
+        for (index, period) in moving.iter_mut().enumerate() {
+            let mut returns = period.returns().clone();
+            let market = period.market().get();
+            let wobble = 0.004 * ((index * 7 % 11) as f64 / 5.0 - 1.0);
+            let jump = if index == 20 { 1.0 } else { 0.0 };
+            returns.insert(symbol("YYY"), SimpleReturn::new(market - wobble).unwrap());
+            returns.insert(
+                symbol("ZZZ"),
+                SimpleReturn::new(market + wobble + jump).unwrap(),
+            );
+            *period = Period::new(period.known_at(), period.market(), returns);
+        }
+        industries.insert(symbol("YYY"), Industry::Finance);
+        industries.insert(symbol("ZZZ"), Industry::Finance);
+        let fit = CouplingsFit::of(&moving, &industries, as_of);
+        let rule = CouplingsRule::Priced {
+            size: UniverseSize::try_from(10).unwrap(),
+            lookback: lookback(40),
+        };
+        let record = CouplingsFitted::new(as_of, TimeDelta::zero(), rule, &fit, 40);
+        let CouplingsFitReading::Priced {
+            names, unmeasured, ..
+        } = record.reading()
+        else {
+            panic!("{record:?}");
+        };
+        assert_eq!(*names, 9, "{unmeasured:?}");
+        assert_eq!(unmeasured.keys().collect::<Vec<_>>(), [&symbol("ZZZ")]);
+        assert!(
+            matches!(
+                unmeasured[&symbol("ZZZ")],
+                Unmeasured::Unexplained { explained } if explained.millionths() < -1_000_000
+            ),
+            "{unmeasured:?}"
+        );
+    }
+
     #[test]
     fn test_a_couplings_fitted_record_round_trips() {
         let as_of = session(40).regular_close();
