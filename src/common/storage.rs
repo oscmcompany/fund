@@ -147,6 +147,54 @@ pub enum StorageClass {
     DeepArchive,
 }
 
+/// The storage class S3 reports holding an object in, named as S3 names it; a class not listed is not read.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+pub enum HeldClass {
+    #[strum(serialize = "STANDARD")]
+    Standard,
+    #[strum(serialize = "REDUCED_REDUNDANCY")]
+    ReducedRedundancy,
+    #[strum(serialize = "INTELLIGENT_TIERING")]
+    IntelligentTiering,
+    #[strum(serialize = "STANDARD_IA")]
+    StandardInfrequentAccess,
+    #[strum(serialize = "ONEZONE_IA")]
+    OneZoneInfrequentAccess,
+    #[strum(serialize = "GLACIER_IR")]
+    GlacierInstantRetrieval,
+    #[strum(serialize = "GLACIER")]
+    GlacierFlexibleRetrieval,
+    #[strum(serialize = "DEEP_ARCHIVE")]
+    DeepArchive,
+}
+
+impl HeldClass {
+    /// Whether every byte read from an object held in this class is billed; a class read only after a restore bills
+    /// the restore instead.
+    pub fn billed_on_read(self) -> bool {
+        match self {
+            Self::StandardInfrequentAccess
+            | Self::OneZoneInfrequentAccess
+            | Self::GlacierInstantRetrieval => true,
+            Self::Standard
+            | Self::ReducedRedundancy
+            | Self::IntelligentTiering
+            | Self::GlacierFlexibleRetrieval
+            | Self::DeepArchive => false,
+        }
+    }
+}
+
 /// What a `Bucket` needs of any key: where the object lives and the class it is written in.
 pub trait ObjectKey {
     fn path(&self) -> String;
@@ -1245,6 +1293,33 @@ pub(crate) mod tests {
     use strum::IntoEnumIterator;
 
     use super::*;
+
+    /// Each held class parses from the name S3 gives it and back, and only the infrequent-access and Glacier Instant
+    /// classes bill a read.
+    #[test]
+    fn test_a_held_class_round_trips_its_s3_name_and_names_whether_a_read_is_billed() {
+        let named: Vec<(String, bool)> = HeldClass::iter()
+            .map(|class| (class.to_string(), class.billed_on_read()))
+            .collect();
+        let expected = [
+            ("STANDARD", false),
+            ("REDUCED_REDUNDANCY", false),
+            ("INTELLIGENT_TIERING", false),
+            ("STANDARD_IA", true),
+            ("ONEZONE_IA", true),
+            ("GLACIER_IR", true),
+            ("GLACIER", false),
+            ("DEEP_ARCHIVE", false),
+        ];
+        assert_eq!(
+            named,
+            expected.map(|(name, billed)| (name.to_string(), billed))
+        );
+        for class in HeldClass::iter() {
+            assert_eq!(class.to_string().parse::<HeldClass>(), Ok(class));
+        }
+        assert!("EXPRESS_ONEZONE".parse::<HeldClass>().is_err());
+    }
 
     #[test]
     fn test_a_dataset_code_is_two_upper_case_parts() {
