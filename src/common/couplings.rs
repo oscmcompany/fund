@@ -97,7 +97,7 @@ impl LookbackSessions {
 /// at boot over the session's `size` largest names and `lookback` one-day periods; a playbook without a `[couplings]`
 /// table declares them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(try_from = "CouplingsRuleFields")]
+#[serde(from = "CouplingsRuleFields")]
 pub enum CouplingsRule {
     #[default]
     Declared,
@@ -114,19 +114,17 @@ struct CouplingsRuleFields {
     lookback: LookbackSessions,
 }
 
-impl TryFrom<CouplingsRuleFields> for CouplingsRule {
-    type Error = CouplingsRuleRefusal;
-
-    fn try_from(fields: CouplingsRuleFields) -> Result<Self, Self::Error> {
-        Ok(Self::Priced {
+impl From<CouplingsRuleFields> for CouplingsRule {
+    fn from(fields: CouplingsRuleFields) -> Self {
+        Self::Priced {
             size: fields.size,
             lookback: fields.lookback,
-        })
+        }
     }
 }
 
 /// The names a priced covariance is fitted over: the first `size` of `ranked`, in rank order, and every name of `held`
-/// beyond them, so no held name goes uncovered.
+/// beyond them, so a held name the fit can measure is priced.
 pub fn panel<'a>(
     ranked: impl IntoIterator<Item = &'a Symbol>,
     size: UniverseSize,
@@ -162,7 +160,8 @@ pub fn industries(
 
 /// The last `lookback` one-day periods in `bars`, one session's partition each: a period is a session whose previous
 /// trading day `calendar` puts on the entry before it, with `market`'s close-to-close return as the index reads it,
-/// each of `members`' that closed both days, and its session's 16:00 close as when it was known.
+/// each of `members`' other than `market` that closed both days, and its session's 16:00 close as when it was known;
+/// a held `market` is therefore never seen and a decision holding it falls back.
 pub fn periods(
     bars: &BTreeMap<SessionDate, Partition<TradeBar>>,
     members: &BTreeSet<Symbol>,
@@ -384,10 +383,17 @@ impl CouplingsSource {
         }
     }
 
-    /// Which entries a roll offers the solve: jointly when the fit prices couplings, alone otherwise.
+    /// Which entries a roll offers the solve: jointly when the fit prices couplings at an index read no older than it,
+    /// alone otherwise, since then every decision falls back to declared.
     pub fn clearing(&self) -> Clearing {
-        match self.fit {
-            CouplingsFit::Priced { .. } => Clearing::Jointly,
+        match &self.fit {
+            CouplingsFit::Priced { model, .. } => match self
+                .index_sharpe
+                .map(|index_sharpe| index_sharpe.no_older_than(model.known_at()))
+            {
+                Some(Ok(_)) => Clearing::Jointly,
+                Some(Err(_)) | None => Clearing::Alone,
+            },
             CouplingsFit::Declared | CouplingsFit::Refused { .. } => Clearing::Alone,
         }
     }
@@ -918,21 +924,18 @@ mod tests {
                 names: vec![symbol("NA"), symbol("NC")],
                 index_sharpe: SharpeHundredths::new(150),
                 equity: dollars(20_000),
-                net: match NetBand::derived(limit(400), {
-                    let CouplingsFit::Priced { model, .. } = &source.fit else {
-                        unreachable!()
-                    };
-                    model.market_variance_error()
-                })
-                .unwrap()
-                .width()
-                {
-                    NetWidth::Vanished => None,
-                    NetWidth::Bound(limit) => Some(limit),
-                },
+                // A $400 daily loss under the fit's error of 6,473,623 squared millionths.
+                net: Some(limit(157_212)),
             }
         );
         assert_eq!(priced.couplings(), couplings.clone());
+        let CouplingsFit::Priced { model, .. } = &source.fit else {
+            panic!("{source:?}");
+        };
+        assert_eq!(
+            model.market_variance_error(),
+            VarianceError::from_squared_millionths(6_473_623)
+        );
     }
 
     #[test]
@@ -978,6 +981,10 @@ mod tests {
         assert_eq!(
             CouplingsSource::declared().price(&names, dollars(20_000), limit(400)),
             CouplingsPriced::Declared
+        );
+        assert_eq!(
+            (stale.clearing(), unread.clearing()),
+            (Clearing::Alone, Clearing::Alone)
         );
         assert_eq!(
             (
