@@ -21,7 +21,7 @@ use fund::common::capital::{
 use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::RefitRefusal;
-use fund::common::couplings::{CouplingsFit, CouplingsFitted, CouplingsRule, CouplingsSource};
+use fund::common::couplings::{CouplingsFit, CouplingsRule, CouplingsSource};
 use fund::common::drift::drift;
 use fund::common::energy::IndexSharpe;
 use fund::common::fold::arrival::{
@@ -52,9 +52,9 @@ use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
 use fund::common::order::MarkoutRead;
 use fund::common::performance::{
-    IndexSharpeRead, IndexSharpeReading, IndexUnread, LedgerAccount, LiveRecordRead,
-    LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, TradedSessionsCompared, index_sharpe,
-    recorded, traded_sessions,
+    IndexSharpeRead, IndexSharpeReading, IndexSharpeUnread, IndexUnread, LedgerAccount,
+    LiveRecordRead, LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, TradedSessionsCompared,
+    index_sharpe, recorded, traded_sessions,
 };
 use fund::common::playbook::{
     ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
@@ -87,7 +87,9 @@ use fund::storage::{Bucket, BucketError, parquet, trade_bars};
 use fund::trader::cost::{
     CostChosen, CostFollowRefusal, follow_derived, follow_lineage, journal_refused, refit_and_write,
 };
-use fund::trader::couplings::{fit_at_boot, index_file, listed_bar_sessions};
+use fund::trader::couplings::{
+    calendar_reach, fit_at_boot, index_file, journaled_fit, listed_bar_sessions,
+};
 use fund::trader::live::{
     Decoder, GapFilled, LiveFold, Streamed, StreamedTape, Undecoded, crosses_warning, mounting,
     send_events,
@@ -620,11 +622,9 @@ async fn trade(
     let strategy: Played = playbook
         .play(parameters.universe().symbols(), &opened, broker.paper())
         .map_err(|refusal| refused(StartRefusal::Play(refusal)))?;
+    let reach = CALENDAR_DAYS_BACK.max(calendar_reach(playbook.couplings()));
     let calendar = rest
-        .calendar(
-            SessionRange::single(today)
-                .reaching_back_to(today.plus_calendar_days(-CALENDAR_DAYS_BACK)),
-        )
+        .calendar(SessionRange::single(today).reaching_back_to(today.plus_calendar_days(-reach)))
         .await
         .map_err(|error| refused(StartRefusal::Calendar(error)))?;
     let Some((open, close)) = calendar.session(today).map(|session| session.hours()) else {
@@ -742,6 +742,7 @@ async fn trade(
         &calendar,
         today,
         &held,
+        parameters.universe().symbols(),
         playbook.couplings(),
         journal,
     )
@@ -1297,16 +1298,29 @@ async fn fold_books(
             journal_live_record(archive, folded.rows(), &calendar, broker.paper(), journal).await;
             // The boot listing the index's Sharpe was read over, checked against the ledger the live record reads.
             if let Some(traded) = traded {
-                let compared = TradedSessionsCompared::of(traded, folded.rows(), today);
-                if !compared.agrees() {
-                    tracing::warn!(?compared, "Traded sessions differ from the ledger's");
-                }
-                append_books(journal, Observation::TradedSessionsCompared(compared))?;
+                journal_traded_compared(traded, folded.rows(), today, journal);
             }
         }
         Ledger::Listed { .. } => {}
     }
     Ok(())
+}
+
+/// Journals the boot listing `traded` against the sessions of the ledger's `rows` before `today`, warning when they
+/// differ; an unwritten record is logged rather than failing the books, since the comparison gates nothing.
+fn journal_traded_compared(
+    traded: &BTreeSet<SessionDate>,
+    rows: &[LedgerRow],
+    today: SessionDate,
+    journal: &mut Journal,
+) {
+    let compared = TradedSessionsCompared::of(traded, rows, today);
+    if !compared.agrees() {
+        tracing::warn!(?compared, "Traded sessions differ from the ledger's");
+    }
+    if let Err(error) = journal.append(Utc::now(), Observation::TradedSessionsCompared(compared)) {
+        tracing::error!(%error, "Traded sessions comparison was not journaled");
+    }
 }
 
 /// Journals the live record of the ledger's `rows`, kept on the account `paper` attests, beside the index's archived
@@ -1331,20 +1345,29 @@ async fn traded_listing(
     shipped: &Result<BTreeSet<SessionDate>, BucketError>,
     profile: &Bucket,
     today: SessionDate,
-) -> Result<BTreeSet<SessionDate>, IndexSharpeReading> {
+) -> Result<BTreeSet<SessionDate>, IndexSharpeUnread> {
+    traded_listing_of(shipped, read_attribution(profile).await, today)
+}
+
+/// The sessions `shipped` lists on or after the inception `attribution` sets and before `today`, or why none.
+fn traded_listing_of(
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    attribution: Result<Option<Attribution>, BooksRefusal>,
+    today: SessionDate,
+) -> Result<BTreeSet<SessionDate>, IndexSharpeUnread> {
     let shipped = shipped
         .as_ref()
-        .map_err(|error| IndexSharpeReading::SessionsUnlisted {
+        .map_err(|error| IndexSharpeUnread::SessionsUnlisted {
             cause: error.to_string(),
         })?;
-    let inception = match read_attribution(profile).await {
+    let inception = match attribution {
         Ok(Some(attribution)) => match attribution.inception() {
             Inception::Set(inception) => inception,
-            Inception::Unset => return Err(IndexSharpeReading::InceptionUnknown),
+            Inception::Unset => return Err(IndexSharpeUnread::InceptionUnknown),
         },
-        Ok(None) => return Err(IndexSharpeReading::InceptionUnknown),
+        Ok(None) => return Err(IndexSharpeUnread::InceptionUnknown),
         Err(refusal) => {
-            return Err(IndexSharpeReading::AttributionUnread {
+            return Err(IndexSharpeUnread::AttributionUnread {
                 cause: refusal.to_string(),
             });
         }
@@ -1352,46 +1375,51 @@ async fn traded_listing(
     Ok(traded_sessions(shipped, inception, today))
 }
 
-/// Fits the couplings the playbook asks for from the archive and journals the fit, its null and its duration; a
-/// refusal is journaled and warned of but never fails the run, which then prices its couplings declared.
+/// Fits the couplings the playbook asks for over the session's largest names, those `held` and the `universe`'s, and
+/// journals the fit, its null and its duration; a refusal is journaled and warned of but never fails the run, which
+/// then prices its couplings declared, as it does when the fit's record goes unjournaled.
 async fn journal_couplings_fit(
     archive: &Bucket,
     calendar: &TradingCalendar,
     today: SessionDate,
     held: &BTreeSet<Symbol>,
+    universe: &BTreeSet<Symbol>,
     rule: CouplingsRule,
     journal: &mut Journal,
 ) -> CouplingsFit {
-    let started = std::time::Instant::now();
-    let (fit, periods) = fit_at_boot(archive, calendar, today, held, rule, Utc::now()).await;
+    let started = tokio::time::Instant::now();
+    let fit = fit_at_boot(archive, calendar, today, held, universe, rule, Utc::now()).await;
     let duration = started.elapsed();
     let elapsed = TimeDelta::from_std(duration).unwrap_or(TimeDelta::MAX);
-    let record = CouplingsFitted::new(Utc::now(), elapsed, rule, &fit, periods);
     match &fit {
         CouplingsFit::Declared => tracing::info!("Couplings declared"),
-        CouplingsFit::Priced { model, null } => tracing::info!(
-            names = model.measured().count(),
-            unmeasured = model.unmeasured().len(),
-            periods,
-            explained = null.explained(),
-            seconds = duration.as_secs_f64(),
-            "Couplings fitted"
-        ),
-        CouplingsFit::Refused { cause } => {
+        CouplingsFit::Priced { model, null, .. } => {
+            tracing::info!(
+                names = model.measured().count(),
+                unmeasured = model.unmeasured().len(),
+                periods = model.periods(),
+                explained = %null.explained(),
+                seconds = duration.as_secs_f64(),
+                "Couplings fitted"
+            );
+            for symbol in universe {
+                if let Err(cause) = model.priceable(symbol) {
+                    tracing::warn!(%symbol, %cause, "Universe name unpriced, its decisions run declared");
+                }
+            }
+        }
+        CouplingsFit::Refused { cause, .. } => {
             tracing::warn!(%cause, seconds = duration.as_secs_f64(), "Couplings not fitted, run declared")
         }
     }
-    if let Err(error) = journal.append(Utc::now(), Observation::CouplingsFitted(Box::new(record))) {
-        tracing::error!(%error, "Couplings fit not journaled");
-    }
-    fit
+    journaled_fit(fit, elapsed, journal)
 }
 
 /// Journals the index's Sharpe over every session the trader shipped a journal for before `today`, from the archive's
 /// daily bars and the 3-month Treasury rate as the live record reads them; a refusal is journaled and warned of but
 /// never fails the run, since under declared couplings no temperature is priced.
 async fn journal_index_sharpe(
-    traded: &Result<BTreeSet<SessionDate>, IndexSharpeReading>,
+    traded: &Result<BTreeSet<SessionDate>, IndexSharpeUnread>,
     archive: &Bucket,
     rest: &Alpaca,
     today: SessionDate,
@@ -1436,10 +1464,11 @@ async fn journal_index_sharpe(
     read
 }
 
-/// The index's Sharpe over the sessions traded before `today`, with the digest of the yields response kept in
-/// `records`; the calendar is read back to the first of them, so each session's previous close is on it.
+/// The index's Sharpe over the sessions traded before `today`, read through the session before today, with the digest
+/// of the yields response kept in `records`; the calendar is read back to the first of them, so each session's previous
+/// close is on it.
 async fn read_index_sharpe(
-    traded: &Result<BTreeSet<SessionDate>, IndexSharpeReading>,
+    traded: &Result<BTreeSet<SessionDate>, IndexSharpeUnread>,
     archive: &Bucket,
     rest: &Alpaca,
     today: SessionDate,
@@ -1447,9 +1476,9 @@ async fn read_index_sharpe(
 ) -> (IndexSharpeReading, Option<SourceDigest>) {
     let sessions: Vec<SessionDate> = match traded {
         Ok(traded) => traded.iter().copied().collect(),
-        Err(unread) => return (unread.clone(), None),
+        Err(unread) => return (unread.clone().into(), None),
     };
-    let Some(first) = sessions.first() else {
+    let (Some(first), Some(last)) = (sessions.first(), sessions.last()) else {
         return (IndexSharpeReading::NoSessions, None);
     };
     let range =
@@ -1462,9 +1491,11 @@ async fn read_index_sharpe(
         Ok(index) => index,
         Err(cause) => return (IndexSharpeReading::IndexUnread { cause }, None),
     };
+    // The listing runs through yesterday whether or not it was traded; a calendar without it reads through the last.
+    let through = calendar.previous_trading_day(today).unwrap_or(*last);
     let (rates, yields) = risk_free_rates(&sessions, records).await;
     let reading = match rates {
-        Ok(rates) => index_sharpe(&index, &rates),
+        Ok(rates) => index_sharpe(&index, &rates, through),
         Err(cause) => IndexSharpeReading::RiskFreeUnread { cause },
     };
     (reading, yields)
@@ -2386,6 +2417,100 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The boot listing is journaled against a ledger without rows before today as every listed session unledgered, and
+    /// a journal that refuses the comparison leaves the books kept, since the comparison gates nothing.
+    #[test]
+    fn test_the_traded_listing_is_journaled_against_the_ledger() {
+        let directory =
+            std::env::temp_dir().join(format!("fund-compared-{}", uuid::Uuid::new_v4()));
+        let mut journal = Journal::open(
+            &directory,
+            fund::common::journal::RunId::new(uuid::Uuid::new_v4()),
+        )
+        .unwrap();
+        let listed = BTreeSet::from([session(5), session(6)]);
+        journal_traded_compared(&listed, &[], session(7), &mut journal);
+        let text: String = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        let read = lines(&text);
+        let mut compared = Vec::new();
+        let unread = fund::common::journal::observations(&read, |_, observation| {
+            if observation.event_type() == "traded_sessions_compared" {
+                compared.push(serde_json::to_value(&observation).unwrap()["payload"].clone());
+            }
+        });
+        assert!(unread.is_empty());
+        assert_eq!(
+            compared,
+            [serde_json::json!({
+                "listed": 2,
+                "unledgered": ["2026-10-05", "2026-10-06"],
+                "unlisted": []
+            })]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+        journal_traded_compared(&listed, &[], session(7), &mut journal);
+    }
+
+    /// The listing is every shipped session from the inception to yesterday, and each way it is not read carries its own
+    /// unread cause: no listing, no attribution file, one without an inception, and one that was not read.
+    #[test]
+    fn test_each_unread_traded_listing_carries_its_cause() {
+        let shipped: Result<BTreeSet<SessionDate>, BucketError> = Ok(BTreeSet::from([
+            session(1),
+            session(5),
+            session(6),
+            session(8),
+        ]));
+        let set = || {
+            Attribution::parse("inception = 2026-10-05\n")
+                .map(Some)
+                .map_err(BooksRefusal::Attribution)
+        };
+        assert_eq!(
+            traded_listing_of(&shipped, set(), session(8)),
+            Ok(BTreeSet::from([session(5), session(6)]))
+        );
+        let unlisted = Err(BucketError::List {
+            series: SeriesPrefix::journals(Host::Trader),
+            reason: "listing failed".to_string(),
+        });
+        match traded_listing_of(&unlisted, set(), session(8)) {
+            Err(IndexSharpeUnread::SessionsUnlisted { cause }) => {
+                assert!(cause.contains("listing failed"), "{cause}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            traded_listing_of(&shipped, Ok(None), session(8)),
+            Err(IndexSharpeUnread::InceptionUnknown)
+        );
+        assert_eq!(
+            traded_listing_of(
+                &shipped,
+                Ok(Some(Attribution::parse("").unwrap())),
+                session(8)
+            ),
+            Err(IndexSharpeUnread::InceptionUnknown)
+        );
+        assert_eq!(
+            traded_listing_of(
+                &shipped,
+                Err(BooksRefusal::AttributionUnread {
+                    cause: "the attribution file was listed but is gone".to_string()
+                }),
+                session(8)
+            ),
+            Err(IndexSharpeUnread::AttributionUnread {
+                cause:
+                    "the attribution file was not read: the attribution file was listed but is gone"
+                        .to_string()
+            })
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::common::cost::admission::{
     AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, Expected, admit_delta,
 };
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::couplings::CouplingsSource;
 use crate::common::drift::Forecast;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::Horizon;
@@ -39,12 +40,14 @@ impl<S: Strategy + ?Sized> Strategy for &S {
     }
 }
 
-/// What a live decision reads: the market state, the book, and what woke it.
+/// What a live decision reads: the market state, the book, what woke it, and what its couplings are priced from, which
+/// decides whether a roll offers the solve its entries jointly.
 #[derive(Debug, Clone, Copy)]
 pub struct Decision<'a> {
     pub state: &'a MarketState,
     pub book: &'a Book,
     pub trigger: Trigger<'a>,
+    pub couplings: &'a CouplingsSource,
 }
 
 /// What woke a live decision.
@@ -306,7 +309,8 @@ impl Decided {
         let mut cleared = self.clone();
         cleared.wants.retain(|_, want| match (clearing, want) {
             (Clearing::Alone, Want::Enter { expected, .. }) => expected.clone().admit().is_ok(),
-            (Clearing::Alone, Want::Keep(_) | Want::Exercise { .. }) | (Clearing::Jointly, _) => {
+            (Clearing::Alone, Want::Keep(_) | Want::Exercise { .. })
+            | (Clearing::Jointly, Want::Enter { .. } | Want::Keep(_) | Want::Exercise { .. }) => {
                 true
             }
         });
@@ -341,17 +345,16 @@ pub(crate) fn capped_to(held: Position, wanted: Holding) -> Holding {
 /// Which entries a roll offers the solve: under declared couplings only those each clearing its own floor, since no
 /// leg can lower the energy but by its own field; under priced couplings every one, since a leg short of its floor may
 /// lower the energy as a hedge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clearing {
-    #[default]
     Alone,
     Jointly,
 }
 
 /// The decision `progress` of the way from `from` to `to` with the entries `clearing` offers, each name rolled as `roll`
-/// rolls a target; a rolled holding
-/// past what `book` holds keeps the candidate or attestation of whichever decision wanted at least as much on that side,
-/// the incoming one first, so a candidate never prices more than it sized, and is capped to the book when neither did.
+/// rolls a target; a rolled holding past what `book` holds keeps the candidate or attestation of whichever decision
+/// wanted at least as much on that side, the incoming one first, so a candidate never prices more than it sized, and
+/// is capped to the book when neither did.
 pub fn roll_decided(
     from: &Decided,
     to: &Decided,
@@ -1316,15 +1319,18 @@ mod tests {
     }
 
     /// An admitted entry in AAA beside a candidate in BBB inside its own floor: declared, BBB fails its transition and
-    /// the book buys AAA alone; priced with the two moving opposite at -0.99, BBB lowers the energy as a hedge, the solve
-    /// buys 8.790160 of its 9 shares beside AAA's 9, and the whole delta is admitted.
+    /// the book buys AAA alone; priced over the day with the two moving opposite at -0.99, BBB lowers the energy as a
+    /// hedge, the solve buys 8.790160 of its 9 shares beside AAA's 9, and the whole delta is admitted. Over a two-minute
+    /// horizon the pair's variance is 120 of the day's 23,400 seconds', too little for the hedge to pay.
     #[test]
     fn test_priced_couplings_admit_a_hedge_the_declared_reading_refuses() {
         use super::{DeltaLicence, solve_licensed};
         use crate::common::covariance::{Covariance, VarianceError};
         use crate::common::decision::assessed;
         use crate::common::decision::fixtures::{cost, model, read};
-        use crate::common::energy::{Couplings, Energy, NetBand, SharpeHundredths, Temperature};
+        use crate::common::energy::{
+            Couplings, Energy, HorizonScale, NetBand, SharpeHundredths, Temperature,
+        };
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{DollarLimit, Limits, NameLosses};
         use crate::common::solver::Solver;
@@ -1374,6 +1380,7 @@ mod tests {
             )
             .unwrap(),
             temperature: Temperature::derived(SharpeHundredths::new(100), dollars(1_000)).unwrap(),
+            horizon: HorizonScale::day(),
             net: NetBand::derived(
                 DollarLimit::new(dollars(100)).unwrap(),
                 VarianceError::from_squared_millionths(1),
@@ -1401,7 +1408,7 @@ mod tests {
             declared.target(),
             &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(9).unwrap())]))
         );
-        let hedged = solved(priced);
+        let hedged = solved(priced.clone());
         assert_eq!(
             hedged.target(),
             &Target::new(BTreeMap::from([
@@ -1412,6 +1419,25 @@ mod tests {
         assert!(
             matches!(hedged.licence(), Ok(DeltaLicence::Admitted(_))),
             "{hedged:?}"
+        );
+        let Couplings::Priced {
+            covariance,
+            temperature,
+            net,
+            ..
+        } = priced
+        else {
+            panic!("priced couplings");
+        };
+        let two_minutes = solved(Couplings::Priced {
+            covariance,
+            temperature,
+            horizon: HorizonScale::try_from(120).unwrap(),
+            net,
+        });
+        assert_eq!(
+            two_minutes.target(),
+            &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(9).unwrap())]))
         );
     }
 

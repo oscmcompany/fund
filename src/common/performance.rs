@@ -262,6 +262,35 @@ pub enum IndexSharpeReading {
     },
 }
 
+/// Why the index's Sharpe was not read, each of `IndexSharpeReading`'s causes without its reading, so a listing or a
+/// read that refuses can never hand back a Sharpe as its refusal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexSharpeUnread {
+    SessionsUnlisted { cause: String },
+    NoSessions,
+    InceptionUnknown,
+    AttributionUnread { cause: String },
+    CalendarUnread { cause: FetchError },
+    IndexUnread { cause: IndexUnread },
+    RiskFreeUnread { cause: RiskFreeRefusal },
+    Refused { cause: SharpeRefusal },
+}
+
+impl From<IndexSharpeUnread> for IndexSharpeReading {
+    fn from(unread: IndexSharpeUnread) -> Self {
+        match unread {
+            IndexSharpeUnread::SessionsUnlisted { cause } => Self::SessionsUnlisted { cause },
+            IndexSharpeUnread::NoSessions => Self::NoSessions,
+            IndexSharpeUnread::InceptionUnknown => Self::InceptionUnknown,
+            IndexSharpeUnread::AttributionUnread { cause } => Self::AttributionUnread { cause },
+            IndexSharpeUnread::CalendarUnread { cause } => Self::CalendarUnread { cause },
+            IndexSharpeUnread::IndexUnread { cause } => Self::IndexUnread { cause },
+            IndexSharpeUnread::RiskFreeUnread { cause } => Self::RiskFreeUnread { cause },
+            IndexSharpeUnread::Refused { cause } => Self::Refused { cause },
+        }
+    }
+}
+
 /// Why the index's returns were not read: its archived bars, or the series they fold into.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -318,18 +347,15 @@ impl TradedSessionsCompared {
     }
 }
 
-/// The index's Sharpe over `risk_free` on the sessions `index` measured, the bars dated by its newest measured session.
-pub fn index_sharpe(index: &Series, risk_free: &Series) -> IndexSharpeReading {
+/// The index's Sharpe over `risk_free` on the sessions `index` measured, read through `through`'s close: the session
+/// the listing it was read over runs through, whether or not the fund traded it.
+pub fn index_sharpe(
+    index: &Series,
+    risk_free: &Series,
+    through: SessionDate,
+) -> IndexSharpeReading {
     match sharpe(index, risk_free) {
-        Ok(read) => {
-            let newest = index
-                .readings()
-                .iter()
-                .rev()
-                .find_map(|(session, reading)| reading.map(|_| *session))
-                .expect("a Sharpe is read over measured sessions");
-            IndexSharpeReading::Read(IndexSharpe::read(read, newest))
-        }
+        Ok(read) => IndexSharpeReading::Read(IndexSharpe::read(read, through)),
         Err(cause) => IndexSharpeReading::Refused { cause },
     }
 }
@@ -1202,10 +1228,10 @@ mod tests {
         assert_eq!(LedgerAccount::of(None), LedgerAccount::Live);
     }
 
-    /// Sixty index sessions alternating +30bp and -10bp at a zero rate read a Sharpe of 7.87, its bars stamped at the
-    /// 16:00 Eastern close of the newest measured session, a trailing unmeasured one left out; fifty-nine are refused.
+    /// Sixty index sessions alternating +30bp and -10bp at a zero rate read a Sharpe of 7.87, read through the 16:00
+    /// Eastern close of the session it was asked through, past the newest measured one; fifty-nine are refused.
     #[test]
-    fn test_the_index_sharpe_is_read_through_its_newest_measured_session() {
+    fn test_the_index_sharpe_is_read_through_the_session_it_is_asked_through() {
         let alternate: Vec<f64> = (0..60)
             .map(|index| if index % 2 == 0 { 0.003 } else { -0.001 })
             .collect();
@@ -1217,21 +1243,19 @@ mod tests {
                 .chain([(day(60), None)]),
         )
         .unwrap();
-        let reading = index_sharpe(&index, &series(&[0.0; 61]));
+        let reading = index_sharpe(&index, &series(&[0.0; 61]), day(63));
         let IndexSharpeReading::Read(read) = reading else {
             panic!("{reading:?}");
         };
         assert_eq!(read.hundredths(), SharpeHundredths::new(787));
-        assert_eq!(
-            read.no_older_than("2027-03-01T21:00:00Z".parse().unwrap()),
-            Ok(SharpeHundredths::new(787))
-        );
+        let close = day(63).regular_close();
+        assert_eq!(read.no_older_than(close), Ok(SharpeHundredths::new(787)));
         assert!(
-            read.no_older_than("2027-03-01T21:00:01Z".parse().unwrap())
+            read.no_older_than(close + chrono::TimeDelta::seconds(1))
                 .is_err()
         );
         assert_eq!(
-            index_sharpe(&series(&alternate[..59]), &series(&[0.0; 59])),
+            index_sharpe(&series(&alternate[..59]), &series(&[0.0; 59]), day(63)),
             IndexSharpeReading::Refused {
                 cause: SharpeRefusal::TooFewSessions {
                     count: 59,
@@ -1259,7 +1283,7 @@ mod tests {
         let readings: Vec<f64> = (0..60)
             .map(|index| if index % 2 == 0 { -0.003 } else { 0.0001 })
             .collect();
-        let reading = index_sharpe(&series(&readings), &series(&[0.0; 60]));
+        let reading = index_sharpe(&series(&readings), &series(&[0.0; 60]), day(60));
         let IndexSharpeReading::Read(read) = reading else {
             panic!("{reading:?}");
         };

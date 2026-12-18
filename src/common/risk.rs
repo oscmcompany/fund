@@ -1,7 +1,6 @@
 //! The risk a target is held to: flat outside the session's trading window and past the daily loss limit, otherwise
 //! each name and the whole book capped, less the names barred by their own loss; and the record of a decision under it.
 
-use crate::common::couplings::CouplingsReading;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
+use crate::common::couplings::CouplingsReading;
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
 use crate::common::guard::Shortability;
@@ -1658,7 +1658,7 @@ mod tests {
     fn test_a_decision_journals_the_couplings_its_energy_read() {
         use crate::common::book::CASH_PER_DOLLAR;
         use crate::common::couplings::PricingRefusal;
-        use crate::common::energy::SharpeHundredths;
+        use crate::common::energy::{HorizonScale, NetWidth, SharpeHundredths};
         use crate::common::journal::Observation;
         let decided = || {
             TargetDecided::new(
@@ -1681,7 +1681,10 @@ mod tests {
                 names: vec![symbol("AAPL"), symbol("MSFT")],
                 index_sharpe: SharpeHundredths::new(150),
                 equity: Cash::from_units(20_000 * CASH_PER_DOLLAR),
-                net: Some(DollarLimit::new(Cash::from_units(9_000 * CASH_PER_DOLLAR)).unwrap()),
+                horizon: HorizonScale::try_from(120).unwrap(),
+                net: NetWidth::Bound(
+                    DollarLimit::new(Cash::from_units(9_000 * CASH_PER_DOLLAR)).unwrap(),
+                ),
             },
             CouplingsReading::Fallback {
                 cause: PricingRefusal::IndexUnread,

@@ -28,7 +28,7 @@ use crate::common::storage::EntityTag;
 use crate::common::strategy::forecasting::{Forecasting, Held};
 use crate::common::strategy::noise::Noise;
 use crate::common::strategy::{
-    Clearing, Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
+    Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
 };
 use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, eastern_time};
 
@@ -614,7 +614,6 @@ impl Playbook {
         Ok(Played {
             roll_off: self.roll_off,
             stretches,
-            clearing: Clearing::Alone,
         })
     }
 }
@@ -740,8 +739,6 @@ impl Decide for Chosen {
 pub struct Played<S = Chosen> {
     roll_off: TimeDelta,
     stretches: Vec<(NaiveTime, S)>,
-    /// Which entries a roll offers the solve, alone unless the run prices its couplings.
-    clearing: Clearing,
 }
 
 /// What every stretch of a played playbook held to a horizon after a decision, journaled whenever it changes so a run
@@ -766,14 +763,7 @@ impl<S> Played<S> {
         Self {
             roll_off: TimeDelta::zero(),
             stretches: vec![(REGULAR_OPEN, strategy)],
-            clearing: Clearing::Alone,
         }
-    }
-
-    /// The playbook played with each roll offering the solve the entries `clearing` names.
-    pub fn clearing(mut self, clearing: Clearing) -> Self {
-        self.clearing = clearing;
-        self
     }
 
     /// The stretch deciding at the state's clock; before the open the first decides, after the close
@@ -828,7 +818,8 @@ impl<S> Played<S> {
 
 impl<D: Decide> Decide for Played<D> {
     /// Decides with the stretch at the state's clock, rolled from the stretch before it by the stretch's progress, and
-    /// wants every name flat before any clock; a stretch rolled whole no longer asks the one before it.
+    /// wants every name flat before any clock; a stretch rolled whole no longer asks the one before it. A roll offers
+    /// its entries jointly only when the decision's couplings price every name either stretch wants or the book holds.
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
         let Some((index, stretch)) = self.indexed_stretch_at(decision.state) else {
             return Decided::flat();
@@ -840,13 +831,23 @@ impl<D: Decide> Decide for Played<D> {
         };
         match rolling {
             None => decided,
-            Some(previous) => roll_decided(
-                &self.stretches[previous].1.decide(decision, cost),
-                &decided,
-                decision.book,
-                stretch.progress,
-                self.clearing,
-            ),
+            Some(previous) => {
+                let outgoing = self.stretches[previous].1.decide(decision, cost);
+                let names: BTreeSet<Symbol> = outgoing
+                    .wants()
+                    .keys()
+                    .chain(decided.wants().keys())
+                    .chain(decision.book.positions().keys())
+                    .cloned()
+                    .collect();
+                roll_decided(
+                    &outgoing,
+                    &decided,
+                    decision.book,
+                    stretch.progress,
+                    decision.couplings.clearing_for(&names),
+                )
+            }
         }
     }
 
@@ -912,7 +913,7 @@ mod tests {
     use super::*;
     use crate::common::book::Book;
     use crate::common::cost::model::CostPin;
-    use crate::common::couplings::{LookbackSessions, UniverseSize};
+    use crate::common::couplings::{CouplingsSource, LookbackSessions, UniverseSize};
     use crate::common::decision::fixtures::cost;
     use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
@@ -943,6 +944,7 @@ mod tests {
                     state,
                     book,
                     trigger: Trigger::Bar { end },
+                    couplings: &CouplingsSource::declared(),
                 },
                 &cost(),
             )
@@ -1366,7 +1368,6 @@ note = "Exercise the afternoon on paper"
     fn test_the_outgoing_stretch_stops_deciding_once_rolled_whole() {
         let mut played = Played {
             roll_off: TimeDelta::minutes(10),
-            clearing: Clearing::Alone,
             stretches: vec![
                 (time(9, 30), Counted::default()),
                 (time(12, 0), Counted::default()),
@@ -1381,11 +1382,91 @@ note = "Exercise the afternoon on paper"
                     state: &state,
                     book: &book,
                     trigger: Trigger::Bar { end },
+                    couplings: &CouplingsSource::declared(),
                 },
                 &cost(),
             );
         }
         assert_eq!((played.stretches[0].1.0, played.stretches[1].1.0), (1, 3));
+    }
+
+    /// Wants what it was built with, whatever it is asked.
+    #[derive(Debug)]
+    struct Fixed(Decided);
+
+    impl Decide for Fixed {
+        fn decide(&mut self, _: Decision<'_>, _: &CostModel) -> Decided {
+            self.0.clone()
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
+        }
+    }
+
+    /// Halfway through a roll from an admitted entry in AAA into a candidate inside its floor, a run whose fit prices
+    /// AAA offers both whole and holds the 99.900099 shares both wanted, while one whose fit never saw AAA offers only
+    /// the admitted entry and blends it toward flat, 49.950050 shares.
+    #[test]
+    fn test_a_played_roll_offers_jointly_only_what_the_fit_prices() {
+        use crate::common::couplings::fixtures::priced_source;
+        use crate::common::decision::assessed;
+        use crate::common::decision::fixtures::{model, read};
+        use crate::common::strategy::Want;
+        let aaa = Symbol::new("AAA").unwrap();
+        let entered = |imbalance: f64| {
+            let expected = assessed(
+                &model(),
+                &cost(),
+                &read("AAA", 1, imbalance),
+                &mut Vec::new(),
+            )
+            .priced
+            .unwrap();
+            Decided::flat()
+                .enter(
+                    &Book::default(),
+                    aaa.clone(),
+                    Shares::from_units(99_900_099),
+                    expected,
+                )
+                .unwrap()
+        };
+        let state = at(time(12, 5));
+        let end = state.clock().unwrap();
+        let book = Book::default();
+        let rolled = |couplings: &CouplingsSource| {
+            let mut played = Played {
+                roll_off: TimeDelta::minutes(10),
+                stretches: vec![
+                    (time(9, 30), Fixed(entered(1.0))),
+                    (time(12, 0), Fixed(entered(0.1))),
+                ],
+            };
+            let decided = played.decide(
+                Decision {
+                    state: &state,
+                    book: &book,
+                    trigger: Trigger::Bar { end },
+                    couplings,
+                },
+                &cost(),
+            );
+            match decided.wants()[&aaa] {
+                Want::Enter { holding, .. } => holding.position().units(),
+                Want::Keep(_) | Want::Exercise { .. } => panic!("{decided:?}"),
+            }
+        };
+        let measured = priced_source(&["AAA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"], 150);
+        let unseen = priced_source(&["NA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"], 150);
+        assert_eq!(
+            (
+                rolled(&measured),
+                rolled(&unseen),
+                rolled(&CouplingsSource::declared())
+            ),
+            (99_900_099, 49_950_050, 49_950_050)
+        );
     }
 
     /// Wants nothing and forecasts over its horizon, if any.
@@ -1409,7 +1490,6 @@ note = "Exercise the afternoon on paper"
         let two_minutes = Horizon::After(std::num::NonZeroU32::new(120).unwrap());
         let played = Played {
             roll_off: TimeDelta::minutes(10),
-            clearing: Clearing::Alone,
             stretches: vec![
                 (time(9, 30), Over(Some(two_minutes))),
                 (time(12, 0), Over(None)),

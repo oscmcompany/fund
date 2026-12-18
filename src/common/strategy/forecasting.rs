@@ -455,6 +455,7 @@ mod tests {
                 state: &MarketState::default(),
                 book,
                 trigger: Trigger::Read(&read),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
             },
             &cost(),
         )

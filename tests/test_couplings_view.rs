@@ -4,7 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fund::common::couplings::{CouplingsFitted, CouplingsReading};
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use fund::common::couplings::{
+    CouplingsFit, CouplingsFitted, CouplingsReading, LookbackSessions, UniverseSize,
+};
+use fund::common::covariance::Period;
+use fund::common::laboratory::residual::SimpleReturn;
+use fund::common::market::Symbol;
+use fund::common::market::industry::Industry;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -48,12 +57,66 @@ fn record(instant: &str, event_type: &str, payload: &str) -> String {
     )
 }
 
-const PRICED: &str = concat!(
-    r#"{"known_at":"2026-11-02T13:00:00Z","duration_milliseconds":2400,"reading":{"reading":"priced","#,
-    r#""size":200,"lookback":120,"names":198,"unmeasured":{"ZZZ":"no_industry"},"periods":120,"#,
-    r#""covariance_known_at":"2026-10-30T20:00:00Z","explained":0.31,"#,
-    r#""clearance":{"cleared":{"margin":0.12,"error":0.02}},"market_variance_error":7071068,"#,
-    r#""covariance":{"symbols":["AAA"],"entries":[100]}}}"#,
+/// A sequence in [-1, 1] mixed by splitmix64, so the fixture's names carry their own noise without a generator.
+fn noise(seed: u64, index: u64) -> f64 {
+    let mut mixed = (seed << 32 | index).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    (mixed >> 11) as f64 / (1_u64 << 53) as f64 * 2.0 - 1.0
+}
+
+/// The record of a fit over eight synthetic names moving on the market across forty daily periods, and ZZZ placed in
+/// no industry, finished at 13:00 on 2026-11-02 after 2.4 seconds.
+fn priced() -> String {
+    let closed: DateTime<Utc> = "2026-10-30T20:00:00Z".parse().unwrap();
+    let names = ["NA", "NB", "NC", "ND", "NE", "NF", "NG", "NH", "ZZZ"];
+    let periods: Vec<Period> = (0..40_u64)
+        .map(|index| {
+            let market = 0.01 * noise(1, index);
+            let returns = names
+                .iter()
+                .enumerate()
+                .map(|(position, name)| {
+                    let own = 0.01 * noise(10 + position as u64, index);
+                    (
+                        Symbol::new(name).unwrap(),
+                        SimpleReturn::new(market + own).unwrap(),
+                    )
+                })
+                .collect();
+            let days = i64::try_from(39 - index).unwrap();
+            Period::new(
+                closed - TimeDelta::days(days),
+                SimpleReturn::new(market).unwrap(),
+                returns,
+            )
+        })
+        .collect();
+    let industries: BTreeMap<Symbol, Industry> = names[..8]
+        .iter()
+        .map(|name| (Symbol::new(name).unwrap(), Industry::Energy))
+        .collect();
+    let fit = CouplingsFit::of(
+        &periods,
+        &industries,
+        &Symbol::new("SPY").unwrap(),
+        closed,
+        UniverseSize::try_from(200).unwrap(),
+        LookbackSessions::try_from(120).unwrap(),
+    );
+    let record = CouplingsFitted::new(
+        "2026-11-02T13:00:00Z".parse().unwrap(),
+        TimeDelta::milliseconds(2_400),
+        &fit,
+    );
+    serde_json::to_string(&record).unwrap()
+}
+
+/// An earlier fit the same session, refused before the null was read, which the session's latest fit replaces.
+const EARLIER: &str = concat!(
+    r#"{"known_at":"2026-11-02T12:00:00Z","duration_milliseconds":100,"reading":{"reading":"refused","#,
+    r#""size":200,"lookback":120,"cause":{"refusal":"filed_codes_absent"}}}"#,
 );
 
 const REFUSED: &str = concat!(
@@ -74,12 +137,15 @@ fn decided(couplings: Option<&str>) -> String {
     }
 }
 
-/// A session's latest fit is read with its null's margin and spread beside its decisions' couplings, counted by kind
-/// with the commonest fallback; a session whose fit was refused reads its refusal, and a decision journaled before
-/// couplings were is predated.
+/// A session's latest fit, not an earlier one that day, is read with its model's measured names and periods, its
+/// explained share and its null's margin and spread beside its decisions' couplings, counted by kind with the commonest
+/// fallback; a session whose fit was refused reads its refusal, and a decision journaled before couplings were is
+/// predated.
 #[test]
 fn test_each_session_reads_its_fit_and_its_decisions_couplings() {
-    for payload in [PRICED, REFUSED] {
+    let priced_fit = priced();
+    assert!(priced_fit.contains(r#""reading":"priced""#), "{priced_fit}");
+    for payload in [priced_fit.as_str(), EARLIER, REFUSED] {
         let fitted: CouplingsFitted = serde_json::from_str(payload).unwrap();
         assert_eq!(serde_json::to_string(&fitted).unwrap(), payload);
     }
@@ -92,10 +158,14 @@ fn test_each_session_reads_its_fit_and_its_decisions_couplings() {
         std::fs::create_dir_all(&journal).unwrap();
         journal
     };
-    let priced = r#"{"couplings":"priced","names":["AAA"],"index_sharpe":150,"equity":"20000000000000000","net":null}"#;
+    let priced = concat!(
+        r#"{"couplings":"priced","names":["AAA"],"index_sharpe":150,"equity":"20000000000000000","#,
+        r#""horizon":120,"net":{"bound":"9000000000000000"}}"#
+    );
     let unread = r#"{"couplings":"fallback","cause":{"refusal":"index_unread"}}"#;
     let second = [
-        record("2026-11-02 13:00:00", "couplings_fitted", PRICED),
+        record("2026-11-02 12:00:00", "couplings_fitted", EARLIER),
+        record("2026-11-02 13:00:00", "couplings_fitted", &priced_fit),
         record(
             "2026-11-02 15:00:00",
             "target_decided",
@@ -127,6 +197,7 @@ fn test_each_session_reads_its_fit_and_its_decisions_couplings() {
          COPY ({}) TO '{}/data.parquet';\n\
          {}\n\
          SELECT session, fit, fit_milliseconds, coalesce(CAST(names AS VARCHAR), 'none'), \
+         coalesce(CAST(periods AS VARCHAR), 'none'), coalesce(CAST(round(explained, 6) AS VARCHAR), 'none'), \
          coalesce(CAST(round(null_margin / null_spread, 2) AS VARCHAR), 'none'), \
          coalesce(CAST(market_variance_error AS VARCHAR), 'none'), coalesce(fit_refusal, 'none'), \
          decisions, predated, declared, priced, fallback, coalesce(commonest_fallback, 'none') \
@@ -151,8 +222,8 @@ fn test_each_session_reads_its_fit_and_its_decisions_couplings() {
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            "2026-11-02,priced,2400,198,6.0,7071068,none,4,1,0,1,2,index_unread",
-            "2026-11-03,refused,900,none,-0.5,none,uncleared,1,0,1,0,0,none",
+            "2026-11-02,priced,2400,8,40,0.351556,27.06,6473623,none,4,1,0,1,2,index_unread",
+            "2026-11-03,refused,900,none,none,none,-0.5,none,uncleared,1,0,1,0,0,none",
         ]
     );
 }

@@ -22,8 +22,11 @@ use super::security_details::{CentralIndexKey, IndustryCode, SecurityDetails};
     strum::IntoStaticStr,
     strum::EnumIter,
     strum::EnumCount,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 #[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Industry {
     ConsumerNondurables,
     ConsumerDurables,
@@ -248,6 +251,23 @@ mod tests {
 
     fn industry(code: u16) -> Industry {
         Industry::of(IndustryCode::from_code(code).unwrap())
+    }
+
+    /// Every industry journals under the name strum gives it, and reads back from it.
+    #[test]
+    fn test_an_industry_journals_as_its_name() {
+        assert_eq!(
+            serde_json::to_string(&Industry::ConsumerNondurables).unwrap(),
+            r#""consumer_nondurables""#
+        );
+        for industry in Industry::iter() {
+            let journaled = serde_json::to_string(&industry).unwrap();
+            assert_eq!(journaled, format!(r#""{industry}""#));
+            assert_eq!(
+                serde_json::from_str::<Industry>(&journaled).unwrap(),
+                industry
+            );
+        }
     }
 
     #[test]

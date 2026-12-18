@@ -2,19 +2,21 @@
 //! field each name's forecast sets, what moving from the book costs, and how holdings couple through their covariance.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::book::{CASH_PER_DOLLAR, Cash};
 use crate::common::cost::PerShare;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE, VarianceError};
+use crate::common::fold::timing::Horizon;
 use crate::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
 };
 use crate::common::market::Symbol;
 use crate::common::risk::{DollarLimit, DollarLimitRefusal};
 use crate::common::strategy::{Decided, Holding, Target, Want};
-use crate::common::time::SessionDate;
+use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, SessionDate};
 
 /// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says; a share past
 /// `wanted` or on the other side is worth nothing.
@@ -65,6 +67,8 @@ pub enum TemperatureRefusal {
     TargetBeyondRange { hundredths: i64 },
     #[error("an equity of {} units is under a millionth of a dollar", .equity.units())]
     EquityNotPositive { equity: Cash },
+    #[error("a temperature scaled to {seconds} seconds passes the integer range")]
+    ScaledBeyondRange { seconds: u32 },
 }
 
 /// An annualized Sharpe in whole hundredths, as the index's is read and a temperature takes it.
@@ -83,9 +87,9 @@ impl SharpeHundredths {
 }
 
 impl Temperature {
-    /// The temperature at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean
-    /// `m` and variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k`
-    /// times the target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`; the same over any horizon.
+    /// The temperature at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean `m` and
+    /// variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k` times the
+    /// target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`, `m` and `v` read over one horizon.
     pub fn derived(
         index_sharpe: SharpeHundredths,
         equity: Cash,
@@ -116,10 +120,48 @@ impl Temperature {
             .and_then(|squared| squared.checked_mul(100))
             .filter(|numerator| i128::try_from(*numerator).is_ok())
             .ok_or(TemperatureRefusal::TargetBeyondRange { hundredths: target })?;
-        Ok(Self {
-            numerator,
-            denominator: 2 * sessions * daily * millionths,
-        })
+        Ok(Self::reduced(numerator, 2 * sessions * daily * millionths))
+    }
+
+    /// The ratio `numerator / denominator` in its lowest terms, so a scaled temperature carries no common factor into
+    /// the solve's products.
+    fn reduced(numerator: u128, denominator: u128) -> Self {
+        let common = greatest_common_divisor(numerator, denominator).max(1);
+        Self {
+            numerator: numerator / common,
+            denominator: denominator / common,
+        }
+    }
+
+    /// This temperature over `horizon`'s share of the day in its lowest terms, which prices a one-day covariance's
+    /// variance as the horizon's: `T x h x v` is `(T x h) x v`, so the covariance's integers are left as they are.
+    pub fn over(self, horizon: HorizonScale) -> Result<Self, TemperatureRefusal> {
+        let (seconds, day) = (
+            u128::from(horizon.seconds()),
+            u128::from(HorizonScale::day().seconds()),
+        );
+        let (seconds, day) = {
+            let common = greatest_common_divisor(seconds, day);
+            (seconds / common, day / common)
+        };
+        // Cancelled across before multiplying, so a horizon coprime to the day grows the terms no more than it must.
+        let (above, below) = (
+            greatest_common_divisor(self.numerator, day).max(1),
+            greatest_common_divisor(self.denominator, seconds).max(1),
+        );
+        let refused = TemperatureRefusal::ScaledBeyondRange {
+            seconds: horizon.seconds(),
+        };
+        let fits = |value: &u128| i128::try_from(*value).is_ok();
+        let numerator = (self.numerator / above)
+            .checked_mul(seconds / below)
+            .filter(fits)
+            .ok_or(refused)?;
+        let denominator = (self.denominator / below)
+            .checked_mul(day / above)
+            .filter(fits)
+            .ok_or(refused)?;
+        Ok(Self::reduced(numerator, denominator))
     }
 
     pub fn numerator(self) -> u128 {
@@ -131,30 +173,40 @@ impl Temperature {
     }
 }
 
-/// The index's annualized Sharpe in hundredths, read over the sessions traded from daily bars stamped through `bars`,
-/// the input `Temperature::derived` adds the margin to.
+/// The index's annualized Sharpe in hundredths, read over every session traded through the close of `through`, the
+/// input `Temperature::derived` adds the margin to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexSharpe {
     hundredths: SharpeHundredths,
-    bars: DateTime<Utc>,
+    /// Read as `bars` from a record journaled before the read named the close it was through.
+    #[serde(alias = "bars")]
+    through: DateTime<Utc>,
 }
 
 /// Why couplings were not priced at an index Sharpe, with both instants.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
 )]
-#[error("the index's bars through {bars} are older than the covariance known at {covariance}")]
+#[error("the index read through {through} is older than the covariance known at {covariance}")]
 pub struct StaleIndex {
-    bars: DateTime<Utc>,
+    through: DateTime<Utc>,
     covariance: DateTime<Utc>,
 }
 
 impl IndexSharpe {
-    /// `sharpe` rounded to the hundredth, its newest session's bar stamped at that session's regular close.
-    pub fn read(sharpe: Sharpe, newest: SessionDate) -> Self {
+    /// `sharpe` rounded to the hundredth, read over every session traded through `through`'s regular close.
+    pub fn read(sharpe: Sharpe, through: SessionDate) -> Self {
+        Self::of(
+            SharpeHundredths((sharpe.annualized() * 100.0).round() as i64),
+            through,
+        )
+    }
+
+    /// The Sharpe `hundredths` read over every session traded through `through`'s regular close.
+    pub(crate) fn of(hundredths: SharpeHundredths, through: SessionDate) -> Self {
         Self {
-            hundredths: SharpeHundredths((sharpe.annualized() * 100.0).round() as i64),
-            bars: newest.regular_close(),
+            hundredths,
+            through: through.regular_close(),
         }
     }
 
@@ -162,12 +214,12 @@ impl IndexSharpe {
         self.hundredths
     }
 
-    /// The hundredths to price couplings at beside a covariance known at `covariance`, refused when the bars are older
-    /// than the covariance, so the temperature never reads an index older than the risk it prices.
+    /// The hundredths to price couplings at beside a covariance known at `covariance`, refused when the read is through
+    /// an earlier close than the covariance, so the temperature never reads an index older than the risk it prices.
     pub fn no_older_than(self, covariance: DateTime<Utc>) -> Result<SharpeHundredths, StaleIndex> {
-        match self.bars < covariance {
+        match self.through < covariance {
             true => Err(StaleIndex {
-                bars: self.bars,
+                through: self.through,
                 covariance,
             }),
             false => Ok(self.hundredths),
@@ -175,12 +227,89 @@ impl IndexSharpe {
     }
 }
 
+/// The share of a regular session a decision forecasts over, in whole seconds of the session's, which scales a one-day
+/// covariance's variance to the horizon its fields are forecast over.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct HorizonScale(NonZeroU32);
+
+/// A horizon scale of no seconds or longer than the regular session, with its seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{seconds} seconds is not a share of a {day}-second session")]
+pub struct HorizonScaleRefusal {
+    seconds: u32,
+    day: u32,
+}
+
+impl TryFrom<u32> for HorizonScale {
+    type Error = HorizonScaleRefusal;
+
+    fn try_from(seconds: u32) -> Result<Self, Self::Error> {
+        let day = Self::day().seconds();
+        NonZeroU32::new(seconds)
+            .filter(|seconds| seconds.get() <= day)
+            .map(Self)
+            .ok_or(HorizonScaleRefusal { seconds, day })
+    }
+}
+
+impl From<HorizonScale> for u32 {
+    fn from(scale: HorizonScale) -> Self {
+        scale.0.get()
+    }
+}
+
+impl HorizonScale {
+    /// The whole regular session, 9:30 to 16:00.
+    pub fn day() -> Self {
+        let seconds = (REGULAR_CLOSE - REGULAR_OPEN).num_seconds();
+        Self(
+            u32::try_from(seconds)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .expect("the regular session lasts a positive number of seconds"),
+        )
+    }
+
+    /// The scale of a decision forecasting over `horizon` with `until_close` left: a fixed horizon's seconds, the time
+    /// to the close for one held to it, and the whole day for one forecasting nothing; at least a second, at most a day.
+    pub fn of(horizon: Option<Horizon>, until_close: TimeDelta) -> Self {
+        let day = Self::day();
+        let seconds = match horizon {
+            Some(Horizon::After(seconds)) => i64::from(seconds.get()),
+            Some(Horizon::Close) => until_close.num_seconds(),
+            None => return day,
+        };
+        let bounded = seconds.clamp(1, i64::from(day.seconds()));
+        Self(
+            u32::try_from(bounded)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .expect("a clamped horizon lies within a day"),
+        )
+    }
+
+    pub fn seconds(self) -> u32 {
+        self.0.get()
+    }
+}
+
+fn greatest_common_divisor(mut left: u128, mut right: u128) -> u128 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}
+
 /// The band on a priced book's net worth, derived from the daily loss limit and the covariance's error, never asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetBand(NetWidth);
 
 /// How wide a derived net band is, read off it for matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NetWidth {
     /// The error is too small for the band to bind before the largest limit, so the couplings price the net and only
     /// the gross limit bounds it.
@@ -234,8 +363,9 @@ impl NetBand {
     }
 }
 
-/// How holdings couple: declared none by a strategy whose names it holds independent, or priced by a covariance at a
-/// temperature with a band on the net worth as the backstop to the covariance's error.
+/// How holdings couple: declared none by a strategy whose names it holds independent, or priced by a one-day covariance
+/// at a temperature over the decision's horizon, with a band on the net worth as the backstop to the covariance's
+/// error, which stays on the day since the daily loss limit derives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Couplings {
     /// A declaration that the strategy prices no risk between names, never a covariance left unmeasured.
@@ -243,6 +373,7 @@ pub enum Couplings {
     Priced {
         covariance: Covariance,
         temperature: Temperature,
+        horizon: HorizonScale,
         net: NetBand,
     },
 }
@@ -506,7 +637,7 @@ mod tests {
         let temperature = Temperature::derived(SharpeHundredths(50), equity).unwrap();
         assert_eq!(
             (temperature.numerator(), temperature.denominator()),
-            (6_250_000, 8_064_000_000_000_000)
+            (1, 1_290_240_000)
         );
         assert_eq!(
             Temperature::derived(SharpeHundredths(-200), equity),
@@ -590,6 +721,7 @@ mod tests {
                 Term::Couplings(Couplings::Priced {
                     covariance,
                     temperature,
+                    horizon: HorizonScale::day(),
                     net
                 }),
             ]),
@@ -694,7 +826,7 @@ mod tests {
         let close: DateTime<Utc> = "2027-07-01T20:00:00Z".parse().unwrap();
         let read = IndexSharpe {
             hundredths: SharpeHundredths(123),
-            bars: close,
+            through: close,
         };
         assert_eq!(read.hundredths(), SharpeHundredths(123));
         assert_eq!(read.no_older_than(close), Ok(SharpeHundredths(123)));
@@ -706,9 +838,84 @@ mod tests {
         assert_eq!(
             read.no_older_than(newer),
             Err(StaleIndex {
-                bars: close,
+                through: close,
                 covariance: newer
             })
+        );
+        let journaled: IndexSharpe =
+            serde_json::from_str(r#"{"hundredths":123,"bars":"2027-07-01T20:00:00Z"}"#).unwrap();
+        assert_eq!(journaled, read);
+    }
+
+    /// A two-minute forecast is 120 of the session's 23,400 seconds, one held to the close the time left, one
+    /// forecasting nothing the whole day, and every scale lies within a second and a day.
+    #[test]
+    fn test_a_horizon_is_scaled_as_its_share_of_the_session() {
+        let after = |seconds: u32| Some(Horizon::After(NonZeroU32::new(seconds).unwrap()));
+        let left = TimeDelta::minutes(90);
+        assert_eq!(HorizonScale::day().seconds(), 23_400);
+        assert_eq!(
+            [
+                HorizonScale::of(after(120), left),
+                HorizonScale::of(after(30_000), left),
+                HorizonScale::of(Some(Horizon::Close), left),
+                HorizonScale::of(Some(Horizon::Close), TimeDelta::seconds(-5)),
+                HorizonScale::of(None, left),
+            ]
+            .map(HorizonScale::seconds),
+            [120, 23_400, 5_400, 1, 23_400]
+        );
+        assert_eq!(
+            HorizonScale::try_from(0),
+            Err(HorizonScaleRefusal {
+                seconds: 0,
+                day: 23_400
+            })
+        );
+        assert_eq!(
+            HorizonScale::try_from(23_401),
+            Err(HorizonScaleRefusal {
+                seconds: 23_401,
+                day: 23_400
+            })
+        );
+        let scale = HorizonScale::try_from(120).unwrap();
+        assert_eq!(serde_json::to_string(&scale).unwrap(), "120");
+        assert_eq!(serde_json::from_str::<HorizonScale>("120").unwrap(), scale);
+    }
+
+    /// A temperature over 120 of 23,400 seconds is one 195th of the day's, in lowest terms, over the whole day it is
+    /// itself, over seven seconds the seven cancels its own, over 1,367 seconds, coprime to the day, it grows only by
+    /// the day's 23,400, and one scaled past the integer range is refused with its seconds.
+    #[test]
+    fn test_a_temperature_over_a_horizon_is_its_share_of_the_day_s() {
+        let equity = Cash::from_units(20_000 * 1_000_000_000_000);
+        let temperature = Temperature::derived(SharpeHundredths(50), equity).unwrap();
+        let scaled = temperature
+            .over(HorizonScale::try_from(120).unwrap())
+            .unwrap();
+        assert_eq!(
+            (scaled.numerator(), scaled.denominator()),
+            (1, 251_596_800_000)
+        );
+        assert_eq!(temperature.over(HorizonScale::day()), Ok(temperature));
+        let terms = |seconds: u32| {
+            let scaled = temperature
+                .over(HorizonScale::try_from(seconds).unwrap())
+                .unwrap();
+            (scaled.numerator(), scaled.denominator())
+        };
+        assert_eq!(
+            [terms(7), terms(1_367)],
+            [(1, 4_313_088_000_000), (1_367, 30_191_616_000_000)]
+        );
+        let hottest = Temperature {
+            numerator: i128::MAX as u128,
+            denominator: 1,
+        };
+        assert_eq!(
+            hottest.over(HorizonScale::try_from(7).unwrap()),
+            Err(TemperatureRefusal::ScaledBeyondRange { seconds: 7 })
         );
     }
 }
