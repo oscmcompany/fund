@@ -15,11 +15,11 @@ use crate::common::laboratory::sharpe::{
 };
 use crate::common::market::Symbol;
 use crate::common::risk::{DollarLimit, DollarLimitRefusal};
-use crate::common::strategy::{Decided, Holding, Target, Want};
+use crate::common::strategy::{Decided, Holding, Rescore, Target, Want};
 use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, SessionDate};
 
-/// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says; a share past
-/// `wanted` or on the other side is worth nothing.
+/// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says, as does each share
+/// past it that a kept name's book holds; any other share past `wanted` or on the other side is worth nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field {
     wanted: Holding,
@@ -31,9 +31,12 @@ pub struct Field {
 pub enum Pull {
     /// The forecast net of the exit's priced cost, per share.
     Priced(PerShare),
-    /// Wanted at its holding with no price on it, as a keep, a paper exercise or a nearest target's holding is, so a
-    /// priced solve holds it as fixed exposure rather than read it as worth nothing.
+    /// Wanted at its holding with no price on it, as an unscored keep, a paper exercise or a nearest target's holding
+    /// is, so a priced solve holds it as fixed exposure rather than read it as worth nothing.
     Held,
+    /// A keep scored live: each share the book holds past its holding is worth this, with no transition, so a priced
+    /// solve may decline a reduction that raises the book's energy.
+    Kept(PerShare),
 }
 
 impl Field {
@@ -432,10 +435,10 @@ impl Energy {
             match term {
                 Term::Field { symbol, field } => {
                     match field.pull {
-                        Pull::Priced(value) if value < PerShare::ZERO => {
+                        Pull::Priced(value) | Pull::Kept(value) if value < PerShare::ZERO => {
                             return Err(AssemblyRefusal::Negative { symbol, value });
                         }
-                        Pull::Priced(_) | Pull::Held => {}
+                        Pull::Priced(_) | Pull::Kept(_) | Pull::Held => {}
                     }
                     if fields.insert(symbol.clone(), field).is_some() {
                         return Err(AssemblyRefusal::TwoFields { symbol });
@@ -490,14 +493,23 @@ impl Energy {
 
     /// The energy a live decision's wants set under `couplings`: a priced entry's field is its forecast net of
     /// the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears the
-    /// transition exactly when the net clears the floor; a keep or a paper exercise is held at its holding with no
-    /// transition. A rebate or a loss that would make either negative is held at zero, which keeps that order.
+    /// transition exactly when the net clears the floor; a keep scored live is kept at its forecast net of the exit, and
+    /// an unscored keep or a paper exercise held at its holding, with no transition. A rebate, a loss or a forecast that
+    /// would make a field or a transition negative is held at zero, which keeps that order.
     pub fn of(decided: &Decided, couplings: Couplings) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
             let pull = match want {
-                Want::Keep(_) | Want::Exercise { .. } => Pull::Held,
+                Want::Keep {
+                    rescore: Rescore::Priced(value),
+                    ..
+                } => Pull::Kept((*value).max(PerShare::ZERO)),
+                Want::Keep {
+                    rescore: Rescore::Unscored(_),
+                    ..
+                }
+                | Want::Exercise { .. } => Pull::Held,
                 Want::Enter { expected, .. } => {
                     let entry = expected.entry();
                     let value = expected
@@ -555,11 +567,11 @@ impl Energy {
             .unwrap_or(PerShare::ZERO)
     }
 
-    /// Whether `symbol` is taken to its room's end: no field, a held one, or a priced one strictly above its
+    /// Whether `symbol` is taken to its room's end: no field, a held or kept one, or a priced one strictly above its
     /// transition, as `PricedCost::admit` admits a net strictly above its floor.
     pub fn clears(&self, symbol: &Symbol) -> bool {
         match self.fields.get(symbol).map(Field::pull) {
-            None | Some(Pull::Held) => true,
+            None | Some(Pull::Held | Pull::Kept(_)) => true,
             Some(Pull::Priced(value)) => self
                 .transitions
                 .get(symbol)
@@ -571,7 +583,7 @@ impl Energy {
         &self.couplings
     }
 
-    /// The holdings the fields want, which no solve exceeds.
+    /// The holdings the fields want, which no solve exceeds save a kept name's, up to what the book holds.
     pub fn wanted(&self) -> Target {
         Target::new(
             self.fields
@@ -607,6 +619,13 @@ pub(crate) mod fixtures {
         Field {
             wanted,
             pull: Pull::Held,
+        }
+    }
+
+    pub fn kept(wanted: Holding, value: i64) -> Field {
+        Field {
+            wanted,
+            pull: Pull::Kept(PerShare::from_millionths(value).unwrap()),
         }
     }
 }
@@ -703,6 +722,25 @@ mod tests {
                 value: per_share(-1)
             })
         );
+        for pull in [Pull::Priced(per_share(-2)), Pull::Kept(per_share(-2))] {
+            assert_eq!(
+                Energy::assemble([
+                    Term::Field {
+                        symbol: symbol("AAA"),
+                        field: Field {
+                            wanted: long(1),
+                            pull,
+                        },
+                    },
+                    terms[2].clone()
+                ]),
+                Err(AssemblyRefusal::Negative {
+                    symbol: symbol("AAA"),
+                    value: per_share(-2)
+                }),
+                "{pull:?}"
+            );
+        }
     }
 
     #[test]

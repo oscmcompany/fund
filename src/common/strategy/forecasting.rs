@@ -14,7 +14,7 @@ use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Tally;
-use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger};
+use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger, Unscored};
 
 /// Until when an open position is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,9 +190,9 @@ pub enum Unentered {
 
 /// Enters every priced candidate on a name the book does not hold on its side for `horizon`, keeps until then, and lets
 /// the name go flat after, so the solve and the whole delta's admission decide what trades; only a candidate admitted
-/// alone renews or adopts a held name. Every position this strategy neither opened nor resumed is exited at the next
-/// decision: one a resumed session finds that no earlier run's `held` names, or one a fill made after its entry left
-/// `open`, as when an unresolved order fills late.
+/// alone renews or adopts a held name. Every position this strategy neither opened nor resumed is wanted flat at the
+/// next decision, scored live so a priced solve may keep some of it: one a resumed session finds that no earlier run's
+/// `held` names, or one a fill made after its entry left `open`, as when an unresolved order fills late.
 #[derive(Debug, Clone)]
 pub struct Forecasting {
     model: ForecastModel,
@@ -359,6 +359,19 @@ impl Decide for Forecasting {
                 held_want(decided, decision.book, symbol, opened)
             });
         let decided = self.on_read(decision, cost, kept);
+        // Each name the book holds is scored at the decision, so a priced solve may weigh keeping more of it.
+        let decided = decision
+            .book
+            .positions()
+            .keys()
+            .fold(decided, |decided, symbol| {
+                let scored = decision.held.get(symbol).and_then(|read| {
+                    assessed(&self.model, cost, read, &mut self.buffer)
+                        .priced
+                        .map_err(Unscored::Declined)
+                });
+                decided.rescored(decision.book, symbol, scored.as_ref().map_err(Clone::clone))
+            });
         // A position the book no longer holds was exited by risk or the broker, so it is no longer open.
         self.open.retain(|symbol, _| {
             decided
@@ -414,7 +427,7 @@ mod tests {
     use crate::common::decision::fixtures::{cost, model, read, symbol};
     use crate::common::market::state::MarketState;
     use crate::common::market::{DollarVolume, Shares};
-    use crate::common::strategy::Want;
+    use crate::common::strategy::{HeldReads, Rescore, Want};
 
     /// $1,000 a trade, uncapped.
     fn sizing() -> Sizing {
@@ -423,6 +436,14 @@ mod tests {
             DepthCap::Uncapped,
         )
         .unwrap()
+    }
+
+    /// A long keep of `units` whose read the decision was never offered.
+    fn unoffered(units: u64) -> Want {
+        Want::Keep {
+            holding: Holding::Long(Shares::from_units(units)),
+            rescore: Rescore::Unscored(Unscored::Unoffered),
+        }
     }
 
     fn forecasting() -> Forecasting {
@@ -456,6 +477,7 @@ mod tests {
                 book,
                 trigger: Trigger::Read(&read),
                 couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::default(),
             },
             &cost(),
         )
@@ -520,10 +542,7 @@ mod tests {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
         let opposed = on_read(&mut strategy, &long, "AAA", 2, -1.0);
-        assert_eq!(
-            opposed.wants()[&symbol("AAA")],
-            Want::Keep(Holding::Long(Shares::from_units(50_000_000)))
-        );
+        assert_eq!(opposed.wants()[&symbol("AAA")], unoffered(50_000_000));
         assert_eq!(strategy.unentered().total(), 1);
     }
 
@@ -555,10 +574,7 @@ mod tests {
         on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
         let held = book(&[("AAA", 99_900_099)]);
         let inside = on_read(&mut strategy, &held, "AAA", 30, 0.1);
-        assert_eq!(
-            inside.wants()[&symbol("AAA")],
-            Want::Keep(Holding::Long(Shares::from_units(99_900_099)))
-        );
+        assert_eq!(inside.wants()[&symbol("AAA")], unoffered(99_900_099));
         assert_eq!(inside.tally().floor().unwrap().candidates().get(), 1);
         let expired = on_read(&mut strategy, &held, "BBB", 61, 0.0);
         assert!(!expired.wants().contains_key(&symbol("AAA")));
@@ -591,10 +607,7 @@ mod tests {
         );
         let filled = book(&[("AAA", 99_900_099)]);
         let kept = on_read(&mut strategy, &filled, "BBB", 40, 0.0);
-        assert_eq!(
-            kept.wants()[&symbol("AAA")],
-            Want::Keep(Holding::Long(Shares::from_units(99_900_099)))
-        );
+        assert_eq!(kept.wants()[&symbol("AAA")], unoffered(99_900_099));
         let entered_at = read("AAA", 0, 1.0).at();
         assert_eq!(
             strategy.held(),
@@ -653,6 +666,64 @@ mod tests {
             energy(0.1005),
             (Pull::Priced(per_share(10_100)), per_share(10_214))
         );
+    }
+
+    /// A name the book holds is scored at each decision along its holding, net of its exit's 1-cent priced cost: one
+    /// nothing wants is kept at flat with that field, a forecast against it keeps it at a field of nothing, and one
+    /// unread carries no field, so nothing wants it.
+    #[test]
+    fn test_a_held_name_is_scored_along_its_holding() {
+        use crate::common::cost::PerShare;
+        use crate::common::energy::{Couplings, Energy, Pull};
+        use crate::common::fold::ReadRefusal;
+        let long = book(&[("AAA", 100_000_000)]);
+        let decide = |held: HeldReads| {
+            let trigger = read("BBB", 1, 0.0);
+            forecasting().decide(
+                Decision {
+                    state: &MarketState::default(),
+                    book: &long,
+                    trigger: Trigger::Read(&trigger),
+                    couplings: &crate::common::couplings::CouplingsSource::declared(),
+                    held: &held,
+                },
+                &cost(),
+            )
+        };
+        let scored = |imbalance: f64| {
+            decide(HeldReads::new([&symbol("AAA")], |raw| {
+                Ok(read(raw.as_str(), 1, imbalance))
+            }))
+        };
+        let flat = Holding::Long(Shares::default());
+        let per_share = |millionths| PerShare::from_millionths(millionths).unwrap();
+        let toward = scored(0.5);
+        assert_eq!(
+            toward.wants()[&symbol("AAA")],
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Priced(per_share(90_000)),
+            }
+        );
+        let against = scored(-0.5);
+        assert_eq!(
+            against.wants()[&symbol("AAA")],
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Priced(per_share(-110_000)),
+            }
+        );
+        let pull = |decided: &Decided| {
+            Energy::of(decided, Couplings::Declared).fields()[&symbol("AAA")].pull()
+        };
+        assert_eq!(pull(&toward), Pull::Kept(per_share(90_000)));
+        assert_eq!(pull(&against), Pull::Kept(PerShare::ZERO));
+        let unread = decide(HeldReads::new([&symbol("AAA")], |raw| {
+            Err(ReadRefusal::NoQuoteYet {
+                symbol: raw.clone(),
+            })
+        }));
+        assert!(!unread.wants().contains_key(&symbol("AAA")), "{unread:?}");
     }
 
     /// An entry the book never filled is not renewed by the next admission on its side, which enters again.
@@ -732,7 +803,7 @@ mod tests {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
         let partial = book(&[("AAA", 49_950_049)]);
-        let held = Want::Keep(Holding::Long(Shares::from_units(49_950_049)));
+        let held = unoffered(49_950_049);
         let declined = on_read(&mut strategy, &partial, "AAA", 1, 0.0);
         assert_eq!(declined.wants()[&symbol("AAA")], held);
         let after = on_read(&mut strategy, &partial, "BBB", 2, 0.0);
@@ -747,7 +818,7 @@ mod tests {
     fn test_a_renewal_keeps_the_entered_size_under_the_fresh_admission() {
         let admission = |decided: &Decided| match decided.wants()[&symbol("AAA")].clone() {
             Want::Enter { holding, expected } => (holding, expected),
-            want @ (Want::Keep(_) | Want::Exercise { .. }) => panic!("{want:?}"),
+            want @ (Want::Keep { .. } | Want::Exercise { .. }) => panic!("{want:?}"),
         };
         let mut strategy = forecasting();
         let (_, entered) = admission(&on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0));
@@ -778,7 +849,7 @@ mod tests {
         let mut resumed = forecasting();
         resumed.resume(&held);
         assert_eq!(resumed.held(), held);
-        let kept = Want::Keep(Holding::Long(Shares::from_units(49_950_049)));
+        let kept = unoffered(49_950_049);
         assert_eq!(
             on_read(&mut resumed, &partial, "BBB", 30, 0.0).wants()[&symbol("AAA")],
             kept

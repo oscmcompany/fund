@@ -748,6 +748,7 @@ mod tests {
     use crate::common::decision::fixtures::cost;
     use crate::common::drift::Forecast;
     use crate::common::energy::{IndexSharpe, SharpeHundredths};
+    use crate::common::fold::ReadRefusal;
     use crate::common::fold::timing::Horizon;
     use crate::common::guard::{Shortability, Tradability, TradabilityRead};
     use crate::common::journal::{ReadLine, Record, RunId, read};
@@ -764,7 +765,9 @@ mod tests {
         OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
-    use crate::common::strategy::{Decided, Decision, Exercised, Strategy, Target, Trigger};
+    use crate::common::strategy::{
+        Decided, Decision, Exercised, Strategy, Target, Trigger, Unscored,
+    };
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
     use crate::common::viability::Coverage;
@@ -2613,6 +2616,59 @@ mod tests {
         fn horizon(&self, _: &MarketState) -> Option<Horizon> {
             None
         }
+    }
+
+    /// Each name a decision was offered a read of, or why not.
+    type OfferedReads = Vec<(Symbol, Result<(), Unscored>)>;
+
+    /// Wants nothing, recording what each decision offered it of AAA and SPY.
+    struct Offered(std::sync::Arc<std::sync::Mutex<OfferedReads>>);
+
+    impl Decide for Offered {
+        fn decide(&mut self, decision: Decision<'_>, _: &CostModel) -> Decided {
+            for raw in ["AAA", "SPY"] {
+                let symbol = Symbol::new(raw).unwrap();
+                let offered = decision.held.get(&symbol).map(|_| ());
+                self.0.lock().unwrap().push((symbol, offered));
+            }
+            Decided::flat()
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
+        }
+    }
+
+    /// A decision is offered a read of each name the book holds from the live fold, refused with the fold's cause when
+    /// the fold has none, and of no name the book does not hold.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_decision_is_offered_a_read_of_each_held_name() {
+        let book = Book::reported(
+            Cash::from_units(10_000 * DOLLAR),
+            [(
+                Symbol::new("AAA").unwrap(),
+                Position::from_units(100_000_000),
+            )],
+        );
+        let offered = std::sync::Arc::default();
+        let session = session_watching(
+            Offered(std::sync::Arc::clone(&offered)),
+            book.clone(),
+            &[("SPY", 700_000_000), ("AAA", 10_000_000)],
+        );
+        decided_couplings(session, None, &Filling::new(10_000_000, book)).await;
+        assert_eq!(
+            *offered.lock().unwrap(),
+            [
+                (
+                    Symbol::new("AAA").unwrap(),
+                    Err(Unscored::Unread(ReadRefusal::NoQuoteYet {
+                        symbol: Symbol::new("AAA").unwrap()
+                    }))
+                ),
+                (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered)),
+            ]
+        );
     }
 
     /// A read deciding an admitted entry in AAA beside a candidate in BBB inside its own floor, the two moving opposite
