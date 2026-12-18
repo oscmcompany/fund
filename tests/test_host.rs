@@ -1957,7 +1957,7 @@ fn test_the_archive_backstop_covers_exactly_the_keys_written_in_deep_archive() {
 }
 
 #[test]
-fn test_the_researcher_tiers_cleaned_ticks_and_expires_old_versions_in_its_profile_bucket() {
+fn test_the_researcher_tiers_cleaned_ticks_and_databento_pulls_in_its_profile_bucket() {
     let provisioned = Provisioned::run_role("researcher", "development/john.forstmeier", &[]);
     assert_eq!(provisioned.code, 0, "{}", provisioned.output);
     let rules =
@@ -1973,6 +1973,7 @@ fn test_the_researcher_tiers_cleaned_ticks_and_expires_old_versions_in_its_profi
         identifiers,
         [
             "abort-incomplete-multipart-uploads",
+            "databento-to-glacier-instant-retrieval",
             "expire-noncurrent-versions",
             "ticks-to-intelligent-tiering"
         ]
@@ -1994,6 +1995,12 @@ fn test_the_researcher_tiers_cleaned_ticks_and_expires_old_versions_in_its_profi
         "INTELLIGENT_TIERING"
     );
     assert_eq!(tiering["Transitions"][0]["Days"], 0);
+    let databento = rule("databento-to-glacier-instant-retrieval");
+    assert_eq!(databento["Status"], "Enabled");
+    assert_eq!(databento["Filter"]["Prefix"], "scratch/databento/");
+    assert_eq!(databento["Transitions"][0]["StorageClass"], "GLACIER_IR");
+    // A pull is read hard while its study cleans it, and Glacier Instant bills every byte read.
+    assert_eq!(databento["Transitions"][0]["Days"], 30);
     assert_eq!(
         std::fs::read_to_string(
             provisioned

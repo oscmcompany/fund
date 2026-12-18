@@ -449,12 +449,14 @@ if [[ "$ROLE" == archiver ]]; then
 fi
 
 # The researcher writes scratch, so its run owns the profile bucket's rules: cleaned ticks are kept for reuse but read
-# in bursts, and no rule expires a version under records.
+# in bursts, a study's Databento pull is read hard for a month then rarely, and no rule expires a version under records.
 if [[ "$ROLE" == researcher ]]; then
   step "Lifecycle rules on $PROFILE_BUCKET"
   PROFILE_LIFECYCLE='{"Rules":[
   {"ID":"ticks-to-intelligent-tiering","Filter":{"Prefix":"scratch/ticks/"},"Status":"Enabled",
    "Transitions":[{"Days":0,"StorageClass":"INTELLIGENT_TIERING"}]},
+  {"ID":"databento-to-glacier-instant-retrieval","Filter":{"Prefix":"scratch/databento/"},"Status":"Enabled",
+   "Transitions":[{"Days":30,"StorageClass":"GLACIER_IR"}]},
   {"ID":"expire-noncurrent-versions","Filter":{"Prefix":"scratch/"},"Status":"Enabled",
    "NoncurrentVersionExpiration":{"NoncurrentDays":30},"Expiration":{"ExpiredObjectDeleteMarker":true}},
   {"ID":"abort-incomplete-multipart-uploads","Filter":{"Prefix":""},"Status":"Enabled",
