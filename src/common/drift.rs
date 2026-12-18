@@ -383,6 +383,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         | Observation::LedgerRefused(_)
         | Observation::IndexSharpeRead(_)
         | Observation::CouplingsFitted(_)
+        | Observation::TradedSessionsCompared(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });

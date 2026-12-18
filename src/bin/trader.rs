@@ -15,7 +15,7 @@ use tracing::Instrument;
 use fund::broker::{AlpacaAccount, Broker, BrokerError};
 use fund::common::book::{Book, Fill, ValuationRefusal};
 use fund::common::capital::{
-    Attribution, BooksRefusal, CapitalFlowsRead, EquityObserved, JournaledBooks, Ledger,
+    Attribution, BooksRefusal, CapitalFlowsRead, EquityObserved, Inception, JournaledBooks, Ledger,
     LedgerFolded, LedgerRefused, LedgerRow,
 };
 use fund::common::cost::lineage::{Chain, CostRule};
@@ -53,7 +53,8 @@ use fund::common::monoid::Tally;
 use fund::common::order::MarkoutRead;
 use fund::common::performance::{
     IndexSharpeRead, IndexSharpeReading, IndexUnread, LedgerAccount, LiveRecordRead,
-    LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, index_sharpe, recorded,
+    LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, TradedSessionsCompared, index_sharpe,
+    recorded, traded_sessions,
 };
 use fund::common::playbook::{
     ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
@@ -733,7 +734,8 @@ async fn trade(
         },
     )
     .await;
-    let index_sharpe = journal_index_sharpe(&shipped, archive, &rest, today, journal).await;
+    let listed_sessions = traded_listing(&shipped, profile, today).await;
+    let index_sharpe = journal_index_sharpe(&listed_sessions, archive, &rest, today, journal).await;
     let held: BTreeSet<Symbol> = book.positions().keys().cloned().collect();
     let couplings_fit = journal_couplings_fit(
         archive,
@@ -921,6 +923,7 @@ async fn trade(
         &rest,
         today,
         ending(&ran),
+        listed_sessions.as_ref().ok(),
         journal,
     )
     .await
@@ -1170,6 +1173,10 @@ async fn refit_cost(
 /// ledger through `today` from the journaled records and journals the session's row and the live record. A refusal is
 /// journaled and logged and fails the run; an absent attribution file only lists the flows, so an account no founder
 /// attributes needs none.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one independent input the books are kept from"
+)]
 async fn keep_books(
     broker: &AlpacaAccount,
     profile: &Bucket,
@@ -1177,9 +1184,14 @@ async fn keep_books(
     rest: &Alpaca,
     today: SessionDate,
     ending: SessionEnding,
+    traded: Option<&BTreeSet<SessionDate>>,
     journal: &mut Journal,
 ) -> Result<(), BooksRefusal> {
-    let refused = match fold_books(broker, profile, archive, rest, today, ending, journal).await {
+    let refused = match fold_books(
+        broker, profile, archive, rest, today, ending, traded, journal,
+    )
+    .await
+    {
         Ok(()) => return Ok(()),
         Err(refusal) => refusal,
     };
@@ -1193,6 +1205,10 @@ async fn keep_books(
 
 /// The books `keep_books` keeps, or why they were not kept: the ledger folds the flows the broker reports now, its whole
 /// history, priced by every session's equity read from the journals, today's among them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one independent input the books are kept from"
+)]
 async fn fold_books(
     broker: &AlpacaAccount,
     profile: &Bucket,
@@ -1200,6 +1216,7 @@ async fn fold_books(
     rest: &Alpaca,
     today: SessionDate,
     ending: SessionEnding,
+    traded: Option<&BTreeSet<SessionDate>>,
     journal: &mut Journal,
 ) -> Result<(), BooksRefusal> {
     let equity = broker
@@ -1278,6 +1295,14 @@ async fn fold_books(
                 Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded, ignored))),
             )?;
             journal_live_record(archive, folded.rows(), &calendar, broker.paper(), journal).await;
+            // The boot listing the index's Sharpe was read over, checked against the ledger the live record reads.
+            if let Some(traded) = traded {
+                let compared = TradedSessionsCompared::of(traded, folded.rows(), today);
+                if !compared.agrees() {
+                    tracing::warn!(?compared, "Traded sessions differ from the ledger's");
+                }
+                append_books(journal, Observation::TradedSessionsCompared(compared))?;
+            }
         }
         Ledger::Listed { .. } => {}
     }
@@ -1297,6 +1322,34 @@ async fn journal_live_record(
     let (reading, yields) = read_live_record(archive, rows, calendar, journal.directory()).await;
     let record = LiveRecordRead::new(Utc::now(), LedgerAccount::of(paper), yields, reading);
     append_live_record(journal, record);
+}
+
+/// The sessions the trader traded before `today`, every shipped one on or after the inception the attribution file
+/// records, read once at boot for both the index's Sharpe and the live record's check; why not, as the index's
+/// reading records it.
+async fn traded_listing(
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    profile: &Bucket,
+    today: SessionDate,
+) -> Result<BTreeSet<SessionDate>, IndexSharpeReading> {
+    let shipped = shipped
+        .as_ref()
+        .map_err(|error| IndexSharpeReading::SessionsUnlisted {
+            cause: error.to_string(),
+        })?;
+    let inception = match read_attribution(profile).await {
+        Ok(Some(attribution)) => match attribution.inception() {
+            Inception::Set(inception) => inception,
+            Inception::Unset => return Err(IndexSharpeReading::InceptionUnknown),
+        },
+        Ok(None) => return Err(IndexSharpeReading::InceptionUnknown),
+        Err(refusal) => {
+            return Err(IndexSharpeReading::AttributionUnread {
+                cause: refusal.to_string(),
+            });
+        }
+    };
+    Ok(traded_sessions(shipped, inception, today))
 }
 
 /// Fits the couplings the playbook asks for from the archive and journals the fit, its null and its duration; a
@@ -1338,18 +1391,20 @@ async fn journal_couplings_fit(
 /// daily bars and the 3-month Treasury rate as the live record reads them; a refusal is journaled and warned of but
 /// never fails the run, since under declared couplings no temperature is priced.
 async fn journal_index_sharpe(
-    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    traded: &Result<BTreeSet<SessionDate>, IndexSharpeReading>,
     archive: &Bucket,
     rest: &Alpaca,
     today: SessionDate,
     journal: &mut Journal,
 ) -> Option<IndexSharpe> {
     let (reading, yields) =
-        read_index_sharpe(shipped, archive, rest, today, journal.directory()).await;
+        read_index_sharpe(traded, archive, rest, today, journal.directory()).await;
     let read = match &reading {
         IndexSharpeReading::Read(read) => Some(*read),
         IndexSharpeReading::SessionsUnlisted { .. }
         | IndexSharpeReading::NoSessions
+        | IndexSharpeReading::InceptionUnknown
+        | IndexSharpeReading::AttributionUnread { .. }
         | IndexSharpeReading::CalendarUnread { .. }
         | IndexSharpeReading::IndexUnread { .. }
         | IndexSharpeReading::RiskFreeUnread { .. }
@@ -1364,6 +1419,8 @@ async fn journal_index_sharpe(
         }
         IndexSharpeReading::SessionsUnlisted { .. }
         | IndexSharpeReading::NoSessions
+        | IndexSharpeReading::InceptionUnknown
+        | IndexSharpeReading::AttributionUnread { .. }
         | IndexSharpeReading::CalendarUnread { .. }
         | IndexSharpeReading::IndexUnread { .. }
         | IndexSharpeReading::RiskFreeUnread { .. }
@@ -1382,22 +1439,15 @@ async fn journal_index_sharpe(
 /// The index's Sharpe over the sessions traded before `today`, with the digest of the yields response kept in
 /// `records`; the calendar is read back to the first of them, so each session's previous close is on it.
 async fn read_index_sharpe(
-    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    traded: &Result<BTreeSet<SessionDate>, IndexSharpeReading>,
     archive: &Bucket,
     rest: &Alpaca,
     today: SessionDate,
     records: &std::path::Path,
 ) -> (IndexSharpeReading, Option<SourceDigest>) {
-    let sessions: Vec<SessionDate> = match shipped {
-        Ok(shipped) => shipped
-            .iter()
-            .copied()
-            .filter(|session| *session < today)
-            .collect(),
-        Err(error) => {
-            let cause = error.to_string();
-            return (IndexSharpeReading::SessionsUnlisted { cause }, None);
-        }
+    let sessions: Vec<SessionDate> = match traded {
+        Ok(traded) => traded.iter().copied().collect(),
+        Err(unread) => return (unread.clone(), None),
     };
     let Some(first) = sessions.first() else {
         return (IndexSharpeReading::NoSessions, None);

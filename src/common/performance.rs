@@ -2,6 +2,7 @@
 //! session, the deepest drawdown, and the Sharpe beside the index's over the same sessions with the margin's block
 //! error. It is descriptive and gates nothing: unlike `risk`, the pre-trade guard, it never blocks a trade.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, Utc};
@@ -240,6 +241,13 @@ pub enum IndexSharpeReading {
     },
     /// The trader has journaled no session before today.
     NoSessions,
+    /// No attribution file sets the books' inception, so no session is yet the fund's own and the trader is
+    /// unrecorded; the run prices no couplings.
+    InceptionUnknown,
+    /// The attribution file could not be read; the store's or the parser's own text, untyped there.
+    AttributionUnread {
+        cause: String,
+    },
     CalendarUnread {
         cause: FetchError,
     },
@@ -262,6 +270,52 @@ pub enum IndexUnread {
     Bars(IndexReadRefusal),
     #[error("{0}")]
     Series(SeriesRefusal),
+}
+
+/// The sessions the trader traded before `today`: every one it shipped a journal for on or after the books'
+/// `inception`, the one listing the index's Sharpe is read over and the live record's ledger is checked against.
+pub fn traded_sessions(
+    shipped: &BTreeSet<SessionDate>,
+    inception: SessionDate,
+    today: SessionDate,
+) -> BTreeSet<SessionDate> {
+    shipped
+        .iter()
+        .copied()
+        .filter(|session| (inception..today).contains(session))
+        .collect()
+}
+
+/// The ledger's sessions before today against the listing the index's Sharpe was read over at boot, in both
+/// directions; journaled even when both are empty, so a reader tells a check that found none from no check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradedSessionsCompared {
+    listed: usize,
+    /// Listed at boot, with no ledger row.
+    unledgered: BTreeSet<SessionDate>,
+    /// A ledger row before today, not listed at boot.
+    unlisted: BTreeSet<SessionDate>,
+}
+
+impl TradedSessionsCompared {
+    /// `listed` at boot against the sessions of `rows` before `today`.
+    pub fn of(listed: &BTreeSet<SessionDate>, rows: &[LedgerRow], today: SessionDate) -> Self {
+        let ledgered: BTreeSet<SessionDate> = rows
+            .iter()
+            .map(LedgerRow::session)
+            .filter(|session| *session < today)
+            .collect();
+        Self {
+            listed: listed.len(),
+            unledgered: listed.difference(&ledgered).copied().collect(),
+            unlisted: ledgered.difference(listed).copied().collect(),
+        }
+    }
+
+    /// Whether the two listings agree.
+    pub fn agrees(&self) -> bool {
+        self.unledgered.is_empty() && self.unlisted.is_empty()
+    }
 }
 
 /// The index's Sharpe over `risk_free` on the sessions `index` measured, the bars dated by its newest measured session.
@@ -1221,6 +1275,10 @@ mod tests {
                 cause: "listing failed".to_string(),
             },
             IndexSharpeReading::NoSessions,
+            IndexSharpeReading::InceptionUnknown,
+            IndexSharpeReading::AttributionUnread {
+                cause: "the attribution file was listed but is gone".to_string(),
+            },
             IndexSharpeReading::CalendarUnread {
                 cause: FetchError::Exhausted {
                     attempts: 3,
@@ -1247,6 +1305,58 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<IndexSharpeRead>(&journaled).unwrap(),
                 read
+            );
+        }
+    }
+
+    /// Sessions shipped before the inception, on today and after it are not the fund's traded sessions, and an inception
+    /// set past today lists none.
+    #[test]
+    fn test_traded_sessions_run_from_the_inception_to_yesterday() {
+        let shipped = BTreeSet::from([day(1), day(2), day(4), day(5), day(6), day(8)]);
+        assert_eq!(
+            traded_sessions(&shipped, day(2), day(6)),
+            BTreeSet::from([day(2), day(4), day(5)])
+        );
+        assert_eq!(traded_sessions(&shipped, day(7), day(7)), BTreeSet::new());
+        assert_eq!(traded_sessions(&shipped, day(9), day(6)), BTreeSet::new());
+    }
+
+    /// A session listed at boot with no ledger row and a ledger row before today not listed are each named, today's row
+    /// is never a difference, and an agreeing pair names none and still round-trips through the journal.
+    #[test]
+    fn test_traded_sessions_are_compared_with_the_ledger_both_ways() {
+        let rows = [
+            row(1, 100, 100, 100_000_000),
+            row(2, 101, 0, 100_000_000),
+            row(4, 102, 0, 100_000_000),
+            row(5, 103, 0, 100_000_000),
+        ];
+        let compared =
+            TradedSessionsCompared::of(&BTreeSet::from([day(2), day(3), day(4)]), &rows, day(5));
+        assert_eq!(
+            (
+                compared.listed,
+                &compared.unledgered,
+                &compared.unlisted,
+                compared.agrees()
+            ),
+            (
+                3,
+                &BTreeSet::from([day(3)]),
+                &BTreeSet::from([day(1)]),
+                false
+            )
+        );
+        let agreed =
+            TradedSessionsCompared::of(&BTreeSet::from([day(1), day(2), day(4)]), &rows, day(5));
+        assert!(agreed.agrees());
+        for record in [compared, agreed] {
+            let journaled = serde_json::to_string(&record).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TradedSessionsCompared>(&journaled).unwrap(),
+                record,
+                "{journaled}"
             );
         }
     }
