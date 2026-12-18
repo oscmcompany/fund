@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Datelike;
 use dbn::decode::AsyncDbnDecoder;
 use dbn::record::MboMsg;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncReadExt};
 
 use self::decode::{ChannelGap, RecordRefusal, channel_gap, event_end, order_event};
 use self::instruments::Instruments;
@@ -128,7 +128,8 @@ pub struct DepthWritten {
     pub conflicted: usize,
 }
 
-/// A file as Databento delivered it into scratch.
+/// A file as Databento delivered it into scratch, declared in Glacier Instant Retrieval, a class a lifecycle rule may move
+/// it into, so a general read refuses it and only the billed path reads it.
 struct Delivered(String);
 
 impl Delivered {
@@ -152,11 +153,12 @@ impl ObjectKey for Delivered {
     }
 
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Standard
+        StorageClass::GlacierInstantRetrieval
     }
 }
 
-/// Samples `dataset`'s stored session of `universe` and writes it under its `DepthKey`, streaming the session file.
+/// Samples `dataset`'s stored session of `universe` and writes it under its `DepthKey`, streaming the session file;
+/// both stored files are read through the billed path.
 pub async fn write_depth(
     bucket: &Bucket,
     dataset: &Dataset,
@@ -176,10 +178,16 @@ pub async fn write_depth(
         [path] => Delivered(path.clone()),
         [] | [_, _, ..] => return Err(DepthRefusal::Definitions { found }),
     };
-    let stored = bucket
-        .get(&definitions)
+    let mut stored = Vec::new();
+    bucket
+        .stream_billed(&definitions)
         .await?
-        .ok_or(DepthRefusal::Definitions { found })?;
+        .ok_or(DepthRefusal::Definitions { found })?
+        .read_to_end(&mut stored)
+        .await
+        .map_err(|error| DepthRefusal::Interrupted {
+            reason: error.to_string(),
+        })?;
     let instruments = Instruments::decode(&stored, session).await?;
     let members: BTreeSet<Symbol> = universe
         .members()
@@ -190,7 +198,7 @@ pub async fn write_depth(
     let order_book = Delivered::order_book(dataset, session);
     let stream =
         bucket
-            .stream(&order_book)
+            .stream_billed(&order_book)
             .await?
             .ok_or_else(|| DepthRefusal::OrderBookAbsent {
                 path: order_book.path(),
@@ -616,6 +624,28 @@ mod tests {
             Delivered::order_book(&Dataset::new("XNAS.ITCH").unwrap(), session).path(),
             "scratch/databento/dataset=XNAS.ITCH/schema=mbo/year=2026/month=10/day=14/xnas-itch-20261014.mbo.dbn.zst"
         );
+    }
+
+    /// A delivered file is refused by every general read before any request is sent, so `write_depth` reads it only
+    /// through the billed path.
+    #[tokio::test]
+    async fn test_a_delivered_file_is_refused_by_every_general_read() {
+        let (bucket, sent) = crate::storage::tests::local_bucket(|request| {
+            panic!("{} {} was sent", request.method, request.target)
+        });
+        let session =
+            SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
+        let order_book = Delivered::order_book(&Dataset::new("XNAS.ITCH").unwrap(), session);
+        let refused = BucketError::BilledOnRead {
+            path: "scratch/databento/dataset=XNAS.ITCH/schema=mbo/year=2026/month=10/day=14/xnas-itch-20261014.mbo.dbn.zst"
+                .to_string(),
+        };
+        assert_eq!(bucket.get(&order_book).await, Err(refused.clone()));
+        match bucket.stream(&order_book).await {
+            Err(error) => assert_eq!(error, refused),
+            Ok(_) => panic!("the order book was streamed"),
+        }
+        assert_eq!(sent.lock().unwrap().len(), 0);
     }
 
     fn noted(refusals: &[u8]) -> Refusals<u8> {

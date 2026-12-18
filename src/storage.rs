@@ -1,7 +1,7 @@
 //! The fund's S3 buckets: the shared market-data archive and each profile's own bucket. A Standard-class object is
 //! written under its `Key`, checked by S3 against a SHA-256 on upload and read back byte for byte before the write
 //! counts as done; an object in a class billed or delayed on read is refused here, and Deep Archive goes through `raw`.
-//! Rows billed per gigabyte read are read only through `ticks`, which `checks/metered-reads` holds to its readers.
+//! Rows billed per byte read are read only through the billed paths, which `checks/metered-reads` holds to their readers.
 
 pub mod journal;
 pub mod logs;
@@ -21,7 +21,9 @@ use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
 use bytes::Bytes;
 
-use crate::common::storage::{EntityTag, ObjectKey, SeriesPrefix, StorageClass, TicksKey};
+use crate::common::storage::{
+    EntityTag, HeldClass, ObjectKey, SeriesPrefix, StorageClass, TicksKey,
+};
 use crate::ingest::VariableRefusal;
 use provenance::Provenance;
 
@@ -60,9 +62,12 @@ pub enum BucketError {
     },
     #[error("{path} was absent when read back after {written} bytes were written")]
     VanishedAfterWrite { path: String, written: usize },
-    /// The key's class bills every byte read, so only the reader that class allows may read it.
+    /// The key's class, or the class the bucket holds it in, bills every byte read, so only a billed reader may read it.
     #[error("{path} is billed per byte read and is read only through its own reader")]
     BilledOnRead { path: String },
+    /// The bucket holds the object in a class this crate does not name, so whether a read is billed is unknown.
+    #[error("{path} is held in the unknown class {class}")]
+    UnknownClass { path: String, class: String },
 }
 
 /// Why a file of any layout was not encoded, kept as the layout's own refusal.
@@ -332,16 +337,21 @@ impl Bucket {
     }
 
     /// The bytes in `range` of the version under `key` tagged `tag`, refused unless that version is still there and
-    /// the whole range is; an empty range reads and checks nothing, and no range is checksummed, since S3 checksums
-    /// cover only a whole object.
+    /// the whole range is; an empty range is checked only for its object's class, and no range is checksummed, since
+    /// S3 checksums cover only a whole object.
     pub async fn get_range(
         &self,
         key: &impl ObjectKey,
         tag: &EntityTag,
         range: Range<u64>,
     ) -> Result<Bytes, BucketError> {
-        unbilled(key)?;
-        self.range(key.path(), tag, range).await
+        match self.unbilled(key).await? {
+            Some(_) => self.range(key.path(), tag, range).await,
+            None => Err(BucketError::Get {
+                path: key.path(),
+                reason: "nothing is stored there".to_string(),
+            }),
+        }
     }
 
     /// The bytes in `range` of the ticks under `key` tagged `tag`, as `get_range` reads them, each byte billed.
@@ -418,7 +428,9 @@ impl Bucket {
         &self,
         key: &impl ObjectKey,
     ) -> Result<Option<(Vec<u8>, EntityTag)>, BucketError> {
-        unbilled(key)?;
+        if self.unbilled(key).await?.is_none() {
+            return Ok(None);
+        }
         let path = key.path();
         let failed = |reason: String| BucketError::Get {
             path: path.clone(),
@@ -445,11 +457,42 @@ impl Bucket {
         &self,
         key: &impl ObjectKey,
     ) -> Result<Option<impl tokio::io::AsyncBufRead + Unpin>, BucketError> {
-        unbilled(key)?;
+        if self.unbilled(key).await?.is_none() {
+            return Ok(None);
+        }
+        self.stream_billed(key).await
+    }
+
+    /// The object under `key` read as `stream` reads it, whatever class holds it, each byte billed where that class
+    /// bills a read.
+    pub(crate) async fn stream_billed(
+        &self,
+        key: &impl ObjectKey,
+    ) -> Result<Option<impl tokio::io::AsyncBufRead + Unpin>, BucketError> {
         Ok(self
             .object(&key.path())
             .await?
             .map(|response| response.body.into_async_read()))
+    }
+
+    /// Refuses `key` when the class it declares or the class the bucket holds it in bills every byte read, the first
+    /// before any request; `None` when nothing is under it.
+    async fn unbilled(&self, key: &impl ObjectKey) -> Result<Option<HeldClass>, BucketError> {
+        let path = key.path();
+        match key.storage_class() {
+            StorageClass::Standard | StorageClass::DeepArchive => {}
+            StorageClass::GlacierInstantRetrieval => {
+                return Err(BucketError::BilledOnRead { path });
+            }
+        }
+        let Some(response) = self.head(&path).await? else {
+            return Ok(None);
+        };
+        let held = held_class(&path, response.storage_class())?;
+        match held.billed_on_read() {
+            true => Err(BucketError::BilledOnRead { path }),
+            false => Ok(Some(held)),
+        }
     }
 
     async fn object(
@@ -492,13 +535,20 @@ pub fn interrupted(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
-/// Refuses `key` when its class bills every byte read, so no general read can reach it by mistake.
-fn unbilled(key: &impl ObjectKey) -> Result<(), BucketError> {
-    match key.storage_class() {
-        StorageClass::Standard | StorageClass::DeepArchive => Ok(()),
-        StorageClass::GlacierInstantRetrieval => {
-            Err(BucketError::BilledOnRead { path: key.path() })
-        }
+/// The class a HEAD reports holding `path` in, where S3 names no class for Standard.
+fn held_class(
+    path: &str,
+    reported: Option<&aws_sdk_s3::types::StorageClass>,
+) -> Result<HeldClass, BucketError> {
+    match reported {
+        None => Ok(HeldClass::Standard),
+        Some(reported) => reported
+            .as_str()
+            .parse()
+            .map_err(|_| BucketError::UnknownClass {
+                path: path.to_string(),
+                class: reported.as_str().to_string(),
+            }),
     }
 }
 
@@ -538,7 +588,10 @@ enum Condition<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
     use chrono::NaiveDate;
 
     use super::*;
@@ -637,6 +690,230 @@ mod tests {
         fn storage_class(&self) -> StorageClass {
             StorageClass::Standard
         }
+    }
+
+    /// One request the local S3 was sent: its method, its target and its headers, each name lower-cased.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Sent {
+        pub(crate) method: String,
+        pub(crate) target: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl Sent {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// A raw HTTP response with `headers` and `body`, closing its connection.
+    pub(crate) fn response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A HEAD's answer for an object of `length` bytes held in `class`, which S3 leaves unnamed for Standard.
+    pub(crate) fn held_in(class: Option<&str>, length: u64) -> String {
+        let mut headers = vec![
+            ("ETag".to_string(), "\"tag\"".to_string()),
+            ("x-amz-version-id".to_string(), "old".to_string()),
+            ("Content-Length".to_string(), length.to_string()),
+        ];
+        headers.extend(class.map(|class| ("x-amz-storage-class".to_string(), class.to_string())));
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n")
+    }
+
+    /// The bucket `test-bucket` on a local S3 answering each request with `answer`, and every request it was sent.
+    pub(crate) fn local_bucket(answer: fn(&Sent) -> String) -> (Bucket, Arc<Mutex<Vec<Sent>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let recorded = sent.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                let (method, target) = (
+                    parts.next().unwrap().to_string(),
+                    parts.next().unwrap().to_string(),
+                );
+                let mut headers = Vec::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    match line.trim_end().split_once(": ") {
+                        Some((name, value)) => {
+                            headers.push((name.to_lowercase(), value.to_string()))
+                        }
+                        None => break,
+                    }
+                }
+                let request = Sent {
+                    method,
+                    target,
+                    headers,
+                };
+                let length: usize = request
+                    .header("content-length")
+                    .map_or(0, |length| length.parse().unwrap());
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let answered = answer(&request);
+                recorded.lock().unwrap().push(request);
+                stream.write_all(answered.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let configuration = aws_sdk_s3::Config::builder()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .endpoint_url(format!("http://{address}"))
+            .force_path_style(true)
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "access", "secret", None, None, "test",
+            ))
+            .build();
+        let bucket = Bucket {
+            s3_client: aws_sdk_s3::Client::from_conf(configuration),
+            bucket_name: "test-bucket".to_string(),
+        };
+        (bucket, sent)
+    }
+
+    /// The method and the target's path, without its query, of each request sent.
+    pub(crate) fn methods_and_paths(sent: &Mutex<Vec<Sent>>) -> Vec<(String, String)> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let path = request.target.split('?').next().unwrap().to_string();
+                (request.method.clone(), path)
+            })
+            .collect()
+    }
+
+    /// Answers a HEAD with the class the object's path names after `class=`, and a GET with five bytes.
+    fn held_as_named(request: &Sent) -> String {
+        match request.method.as_str() {
+            "HEAD" => {
+                let target = request.target.replace("%3D", "=");
+                let class = target
+                    .split("class=")
+                    .nth(1)
+                    .map(|class| class.split(['/', '?']).next().unwrap());
+                match class {
+                    Some("absent") => response("404 Not Found", &[], ""),
+                    Some("none") | None => held_in(None, 5),
+                    Some(named) => held_in(Some(named), 5),
+                }
+            }
+            "GET" => response("200 OK", &[("ETag", "\"tag\"")], "bytes"),
+            other => panic!("{other} was not expected"),
+        }
+    }
+
+    /// A key declaring Standard is still refused by every general read once the bucket reports a class billed on read,
+    /// after one HEAD and no GET; an unbilled class reads, and a class no variant names is refused with its name.
+    #[tokio::test]
+    async fn test_a_general_read_refuses_an_object_the_bucket_holds_in_a_billed_class() {
+        let (bucket, sent) = local_bucket(held_as_named);
+        let tag = EntityTag::new("\"tag\"");
+        for class in ["GLACIER_IR", "STANDARD_IA", "ONEZONE_IA"] {
+            let key = LiveKey(format!("scratch/class={class}/data.bin"));
+            let refused = BucketError::BilledOnRead {
+                path: format!("scratch/class={class}/data.bin"),
+            };
+            assert_eq!(bucket.get(&key).await, Err(refused.clone()));
+            assert_eq!(
+                bucket.get_range(&key, &tag, 0..2).await,
+                Err(refused.clone())
+            );
+            match bucket.stream(&key).await {
+                Err(error) => assert_eq!(error, refused),
+                Ok(_) => panic!("{class} was streamed"),
+            }
+        }
+        let heads = |class: &str| {
+            vec![
+                (
+                    "HEAD".to_string(),
+                    format!("/test-bucket/scratch/class%3D{class}/data.bin")
+                );
+                3
+            ]
+        };
+        assert_eq!(
+            methods_and_paths(&sent),
+            [
+                heads("GLACIER_IR"),
+                heads("STANDARD_IA"),
+                heads("ONEZONE_IA")
+            ]
+            .concat()
+        );
+        for class in ["none", "STANDARD", "INTELLIGENT_TIERING"] {
+            let key = LiveKey(format!("scratch/class={class}/data.bin"));
+            assert_eq!(
+                bucket.get(&key).await,
+                Ok(Some(b"bytes".to_vec())),
+                "{class}"
+            );
+        }
+        assert_eq!(
+            bucket
+                .get(&LiveKey(
+                    "scratch/class=EXPRESS_ONEZONE/data.bin".to_string()
+                ))
+                .await,
+            Err(BucketError::UnknownClass {
+                path: "scratch/class=EXPRESS_ONEZONE/data.bin".to_string(),
+                class: "EXPRESS_ONEZONE".to_string()
+            })
+        );
+    }
+
+    /// A general read of an absent object stops at its HEAD: `get` and `stream` answer `None` and `get_range` refuses.
+    #[tokio::test]
+    async fn test_a_general_read_of_an_absent_object_sends_only_its_head() {
+        let (bucket, sent) = local_bucket(held_as_named);
+        let key = LiveKey("scratch/class=absent/data.bin".to_string());
+        assert_eq!(bucket.get(&key).await, Ok(None));
+        assert!(matches!(bucket.stream(&key).await, Ok(None)));
+        assert_eq!(
+            bucket
+                .get_range(&key, &EntityTag::new("\"tag\""), 0..2)
+                .await,
+            Err(BucketError::Get {
+                path: "scratch/class=absent/data.bin".to_string(),
+                reason: "nothing is stored there".to_string()
+            })
+        );
+        assert_eq!(
+            methods_and_paths(&sent),
+            vec![
+                (
+                    "HEAD".to_string(),
+                    "/test-bucket/scratch/class%3Dabsent/data.bin".to_string()
+                );
+                3
+            ]
+        );
     }
 
     /// A range read returns the bytes it names from the version its tag names, and refuses a rewritten object and a

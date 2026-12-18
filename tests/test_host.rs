@@ -1999,7 +1999,6 @@ fn test_the_researcher_tiers_cleaned_ticks_and_databento_pulls_in_its_profile_bu
     assert_eq!(databento["Status"], "Enabled");
     assert_eq!(databento["Filter"]["Prefix"], "scratch/databento/");
     assert_eq!(databento["Transitions"][0]["StorageClass"], "GLACIER_IR");
-    // A pull is read hard while its study cleans it, and Glacier Instant bills every byte read.
     assert_eq!(databento["Transitions"][0]["Days"], 30);
     assert_eq!(
         std::fs::read_to_string(

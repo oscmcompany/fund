@@ -228,6 +228,44 @@ mod tests {
         ));
     }
 
+    /// A fetch's rows are written in Standard and so read back, but once the bucket holds them in Glacier Instant a
+    /// general read refuses them after one HEAD.
+    #[tokio::test]
+    async fn test_rows_the_bucket_holds_in_glacier_instant_are_refused_by_a_general_read() {
+        let (bucket, sent) =
+            crate::storage::tests::local_bucket(|request| match request.method.as_str() {
+                "HEAD" => crate::storage::tests::held_in(Some("GLACIER_IR"), 5),
+                other => panic!("{other} was not expected"),
+            });
+        let key = ScratchKey {
+            dataset: Dataset::new("XNAS.ITCH").unwrap(),
+            schema: Schema::TenLevels,
+            symbol: Symbol::new("ABC").unwrap(),
+            session: SessionDate::from_date("2026-03-09".parse().unwrap()),
+        };
+        let rows = key.object(ScratchFile::Rows {
+            fetched_at: DateTime::parse_from_rfc3339("2026-11-13T15:04:05Z")
+                .unwrap()
+                .to_utc(),
+        });
+        assert_eq!(rows.storage_class(), StorageClass::Standard);
+        assert_eq!(
+            bucket.get(&rows).await,
+            Err(BucketError::BilledOnRead {
+                path: "scratch/databento/dataset=XNAS.ITCH/schema=mbp-10/symbol=ABC/year=2026/month=03/day=09/\
+                       rows-20261113T150405.000000000Z.csv.gz"
+                    .to_string()
+            })
+        );
+        assert_eq!(
+            crate::storage::tests::methods_and_paths(&sent)
+                .into_iter()
+                .map(|(method, _)| method)
+                .collect::<Vec<_>>(),
+            ["HEAD"]
+        );
+    }
+
     /// A key's sidecar and each fetch's rows sit side by side under the profile bucket's `scratch/`, by session date.
     #[test]
     fn test_a_scratch_key_is_partitioned_by_dataset_schema_symbol_and_session() {

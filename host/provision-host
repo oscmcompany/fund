@@ -450,6 +450,7 @@ fi
 
 # The researcher writes scratch, so its run owns the profile bucket's rules: cleaned ticks are kept for reuse but read
 # in bursts, a study's Databento pull is read hard for a month then rarely, and no rule expires a version under records.
+# Glacier Instant bills 90 days, so a pull replaced or deleted sooner after its transition pays the days left.
 if [[ "$ROLE" == researcher ]]; then
   step "Lifecycle rules on $PROFILE_BUCKET"
   PROFILE_LIFECYCLE='{"Rules":[

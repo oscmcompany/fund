@@ -100,6 +100,27 @@ fn test_a_billed_read_outside_the_tape_fails_and_is_named() {
     }
 }
 
+/// The depth clean may read a delivered file through either billed path, while a file beside it may not.
+#[test]
+fn test_only_the_depth_clean_reads_a_delivered_file_billed() {
+    let (code, output) = check(&[(
+        "src/laboratory/depth.rs",
+        "bucket.stream_billed(&order_book).await?\nbucket.get_range_billed(&definitions, &tag, 0..8)\n",
+    )]);
+    assert_eq!(code, 0, "{output}");
+    for line in [
+        "bucket.stream_billed(&order_book).await?",
+        "bucket.get_range_billed(&definitions, &tag, 0..8)",
+    ] {
+        let (code, output) = check(&[("src/laboratory/depth/instruments.rs", line)]);
+        assert_eq!(code, 3, "{line}: {output}");
+        assert!(
+            output.contains("src/laboratory/depth/instruments.rs: 1:"),
+            "{output}"
+        );
+    }
+}
+
 /// A grouped import formatted across lines, with a nested group before `fetch`, and a glob or aliased import each fail,
 /// the grouped one named at the line it opens on.
 #[test]

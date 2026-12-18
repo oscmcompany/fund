@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Fails when anything but a study's tape could read the ticks family's rows, which Glacier Instant Retrieval bills per
-# byte: a billed read (`get_range_billed`, `ticks::fetch`, a glob or aliased import of `ticks`, or `fetch` or `self as`
-# in a grouped import of `ticks` across any number of lines) in Rust outside `src/storage` and `src/laboratory/tape`, a
-# billed footer read (`stored_footer`) anywhere else but the one-time copy, or a view naming the family anywhere but in
-# `held_sessions`, which lists files without reading them.
+# Fails when anything but a study's tape or the depth clean could read rows billed per byte read: a billed read
+# (`get_range_billed`, `stream_billed`, `ticks::fetch`, a glob or aliased import of `ticks`, or `fetch` or `self as` in a
+# grouped import of `ticks` across any number of lines) in Rust outside `src/storage`, `src/laboratory/tape` and
+# `src/laboratory/depth.rs`, a billed footer read (`stored_footer`) anywhere else but the one-time copy, or a view
+# naming the ticks family anywhere but in `held_sessions`, which lists files without reading them.
 # Exits 0 when none is found, 3 when any is, and 1 when the check could not be made. Checks the repository given as the
 # argument, or the one holding this script.
 set -euo pipefail
 export LC_ALL=C
 
 repository="${1:-$(dirname "${BASH_SOURCE[0]}")/..}"
-billed='get_range_billed|ticks::fetch\b|ticks::\*|storage::ticks as\b'
+billed='get_range_billed|stream_billed|ticks::fetch\b|ticks::\*|storage::ticks as\b'
 # A billed read of a session file's footer, a few kilobytes, which only the reruns of the one-time copy make.
 footer='\bstored_footer\b'
 # A grouped import read across line breaks, one level of nested braces allowed, reported at the line it opens on.
 grouped='while (/ticks::\{(?:[^{}]|\{[^{}]*\})*?\b(?:fetch|self\s+as)\b/sg) { print 1 + (substr($_, 0, $-[0]) =~ tr/\n//), ":", "fetch or ticks imported\n" }'
-readers='^src/storage(\.rs|/ticks\.rs|/ticks/)|^src/laboratory/tape(\.rs|/)'
+readers='^src/storage(\.rs|/ticks\.rs|/ticks/)|^src/laboratory/tape(\.rs|/)|^src/laboratory/depth\.rs$'
 # The copy reads footers only, so it may call `stored_footer` and nothing else billed.
 footer_readers='^src/bin/copy_scratch_ticks\.rs$'
 
@@ -62,8 +62,8 @@ while IFS= read -r -d '' path; do
   esac
 done <"${listing}"
 if ((${#found[@]} > 0)); then
-  echo "Error: the ticks family's rows are read outside a study's tape:" >&2
+  echo "Error: rows billed per byte read are read outside their readers:" >&2
   printf '%s\n' "${found[@]}" >&2
   exit 3
 fi
-echo "Only a study's tape reads the ticks family's rows"
+echo "Only their readers read rows billed per byte read"
