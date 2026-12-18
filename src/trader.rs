@@ -2,6 +2,7 @@
 //! into bars rolled up into decision bars; and at each read or decision bar the strategy's target taken through risk,
 //! the guard and the broker, then reconciled, all journaled.
 
+use crate::common::couplings::CouplingsSource;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
@@ -276,6 +277,16 @@ pub struct Session<D: Decide> {
     subscriptions: Vec<(DateTime<Utc>, Observation)>,
     /// Orders whose markout-time fill read came back short or unread, held for one bounded read at close.
     deferred_fills: Vec<DeferredFillRead>,
+    /// What each decision's couplings are priced from, declared unless the run fitted a covariance at boot.
+    couplings: CouplingsSource,
+}
+
+impl<D: Decide> Session<D> {
+    /// This session with each decision's couplings priced from `couplings`.
+    pub fn with_couplings(mut self, couplings: CouplingsSource) -> Self {
+        self.couplings = couplings;
+        self
+    }
 }
 
 /// A halt on a journal write refused with `error`.
@@ -350,6 +361,7 @@ impl<D: Decide> Session<D> {
             forecasts: BTreeMap::new(),
             subscriptions: Vec::new(),
             deferred_fills: Vec::new(),
+            couplings: CouplingsSource::declared(),
         }
     }
 
@@ -2397,6 +2409,90 @@ mod tests {
             ]
         );
         assert_eq!(session.tallied.repeated()[&spy()].reads(), 2);
+    }
+
+    /// A session priced from a fit holding SPY journals each decision's couplings as priced over the names it holds
+    /// and wants; one whose fit never saw SPY falls back to declared with that cause; a declared run journals declared.
+    #[tokio::test(start_paused = true)]
+    async fn test_each_decision_journals_the_couplings_it_priced() {
+        use crate::common::couplings::{CouplingsFit, CouplingsReading, PricingRefusal};
+        use crate::common::covariance::{CovarianceAbsence, Period};
+        use crate::common::laboratory::residual::SimpleReturn;
+        use crate::common::market::industry::Industry;
+        let as_of = at("13:00:00");
+        let periods = |names: [&str; 3]| -> Vec<Period> {
+            (0..40_i64)
+                .map(|index| {
+                    let market = 0.01 * (((index * 7919) % 23) as f64 / 11.0 - 1.0);
+                    let returns = names
+                        .iter()
+                        .enumerate()
+                        .map(|(position, name)| {
+                            let own = 0.004
+                                * ((((index + 3) * (position as i64 + 5) * 31) % 17) as f64 / 8.0
+                                    - 1.0);
+                            (
+                                Symbol::new(name).unwrap(),
+                                SimpleReturn::new(market + own).unwrap(),
+                            )
+                        })
+                        .collect();
+                    Period::new(
+                        as_of - TimeDelta::days(40 - index),
+                        SimpleReturn::new(market).unwrap(),
+                        returns,
+                    )
+                })
+                .collect()
+        };
+        let industries = |names: [&str; 3]| -> BTreeMap<Symbol, Industry> {
+            names
+                .iter()
+                .map(|name| (Symbol::new(name).unwrap(), Industry::Energy))
+                .collect()
+        };
+        let index_sharpe =
+            serde_json::from_value(serde_json::json!({"hundredths": 150, "bars": as_of})).unwrap();
+        let couplings = |names: [&str; 3]| {
+            let fit = CouplingsFit::of(&periods(names), &industries(names), as_of);
+            assert!(matches!(fit, CouplingsFit::Priced { .. }), "{fit:?}");
+            CouplingsSource::new(fit, Some(index_sharpe))
+        };
+        let read = async |source: Option<CouplingsSource>| {
+            let mut session = session_reading(CloseShares);
+            if let Some(source) = source {
+                session = session.with_couplings(source);
+            }
+            let broker = Filling::new(700_000_000, Book::funded(Cash::from_units(10_000 * DOLLAR)));
+            let (mut journal, directory) = journal();
+            read_spy(&mut session, "14:10:00", &broker, &mut journal).await;
+            records(&directory)
+                .iter()
+                .filter(|record| record.observation().event_type() == "target_decided")
+                .map(|record| {
+                    serde_json::to_value(record.observation()).unwrap()["payload"]["couplings"]
+                        .clone()
+                })
+                .map(|couplings| serde_json::from_value::<CouplingsReading>(couplings).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let priced = read(Some(couplings(["SPY", "QQQ", "IWM"]))).await;
+        assert!(
+            matches!(
+                priced.as_slice(),
+                [CouplingsReading::Priced { names, .. }] if names == &[spy()]
+            ),
+            "{priced:?}"
+        );
+        assert_eq!(
+            read(Some(couplings(["QQQ", "IWM", "DIA"]))).await,
+            [CouplingsReading::Fallback {
+                cause: PricingRefusal::Unpriced {
+                    cause: CovarianceAbsence::Unseen { symbol: spy() }
+                }
+            }]
+        );
+        assert_eq!(read(None).await, [CouplingsReading::Declared]);
     }
 
     /// Prints fold into minute bars as each minute's wait passes; nothing is decided before the 14:05 bar is built, and

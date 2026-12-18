@@ -504,14 +504,14 @@ mod tests {
     /// admitted sell against a long is refused, as the ledger refuses it, and the long is kept at what the book holds.
     #[test]
     fn test_a_refused_read_enters_nothing_and_keeps_what_is_held() {
-        use crate::common::energy::Energy;
+        use crate::common::energy::{Couplings, Energy};
         let mut strategy = forecasting();
         let inside = on_read(&mut strategy, &book(&[]), "AAA", 1, 0.1);
         assert!(
             matches!(inside.wants()[&symbol("AAA")], Want::Enter { .. }),
             "{inside:?}"
         );
-        assert!(!Energy::of(&inside).clears(&symbol("AAA")));
+        assert!(!Energy::of(&inside, Couplings::Declared).clears(&symbol("AAA")));
         assert_eq!(inside.tally().floor().unwrap().candidates().get(), 1);
         assert_eq!(inside.tally().admitted_count(), 0);
         assert_eq!(strategy.unentered().total(), 1);
@@ -630,14 +630,14 @@ mod tests {
     #[test]
     fn test_an_entry_s_energy_prices_its_net_and_its_transition() {
         use crate::common::cost::PerShare;
-        use crate::common::energy::{Energy, Pull};
+        use crate::common::energy::{Couplings, Energy, Pull};
         let energy = |imbalance: f64| {
             let decided = on_read(&mut forecasting(), &book(&[]), "AAA", 1, imbalance);
             assert!(
                 matches!(decided.wants()[&symbol("AAA")], Want::Enter { .. }),
                 "{decided:?}"
             );
-            let energy = Energy::of(&decided);
+            let energy = Energy::of(&decided, Couplings::Declared);
             (
                 energy.fields()[&symbol("AAA")].pull(),
                 energy.transition(&symbol("AAA")),

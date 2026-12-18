@@ -7,9 +7,14 @@ use std::num::NonZeroU16;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::common::book::Cash;
 use crate::common::covariance::{
-    Clearance, CovarianceModel, CovarianceRefusal, LEAST_OBSERVATIONS, NullReading, Period,
-    Unmeasured, VarianceError,
+    Clearance, Covariance, CovarianceAbsence, CovarianceModel, CovarianceRefusal,
+    LEAST_OBSERVATIONS, NullReading, Period, Unmeasured, VarianceError,
+};
+use crate::common::energy::{
+    Couplings, IndexSharpe, NetBand, NetBandRefusal, NetWidth, SharpeHundredths, StaleIndex,
+    Temperature, TemperatureRefusal,
 };
 use crate::common::laboratory::residual::SimpleReturn;
 use crate::common::laboratory::sharpe::IndexReadRefusal;
@@ -18,6 +23,7 @@ use crate::common::market::record::Partition;
 use crate::common::market::security_details::DetailsSnapshot;
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{Price, Symbol};
+use crate::common::risk::DollarLimit;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
@@ -302,6 +308,8 @@ pub enum CouplingsFitReading {
         explained: f64,
         clearance: Clearance,
         market_variance_error: VarianceError,
+        /// Priced over every measured name, so a replay rebuilds each decision's matrix as its submatrix.
+        covariance: Covariance,
     },
     Refused {
         size: UniverseSize,
@@ -334,6 +342,9 @@ impl CouplingsFitted {
                     explained: null.explained(),
                     clearance: null.clears(),
                     market_variance_error: model.market_variance_error(),
+                    covariance: model
+                        .priced(&model.measured().cloned().collect::<Vec<_>>())
+                        .expect("every measured name is priced"),
                 }
             }
             (CouplingsRule::Priced { size, lookback }, CouplingsFit::Refused { cause }) => {
@@ -354,6 +365,145 @@ impl CouplingsFitted {
     pub fn reading(&self) -> &CouplingsFitReading {
         &self.reading
     }
+}
+
+/// What a run prices each decision's couplings from: its boot fit and the index's Sharpe read beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CouplingsSource {
+    fit: CouplingsFit,
+    index_sharpe: Option<IndexSharpe>,
+}
+
+impl CouplingsSource {
+    /// A run that prices no couplings.
+    pub fn declared() -> Self {
+        Self {
+            fit: CouplingsFit::Declared,
+            index_sharpe: None,
+        }
+    }
+
+    /// `fit` priced at `index_sharpe`, `None` when the index's Sharpe was not read.
+    pub fn new(fit: CouplingsFit, index_sharpe: Option<IndexSharpe>) -> Self {
+        Self { fit, index_sharpe }
+    }
+
+    /// The couplings among `names` at a book worth `equity` under a `daily_loss` limit: declared when the run prices
+    /// none, else the fit's covariance over them at the temperature the index's Sharpe derives and the band its error
+    /// derives, or why that decision falls back to declared.
+    pub fn price(
+        &self,
+        names: &BTreeSet<Symbol>,
+        equity: Cash,
+        daily_loss: DollarLimit,
+    ) -> CouplingsPriced {
+        let CouplingsFit::Priced { model, .. } = &self.fit else {
+            return CouplingsPriced::Declared;
+        };
+        let priced = || -> Result<(Couplings, CouplingsReading), PricingRefusal> {
+            let names: Vec<Symbol> = names.iter().cloned().collect();
+            let covariance = model
+                .priced(&names)
+                .map_err(|cause| PricingRefusal::Unpriced { cause })?;
+            let index_sharpe = self
+                .index_sharpe
+                .ok_or(PricingRefusal::IndexUnread)?
+                .no_older_than(model.known_at())
+                .map_err(|cause| PricingRefusal::StaleIndex { cause })?;
+            let temperature = Temperature::derived(index_sharpe, equity)
+                .map_err(|cause| PricingRefusal::Temperature { cause })?;
+            let net = NetBand::derived(daily_loss, model.market_variance_error())
+                .map_err(|cause| PricingRefusal::NetBand { cause })?;
+            let reading = CouplingsReading::Priced {
+                names,
+                index_sharpe,
+                equity,
+                net: match net.width() {
+                    NetWidth::Vanished => None,
+                    NetWidth::Bound(limit) => Some(limit),
+                },
+            };
+            let couplings = Couplings::Priced {
+                covariance,
+                temperature,
+                net,
+            };
+            Ok((couplings, reading))
+        };
+        match priced() {
+            Ok((couplings, reading)) => CouplingsPriced::Priced { couplings, reading },
+            Err(cause) => CouplingsPriced::Fallback { cause },
+        }
+    }
+}
+
+/// One decision's couplings: declared, priced with what they were priced at, or declared for why pricing fell back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CouplingsPriced {
+    Declared,
+    Priced {
+        couplings: Couplings,
+        reading: CouplingsReading,
+    },
+    Fallback {
+        cause: PricingRefusal,
+    },
+}
+
+impl CouplingsPriced {
+    /// The couplings the decision's energy reads, declared on a fallback.
+    pub fn couplings(&self) -> Couplings {
+        match self {
+            Self::Declared | Self::Fallback { .. } => Couplings::Declared,
+            Self::Priced { couplings, .. } => couplings.clone(),
+        }
+    }
+
+    /// What the decision's record journals of its couplings.
+    pub fn reading(&self) -> CouplingsReading {
+        match self {
+            Self::Declared => CouplingsReading::Declared,
+            Self::Priced { reading, .. } => reading.clone(),
+            Self::Fallback { cause } => CouplingsReading::Fallback {
+                cause: cause.clone(),
+            },
+        }
+    }
+}
+
+/// A decision's couplings as journaled: the names priced and the inputs their temperature and band derive from, so a
+/// replay rebuilds the energy from them and the run's fit, or why the decision fell back to declared.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "couplings")]
+pub enum CouplingsReading {
+    #[default]
+    Declared,
+    Priced {
+        names: Vec<Symbol>,
+        index_sharpe: SharpeHundredths,
+        equity: Cash,
+        /// `None` when the band vanished and only the gross limit bounds the net.
+        net: Option<DollarLimit>,
+    },
+    Fallback {
+        cause: PricingRefusal,
+    },
+}
+
+/// Why one decision's couplings fell back to declared, with the cause that refused them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case", tag = "refusal")]
+pub enum PricingRefusal {
+    #[error("a name was not priced: {cause}")]
+    Unpriced { cause: CovarianceAbsence },
+    #[error("the index's Sharpe was not read at boot")]
+    IndexUnread,
+    #[error("{cause}")]
+    StaleIndex { cause: StaleIndex },
+    #[error("no temperature was derived: {cause}")]
+    Temperature { cause: TemperatureRefusal },
+    #[error("no net band was derived: {cause}")]
+    NetBand { cause: NetBandRefusal },
 }
 
 #[cfg(test)]
@@ -417,10 +567,11 @@ mod tests {
         .unwrap()
     }
 
+    /// A name's close on a session, `None` leaving it out of the session's partition.
+    type Close<'a> = (&'a str, Option<f64>);
+
     /// Each session's partition of the given closes, a `None` leaving that name out of it.
-    fn partitions(
-        closes: &[(u64, &[(&str, Option<f64>)])],
-    ) -> BTreeMap<SessionDate, Partition<TradeBar>> {
+    fn partitions(closes: &[(u64, &[Close])]) -> BTreeMap<SessionDate, Partition<TradeBar>> {
         closes
             .iter()
             .map(|(offset, row)| {
@@ -514,7 +665,7 @@ mod tests {
 
     #[test]
     fn test_periods_keep_the_last_lookback() {
-        let rows: Vec<[(&str, Option<f64>); 1]> = (0..6)
+        let rows: Vec<[Close; 1]> = (0..6)
             .map(|offset| [("SPY", Some(100.0 + offset as f64))])
             .collect();
         let bars = partitions(
@@ -653,19 +804,140 @@ mod tests {
                 },
             ),
         ] {
-            let record = CouplingsFitted::new(
-                as_of,
-                TimeDelta::milliseconds(1_234),
-                rule,
-                &fit,
-                40,
-            );
+            let record =
+                CouplingsFitted::new(as_of, TimeDelta::milliseconds(1_234), rule, &fit, 40);
             let journaled = serde_json::to_string(&record).unwrap();
             assert_eq!(
                 serde_json::from_str::<CouplingsFitted>(&journaled).unwrap(),
                 record,
                 "{journaled}"
             );
+        }
+    }
+
+    fn index_sharpe(hundredths: i64, through: DateTime<Utc>) -> IndexSharpe {
+        serde_json::from_value(serde_json::json!({"hundredths": hundredths, "bars": through}))
+            .unwrap()
+    }
+
+    fn dollars(value: i64) -> Cash {
+        Cash::from_units(i128::from(value) * crate::common::book::CASH_PER_DOLLAR)
+    }
+
+    fn limit(value: i64) -> DollarLimit {
+        DollarLimit::new(dollars(value)).unwrap()
+    }
+
+    /// The co-moving panel's fit, priced from session 40's close, the index read through the same close.
+    fn priced_source(index: Option<i64>) -> (CouplingsSource, DateTime<Utc>) {
+        let as_of = session(39).regular_close();
+        let (moving, industries) = co_moving(8, 40, 1.0);
+        let fit = CouplingsFit::of(&moving, &industries, as_of);
+        let source =
+            CouplingsSource::new(fit, index.map(|hundredths| index_sharpe(hundredths, as_of)));
+        (source, as_of)
+    }
+
+    #[test]
+    fn test_a_decision_prices_its_names_at_the_index_s_temperature_and_the_fit_s_band() {
+        let (source, _) = priced_source(Some(150));
+        let names = BTreeSet::from([symbol("NA"), symbol("NC")]);
+        let priced = source.price(&names, dollars(20_000), limit(400));
+        let CouplingsPriced::Priced { couplings, reading } = &priced else {
+            panic!("{priced:?}");
+        };
+        let Couplings::Priced {
+            covariance,
+            temperature,
+            ..
+        } = couplings
+        else {
+            panic!("{couplings:?}");
+        };
+        assert_eq!(covariance.symbols(), &[symbol("NA"), symbol("NC")]);
+        // Target 350 hundredths: 350^2 x 100 over 2 x 252 x 800 x 20,000 dollars' millionths.
+        assert_eq!(
+            (temperature.numerator(), temperature.denominator()),
+            (12_250_000, 8_064_000_000_000_000)
+        );
+        assert_eq!(
+            reading,
+            &CouplingsReading::Priced {
+                names: vec![symbol("NA"), symbol("NC")],
+                index_sharpe: SharpeHundredths::new(150),
+                equity: dollars(20_000),
+                net: match NetBand::derived(limit(400), {
+                    let CouplingsFit::Priced { model, .. } = &source.fit else {
+                        unreachable!()
+                    };
+                    model.market_variance_error()
+                })
+                .unwrap()
+                .width()
+                {
+                    NetWidth::Vanished => None,
+                    NetWidth::Bound(limit) => Some(limit),
+                },
+            }
+        );
+        assert_eq!(priced.couplings(), couplings.clone());
+    }
+
+    #[test]
+    fn test_a_decision_falls_back_to_declared_with_its_cause() {
+        let names = BTreeSet::from([symbol("NA"), symbol("ZZZ")]);
+        let (source, as_of) = priced_source(Some(150));
+        let unseen = source.price(&names, dollars(20_000), limit(400));
+        assert_eq!(
+            unseen.reading(),
+            CouplingsReading::Fallback {
+                cause: PricingRefusal::Unpriced {
+                    cause: CovarianceAbsence::Unseen {
+                        symbol: symbol("ZZZ")
+                    }
+                }
+            }
+        );
+        assert_eq!(unseen.couplings(), Couplings::Declared);
+        let names = BTreeSet::from([symbol("NA")]);
+        let (unread, _) = priced_source(None);
+        assert_eq!(
+            unread.price(&names, dollars(20_000), limit(400)).reading(),
+            CouplingsReading::Fallback {
+                cause: PricingRefusal::IndexUnread
+            }
+        );
+        let stale = CouplingsSource::new(
+            source.fit.clone(),
+            Some(index_sharpe(150, session(38).regular_close())),
+        );
+        assert!(matches!(
+            stale.price(&names, dollars(20_000), limit(400)).reading(),
+            CouplingsReading::Fallback {
+                cause: PricingRefusal::StaleIndex { cause }
+            } if cause.to_string().contains(&as_of.to_string())
+        ));
+        assert!(matches!(
+            source.price(&names, dollars(-1), limit(400)).reading(),
+            CouplingsReading::Fallback {
+                cause: PricingRefusal::Temperature { .. }
+            }
+        ));
+        assert_eq!(
+            CouplingsSource::declared().price(&names, dollars(20_000), limit(400)),
+            CouplingsPriced::Declared
+        );
+    }
+
+    proptest::proptest! {
+        /// However many sessions a fit is as of, it reads no period known after it.
+        #[test]
+        fn test_a_fit_as_of_a_session_reads_nothing_after_it(through in 4_u64..30) {
+            let (periods, industries) = co_moving(4, 30, 1.0);
+            let placed = |symbol: &Symbol, _: DateTime<Utc>| industries.get(symbol).copied();
+            let model =
+                CovarianceModel::fit(&periods, placed, fit_as_of(session(through))).unwrap();
+            proptest::prop_assert_eq!(model.known_at(), session(through).regular_close());
         }
     }
 }

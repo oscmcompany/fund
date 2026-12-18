@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 use crate::broker::Broker;
 use crate::common::book::Book;
+use crate::common::couplings::CouplingsPriced;
 use crate::common::decision::read_trailing_spread;
 use crate::common::drift::{ForecastJournaled, ForecastRead};
 use crate::common::energy::Energy;
@@ -257,6 +258,18 @@ impl<D: Decide> Session<D> {
             }
         };
         let halted = self.live.fold().halted(now);
+        let priced: BTreeSet<Symbol> = decided
+            .wants()
+            .keys()
+            .chain(self.book.positions().keys())
+            .cloned()
+            .collect();
+        let couplings =
+            self.couplings
+                .price(&priced, self.opening, self.settings.limits.daily_loss());
+        if let CouplingsPriced::Fallback { cause } = &couplings {
+            tracing::warn!(%cause, "Couplings declared for this decision");
+        }
         let solver = Solver::Quadratic;
         let solved = formulate(
             &self.settings.limits,
@@ -265,7 +278,7 @@ impl<D: Decide> Session<D> {
             &self.book,
             Ok(&self.losses),
             |symbol| self.fresh_price(symbol, now),
-            Objective::Joint(Energy::of(&decided)),
+            Objective::Joint(Energy::of(&decided, couplings.couplings())),
             &Venue::Read {
                 tradability: &tradability,
                 halted: &halted,
@@ -307,7 +320,8 @@ impl<D: Decide> Session<D> {
         let record = match &licensed {
             Some(licensed) => record.licensed(licensed.record()),
             None => record,
-        };
+        }
+        .with_couplings(couplings.reading());
         let repeated = self
             .last_journaled
             .as_ref()

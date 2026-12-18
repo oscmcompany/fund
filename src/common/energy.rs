@@ -54,7 +54,10 @@ pub struct Temperature {
 }
 
 /// Why no temperature was derived, with the value that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum TemperatureRefusal {
     #[error("a target Sharpe of {hundredths} hundredths is not positive")]
     TargetNotPositive { hundredths: i64 },
@@ -137,7 +140,9 @@ pub struct IndexSharpe {
 }
 
 /// Why couplings were not priced at an index Sharpe, with both instants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
 #[error("the index's bars through {bars} are older than the covariance known at {covariance}")]
 pub struct StaleIndex {
     bars: DateTime<Utc>,
@@ -184,7 +189,9 @@ pub enum NetWidth {
 }
 
 /// Why no net band was derived, with the values that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
 #[error("a daily loss of {} units under an error of {} leaves no whole dollar of net", .daily_loss.units(), .error.squared_millionths())]
 pub struct NetBandRefusal {
     daily_loss: DollarLimit,
@@ -350,11 +357,11 @@ impl Energy {
         })
     }
 
-    /// The energy a live decision's wants set, couplings declared none: a priced entry's field is its forecast net of
+    /// The energy a live decision's wants set under `couplings`: a priced entry's field is its forecast net of
     /// the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears the
     /// transition exactly when the net clears the floor; a keep or a paper exercise is held at its holding with no
     /// transition. A rebate or a loss that would make either negative is held at zero, which keeps that order.
-    pub fn of(decided: &Decided) -> Self {
+    pub fn of(decided: &Decided, couplings: Couplings) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
@@ -382,7 +389,7 @@ impl Energy {
         Self {
             fields,
             transitions,
-            couplings: Couplings::Declared,
+            couplings,
         }
     }
 

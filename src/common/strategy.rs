@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn test_a_refused_delta_is_solved_again_with_its_additions_held() {
         use super::{DeltaLicence, Unlicensed, solve_licensed};
-        use crate::common::energy::Energy;
+        use crate::common::energy::{Couplings, Energy};
         use crate::common::market::Price;
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{Limits, NameLosses};
@@ -1206,7 +1206,7 @@ mod tests {
             &book,
             Ok(&NameLosses::default()),
             ten,
-            Objective::Joint(Energy::of(&decided)),
+            Objective::Joint(Energy::of(&decided, Couplings::Declared)),
             &Venue::Unrestricted,
         )
         .unwrap();
@@ -1229,7 +1229,7 @@ mod tests {
         use super::{DeltaLicence, solve_licensed};
         use crate::common::decision::assessed;
         use crate::common::decision::fixtures::{cost, model, read};
-        use crate::common::energy::Energy;
+        use crate::common::energy::{Couplings, Energy};
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{Limits, NameLosses};
         use crate::common::solver::Solver;
@@ -1264,7 +1264,7 @@ mod tests {
                 "{decided:?}"
             );
             assert_eq!(
-                Energy::of(&decided).clears(&symbol("AAA")),
+                Energy::of(&decided, Couplings::Declared).clears(&symbol("AAA")),
                 imbalance == 1.0
             );
             let problem = formulate(
@@ -1276,7 +1276,7 @@ mod tests {
                 &book,
                 Ok(&NameLosses::default()),
                 ten,
-                Objective::Joint(Energy::of(&decided)),
+                Objective::Joint(Energy::of(&decided, Couplings::Declared)),
                 &Venue::Unrestricted,
             )
             .unwrap();

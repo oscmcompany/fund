@@ -21,8 +21,9 @@ use fund::common::capital::{
 use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::RefitRefusal;
-use fund::common::couplings::{CouplingsFit, CouplingsFitted, CouplingsRule};
+use fund::common::couplings::{CouplingsFit, CouplingsFitted, CouplingsRule, CouplingsSource};
 use fund::common::drift::drift;
+use fund::common::energy::IndexSharpe;
 use fund::common::fold::arrival::{
     ArrivalBounds, ArrivalLag, fold_prior_arrival_lag, prior_sessions, session_arrival_lag,
 };
@@ -732,9 +733,9 @@ async fn trade(
         },
     )
     .await;
-    journal_index_sharpe(&shipped, archive, &rest, today, journal).await;
+    let index_sharpe = journal_index_sharpe(&shipped, archive, &rest, today, journal).await;
     let held: BTreeSet<Symbol> = book.positions().keys().cloned().collect();
-    let _couplings = journal_couplings_fit(
+    let couplings_fit = journal_couplings_fit(
         archive,
         &calendar,
         today,
@@ -779,7 +780,8 @@ async fn trade(
         opening,
         losses,
         open,
-    );
+    )
+    .with_couplings(CouplingsSource::new(couplings_fit, index_sharpe));
     session.resume(carried);
     // This run's empty tally, so a run stopped before its first decision still leaves the tally a later run carries.
     if let Err(error) = session.journal_viability_tallied(Utc::now(), journal) {
@@ -1341,9 +1343,18 @@ async fn journal_index_sharpe(
     rest: &Alpaca,
     today: SessionDate,
     journal: &mut Journal,
-) {
+) -> Option<IndexSharpe> {
     let (reading, yields) =
         read_index_sharpe(shipped, archive, rest, today, journal.directory()).await;
+    let read = match &reading {
+        IndexSharpeReading::Read(read) => Some(*read),
+        IndexSharpeReading::SessionsUnlisted { .. }
+        | IndexSharpeReading::NoSessions
+        | IndexSharpeReading::CalendarUnread { .. }
+        | IndexSharpeReading::IndexUnread { .. }
+        | IndexSharpeReading::RiskFreeUnread { .. }
+        | IndexSharpeReading::Refused { .. } => None,
+    };
     match &reading {
         IndexSharpeReading::Read(read) => {
             tracing::info!(
@@ -1365,6 +1376,7 @@ async fn journal_index_sharpe(
     if let Err(error) = journal.append(known_at, Observation::IndexSharpeRead(Box::new(record))) {
         tracing::error!(%error, "Index Sharpe was not journaled");
     }
+    read
 }
 
 /// The index's Sharpe over the sessions traded before `today`, with the digest of the yields response kept in

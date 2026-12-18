@@ -655,7 +655,8 @@ impl CovarianceModel {
 }
 
 /// Why a name has no covariance, with the name and, when it was seen, why it went unmeasured.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum CovarianceAbsence {
     #[error("{symbol} was seen but unmeasured: {cause}")]
     Unmeasured { symbol: Symbol, cause: Unmeasured },
@@ -1441,6 +1442,40 @@ mod tests {
             VarianceError::of_sample_variance(1e-20, 120).squared_millionths(),
             1
         );
+    }
+
+    proptest! {
+        /// A covariance priced over any subset of names is the full one's submatrix, each variance carrying its own
+        /// count's rounding margin in place of the full set's, so a replay rebuilds any decision's matrix from one.
+        #[test]
+        fn test_a_subset_is_priced_as_the_full_matrix_s_submatrix(mask in 1_u8..16) {
+            let (periods, industries) = panel(40);
+            let model = CovarianceModel::fit(&periods, placed(&industries), at(40)).unwrap();
+            let all = [symbol("AAA"), symbol("BBB"), symbol("CCC"), symbol("DDD")];
+            let subset: Vec<Symbol> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, name)| name.clone())
+                .collect();
+            let full = model.priced(&all).unwrap();
+            let part = model.priced(&subset).unwrap();
+            prop_assert_eq!(part.symbols(), &subset[..]);
+            let margin = |count: usize| i64::try_from(count / 2 + 1).unwrap();
+            for (row, first) in subset.iter().enumerate() {
+                for (column, second) in subset.iter().enumerate() {
+                    let (full_row, full_column) = (
+                        all.iter().position(|name| name == first).unwrap(),
+                        all.iter().position(|name| name == second).unwrap(),
+                    );
+                    let expected = match row == column {
+                        true => full.entry(full_row, full_column) - margin(all.len()) + margin(subset.len()),
+                        false => full.entry(full_row, full_column),
+                    };
+                    prop_assert_eq!(part.entry(row, column), expected);
+                }
+            }
+        }
     }
 
     #[test]
