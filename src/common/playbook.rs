@@ -504,7 +504,7 @@ impl Playbook {
     }
 
     /// What every forecast entry was trained under: the one read delay, halt rule and market set parsing holds them
-    /// to, and the longest horizon any holds for; `Unforecast` when none forecasts.
+    /// to, and the longest horizon any forecasts over; `Unforecast` when none forecasts.
     pub fn forecast_fold(&self) -> ForecastFold {
         self.entries
             .iter()
@@ -533,8 +533,8 @@ impl Playbook {
             )
     }
 
-    /// What every forecast entry was read under and held for: the one read delay parsing holds them to and the
-    /// longest horizon any holds for, from which the entry window's end is derived; `Unforecast` when none forecasts.
+    /// What every forecast entry was read and forecast under: the one read delay parsing holds them to and the longest
+    /// horizon any forecasts over, from which the entry window's end is derived; `Unforecast` when none forecasts.
     pub fn forecast_timing(&self) -> ForecastTiming {
         self.forecast_fold().timing()
     }
@@ -741,8 +741,8 @@ pub struct Played<S = Chosen> {
     stretches: Vec<(NaiveTime, S)>,
 }
 
-/// What every stretch of a played playbook held to a horizon after a decision, journaled whenever it changes so a run
-/// restarted within the session keeps those positions to their horizons rather than exiting them.
+/// What every stretch of a played playbook held open after a decision, journaled whenever it changes so a run restarted
+/// within the session keeps those positions rather than exiting them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HorizonsHeld {
     stretches: BTreeMap<NaiveTime, Held>,

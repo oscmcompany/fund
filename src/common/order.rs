@@ -550,6 +550,15 @@ impl DecisionQuote {
             Self::OneSided { .. } | Self::Crossed { .. } | Self::Unquoted { .. } => None,
         }
     }
+
+    /// When the quote setting this touch was quoted, `None` when unquoted.
+    pub fn quoted_at(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Quoted(quote) => Some(quote.quoted_at()),
+            Self::OneSided { quoted_at } | Self::Crossed { quoted_at, .. } => Some(quoted_at),
+            Self::Unquoted { .. } => None,
+        }
+    }
 }
 
 /// Where a decision's orders read the quote they decided on, and the spread an entry's exit is keyed by.

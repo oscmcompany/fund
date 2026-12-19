@@ -680,17 +680,12 @@ impl EventFold {
     /// touch would be: outside the entry window or after the session's last read.
     pub fn read_gated(&self, symbol: &Symbol, at: DateTime<Utc>) -> Result<Read, ReadRefusal> {
         let read = self.read(symbol, at)?;
-        let known_at = match read.touch() {
-            DecisionQuote::Quoted(quote) => quote.quoted_at(),
-            DecisionQuote::OneSided { quoted_at } | DecisionQuote::Crossed { quoted_at, .. } => {
-                quoted_at
-            }
-            DecisionQuote::Unquoted { .. } => {
-                return Err(ReadRefusal::NoQuoteYet {
-                    symbol: symbol.clone(),
-                });
-            }
-        };
+        let known_at = read
+            .touch()
+            .quoted_at()
+            .ok_or_else(|| ReadRefusal::NoQuoteYet {
+                symbol: symbol.clone(),
+            })?;
         match self.unread(symbol, known_at, at) {
             Some(
                 unread @ (Unread::NotTraded

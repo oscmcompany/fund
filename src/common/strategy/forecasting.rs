@@ -1,9 +1,8 @@
 //! The live forecast strategy: a fitted model read at each traded name's read, one position per name entered only on
-//! an admitted candidate, held to its horizon and then exited, so every exit only reduces.
+//! an admitted candidate and kept while its live field does not clear its exit, so every exit only reduces.
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Position, Side};
@@ -16,47 +15,18 @@ use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::strategy::{Decide, Decided, Decision, Holding, Trigger, Unscored};
 
-/// Until when an open position is held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Until {
-    Instant(DateTime<Utc>),
-    /// Held to the session's end, where the trader's flatten closes it.
-    Close,
-}
-
-impl Until {
-    fn from(at: DateTime<Utc>, horizon: Horizon) -> Self {
-        match horizon {
-            Horizon::After(seconds) => {
-                Self::Instant(at + TimeDelta::seconds(i64::from(seconds.get())))
-            }
-            Horizon::Close => Self::Close,
-        }
-    }
-
-    fn passed(self, now: DateTime<Utc>) -> bool {
-        match self {
-            Self::Instant(until) => until <= now,
-            Self::Close => false,
-        }
-    }
-}
-
-/// One name's open position: the shares entered, until when it is held, and whether it still tops up to them under
-/// the candidate that priced them, which it does only until the name's next read that does not renew it.
+/// One name's open position: the shares entered, and whether it still tops up to them under the candidate that priced
+/// them, which it does only until the name's next read that does not renew it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Opened {
     ToppingUp {
         shares: Shares,
         expected: Expected,
-        until: Until,
     },
     /// Keeping what the book holds on `side`, as after a read that did not renew it or in a run that resumed it.
     Keeping {
         shares: Shares,
         side: Side,
-        until: Until,
     },
 }
 
@@ -74,34 +44,27 @@ impl Opened {
         }
     }
 
-    fn until(&self) -> Until {
-        match self {
-            Self::ToppingUp { until, .. } | Self::Keeping { until, .. } => *until,
-        }
-    }
-
     /// The position kept rather than topped up.
     fn keeping(&self) -> Self {
         Self::Keeping {
             shares: self.shares(),
             side: self.side(),
-            until: self.until(),
         }
     }
 }
 
-/// One name's position held to its horizon as journaled, so a later run of the session keeps it until then.
+/// One name's open position as journaled, so a later run of the session keeps it; a record journaled while positions
+/// were held to a horizon carries an `until` this ignores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldToHorizon {
+pub struct HeldOpen {
     side: Side,
     shares: Shares,
-    until: Until,
 }
 
-/// Each name a strategy holds to its horizon.
+/// Each name a strategy holds open.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Held(BTreeMap<Symbol, HeldToHorizon>);
+pub struct Held(BTreeMap<Symbol, HeldOpen>);
 
 impl Held {
     pub fn is_empty(&self) -> bool {
@@ -188,11 +151,12 @@ pub enum Unentered {
     Refused,
 }
 
-/// Enters every priced candidate on a name the book does not hold on its side for `horizon`, keeps until then, and lets
-/// the name go flat after, so the solve and the whole delta's admission decide what trades; only a candidate admitted
-/// alone renews or adopts a held name. Every position this strategy neither opened nor resumed is wanted flat at the
-/// next decision, scored live so a priced solve may keep some of it: one a resumed session finds that no earlier run's
-/// `held` names, or one a fill made after its entry left `open`, as when an unresolved order fills late.
+/// Enters every priced candidate on a name the book does not hold on its side, forecast over `horizon`, and keeps it
+/// while the book holds it, so the solve and the whole delta's admission decide what trades, and a held name's live
+/// field, against its exit, how long it is held; only a candidate admitted alone renews or adopts a held name. Every
+/// position this strategy neither opened nor resumed is wanted flat at the next decision, scored live so a priced solve
+/// may keep it: one a resumed session finds that no earlier run's `held` names, or one a fill made after its entry left
+/// `open`, as when an unresolved order fills late.
 #[derive(Debug, Clone)]
 pub struct Forecasting {
     model: ForecastModel,
@@ -234,7 +198,7 @@ impl Forecasting {
         let Trigger::Read(read) = decision.trigger else {
             return decided;
         };
-        // A read that does not renew the name stops its top-up, keeping what the book holds until the horizon.
+        // A read that does not renew the name stops its top-up, keeping what the book holds.
         let decided = match self.open.get_mut(read.symbol()) {
             Some(opened) => {
                 *opened = opened.keeping();
@@ -251,7 +215,6 @@ impl Forecasting {
         };
         let floor = expected.priced().floor();
         let symbol = read.symbol().clone();
-        let until = Until::from(read.at(), self.horizon);
         let on_side = OnSide::of(
             decision.book,
             &symbol,
@@ -261,11 +224,7 @@ impl Forecasting {
         let licence = match (expected.clone().admit(), on_side) {
             // Only a holding the book has renews, topping up to the entered size under the fresh admission.
             (Ok(_), OnSide::Opened(shares)) => {
-                let opened = Opened::ToppingUp {
-                    shares,
-                    expected,
-                    until,
-                };
+                let opened = Opened::ToppingUp { shares, expected };
                 let renewed = held_want(decided, decision.book, &symbol, &opened);
                 self.open.insert(symbol, opened);
                 return renewed.priced(floor);
@@ -321,11 +280,7 @@ impl Forecasting {
             .enter(decision.book, symbol.clone(), shares, expected.clone())
         {
             Ok(entered) => {
-                let opened = Opened::ToppingUp {
-                    shares,
-                    expected,
-                    until,
-                };
+                let opened = Opened::ToppingUp { shares, expected };
                 // An entry only the delta licenses leaves a resting admitted entry on its side as it is.
                 match licence {
                     Licence::Alone | Licence::Delta => {
@@ -348,10 +303,8 @@ impl Forecasting {
 
 impl Decide for Forecasting {
     fn decide(&mut self, decision: Decision<'_>, cost: &CostModel) -> Decided {
-        let now = decision.trigger.at();
-        self.open.retain(|_, opened| !opened.until().passed(now));
         // Each open name the book holds on its side wants the size it entered while topping up, so a roll into it never
-        // shrinks it, and what the book holds after; a name no longer open, or never opened, goes flat.
+        // shrinks it, and what the book holds after; a name never opened goes flat.
         let kept = self
             .open
             .iter()
@@ -367,7 +320,7 @@ impl Decide for Forecasting {
             .fold(decided, |decided, symbol| {
                 decided.rescored(decision.book, symbol, |held| {
                     let read = decision.held.get(symbol)?;
-                    forecast_along(&self.model, read, held, &mut self.buffer)
+                    forecast_along(&self.model, cost, read, held, &mut self.buffer)
                         .map_err(Unscored::Declined)
                 })
             });
@@ -392,10 +345,9 @@ impl Decide for Forecasting {
             self.open
                 .iter()
                 .map(|(symbol, opened)| {
-                    let held = HeldToHorizon {
+                    let held = HeldOpen {
                         side: opened.side(),
                         shares: opened.shares(),
-                        until: opened.until(),
                     };
                     (symbol.clone(), held)
                 })
@@ -403,14 +355,13 @@ impl Decide for Forecasting {
         )
     }
 
-    /// Keeps each name `held` names to its horizon, as an earlier run of the session held it, without topping it up
-    /// until a read renews it; a name already open is left as it is.
+    /// Keeps each name `held` names, as an earlier run of the session held it, without topping it up until a read
+    /// renews it; a name already open is left as it is.
     fn resume(&mut self, held: &Held) {
         for (symbol, held) in &held.0 {
             self.open.entry(symbol.clone()).or_insert(Opened::Keeping {
                 shares: held.shares,
                 side: held.side,
-                until: held.until,
             });
         }
     }
@@ -545,10 +496,10 @@ mod tests {
         assert_eq!(strategy.unentered().total(), 1);
     }
 
-    /// An entry is held at the size it entered until its horizon passes, renewed by a later admission on its side,
-    /// and wanted flat once the horizon passes.
+    /// An entry is held at the size it entered, renewed by a later admission on its side, and still held past its
+    /// horizon, which sets only what the model forecasts over.
     #[test]
-    fn test_a_position_is_held_to_its_horizon_then_wanted_flat() {
+    fn test_a_position_is_kept_past_its_horizon() {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
         let held = book(&[("AAA", 99_900_099)]);
@@ -560,23 +511,29 @@ mod tests {
         on_read(&mut strategy, &held, "AAA", 30, 1.0);
         let renewed = on_read(&mut strategy, &held, "BBB", 80, 0.0);
         assert!(renewed.wants().contains_key(&symbol("AAA")));
-        let expired = on_read(&mut strategy, &held, "BBB", 90, 0.0);
-        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0));
-        assert!(expired.target().holdings().is_empty());
+        let past = on_read(&mut strategy, &held, "BBB", 600, 0.0);
+        assert!(matches!(
+            past.wants()[&symbol("AAA")],
+            Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
+        ));
+        assert_eq!(
+            past.target().holdings().keys().collect::<Vec<_>>(),
+            [&symbol("AAA")]
+        );
     }
 
-    /// A read inside the floor on a held name renews nothing, so the name is still let go at its first horizon, where an
-    /// admitted read at the same instant would have held it to 90.
+    /// A read inside the floor on a held name renews nothing, so it stops the name's top-up and keeps what the book
+    /// holds.
     #[test]
-    fn test_an_inside_floor_read_does_not_extend_a_held_horizon() {
+    fn test_an_inside_floor_read_keeps_a_held_name() {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
         let held = book(&[("AAA", 99_900_099)]);
         let inside = on_read(&mut strategy, &held, "AAA", 30, 0.1);
         assert_eq!(inside.wants()[&symbol("AAA")], unoffered(99_900_099));
         assert_eq!(inside.tally().floor().unwrap().candidates().get(), 1);
-        let expired = on_read(&mut strategy, &held, "BBB", 61, 0.0);
-        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0));
+        let later = on_read(&mut strategy, &held, "BBB", 61, 0.0);
+        assert_eq!(later.wants()[&symbol("AAA")], unoffered(99_900_099));
     }
 
     /// A read inside the floor on a name the book holds but the strategy never opened adopts nothing: the name is still
@@ -594,9 +551,9 @@ mod tests {
     }
 
     /// A read inside the floor on a name whose admitted entry is still resting leaves that entry's record alone, so a
-    /// late fill is kept to the admitted horizon and let go there, never held to one no admission set.
+    /// late fill is kept as the admission opened it.
     #[test]
-    fn test_an_inside_floor_read_leaves_a_resting_admitted_entry_s_horizon() {
+    fn test_an_inside_floor_read_leaves_a_resting_admitted_entry_open() {
         let mut strategy = forecasting();
         on_read(&mut strategy, &book(&[]), "AAA", 0, 1.0);
         let inside = on_read(&mut strategy, &book(&[]), "AAA", 30, 0.1);
@@ -607,20 +564,16 @@ mod tests {
         let filled = book(&[("AAA", 99_900_099)]);
         let kept = on_read(&mut strategy, &filled, "BBB", 40, 0.0);
         assert_eq!(kept.wants()[&symbol("AAA")], unoffered(99_900_099));
-        let entered_at = read("AAA", 0, 1.0).at();
         assert_eq!(
             strategy.held(),
             Held(BTreeMap::from([(
                 symbol("AAA"),
-                HeldToHorizon {
+                HeldOpen {
                     side: Side::Buy,
                     shares: Shares::from_units(99_900_099),
-                    until: Until::Instant(entered_at + TimeDelta::seconds(60)),
                 }
             )]))
         );
-        let expired = on_read(&mut strategy, &filled, "BBB", 60, 0.0);
-        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0), "{expired:?}");
     }
 
     /// An inside-floor buy against a short is refused by the book, which counts the read once, as declined, and never
@@ -696,36 +649,39 @@ mod tests {
         };
         let flat = Holding::Long(Shares::default());
         let per_share = |millionths| PerShare::from_millionths(millionths).unwrap();
-        let toward = scored(0.5);
-        assert_eq!(
-            toward.wants()[&symbol("AAA")],
+        let field = |decided: &Decided| match &decided.wants()[&symbol("AAA")] {
             Want::Keep {
-                holding: flat,
-                rescore: Rescore::Priced(per_share(100_000)),
+                holding,
+                rescore: Rescore::Priced(field),
+            } if *holding == flat => *field,
+            other @ (Want::Keep { .. } | Want::Enter { .. } | Want::Exercise { .. }) => {
+                panic!("{other:?}")
             }
-        );
-        let against = scored(-0.5);
-        assert_eq!(
-            against.wants()[&symbol("AAA")],
-            Want::Keep {
-                holding: flat,
-                rescore: Rescore::Priced(per_share(-100_000)),
-            }
-        );
+        };
         let pull = |decided: &Decided| {
             Energy::of(decided, Couplings::Declared).fields()[&symbol("AAA")].pull()
         };
-        assert_eq!(pull(&toward), Pull::Kept(per_share(100_000)));
-        assert_eq!(pull(&against), Pull::Kept(PerShare::ZERO));
-        let still = scored(0.0);
+        let toward = scored(0.5);
+        assert_eq!(field(&toward).forecast(), per_share(100_000));
+        assert_eq!(field(&toward).reduction(), per_share(10_214));
         assert_eq!(
-            still.wants()[&symbol("AAA")],
-            Want::Keep {
-                holding: flat,
-                rescore: Rescore::Priced(PerShare::ZERO),
+            pull(&toward),
+            Pull::Kept {
+                value: per_share(100_000),
+                exit: per_share(10_214)
             }
         );
-        assert_eq!(pull(&still), Pull::Kept(PerShare::ZERO));
+        let against = scored(-0.5);
+        assert_eq!(field(&against).forecast(), per_share(-100_000));
+        assert_eq!(
+            pull(&against),
+            Pull::Kept {
+                value: per_share(-100_000),
+                exit: per_share(10_214)
+            }
+        );
+        let still = scored(0.0);
+        assert_eq!(field(&still).forecast(), PerShare::ZERO);
         let refusal = ReadRefusal::NoQuoteYet {
             symbol: symbol("AAA"),
         };
@@ -812,7 +768,7 @@ mod tests {
     }
 
     /// A partly filled entry tops up only until its name's next read; a declining read keeps what the book holds, then
-    /// and at every decision after, until the horizon.
+    /// and at every decision after, past the horizon.
     #[test]
     fn test_a_declining_read_stops_the_top_up_at_what_is_held() {
         let mut strategy = forecasting();
@@ -823,8 +779,8 @@ mod tests {
         assert_eq!(declined.wants()[&symbol("AAA")], held);
         let after = on_read(&mut strategy, &partial, "BBB", 2, 0.0);
         assert_eq!(after.wants()[&symbol("AAA")], held);
-        let expired = on_read(&mut strategy, &partial, "BBB", 61, 0.0);
-        assert_eq!(expired.wants()[&symbol("AAA")], unoffered(0));
+        let past = on_read(&mut strategy, &partial, "BBB", 61, 0.0);
+        assert_eq!(past.wants()[&symbol("AAA")], held);
     }
 
     /// A same-side admission while the entry is partly filled renews its licence at the fresh read's admission and
@@ -846,20 +802,25 @@ mod tests {
         assert_ne!(renewed, entered);
     }
 
-    /// A run resuming the session keeps what an earlier run held to its horizon, at what the book holds and without
-    /// topping it up, until a read renews it or the horizon passes, where a run that resumed nothing exits it at once;
-    /// what is held is journaled as written here.
+    /// A run resuming the session keeps what an earlier run held open, at what the book holds and without topping it
+    /// up until a read renews it, where a run that resumed nothing wants it flat; what is held is journaled as written
+    /// here, and a record journaled while positions were held to a horizon resumes the same.
     #[test]
-    fn test_a_resumed_run_keeps_what_an_earlier_run_held_to_its_horizon() {
+    fn test_a_resumed_run_keeps_what_an_earlier_run_held_open() {
         let mut earlier = forecasting();
         on_read(&mut earlier, &book(&[]), "AAA", 0, 1.0);
         let held = earlier.held();
         assert_eq!(
             serde_json::to_value(&held).unwrap(),
             serde_json::json!({
-                "AAA": {"side": "buy", "shares": 99_900_099, "until": {"instant": "2026-03-02T15:01:00Z"}}
+                "AAA": {"side": "buy", "shares": 99_900_099}
             })
         );
+        let horizoned: Held = serde_json::from_value(serde_json::json!({
+            "AAA": {"side": "buy", "shares": 99_900_099, "until": {"instant": "2026-03-02T15:01:00Z"}}
+        }))
+        .unwrap();
+        assert_eq!(horizoned, held);
         let partial = book(&[("AAA", 49_950_049)]);
         let mut resumed = forecasting();
         resumed.resume(&held);
@@ -876,10 +837,6 @@ mod tests {
                 Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(99_900_099))
             ),
             "{renewed:?}"
-        );
-        assert_eq!(
-            on_read(&mut resumed, &partial, "BBB", 101, 0.0).wants()[&symbol("AAA")],
-            unoffered(0)
         );
         assert_eq!(
             on_read(&mut forecasting(), &partial, "BBB", 30, 0.0).wants()[&symbol("AAA")],

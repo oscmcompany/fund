@@ -568,6 +568,11 @@ pub enum AdmissionRefusal {
 }
 
 impl PricedCost {
+    #[cfg(test)]
+    pub(crate) fn of(point: PerShare, floor: PerShare) -> Self {
+        Self { point, floor }
+    }
+
     pub fn point(self) -> PerShare {
         self.point
     }

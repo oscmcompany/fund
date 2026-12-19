@@ -51,7 +51,7 @@ impl ResumedMarkout {
 }
 
 /// What a run carries into a session from the records its earlier runs journaled there: what the strategy last held
-/// to its horizons, the tally of what they admitted with the coverage it gives, and the markouts this run reads.
+/// open, the tally of what they admitted with the coverage it gives, and the markouts this run reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carried {
     horizons: HorizonsHeld,

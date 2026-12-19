@@ -18,8 +18,8 @@ use crate::common::risk::{DollarLimit, DollarLimitRefusal};
 use crate::common::strategy::{Decided, Holding, Rescore, Target, Want};
 use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, SessionDate};
 
-/// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says, as does each share
-/// past it that a kept name's book holds; any other share past `wanted` or on the other side is worth nothing.
+/// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says, while a kept name's
+/// field pulls on every share from flat to what the book holds; any other share is worth nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field {
     wanted: Holding,
@@ -34,9 +34,10 @@ pub enum Pull {
     /// Wanted at its holding with no price on it, as an unscored keep, a paper exercise or a nearest target's holding
     /// is, so a priced solve holds it as fixed exposure rather than read it as worth nothing.
     Held,
-    /// A keep scored live: each share the book holds past its holding is worth this, with no transition, so a priced
-    /// solve may decline a reduction that raises the book's energy.
-    Kept(PerShare),
+    /// A held name scored live: each share the book holds is worth `value`, negative when the forecast is against it,
+    /// and each share sold costs `exit`, the exit's priced cost and its error, so the name goes only once its field
+    /// clears that, the mirror of an entry's admission.
+    Kept { value: PerShare, exit: PerShare },
 }
 
 impl Field {
@@ -425,8 +426,8 @@ pub struct Energy {
 }
 
 impl Energy {
-    /// The energy `terms` assemble: one field and at most one transition per name, every transition on a field, values
-    /// and costs nonnegative, and couplings declared exactly once and covering every field when priced.
+    /// The energy `terms` assemble: one field and at most one transition per name, every transition on a field, an
+    /// entry's value and every cost nonnegative, and couplings declared exactly once, covering every field when priced.
     pub fn assemble(terms: impl IntoIterator<Item = Term>) -> Result<Self, AssemblyRefusal> {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
@@ -435,10 +436,12 @@ impl Energy {
             match term {
                 Term::Field { symbol, field } => {
                     match field.pull {
-                        Pull::Priced(value) | Pull::Kept(value) if value < PerShare::ZERO => {
+                        Pull::Priced(value) | Pull::Kept { exit: value, .. }
+                            if value < PerShare::ZERO =>
+                        {
                             return Err(AssemblyRefusal::Negative { symbol, value });
                         }
-                        Pull::Priced(_) | Pull::Kept(_) | Pull::Held => {}
+                        Pull::Priced(_) | Pull::Kept { .. } | Pull::Held => {}
                     }
                     if fields.insert(symbol.clone(), field).is_some() {
                         return Err(AssemblyRefusal::TwoFields { symbol });
@@ -493,19 +496,22 @@ impl Energy {
 
     /// The energy a live decision's wants set under `couplings`: a priced entry's field is its forecast net of
     /// the exit's priced cost and its transition the entry's priced cost plus the cost's error, so the field clears the
-    /// transition exactly when the net clears the floor; a keep scored live is kept at its forecast along its holding,
-    /// whose exit is paid whether it is sold now or later, and an unscored keep or a paper exercise held at its holding,
-    /// with no transition. A rebate, a loss or a forecast that would make a field or a transition negative is held at
-    /// zero, which keeps that order.
+    /// transition exactly when the net clears the floor; a held name scored live is kept at its forecast along its
+    /// holding, whose exit is paid whether it is sold now or later, selling only past the exit's cost and error; and an
+    /// unscored keep or a paper exercise is held at its holding, with no transition. A rebate or a loss that would make
+    /// an entry's field or any cost negative is held at zero, which keeps that order.
     pub fn of(decided: &Decided, couplings: Couplings) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
             let pull = match want {
                 Want::Keep {
-                    rescore: Rescore::Priced(value),
+                    rescore: Rescore::Priced(field),
                     ..
-                } => Pull::Kept((*value).max(PerShare::ZERO)),
+                } => Pull::Kept {
+                    value: field.forecast(),
+                    exit: field.reduction().max(PerShare::ZERO),
+                },
                 Want::Keep {
                     rescore: Rescore::Unscored(_),
                     ..
@@ -568,11 +574,13 @@ impl Energy {
             .unwrap_or(PerShare::ZERO)
     }
 
-    /// Whether `symbol` is taken to its room's end: no field, a held or kept one, or a priced one strictly above its
-    /// transition, as `PricedCost::admit` admits a net strictly above its floor.
+    /// Whether `symbol` is taken to its room's end: no field, a held one, a priced one strictly above its transition,
+    /// as `PricedCost::admit` admits a net strictly above its floor, or a kept one whose loss falls short of strictly
+    /// clearing its exit.
     pub fn clears(&self, symbol: &Symbol) -> bool {
         match self.fields.get(symbol).map(Field::pull) {
-            None | Some(Pull::Held | Pull::Kept(_)) => true,
+            None | Some(Pull::Held) => true,
+            Some(Pull::Kept { value, exit }) => value.negated() <= exit,
             Some(Pull::Priced(value)) => self
                 .transitions
                 .get(symbol)
@@ -584,7 +592,7 @@ impl Energy {
         &self.couplings
     }
 
-    /// The holdings the fields want, which no solve exceeds save a kept name's, up to what the book holds.
+    /// The holdings the fields want, which no solve exceeds save a kept name's, which may stay at what the book holds.
     pub fn wanted(&self) -> Target {
         Target::new(
             self.fields
@@ -623,10 +631,13 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub fn kept(wanted: Holding, value: i64) -> Field {
+    pub fn kept(wanted: Holding, value: i64, exit: i64) -> Field {
         Field {
             wanted,
-            pull: Pull::Kept(PerShare::from_millionths(value).unwrap()),
+            pull: Pull::Kept {
+                value: PerShare::from_millionths(value).unwrap(),
+                exit: PerShare::from_millionths(exit).unwrap(),
+            },
         }
     }
 }
@@ -723,7 +734,27 @@ mod tests {
                 value: per_share(-1)
             })
         );
-        for pull in [Pull::Priced(per_share(-2)), Pull::Kept(per_share(-2))] {
+        let negative = Pull::Kept {
+            value: per_share(-2),
+            exit: per_share(1),
+        };
+        let kept = Energy::assemble([
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: Field {
+                    wanted: long(1),
+                    pull: negative,
+                },
+            },
+            terms[2].clone(),
+        ])
+        .unwrap();
+        assert_eq!(kept.fields()[&symbol("AAA")].pull(), negative);
+        let negative_exit = Pull::Kept {
+            value: per_share(1),
+            exit: per_share(-2),
+        };
+        for pull in [Pull::Priced(per_share(-2)), negative_exit] {
             assert_eq!(
                 Energy::assemble([
                     Term::Field {

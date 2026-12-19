@@ -259,7 +259,7 @@ pub struct Session<D: Decide> {
     viability: ViabilityTally,
     /// What the session's earlier runs priced and admitted, as `resume` carried their journaled tallies in.
     carried: ViabilityTally,
-    /// What the strategy held to its horizons as last journaled, journaled again only once it changes.
+    /// What the strategy held open as last journaled, journaled again only once it changes.
     held_journaled: HorizonsHeld,
     /// This run's tally as last journaled, journaled again only once it changes.
     tally_journaled: ViabilityTally,
@@ -403,7 +403,7 @@ impl<D: Decide> Session<D> {
     }
 
     /// Carries in what the session's earlier runs left, as `carried` folded it from their records: the strategy keeps
-    /// what they held to its horizons, the viability reading adds their tally, and the fold reads their markouts left
+    /// what they held open, the viability reading adds their tally, and the fold reads their markouts left
     /// unread. Assumes the session has folded nothing yet, so each markout is queued ahead of the fold's clock.
     pub fn resume(&mut self, carried: Carried) {
         let (horizons, tally, markouts) = carried.into_parts();
@@ -439,7 +439,7 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Journals that the strategy holds nothing to its horizons once a flatten closed the book, since no decision
+    /// Journals that the strategy holds nothing open once a flatten closed the book, since no decision
     /// follows to journal it; a refused write is logged.
     fn journal_flattened_held(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
         let held = HorizonsHeld::default();
@@ -452,7 +452,7 @@ impl<D: Decide> Session<D> {
         }
     }
 
-    /// Journals what the strategy holds to its horizons once it differs from what was last journaled; a refused write
+    /// Journals what the strategy holds open once it differs from what was last journaled; a refused write
     /// is logged and tried again at the next decision.
     fn journal_held(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
         let held = self.strategy.horizons_held();
@@ -1596,7 +1596,7 @@ mod tests {
     }
 
     /// A run restarted within the session carries what the stopped run journaled: it keeps the position that run held
-    /// to its horizon rather than selling it at its first decision, as a run carrying nothing does, adds that run's
+    /// open rather than selling it at its first decision, as a run carrying nothing does, adds that run's
     /// tally to its own, and reads the markout that run ended unread once the fold passes it.
     #[tokio::test(start_paused = true)]
     async fn test_a_restart_resumes_an_open_horizon_position_and_a_pending_markout() {
@@ -2621,8 +2621,11 @@ mod tests {
     /// Each name a decision was offered a read of, or why not.
     type OfferedReads = Vec<(Symbol, Result<(), Unscored>)>;
 
-    /// Wants nothing, recording what each decision offered it of AAA and SPY.
-    struct Offered(std::sync::Arc<std::sync::Mutex<OfferedReads>>);
+    /// Wants nothing, forecasting over its horizon, recording what each decision offered it of AAA and SPY.
+    struct Offered(
+        std::sync::Arc<std::sync::Mutex<OfferedReads>>,
+        Option<Horizon>,
+    );
 
     impl Decide for Offered {
         fn decide(&mut self, decision: Decision<'_>, _: &CostModel) -> Decided {
@@ -2635,13 +2638,16 @@ mod tests {
         }
 
         fn horizon(&self, _: &MarketState) -> Option<Horizon> {
-            None
+            self.1
         }
     }
 
-    /// What a decision at 14:10:01 holding AAA was offered of AAA and SPY, with an AAA quote stamped `quoted` folded
-    /// first, or none.
-    async fn offered_with(quoted: Option<&str>) -> OfferedReads {
+    /// What a decision at 14:10:01 holding AAA, forecasting over `horizon`, was offered of AAA and SPY, with each of
+    /// `quoted`'s names quoted at its stamp folded first, and the quote ages it journaled.
+    async fn offered_with(
+        quoted: &[(&str, &str)],
+        horizon: Option<Horizon>,
+    ) -> (OfferedReads, serde_json::Value) {
         use crate::common::fold::event::{QuoteSides, QuoteUpdate};
         let aaa = Symbol::new("AAA").unwrap();
         let book = Book::reported(
@@ -2650,24 +2656,27 @@ mod tests {
         );
         let offered = std::sync::Arc::default();
         let mut session = session_watching(
-            Offered(std::sync::Arc::clone(&offered)),
+            Offered(std::sync::Arc::clone(&offered), horizon),
             book.clone(),
             &[("SPY", 700_000_000), ("AAA", 10_000_000)],
         );
-        if let Some(quoted) = quoted {
+        for (raw, quoted) in quoted {
             let sides = QuoteSides::of(
                 Some(Price::from_ticks(9_990_000).unwrap()),
                 Some(Price::from_ticks(10_010_000).unwrap()),
                 Shares::whole(100).unwrap(),
                 Shares::whole(100).unwrap(),
             );
-            let update = QuoteUpdate::new(aaa, at(quoted), at(quoted), sides).unwrap();
+            let symbol = Symbol::new(raw).unwrap();
+            let update = QuoteUpdate::new(symbol, at(quoted), at(quoted), sides).unwrap();
             let event = live::keyed(crate::common::fold::FoldEvent::Quote(update));
             session.receive(at(quoted), [Streamed::Events(vec![event])]);
             session.tick(at(quoted) + TimeDelta::seconds(5));
         }
-        decided_couplings(session, None, &Filling::new(10_000_000, book)).await;
-        offered.lock().unwrap().clone()
+        let decided = decided_couplings(session, None, &Filling::new(10_000_000, book)).await;
+        let ages = decided[0]["held_quote_ages"].clone();
+        let offered = offered.lock().unwrap().clone();
+        (offered, ages)
     }
 
     /// A decision is offered a read of each name the book holds from the live fold, and of no name it does not hold: a
@@ -2677,16 +2686,17 @@ mod tests {
     async fn test_a_decision_is_offered_a_read_of_each_held_name() {
         let aaa = Symbol::new("AAA").unwrap();
         let unheld = (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered));
+        let offered = async |quoted: &[(&str, &str)]| offered_with(quoted, None).await.0;
         assert_eq!(
-            offered_with(Some("14:10:01.200")).await,
+            offered(&[("AAA", "14:10:01.200")]).await,
             [(aaa.clone(), Ok(())), unheld.clone()]
         );
         assert_eq!(
-            offered_with(Some("14:10:00.500")).await,
+            offered(&[("AAA", "14:10:00.500")]).await,
             [(aaa.clone(), Ok(())), unheld.clone()]
         );
         assert_eq!(
-            offered_with(None).await,
+            offered(&[]).await,
             [
                 (
                     aaa.clone(),
@@ -2698,7 +2708,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            offered_with(Some("14:09:00")).await,
+            offered(&[("AAA", "14:09:00")]).await,
             [
                 (
                     aaa,
@@ -2710,6 +2720,40 @@ mod tests {
                 unheld,
             ]
         );
+    }
+
+    /// On a fold that is current, a held name whose own quote is older than the horizon its strategy forecasts over is
+    /// refused as aged, and kept within it; each decision journals the held name's quote age either way, and none for a
+    /// name refused before its quote was read.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_held_quote_older_than_the_horizon_is_aged() {
+        let aaa = Symbol::new("AAA").unwrap();
+        let unheld = (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered));
+        let quoted = [("AAA", "14:09:00"), ("SPY", "14:10:00.500")];
+        let after = |seconds| Some(Horizon::After(std::num::NonZeroU32::new(seconds).unwrap()));
+        let (aged, ages) = offered_with(&quoted, after(60)).await;
+        assert_eq!(
+            aged,
+            [
+                (
+                    aaa.clone(),
+                    Err(Unscored::Aged {
+                        age: TimeDelta::seconds(61),
+                        horizon: TimeDelta::seconds(60),
+                    })
+                ),
+                unheld.clone(),
+            ]
+        );
+        let journaled = serde_json::json!({"AAA": {"microseconds": 61_000_000}});
+        assert_eq!(ages, journaled);
+        let (within, ages) = offered_with(&quoted, after(120)).await;
+        assert_eq!(within, [(aaa.clone(), Ok(())), unheld.clone()]);
+        assert_eq!(ages, journaled);
+        let (to_close, _) = offered_with(&quoted, Some(Horizon::Close)).await;
+        assert_eq!(to_close, [(aaa, Ok(())), unheld]);
+        let (_, unread) = offered_with(&[], after(60)).await;
+        assert_eq!(unread, serde_json::json!({}));
     }
 
     /// A read deciding an admitted entry in AAA beside a candidate in BBB inside its own floor, the two moving opposite
