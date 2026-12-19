@@ -748,6 +748,7 @@ mod tests {
     use crate::common::decision::fixtures::cost;
     use crate::common::drift::Forecast;
     use crate::common::energy::{IndexSharpe, SharpeHundredths};
+    use crate::common::fold::ReadRefusal;
     use crate::common::fold::timing::Horizon;
     use crate::common::guard::{Shortability, Tradability, TradabilityRead};
     use crate::common::journal::{ReadLine, Record, RunId, read};
@@ -764,7 +765,9 @@ mod tests {
         OrderEnding, OrderExecution, OrderReport, OrderRequest, OrderStatus,
     };
     use crate::common::replay::{FillModel, Replay, Replayer};
-    use crate::common::strategy::{Decided, Decision, Exercised, Strategy, Target, Trigger};
+    use crate::common::strategy::{
+        Decided, Decision, Exercised, Strategy, Target, Trigger, Unscored,
+    };
     use crate::common::time::SessionRange;
     use crate::common::time::calendar::TradingSession;
     use crate::common::viability::Coverage;
@@ -2613,6 +2616,100 @@ mod tests {
         fn horizon(&self, _: &MarketState) -> Option<Horizon> {
             None
         }
+    }
+
+    /// Each name a decision was offered a read of, or why not.
+    type OfferedReads = Vec<(Symbol, Result<(), Unscored>)>;
+
+    /// Wants nothing, recording what each decision offered it of AAA and SPY.
+    struct Offered(std::sync::Arc<std::sync::Mutex<OfferedReads>>);
+
+    impl Decide for Offered {
+        fn decide(&mut self, decision: Decision<'_>, _: &CostModel) -> Decided {
+            for raw in ["AAA", "SPY"] {
+                let symbol = Symbol::new(raw).unwrap();
+                let offered = decision.held.get(&symbol).map(|_| ());
+                self.0.lock().unwrap().push((symbol, offered));
+            }
+            Decided::flat()
+        }
+
+        fn horizon(&self, _: &MarketState) -> Option<Horizon> {
+            None
+        }
+    }
+
+    /// What a decision at 14:10:01 holding AAA was offered of AAA and SPY, with an AAA quote stamped `quoted` folded
+    /// first, or none.
+    async fn offered_with(quoted: Option<&str>) -> OfferedReads {
+        use crate::common::fold::event::{QuoteSides, QuoteUpdate};
+        let aaa = Symbol::new("AAA").unwrap();
+        let book = Book::reported(
+            Cash::from_units(10_000 * DOLLAR),
+            [(aaa.clone(), Position::from_units(100_000_000))],
+        );
+        let offered = std::sync::Arc::default();
+        let mut session = session_watching(
+            Offered(std::sync::Arc::clone(&offered)),
+            book.clone(),
+            &[("SPY", 700_000_000), ("AAA", 10_000_000)],
+        );
+        if let Some(quoted) = quoted {
+            let sides = QuoteSides::of(
+                Some(Price::from_ticks(9_990_000).unwrap()),
+                Some(Price::from_ticks(10_010_000).unwrap()),
+                Shares::whole(100).unwrap(),
+                Shares::whole(100).unwrap(),
+            );
+            let update = QuoteUpdate::new(aaa, at(quoted), at(quoted), sides).unwrap();
+            let event = live::keyed(crate::common::fold::FoldEvent::Quote(update));
+            session.receive(at(quoted), [Streamed::Events(vec![event])]);
+            session.tick(at(quoted) + TimeDelta::seconds(5));
+        }
+        decided_couplings(session, None, &Filling::new(10_000_000, book)).await;
+        offered.lock().unwrap().clone()
+    }
+
+    /// A decision is offered a read of each name the book holds from the live fold, and of no name it does not hold: a
+    /// read taken when a quote stamped past the decision's clock, or a moment behind it, is folded, the fold's cause when
+    /// it has folded none, and stale when the fold trails the decision past the bound a triggering read is decided within.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_decision_is_offered_a_read_of_each_held_name() {
+        let aaa = Symbol::new("AAA").unwrap();
+        let unheld = (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered));
+        assert_eq!(
+            offered_with(Some("14:10:01.200")).await,
+            [(aaa.clone(), Ok(())), unheld.clone()]
+        );
+        assert_eq!(
+            offered_with(Some("14:10:00.500")).await,
+            [(aaa.clone(), Ok(())), unheld.clone()]
+        );
+        assert_eq!(
+            offered_with(None).await,
+            [
+                (
+                    aaa.clone(),
+                    Err(Unscored::Unread(ReadRefusal::NoQuoteYet {
+                        symbol: aaa.clone()
+                    }))
+                ),
+                unheld.clone(),
+            ]
+        );
+        assert_eq!(
+            offered_with(Some("14:09:00")).await,
+            [
+                (
+                    aaa,
+                    Err(Unscored::Stale {
+                        lag: TimeDelta::seconds(61),
+                        bound: TimeDelta::milliseconds(1_500),
+                    })
+                ),
+                unheld,
+            ]
+        );
     }
 
     /// A read deciding an admitted entry in AAA beside a candidate in BBB inside its own floor, the two moving opposite

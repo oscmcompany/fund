@@ -325,7 +325,7 @@ fn test_admitted_and_paper_hold_only_private_fields() {
 }
 
 /// Every want but a keep carries the priced candidate the whole delta's admission reads, or the paper attestation, for
-/// the exposure it adds.
+/// the exposure it adds; a keep carries only its live field, which licenses nothing.
 #[test]
 fn test_every_want_that_adds_exposure_carries_its_licence() {
     let strategy = source("common/strategy.rs");
@@ -354,7 +354,10 @@ fn test_every_want_that_adds_exposure_carries_its_licence() {
     assert_eq!(
         licences,
         [
-            ("Keep".to_string(), vec!["Holding".to_string()]),
+            (
+                "Keep".to_string(),
+                vec!["Holding".to_string(), "Rescore".to_string()]
+            ),
             (
                 "Enter".to_string(),
                 vec!["Holding".to_string(), "Expected".to_string()]

@@ -32,7 +32,9 @@ use crate::common::risk::{
 };
 use crate::common::solver::Solver;
 use crate::common::standing::HaltCause;
-use crate::common::strategy::{Decide, Decided, Decision, Trigger, Want, orders, solve_licensed};
+use crate::common::strategy::{
+    Decide, Decided, Decision, HeldReads, Trigger, Unscored, Want, orders, solve_licensed,
+};
 use crate::execution::{
     CachedTradability, OrderOutcome, ReconcileFailure, Reconciliation, execute, read_fills_once,
     reconcile_and_close,
@@ -214,12 +216,26 @@ impl<D: Decide> Session<D> {
         let started = Instant::now();
         // Read before deciding, so its fills mark out at the horizon this decision forecast over.
         let forecast = self.strategy.horizon(&self.state);
+        let fold = self.live.fold();
+        // Quotes are stamped by the exchange, whose clock may run past ours, so a held read is taken no earlier than the fold.
+        let at = fold.folded_through().map_or(now, |folded| folded.max(now));
+        // A held read rests on the fold, so it is stale as a triggering read is when the fold trails the decision.
+        let (lag, bound) = (
+            fold.folded_through()
+                .map_or(TimeDelta::zero(), |folded| now - folded),
+            self.live.stale_after(),
+        );
+        let held = HeldReads::new(self.book.positions().keys(), |symbol| match lag > bound {
+            true => Err(Unscored::Stale { lag, bound }),
+            false => fold.read_gated(symbol, at).map_err(Unscored::Unread),
+        });
         let decided = self.strategy.decide(
             Decision {
                 state: &self.state,
                 book: &self.book,
                 trigger,
                 couplings: &self.couplings,
+                held: &held,
             },
             &self.cost,
         );
@@ -725,7 +741,7 @@ fn entry_spreads(
                 Want::Exercise { .. } => {
                     measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
                 }
-                Want::Keep(_) => return None,
+                Want::Keep { .. } => return None,
             };
             Some((symbol.clone(), spread))
         })

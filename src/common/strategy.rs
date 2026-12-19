@@ -11,13 +11,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
-use crate::common::cost::PerShare;
 use crate::common::cost::admission::{
     AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, Expected, admit_delta,
 };
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::cost::{PerShare, PerShareRefusal};
 use crate::common::couplings::CouplingsSource;
+use crate::common::decision::Declined;
 use crate::common::drift::Forecast;
+use crate::common::fold::ReadRefusal;
 use crate::common::fold::read::Read;
 use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
@@ -48,6 +50,35 @@ pub struct Decision<'a> {
     pub book: &'a Book,
     pub trigger: Trigger<'a>,
     pub couplings: &'a CouplingsSource,
+    pub held: &'a HeldReads,
+}
+
+/// A read of each name the book holds at the decision's instant, or why none was taken, so a kept name is scored live.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeldReads(BTreeMap<Symbol, Result<Read, Unscored>>);
+
+impl HeldReads {
+    /// Each of `symbols` read by `read`.
+    pub fn new<'a>(
+        symbols: impl IntoIterator<Item = &'a Symbol>,
+        read: impl Fn(&Symbol) -> Result<Read, Unscored>,
+    ) -> Self {
+        Self(
+            symbols
+                .into_iter()
+                .map(|symbol| (symbol.clone(), read(symbol)))
+                .collect(),
+        )
+    }
+
+    /// `symbol`'s read, or why it has none.
+    pub fn get(&self, symbol: &Symbol) -> Result<&Read, Unscored> {
+        match self.0.get(symbol) {
+            Some(Ok(read)) => Ok(read),
+            Some(Err(unscored)) => Err(unscored.clone()),
+            None => Err(Unscored::Unoffered),
+        }
+    }
 }
 
 /// What woke a live decision.
@@ -128,10 +159,11 @@ impl<S: Strategy> Decide for Exercised<S> {
 }
 
 /// One name's live want and what licenses any exposure it adds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Want {
-    /// No more than the book holds on that side: keeping or reducing needs no licence.
-    Keep(Holding),
+    /// No more than the book holds on that side, which needs no licence, and the name's live field should a priced solve
+    /// weigh keeping more of it, up to what the book holds.
+    Keep { holding: Holding, rescore: Rescore },
     /// Exposure priced by its candidate, which the whole delta's admission licenses or refuses.
     Enter {
         holding: Holding,
@@ -144,9 +176,18 @@ pub enum Want {
 impl Want {
     pub fn holding(&self) -> Holding {
         match self {
-            Self::Keep(holding) | Self::Enter { holding, .. } | Self::Exercise { holding, .. } => {
-                *holding
-            }
+            Self::Keep { holding, .. }
+            | Self::Enter { holding, .. }
+            | Self::Exercise { holding, .. } => *holding,
+        }
+    }
+
+    /// The live field a want sets a name held on `held`: a keep's own, and an entry's forecast; an exercise has none.
+    fn rescore(&self, held: Side) -> Option<Rescore> {
+        match self {
+            Self::Keep { rescore, .. } => Some(rescore.clone()),
+            Self::Enter { expected, .. } => Some(Rescore::of_entry(expected, held)),
+            Self::Exercise { .. } => None,
         }
     }
 
@@ -154,7 +195,7 @@ impl Want {
     fn licence(&self, side: Side) -> Option<Licence> {
         let on_side = |holding: &Holding| holding_side(*holding) == Some(side);
         match self {
-            Self::Keep(_) => None,
+            Self::Keep { .. } => None,
             Self::Enter { holding, expected } => {
                 on_side(holding).then(|| Licence::Priced(expected.clone()))
             }
@@ -163,11 +204,61 @@ impl Want {
     }
 }
 
+/// A kept name's live field: its forecast per share along the side the book holds it, a forecast against it negative,
+/// with no cost netted, since a kept share pays its exit whether sold now or later; or why it was not scored.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rescore {
+    Priced(PerShare),
+    Unscored(Unscored),
+}
+
+impl Rescore {
+    /// The forecast `expected` priced, along a holding on `held`: its edge with the entry's cost added back, negated when
+    /// it priced the other side.
+    fn of_entry(expected: &Expected, held: Side) -> Self {
+        match expected.edge().plus(expected.entry()) {
+            Ok(forecast) if expected.side() == held => Self::Priced(forecast),
+            Ok(forecast) => Self::Priced(forecast.negated()),
+            Err(refusal) => Self::Unscored(Unscored::OutOfRange(refusal)),
+        }
+    }
+}
+
+/// Why a kept name carries no live field.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum Unscored {
+    /// The strategy forecasts nothing, so it keeps a name with no field of its own.
+    #[error("the strategy forecasts nothing")]
+    Unforecast,
+    /// No read of the name was offered to the decision.
+    #[error("no read was offered")]
+    Unoffered,
+    #[error(transparent)]
+    Unread(ReadRefusal),
+    /// The fold trailed the decision by `lag`, past the `bound` a triggering read is decided within.
+    #[error("the fold trailed the decision by {lag}, past {bound}")]
+    Stale { lag: TimeDelta, bound: TimeDelta },
+    #[error(transparent)]
+    Declined(Declined),
+    /// An entry's forecast, rebuilt from its edge and entry cost, lay out of range.
+    #[error(transparent)]
+    OutOfRange(PerShareRefusal),
+}
+
 /// What lets a want add exposure.
 #[derive(Debug, Clone)]
 enum Licence {
     Priced(Expected),
     Paper(Paper),
+}
+
+/// The side a position sits on, `None` when flat.
+fn position_side(position: Position) -> Option<Side> {
+    match position.units().cmp(&0) {
+        Ordering::Greater => Some(Side::Buy),
+        Ordering::Less => Some(Side::Sell),
+        Ordering::Equal => None,
+    }
 }
 
 /// The side a holding sits on, `None` when flat.
@@ -193,7 +284,7 @@ pub enum EntryRefusal {
 
 /// The holdings a live decision wants, every exposure it adds licensed, and what it priced along the way; a name
 /// absent is wanted flat.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Decided {
     wants: BTreeMap<Symbol, Want>,
     tally: ViabilityTally,
@@ -210,7 +301,45 @@ impl Decided {
     /// Keeps `wanted` of `symbol`, capped to what `book` holds on that side, so a keep never raises exposure.
     pub fn keep(mut self, book: &Book, symbol: Symbol, wanted: Holding) -> Self {
         let kept = capped_to(book.position(&symbol), wanted);
-        self.wants.insert(symbol, Want::Keep(kept));
+        self.wants.insert(
+            symbol,
+            Want::Keep {
+                holding: kept,
+                rescore: Rescore::Unscored(Unscored::Unforecast),
+            },
+        );
+        self
+    }
+
+    /// Gives `symbol`, held by `book`, the live field `score` reads along the side it is held, keeping it at flat with that
+    /// field, or with why it has none, when nothing wants it; an entry, an exercise and a name the book does not hold are
+    /// left as they are.
+    pub fn rescored(
+        mut self,
+        book: &Book,
+        symbol: &Symbol,
+        score: impl FnOnce(Side) -> Result<PerShare, Unscored>,
+    ) -> Self {
+        let Some(held) = position_side(book.position(symbol)) else {
+            return self;
+        };
+        let rescore = match score(held) {
+            Ok(forecast) => Rescore::Priced(forecast),
+            Err(unscored) => Rescore::Unscored(unscored),
+        };
+        match self.wants.get_mut(symbol) {
+            Some(Want::Keep { rescore: kept, .. }) => *kept = rescore,
+            Some(Want::Enter { .. } | Want::Exercise { .. }) => {}
+            None => {
+                self.wants.insert(
+                    symbol.clone(),
+                    Want::Keep {
+                        holding: Holding::Long(Shares::default()),
+                        rescore,
+                    },
+                );
+            }
+        }
         self
     }
 
@@ -309,8 +438,8 @@ impl Decided {
         let mut cleared = self.clone();
         cleared.wants.retain(|_, want| match (clearing, want) {
             (Clearing::Alone, Want::Enter { expected, .. }) => expected.clone().admit().is_ok(),
-            (Clearing::Alone, Want::Keep(_) | Want::Exercise { .. })
-            | (Clearing::Jointly, Want::Enter { .. } | Want::Keep(_) | Want::Exercise { .. }) => {
+            (Clearing::Alone, Want::Keep { .. } | Want::Exercise { .. })
+            | (Clearing::Jointly, Want::Enter { .. } | Want::Keep { .. } | Want::Exercise { .. }) => {
                 true
             }
         });
@@ -368,8 +497,21 @@ pub fn roll_decided(
     let wants = symbols
         .into_iter()
         .filter_map(|symbol| {
-            let holding = *rolled.holdings().get(symbol)?;
             let held = book.position(symbol);
+            // The incoming decision's want sets the field when it has one, so an outgoing score never outlives it.
+            let rescore = position_side(held).and_then(|side| {
+                [to.wants.get(symbol), from.wants.get(symbol)]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|want| want.rescore(side))
+            });
+            // A roll's target drops a flat holding, but a flat keep still carries the field, or its cause, of what the
+            // book holds.
+            let holding = match (rolled.holdings().get(symbol), &rescore) {
+                (Some(holding), _) => *holding,
+                (None, Some(_)) => Holding::Long(Shares::default()),
+                (None, None) => return None,
+            };
             let raises = capped_to(held, holding) != holding;
             let licence = holding_side(holding).and_then(|side| {
                 [to.wants.get(symbol), from.wants.get(symbol)]
@@ -381,7 +523,10 @@ pub fn roll_decided(
             let want = match (raises, licence) {
                 (true, Some(Licence::Priced(expected))) => Want::Enter { holding, expected },
                 (true, Some(Licence::Paper(paper))) => Want::Exercise { holding, paper },
-                (true, None) | (false, Some(_) | None) => Want::Keep(capped_to(held, holding)),
+                (true, None) | (false, Some(_) | None) => Want::Keep {
+                    holding: capped_to(held, holding),
+                    rescore: rescore.unwrap_or(Rescore::Unscored(Unscored::Unforecast)),
+                },
             };
             Some((symbol.clone(), want))
         })
@@ -499,7 +644,7 @@ pub fn license(book: &Book, ground: &Target, decided: &Decided) -> Licensed {
             }) if holding_side(*holding) == Some(side) => {
                 paper = Some(*attested);
             }
-            Some(Want::Keep(_) | Want::Enter { .. } | Want::Exercise { .. }) | None => {
+            Some(Want::Keep { .. } | Want::Enter { .. } | Want::Exercise { .. }) | None => {
                 unwanted.get_or_insert_with(|| symbol.clone());
             }
         }
@@ -913,6 +1058,7 @@ mod tests {
         OpposesHolding, Order, Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol,
         Target, TimeDelta, Want, capped_to, orders, roll, roll_decided,
     };
+    use super::{PerShare, Rescore, Unscored};
     use crate::common::book::{Cash, Fill};
     use crate::common::cost::admission::Expected;
     use crate::common::market::{DollarVolume, Price};
@@ -1111,6 +1257,159 @@ mod tests {
         assert_eq!(licensed.target(), &ground);
     }
 
+    /// `raw`'s forecast at an imbalance of 1.0, 200 basis points of a $10 mid, along a holding on `held`.
+    fn forecast(raw: &str, held: Side) -> Result<PerShare, Unscored> {
+        use crate::common::decision::fixtures::{model, read};
+        crate::common::decision::forecast_along(&model(), &read(raw, 1, 1.0), held, &mut Vec::new())
+            .map_err(Unscored::Declined)
+    }
+
+    fn per_share(millionths: i64) -> PerShare {
+        PerShare::from_millionths(millionths).unwrap()
+    }
+
+    /// A ground state keeping more of a scored keep than it wants, up to what the book holds, only reduces, so it needs
+    /// no licence, while one past the book adds exposure the keep cannot license.
+    #[test]
+    fn test_keeping_more_of_a_scored_keep_needs_no_licence() {
+        use super::{DeltaLicence, Unlicensed, license};
+        let book = Book::reported(
+            Cash::default(),
+            [(symbol("AAA"), Position::from_units(5_000_000))],
+        );
+        let decided = Decided::flat().rescored(&book, &symbol("AAA"), |held| forecast("AAA", held));
+        assert_eq!(
+            decided.wants()[&symbol("AAA")],
+            Want::Keep {
+                holding: Holding::Long(Shares::default()),
+                rescore: Rescore::Priced(per_share(200_000)),
+            }
+        );
+        let ground = |kept| {
+            Target::new(BTreeMap::from([(
+                symbol("AAA"),
+                Shares::whole(kept).unwrap(),
+            )]))
+        };
+        for kept in [3, 5] {
+            let licensed = license(&book, &ground(kept), &decided);
+            assert_eq!(licensed.licence(), &Ok(DeltaLicence::Reducing));
+            assert_eq!(licensed.target(), &ground(kept));
+        }
+        assert_eq!(
+            license(&book, &ground(6), &decided).licence(),
+            &Err(Unlicensed::Unwanted {
+                symbol: symbol("AAA")
+            })
+        );
+    }
+
+    /// A roll takes a held name's field from the incoming decision's want before the outgoing one's, so an outgoing score
+    /// never outlives an incoming refusal, and reads an entry's forecast for the share of it the book already holds.
+    #[test]
+    fn test_a_roll_takes_the_incoming_field_and_reads_an_entry_s() {
+        let book = Book::reported(
+            Cash::default(),
+            [(symbol("AAA"), Position::from_units(5_000_000))],
+        );
+        let keeping = |rescore: Result<PerShare, Unscored>| {
+            Decided::flat().rescored(&book, &symbol("AAA"), |_| rescore)
+        };
+        let rolled = |from: &Decided, to: &Decided| {
+            roll_decided(from, to, &book, Progress(500_000), Clearing::Alone).wants()
+                [&symbol("AAA")]
+                .clone()
+        };
+        let flat = Holding::Long(Shares::default());
+        assert_eq!(
+            rolled(
+                &keeping(Ok(per_share(190_000))),
+                &keeping(Err(Unscored::Unoffered))
+            ),
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Unscored(Unscored::Unoffered),
+            }
+        );
+        assert_eq!(
+            rolled(
+                &keeping(Ok(per_share(190_000))),
+                &keeping(Ok(per_share(-50_000)))
+            ),
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Priced(per_share(-50_000)),
+            }
+        );
+        let entry = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(9).unwrap(),
+                priced_buy(),
+            )
+            .unwrap();
+        assert_eq!(
+            rolled(&Decided::flat(), &entry),
+            Want::Keep {
+                holding: Holding::Long(Shares::from_units(4_500_000)),
+                rescore: Rescore::Priced(per_share(200_000)),
+            }
+        );
+    }
+
+    /// A held name is scored along the side the book holds it: a short against a buy forecast carries the forecast
+    /// negated, an entry keeps its own licence, a held name unscored is kept flat with its cause, and an unheld name is
+    /// left absent.
+    #[test]
+    fn test_rescoring_scores_only_what_the_book_holds() {
+        let book = Book::reported(
+            Cash::default(),
+            [
+                (symbol("AAA"), Position::from_units(5_000_000)),
+                (symbol("BBB"), Position::from_units(-3_000_000)),
+                (symbol("CCC"), Position::from_units(1_000_000)),
+            ],
+        );
+        let entered = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(2).unwrap(),
+                priced_buy(),
+            )
+            .unwrap();
+        let rescored = entered
+            .clone()
+            .rescored(&book, &symbol("AAA"), |held| forecast("AAA", held))
+            .rescored(&book, &symbol("BBB"), |held| forecast("BBB", held))
+            .rescored(&book, &symbol("CCC"), |_| Err(Unscored::Unoffered))
+            .rescored(&book, &symbol("DDD"), |held| forecast("DDD", held));
+        assert_eq!(
+            rescored.wants().keys().collect::<Vec<_>>(),
+            [&symbol("AAA"), &symbol("BBB"), &symbol("CCC")]
+        );
+        assert_eq!(
+            rescored.wants()[&symbol("AAA")],
+            entered.wants()[&symbol("AAA")]
+        );
+        let flat = Holding::Long(Shares::default());
+        assert_eq!(
+            rescored.wants()[&symbol("BBB")],
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Priced(per_share(-200_000)),
+            }
+        );
+        assert_eq!(
+            rescored.wants()[&symbol("CCC")],
+            Want::Keep {
+                holding: flat,
+                rescore: Rescore::Unscored(Unscored::Unoffered),
+            }
+        );
+    }
+
     /// A leg adding exposure no want licenses refuses the whole delta's added exposure, every such leg returned to the
     /// book, while its reductions still go; priced and paper legs together share no licence.
     #[test]
@@ -1201,7 +1500,10 @@ mod tests {
             .unwrap();
         decided.wants.insert(
             symbol("BBB"),
-            Want::Keep(Holding::from(Shares::whole(5).unwrap())),
+            Want::Keep {
+                holding: Holding::from(Shares::whole(5).unwrap()),
+                rescore: Rescore::Unscored(Unscored::Unforecast),
+            },
         );
         decided.wants.insert(
             symbol("CCC"),
@@ -1476,7 +1778,7 @@ mod tests {
             );
             match rolled.wants()[&symbol("AAA")].clone() {
                 Want::Enter { holding, expected } => (holding, expected),
-                other @ (Want::Keep(_) | Want::Exercise { .. }) => panic!("{other:?}"),
+                other @ (Want::Keep { .. } | Want::Exercise { .. }) => panic!("{other:?}"),
             }
         };
         let Want::Enter {
@@ -1645,7 +1947,10 @@ mod tests {
         assert_eq!(
             roll_decided(&Decided::flat(), &keep, &book, half, Clearing::Alone).wants()
                 [&symbol("AAA")],
-            Want::Keep(Holding::from(Shares::from_units(500_000)))
+            Want::Keep {
+                holding: Holding::from(Shares::from_units(500_000)),
+                rescore: Rescore::Unscored(Unscored::Unforecast),
+            }
         );
         let paper = Decided::exercised(
             &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(4).unwrap())])),
@@ -1801,7 +2106,7 @@ mod tests {
             let rolled = roll_decided(&decided(from), &paper, &book, Progress(parts), Clearing::Alone);
             for (symbol, want) in rolled.wants() {
                 match want {
-                    Want::Keep(kept) => {
+                    Want::Keep { holding: kept, .. } => {
                         prop_assert_eq!(capped_to(book.position(symbol), *kept), *kept);
                     }
                     Want::Enter { .. } | Want::Exercise { .. } => {}

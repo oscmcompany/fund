@@ -917,7 +917,7 @@ mod tests {
     use crate::common::decision::fixtures::cost;
     use crate::common::fold::timing::{LongestHorizon, ModelReadDelay};
     use crate::common::market::state::MarketEvent;
-    use crate::common::strategy::{Strategy, Target, Trigger};
+    use crate::common::strategy::{HeldReads, Strategy, Target, Trigger};
 
     /// A cost pin every test playbook carries, since a playbook without one is refused.
     const COST: &str = "\n[cost]\nname = \"spread_deciles\"\nversion = 1\nsha256 = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n";
@@ -945,6 +945,7 @@ mod tests {
                     book,
                     trigger: Trigger::Bar { end },
                     couplings: &CouplingsSource::declared(),
+                    held: &HeldReads::default(),
                 },
                 &cost(),
             )
@@ -1383,6 +1384,7 @@ note = "Exercise the afternoon on paper"
                     book: &book,
                     trigger: Trigger::Bar { end },
                     couplings: &CouplingsSource::declared(),
+                    held: &HeldReads::default(),
                 },
                 &cost(),
             );
@@ -1449,12 +1451,13 @@ note = "Exercise the afternoon on paper"
                     book: &book,
                     trigger: Trigger::Bar { end },
                     couplings,
+                    held: &HeldReads::default(),
                 },
                 &cost(),
             );
             match decided.wants()[&aaa] {
                 Want::Enter { holding, .. } => holding.position().units(),
-                Want::Keep(_) | Want::Exercise { .. } => panic!("{decided:?}"),
+                Want::Keep { .. } | Want::Exercise { .. } => panic!("{decided:?}"),
             }
         };
         let measured = priced_source(&["AAA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"], 150);
