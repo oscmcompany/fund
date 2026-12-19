@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use strum::IntoEnumIterator;
 
 use super::decay::HalfLife;
@@ -379,6 +379,11 @@ impl Read {
     /// schedule.
     pub fn quote(&self) -> EventNumber {
         self.quote
+    }
+
+    /// How long before the read its touch was quoted, `None` when unquoted.
+    pub fn quote_age(&self) -> Option<TimeDelta> {
+        self.touch.quoted_at().map(|quoted_at| self.at - quoted_at)
     }
 
     pub fn at(&self) -> DateTime<Utc> {

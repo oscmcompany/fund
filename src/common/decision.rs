@@ -4,9 +4,10 @@
 use std::num::NonZeroUsize;
 
 use crate::common::book::Side;
-use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, ExpectRefusal, Expected, expect};
-use crate::common::cost::model::{AdmissionRefusal, CostModel};
+use crate::common::cost::fees::Liquidity;
+use crate::common::cost::model::{AdmissionRefusal, CostModel, PricedCost};
+use crate::common::cost::{PerShare, PerShareRefusal};
 use crate::common::drift::{Forecast, Priced};
 use crate::common::fold::halt::{HaltSignal, HaltState};
 use crate::common::fold::read::{Feature, Read};
@@ -332,19 +333,67 @@ pub fn assessed(
     }
 }
 
-/// `read`'s forecast per share along a holding on `held`, a forecast against the holding negative, with no cost
-/// netted, since a kept share pays its exit whether sold now or later; refused as `assessed` refuses before pricing.
+/// A held name's field: its forecast per share along the side the book holds it, a forecast against it negative, with
+/// no cost netted, since a kept share pays its exit whether sold now or later, and the priced cost of that exit, whose
+/// point and error together lie within range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldField {
+    forecast: PerShare,
+    exit: PricedCost,
+}
+
+impl HeldField {
+    pub(crate) fn new(forecast: PerShare, exit: PricedCost) -> Result<Self, PerShareRefusal> {
+        exit.point().plus(exit.floor())?;
+        Ok(Self { forecast, exit })
+    }
+
+    pub fn forecast(&self) -> PerShare {
+        self.forecast
+    }
+
+    pub fn exit(&self) -> PricedCost {
+        self.exit
+    }
+
+    /// What selling a share now must clear: the exit's priced cost and its error, as an entry clears its own.
+    pub fn reduction(&self) -> PerShare {
+        self.exit
+            .point()
+            .plus(self.exit.floor())
+            .expect("checked in range when the field was built")
+    }
+}
+
+/// `read`'s field along a holding on `held`, its exit priced under `cost` by taking the touch's other side at the
+/// trailing spread; refused as `assessed` refuses before pricing, or when the exit is unpriced.
 pub fn forecast_along(
     model: &ForecastModel,
+    cost: &CostModel,
     read: &Read,
     held: Side,
     buffer: &mut Vec<f64>,
-) -> Result<PerShare, Declined> {
-    let forecast = scored(model, read, buffer)?.forecast;
-    Ok(match held {
-        Side::Buy => forecast,
-        Side::Sell => forecast.negated(),
-    })
+) -> Result<HeldField, Declined> {
+    let Scored {
+        touch,
+        trailing,
+        forecast,
+    } = scored(model, read, buffer)?;
+    let (forecast, exit_side, exit) = match held {
+        Side::Buy => (forecast, Side::Sell, touch.bid()),
+        Side::Sell => (forecast.negated(), Side::Buy, touch.ask()),
+    };
+    let exit = cost
+        .price(
+            read.symbol(),
+            trailing,
+            exit,
+            exit_side,
+            Liquidity::Removing,
+        )
+        .map_err(|refusal| Declined::Expect(ExpectRefusal::Pricing(refusal)))?;
+    HeldField::new(forecast, exit)
+        .map_err(|refusal| Declined::Expect(ExpectRefusal::OutOfRange(refusal)))
 }
 
 /// Fixtures for the live decision's tests: a ridge reading quote imbalance, a cost model and a read at a quoted touch.
@@ -521,6 +570,30 @@ mod tests {
         assert_eq!(assessed, by_hand);
         assert_eq!(assessed.side(), Side::Buy);
         assert!((179_990..=180_010).contains(&assessed.net().millionths()));
+    }
+
+    /// A held name's field is its forecast along the side held, a forecast against it negative, and its exit the one an
+    /// entry on that side prices.
+    #[test]
+    fn test_a_held_field_prices_the_exit_of_its_side() {
+        for (imbalance, held, along) in [
+            (1.0, Side::Buy, 200_000),
+            (-1.0, Side::Sell, 200_000),
+            (1.0, Side::Sell, -200_000),
+        ] {
+            let scored = read("AAA", 1, imbalance);
+            let field = forecast_along(&model(), &cost(), &scored, held, &mut Vec::new()).unwrap();
+            let entered = match held {
+                Side::Buy => 1.0,
+                Side::Sell => -1.0,
+            };
+            let entry = assessed(&model(), &cost(), &read("AAA", 1, entered), &mut Vec::new())
+                .priced
+                .unwrap();
+            assert_eq!(entry.side(), held);
+            assert_eq!(field.forecast().millionths(), along);
+            assert_eq!(field.exit(), entry.priced());
+        }
     }
 
     /// The forecast a read scored is kept whether or not its candidate is admitted: an imbalance of a tenth forecasts

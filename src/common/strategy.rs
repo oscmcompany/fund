@@ -17,7 +17,7 @@ use crate::common::cost::admission::{
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::cost::{PerShare, PerShareRefusal};
 use crate::common::couplings::CouplingsSource;
-use crate::common::decision::Declined;
+use crate::common::decision::{Declined, HeldField};
 use crate::common::drift::Forecast;
 use crate::common::fold::ReadRefusal;
 use crate::common::fold::read::Read;
@@ -69,6 +69,29 @@ impl HeldReads {
                 .map(|symbol| (symbol.clone(), read(symbol)))
                 .collect(),
         )
+    }
+
+    /// How old each read's quote was at the decision, refused as aged or not; a name refused before its quote was read
+    /// has none.
+    pub fn quote_ages(&self) -> BTreeMap<Symbol, TimeDelta> {
+        self.0
+            .iter()
+            .filter_map(|(symbol, read)| {
+                let age = match read {
+                    Ok(read) => read.quote_age()?,
+                    Err(Unscored::Aged { age, .. }) => *age,
+                    Err(
+                        Unscored::Unforecast
+                        | Unscored::Unoffered
+                        | Unscored::Unread(_)
+                        | Unscored::Stale { .. }
+                        | Unscored::Declined(_)
+                        | Unscored::OutOfRange(_),
+                    ) => return None,
+                };
+                Some((symbol.clone(), age))
+            })
+            .collect()
     }
 
     /// `symbol`'s read, or why it has none.
@@ -204,21 +227,28 @@ impl Want {
     }
 }
 
-/// A kept name's live field: its forecast per share along the side the book holds it, a forecast against it negative,
-/// with no cost netted, since a kept share pays its exit whether sold now or later; or why it was not scored.
+/// A kept name's live field along the side the book holds it, or why it was not scored.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rescore {
-    Priced(PerShare),
+    Priced(HeldField),
     Unscored(Unscored),
 }
 
 impl Rescore {
-    /// The forecast `expected` priced, along a holding on `held`: its edge with the entry's cost added back, negated when
-    /// it priced the other side.
+    /// The field `expected` priced, along a holding on `held`: its edge with the entry's cost added back, negated when
+    /// it priced the other side, and its exit's priced cost, which for a holding on the other side is the cost of
+    /// exiting the entry's side instead.
     fn of_entry(expected: &Expected, held: Side) -> Self {
-        match expected.edge().plus(expected.entry()) {
-            Ok(forecast) if expected.side() == held => Self::Priced(forecast),
-            Ok(forecast) => Self::Priced(forecast.negated()),
+        let along = |forecast: PerShare| match expected.side() == held {
+            true => forecast,
+            false => forecast.negated(),
+        };
+        match expected
+            .edge()
+            .plus(expected.entry())
+            .and_then(|forecast| HeldField::new(along(forecast), expected.priced()))
+        {
+            Ok(field) => Self::Priced(field),
             Err(refusal) => Self::Unscored(Unscored::OutOfRange(refusal)),
         }
     }
@@ -240,7 +270,11 @@ pub enum Unscored {
     Stale { lag: TimeDelta, bound: TimeDelta },
     #[error(transparent)]
     Declined(Declined),
-    /// An entry's forecast, rebuilt from its edge and entry cost, lay out of range.
+    /// The name's quote was `age` old at the decision, older than the `horizon` its model forecasts over, so the
+    /// forecast would cover a window its input predates.
+    #[error("the quote was {age} old, past the horizon of {horizon}")]
+    Aged { age: TimeDelta, horizon: TimeDelta },
+    /// An entry's field, rebuilt from its edge, entry cost and exit cost, lay out of range.
     #[error(transparent)]
     OutOfRange(PerShareRefusal),
 }
@@ -318,13 +352,13 @@ impl Decided {
         mut self,
         book: &Book,
         symbol: &Symbol,
-        score: impl FnOnce(Side) -> Result<PerShare, Unscored>,
+        score: impl FnOnce(Side) -> Result<HeldField, Unscored>,
     ) -> Self {
         let Some(held) = position_side(book.position(symbol)) else {
             return self;
         };
         let rescore = match score(held) {
-            Ok(forecast) => Rescore::Priced(forecast),
+            Ok(field) => Rescore::Priced(field),
             Err(unscored) => Rescore::Unscored(unscored),
         };
         match self.wants.get_mut(symbol) {
@@ -1058,7 +1092,7 @@ mod tests {
         OpposesHolding, Order, Paper, Position, Progress, ProgressRefusal, Shares, Side, Symbol,
         Target, TimeDelta, Want, capped_to, orders, roll, roll_decided,
     };
-    use super::{PerShare, Rescore, Unscored};
+    use super::{HeldField, PerShare, Rescore, Unscored};
     use crate::common::book::{Cash, Fill};
     use crate::common::cost::admission::Expected;
     use crate::common::market::{DollarVolume, Price};
@@ -1257,11 +1291,40 @@ mod tests {
         assert_eq!(licensed.target(), &ground);
     }
 
-    /// `raw`'s forecast at an imbalance of 1.0, 200 basis points of a $10 mid, along a holding on `held`.
-    fn forecast(raw: &str, held: Side) -> Result<PerShare, Unscored> {
-        use crate::common::decision::fixtures::{model, read};
-        crate::common::decision::forecast_along(&model(), &read(raw, 1, 1.0), held, &mut Vec::new())
-            .map_err(Unscored::Declined)
+    /// `raw`'s field at an imbalance of 1.0, 200 basis points of a $10 mid, along a holding on `held`.
+    fn forecast(raw: &str, held: Side) -> Result<HeldField, Unscored> {
+        use crate::common::decision::fixtures::{cost, model, read};
+        crate::common::decision::forecast_along(
+            &model(),
+            &cost(),
+            &read(raw, 1, 1.0),
+            held,
+            &mut Vec::new(),
+        )
+        .map_err(Unscored::Declined)
+    }
+
+    /// A field of `forecast` millionths with an exit costing nothing.
+    fn costless(forecast: i64) -> HeldField {
+        use crate::common::cost::model::PricedCost;
+        HeldField::new(
+            per_share(forecast),
+            PricedCost::of(PerShare::ZERO, PerShare::ZERO),
+        )
+        .unwrap()
+    }
+
+    /// The forecast of a keep at flat scored live.
+    fn kept_forecast(want: &Want) -> PerShare {
+        match want {
+            Want::Keep {
+                holding,
+                rescore: Rescore::Priced(field),
+            } if holding.shares().is_zero() => field.forecast(),
+            other @ (Want::Keep { .. } | Want::Enter { .. } | Want::Exercise { .. }) => {
+                panic!("{other:?}")
+            }
+        }
     }
 
     fn per_share(millionths: i64) -> PerShare {
@@ -1279,11 +1342,8 @@ mod tests {
         );
         let decided = Decided::flat().rescored(&book, &symbol("AAA"), |held| forecast("AAA", held));
         assert_eq!(
-            decided.wants()[&symbol("AAA")],
-            Want::Keep {
-                holding: Holding::Long(Shares::default()),
-                rescore: Rescore::Priced(per_share(200_000)),
-            }
+            kept_forecast(&decided.wants()[&symbol("AAA")]),
+            per_share(200_000)
         );
         let ground = |kept| {
             Target::new(BTreeMap::from([(
@@ -1312,7 +1372,7 @@ mod tests {
             Cash::default(),
             [(symbol("AAA"), Position::from_units(5_000_000))],
         );
-        let keeping = |rescore: Result<PerShare, Unscored>| {
+        let keeping = |rescore: Result<HeldField, Unscored>| {
             Decided::flat().rescored(&book, &symbol("AAA"), |_| rescore)
         };
         let rolled = |from: &Decided, to: &Decided| {
@@ -1323,7 +1383,7 @@ mod tests {
         let flat = Holding::Long(Shares::default());
         assert_eq!(
             rolled(
-                &keeping(Ok(per_share(190_000))),
+                &keeping(Ok(costless(190_000))),
                 &keeping(Err(Unscored::Unoffered))
             ),
             Want::Keep {
@@ -1333,12 +1393,12 @@ mod tests {
         );
         assert_eq!(
             rolled(
-                &keeping(Ok(per_share(190_000))),
-                &keeping(Ok(per_share(-50_000)))
+                &keeping(Ok(costless(190_000))),
+                &keeping(Ok(costless(-50_000)))
             ),
             Want::Keep {
                 holding: flat,
-                rescore: Rescore::Priced(per_share(-50_000)),
+                rescore: Rescore::Priced(costless(-50_000)),
             }
         );
         let entry = Decided::flat()
@@ -1353,7 +1413,9 @@ mod tests {
             rolled(&Decided::flat(), &entry),
             Want::Keep {
                 holding: Holding::Long(Shares::from_units(4_500_000)),
-                rescore: Rescore::Priced(per_share(200_000)),
+                rescore: Rescore::Priced(
+                    HeldField::new(per_share(200_000), priced_buy().priced()).unwrap()
+                ),
             }
         );
     }
@@ -1395,11 +1457,8 @@ mod tests {
         );
         let flat = Holding::Long(Shares::default());
         assert_eq!(
-            rescored.wants()[&symbol("BBB")],
-            Want::Keep {
-                holding: flat,
-                rescore: Rescore::Priced(per_share(-200_000)),
-            }
+            kept_forecast(&rescored.wants()[&symbol("BBB")]),
+            per_share(-200_000)
         );
         assert_eq!(
             rescored.wants()[&symbol("CCC")],
