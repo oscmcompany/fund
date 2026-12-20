@@ -23,7 +23,7 @@ use crate::common::market::trade_bars::{TradeBar, TradeConditions, TradeFold};
 use crate::common::market::{DollarVolume, Price, Symbol};
 use crate::common::monoid::Monoid;
 use crate::common::order::{MarkoutRead, OrderSequence};
-use crate::common::playbook::{HorizonsHeld, Played};
+use crate::common::playbook::Played;
 use crate::common::risk::{Limits, NameLosses, ReadsTallied, TargetDecided};
 pub use crate::common::standing::Standing;
 use crate::common::standing::{
@@ -259,8 +259,6 @@ pub struct Session<D: Decide> {
     viability: ViabilityTally,
     /// What the session's earlier runs priced and admitted, as `resume` carried their journaled tallies in.
     carried: ViabilityTally,
-    /// What the strategy held open as last journaled, journaled again only once it changes.
-    held_journaled: HorizonsHeld,
     /// This run's tally as last journaled, journaled again only once it changes.
     tally_journaled: ViabilityTally,
     /// The last decision journaled, which a read's decision is journaled only when it differs from.
@@ -353,7 +351,6 @@ impl<D: Decide> Session<D> {
             flattened: None,
             viability: ViabilityTally::default(),
             carried: ViabilityTally::default(),
-            held_journaled: HorizonsHeld::default(),
             tally_journaled: ViabilityTally::default(),
             last_journaled: None,
             tallied: ReadsTallied::default(),
@@ -402,13 +399,11 @@ impl<D: Decide> Session<D> {
         ))
     }
 
-    /// Carries in what the session's earlier runs left, as `carried` folded it from their records: the strategy keeps
-    /// what they held open, the viability reading adds their tally, and the fold reads their markouts left
-    /// unread. Assumes the session has folded nothing yet, so each markout is queued ahead of the fold's clock.
+    /// Carries in what the session's earlier runs left, as `carried` folded it from their records: the viability
+    /// reading adds their tally, and the fold reads their markouts left unread. Assumes the session has folded nothing
+    /// yet, so each markout is queued ahead of the fold's clock.
     pub fn resume(&mut self, carried: Carried) {
-        let (horizons, tally, markouts) = carried.into_parts();
-        self.strategy.resume(&horizons);
-        self.held_journaled = horizons;
+        let (tally, markouts) = carried.into_parts();
         self.carried = tally;
         for markout in markouts {
             let (symbol, filled, horizon) = markout.into_parts();
@@ -436,32 +431,6 @@ impl<D: Decide> Session<D> {
         }
         if let Err(error) = self.journal_viability_tallied(now, journal) {
             tracing::error!(%error, "Viability tally was not journaled");
-        }
-    }
-
-    /// Journals that the strategy holds nothing open once a flatten closed the book, since no decision
-    /// follows to journal it; a refused write is logged.
-    fn journal_flattened_held(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
-        let held = HorizonsHeld::default();
-        if held == self.held_journaled {
-            return;
-        }
-        match journal.append(now, Observation::HorizonsHeld(held.clone())) {
-            Ok(()) => self.held_journaled = held,
-            Err(error) => tracing::error!(%error, "Horizons held were not journaled"),
-        }
-    }
-
-    /// Journals what the strategy holds open once it differs from what was last journaled; a refused write
-    /// is logged and tried again at the next decision.
-    fn journal_held(&mut self, now: DateTime<Utc>, journal: &mut Journal) {
-        let held = self.strategy.horizons_held();
-        if held == self.held_journaled {
-            return;
-        }
-        match journal.append(now, Observation::HorizonsHeld(held.clone())) {
-            Ok(()) => self.held_journaled = held,
-            Err(error) => tracing::error!(%error, "Horizons held were not journaled"),
         }
     }
 
@@ -656,7 +625,6 @@ impl<D: Decide> Session<D> {
             .expect("a backstop falls due only before the close");
         let patience = self.settings.patience;
         self.flattened = Some(flatten(broker, journal, clock, cause, patience, left).await);
-        self.journal_flattened_held(clock(), journal);
     }
 
     /// The fills' markouts read since the last call.
@@ -1595,9 +1563,9 @@ mod tests {
         );
     }
 
-    /// A run restarted within the session carries what the stopped run journaled: it keeps the position that run held
-    /// open rather than selling it at its first decision, as a run carrying nothing does, adds that run's
-    /// tally to its own, and reads the markout that run ended unread once the fold passes it.
+    /// A run restarted within the session keeps its broker holding even without journaled state, and carrying the
+    /// stopped run's journal adds that run's tally to its own and reads the markout that run ended unread once the fold
+    /// passes it.
     #[tokio::test(start_paused = true)]
     async fn test_a_restart_resumes_an_open_horizon_position_and_a_pending_markout() {
         use crate::common::decision::fixtures;
@@ -1688,7 +1656,7 @@ mod tests {
             carried
                 .clone()
                 .into_parts()
-                .2
+                .1
                 .iter()
                 .map(|resumed| (resumed.symbol().clone(), resumed.filled().fill_id().clone()))
                 .collect::<Vec<_>>(),
@@ -1709,8 +1677,10 @@ mod tests {
             std::fs::remove_dir_all(&directory).unwrap();
             (session, events.contains(&"order_submitted"))
         };
+        // With the book as the single source of truth, a restarted run keeps its broker holding even without
+        // journaled horizon state, and resuming carries the earlier run's tally and pending markouts.
         let (_, sold_without) = decide_after(restart(None)).await;
-        assert!(sold_without);
+        assert!(!sold_without);
         let (mut resumed, sold) = decide_after(restart(Some(carried))).await;
         assert!(!sold);
         assert_eq!(resumed.viability.admitted_count(), 0);
@@ -1789,7 +1759,7 @@ mod tests {
                 at("20:00:00"),
             )
             .into_parts()
-            .2
+            .1
             .into_iter()
             .map(|markout| {
                 let (symbol, filled, horizon) = markout.into_parts();
@@ -1844,13 +1814,14 @@ mod tests {
             at("20:00:00"),
         );
         assert_eq!(carried.coverage(), Coverage::Session);
-        assert_eq!(carried.into_parts().1.admitted_count(), 1);
+        assert_eq!(carried.into_parts().0.admitted_count(), 1);
         std::fs::remove_dir_all(&stopped_directory).unwrap();
     }
 
-    /// A run that opened a position and then halted flattens its book, so a restart carries no open holding to keep.
+    /// A run that opened a position and then halted flattens its book without journaling any retired `horizons_held`
+    /// records.
     #[tokio::test(start_paused = true)]
-    async fn test_a_halt_then_restart_carries_no_horizon() {
+    async fn test_a_halt_then_restart_flattens_without_journaling_horizons_held() {
         use crate::common::decision::fixtures;
         use crate::common::market::state::LastQuote;
         use crate::common::order::DecisionQuote;
@@ -1869,22 +1840,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let read_lines = |journal: &Journal| -> Vec<ReadLine> {
-            journal
-                .sessions()
-                .unwrap()
-                .into_iter()
-                .flat_map(|session| journal.session_lines(session).unwrap())
-                .collect()
-        };
-        let restarted = RunId::new(Uuid::from_u128(9));
-        let held = carried(
-            &read_lines(&stopped_journal),
-            restarted,
-            at("14:10:30"),
-            at("20:00:00"),
-        );
-        assert_ne!(held.into_parts().0, HorizonsHeld::default());
         stopped.halt(
             &mut stopped_journal,
             journal_refused(&std::io::Error::other("disk full")),
@@ -1893,13 +1848,9 @@ mod tests {
             .backstop(&|| at("14:10:20"), &broker, &mut stopped_journal)
             .await;
         assert!(stopped.flattened.is_some());
-        let carried = carried(
-            &read_lines(&stopped_journal),
-            restarted,
-            at("14:10:30"),
-            at("20:00:00"),
-        );
-        assert_eq!(carried.into_parts().0, HorizonsHeld::default());
+        let events = journaled(&stopped_directory);
+        assert!(events.contains(&"book_flattened"), "{events:?}");
+        assert!(!events.contains(&"horizons_held"), "{events:?}");
         std::fs::remove_dir_all(&stopped_directory).unwrap();
     }
 

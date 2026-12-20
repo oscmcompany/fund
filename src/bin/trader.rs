@@ -2747,7 +2747,7 @@ mod tests {
                 async |journal, listed, today| merged(journal, listed, today, &shipped).await,
             )
             .await;
-            (carried.coverage(), carried.into_parts().1, coverage)
+            (carried.coverage(), carried.into_parts().0, coverage)
         };
         let listed = || Ok(BTreeSet::from([today]));
         assert_eq!(
@@ -2808,18 +2808,14 @@ mod tests {
         std::fs::remove_dir_all(&directory).ok();
     }
 
-    /// A same-host restart whose shipped-journal listing failed still reads its own journal, so it keeps the horizon
-    /// the earlier run held rather than carrying nothing and exiting it.
+    /// A same-host restart whose shipped-journal listing failed still reads its own journal, so it carries the
+    /// earlier run's tally rather than leaving it behind.
     #[tokio::test]
-    async fn test_a_failed_listing_still_carries_the_local_horizons() {
+    async fn test_a_failed_listing_still_carries_the_local_tally() {
         let directory =
             std::env::temp_dir().join(format!("fund-trader-local-{}", uuid::Uuid::new_v4()));
         let today = session(6);
-        let held: fund::common::playbook::HorizonsHeld =
-            serde_json::from_value(serde_json::json!({
-                "stretches": {"09:30:00": {"AAA": {"side": "buy", "shares": 1_000_000, "until": "close"}}}
-            }))
-            .unwrap();
+        let tally = ViabilityTally::priced(PerShare::from_millionths(300).unwrap());
         let mut stopped = Journal::open(
             &directory,
             fund::common::journal::RunId::new(uuid::Uuid::from_u128(1)),
@@ -2831,7 +2827,7 @@ mod tests {
                 &Book::default(),
                 Cash::default(),
             )),
-            Observation::HorizonsHeld(held.clone()),
+            Observation::ViabilityTallied(tally),
         ] {
             stopped
                 .append("2026-10-06T14:10:00Z".parse().unwrap(), observation)
@@ -2859,11 +2855,11 @@ mod tests {
         )
         .await;
         std::fs::remove_dir_all(&directory).ok();
-        assert_eq!(carried.into_parts().0, held);
+        assert_eq!(carried.into_parts().0, tally);
         assert_eq!(
             coverage,
             CoverageRead::new(
-                Coverage::ResumedAt(started),
+                Coverage::Session,
                 CoverageSource::LocalOnly {
                     listing_unread: "listing records/journal/producer=trader/ failed: throttled"
                         .to_string()

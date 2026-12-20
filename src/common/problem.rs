@@ -30,11 +30,19 @@ impl From<Target> for Objective {
 }
 
 impl Objective {
-    /// The holdings the objective wants, which no solve exceeds save a kept name's, which may stay at what the book holds.
-    pub fn wanted(&self) -> Target {
+    /// The holdings the objective wants against `book`, which no solve exceeds.
+    pub fn wanted(&self, book: &Book) -> Target {
         match self {
             Self::Nearest(target) => target.clone(),
-            Self::Joint(energy) => energy.wanted(),
+            Self::Joint(energy) => energy.wanted(book),
+        }
+    }
+
+    /// The holdings the objective wants when each name is held at `held`, which no solve exceeds.
+    pub(crate) fn wanted_for(&self, held: impl Fn(&Symbol) -> Position) -> Target {
+        match self {
+            Self::Nearest(target) => target.clone(),
+            Self::Joint(energy) => energy.wanted_for(held),
         }
     }
 
@@ -157,7 +165,7 @@ impl Problem {
             Risk::Flat(_) => BTreeSet::new(),
             Risk::Capped { .. } => self
                 .objective
-                .wanted()
+                .wanted_for(|symbol| self.held(symbol))
                 .holdings()
                 .keys()
                 .filter(|symbol| !self.prices.contains_key(*symbol))
@@ -250,7 +258,7 @@ pub fn formulate(
 ) -> Result<Problem, ValuationRefusal> {
     let objective = objective.into();
     let risk = limits.risk(phase, opening, book, &price)?;
-    let wanted = objective.wanted();
+    let wanted = objective.wanted(book);
     let named: BTreeSet<&Symbol> = wanted
         .holdings()
         .keys()

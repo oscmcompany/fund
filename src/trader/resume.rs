@@ -12,7 +12,6 @@ use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{Price, StampedPrice, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::{ClientOrderId, FillId, Marked, MarkoutHorizon, OrderFilled};
-use crate::common::playbook::HorizonsHeld;
 use crate::common::risk::NameLosses;
 use crate::common::viability::{Coverage, ViabilityTally};
 
@@ -50,11 +49,10 @@ impl ResumedMarkout {
     }
 }
 
-/// What a run carries into a session from the records its earlier runs journaled there: what the strategy last held
-/// open, the tally of what they admitted with the coverage it gives, and the markouts this run reads.
+/// What a run carries into a session from the records its earlier runs journaled there: the tally of what they
+/// admitted with the coverage it gives, and the markouts this run reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carried {
-    horizons: HorizonsHeld,
     tally: ViabilityTally,
     coverage: Coverage,
     markouts: Vec<ResumedMarkout>,
@@ -64,7 +62,6 @@ impl Carried {
     /// What a run carries when the session's journal did not read: nothing, its coverage read from the fills.
     pub fn unread(coverage: Coverage) -> Self {
         Self {
-            horizons: HorizonsHeld::default(),
             tally: ViabilityTally::default(),
             coverage,
             markouts: Vec::new(),
@@ -75,16 +72,16 @@ impl Carried {
         self.coverage
     }
 
-    pub fn into_parts(self) -> (HorizonsHeld, ViabilityTally, Vec<ResumedMarkout>) {
-        (self.horizons, self.tally, self.markouts)
+    pub fn into_parts(self) -> (ViabilityTally, Vec<ResumedMarkout>) {
+        (self.tally, self.markouts)
     }
 }
 
 /// What `this_run`, started at `started`, carries from the day's journal `lines` as `Carried` names it. The tally is
 /// carried whole only when every earlier run that opened or decided journaled its own, each run's latest line being its
-/// cumulative tally, and is otherwise left behind with `coverage`'s resumption; the horizons are the latest any earlier
-/// run journaled; and a markout is carried when every record of it was ended unread and, cut to `close`, it falls due
-/// after `started`, since the fold reads no touch before then.
+/// cumulative tally, and is otherwise left behind with `coverage`'s resumption; and a markout is carried when every
+/// record of it was ended unread and, cut to `close`, it falls due after `started`, since the fold reads no touch
+/// before then.
 pub fn carried(
     lines: &[ReadLine],
     this_run: RunId,
@@ -92,7 +89,6 @@ pub fn carried(
     close: DateTime<Utc>,
 ) -> Carried {
     let mut tallies: BTreeMap<RunId, (DateTime<Utc>, ViabilityTally)> = BTreeMap::new();
-    let mut horizons: Option<(DateTime<Utc>, HorizonsHeld)> = None;
     let mut symbols: BTreeMap<ClientOrderId, Symbol> = BTreeMap::new();
     let mut filled: BTreeMap<FillId, OrderFilled> = BTreeMap::new();
     // Each fill's horizon while every markout of it was ended, none once one was read or missed.
@@ -108,14 +104,6 @@ pub fn carried(
                     .or_insert((line.timestamp(), tally));
                 if latest.0 <= line.timestamp() {
                     *latest = (line.timestamp(), tally);
-                }
-            }
-            Observation::HorizonsHeld(held) => {
-                if horizons
-                    .as_ref()
-                    .is_none_or(|(at, _)| *at <= line.timestamp())
-                {
-                    horizons = Some((line.timestamp(), held));
                 }
             }
             Observation::OrderSubmitted(submitted) => {
@@ -179,6 +167,7 @@ pub fn carried(
             | Observation::BookFlattened(_)
             | Observation::ViabilityRead(_)
             | Observation::ReadsTallied(_)
+            | Observation::HorizonsHeld(_)
             | Observation::DriftRead(_)
             | Observation::SessionClosed(_)
             | Observation::EquityObserved(_)
@@ -215,7 +204,6 @@ pub fn carried(
         })
         .collect();
     Carried {
-        horizons: horizons.map(|(_, held)| held).unwrap_or_default(),
         tally,
         coverage,
         markouts,
@@ -353,14 +341,6 @@ mod tests {
         ViabilityTally::priced(PerShare::from_millionths(millionths).unwrap())
     }
 
-    /// What the strategy holds as journaled: `shares` millionths of `AAA` bought and held to the close.
-    fn holding(shares: u64) -> HorizonsHeld {
-        serde_json::from_value(serde_json::json!({
-            "stretches": {"09:30:00": {"AAA": {"side": "buy", "shares": shares, "until": "close"}}}
-        }))
-        .unwrap()
-    }
-
     /// A run's tally lines are each its cumulative tally, so the latest by timestamp is carried whole and not summed
     /// with the earlier, whatever order the lines arrive in.
     #[test]
@@ -372,7 +352,7 @@ mod tests {
         ];
         let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
-        assert_eq!(carried.into_parts().1, priced(500));
+        assert_eq!(carried.into_parts().0, priced(500));
     }
 
     /// A run that tallied but never reached its end-of-run records still covers the session.
@@ -384,7 +364,7 @@ mod tests {
         ];
         let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
-        assert_eq!(carried.into_parts().1, priced(300));
+        assert_eq!(carried.into_parts().0, priced(300));
     }
 
     /// Of two earlier runs one tallied and one not, so the tally is left behind and the run resumes.
@@ -398,7 +378,7 @@ mod tests {
         let started = at("14:30:00");
         let carried = carried(&lines, run(9), started, at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::ResumedAt(started));
-        assert_eq!(carried.into_parts().1, ViabilityTally::default());
+        assert_eq!(carried.into_parts().0, ViabilityTally::default());
     }
 
     /// Two earlier runs that both tallied cover the session with their tallies combined.
@@ -412,33 +392,11 @@ mod tests {
         ];
         let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
         assert_eq!(carried.coverage(), Coverage::Session);
-        assert_eq!(carried.into_parts().1, priced(300).combine(priced(500)));
+        assert_eq!(carried.into_parts().0, priced(300).combine(priced(500)));
     }
 
-    /// Of two horizons lines the later by timestamp is carried, though it was read first.
-    #[test]
-    fn test_the_latest_horizons_are_carried() {
-        let lines = [
-            opened(1, "13:30:00"),
-            opened(2, "14:15:00"),
-            line(
-                2,
-                2,
-                "14:20:00",
-                Observation::HorizonsHeld(holding(2_000_000)),
-            ),
-            line(
-                1,
-                2,
-                "14:10:00",
-                Observation::HorizonsHeld(holding(1_000_000)),
-            ),
-        ];
-        let carried = carried(&lines, run(9), at("14:30:00"), at("20:00:00"));
-        assert_eq!(carried.into_parts().0, holding(2_000_000));
-    }
-
-    /// This run's own lines are never carried into itself, however late.
+    /// This run's own lines are never carried into itself, however late, and retired `horizons_held` lines from
+    /// earlier runs are ignored cleanly.
     #[test]
     fn test_this_runs_own_lines_are_not_carried() {
         let lines = [
@@ -447,21 +405,16 @@ mod tests {
                 1,
                 2,
                 "14:10:00",
-                Observation::HorizonsHeld(holding(1_000_000)),
+                Observation::HorizonsHeld(crate::common::journal::Retired::decoded()),
             ),
             line(1, 3, "14:11:00", Observation::ViabilityTallied(priced(300))),
             opened(9, "14:30:00"),
-            line(
-                9,
-                2,
-                "14:40:00",
-                Observation::HorizonsHeld(holding(2_000_000)),
-            ),
-            line(9, 3, "14:41:00", Observation::ViabilityTallied(priced(500))),
+            line(9, 2, "14:41:00", Observation::ViabilityTallied(priced(500))),
         ];
-        let (horizons, tally, _) =
+        let (tally, markouts) =
             carried(&lines, run(9), at("14:30:00"), at("20:00:00")).into_parts();
-        assert_eq!((horizons, tally), (holding(1_000_000), priced(300)));
+        assert_eq!(tally, priced(300));
+        assert!(markouts.is_empty());
     }
 
     /// A tally line this host holds and its shipped copy holds too reaches `carried` once.
@@ -481,6 +434,6 @@ mod tests {
             .count();
         assert_eq!(tallied, 1);
         let carried = carried(&merged, run(9), at("14:30:00"), at("20:00:00"));
-        assert_eq!(carried.into_parts().1, priced(300));
+        assert_eq!(carried.into_parts().0, priced(300));
     }
 }

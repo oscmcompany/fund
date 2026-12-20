@@ -324,8 +324,8 @@ fn test_admitted_and_paper_hold_only_private_fields() {
     assert!(private(&source("common/strategy.rs"), "Paper"));
 }
 
-/// Every want but a keep carries the priced candidate the whole delta's admission reads, or the paper attestation, for
-/// the exposure it adds; a keep carries only its live field, which licenses nothing.
+/// Every want that adds exposure carries the priced candidate the whole delta's admission reads, or the paper
+/// attestation; holds and keeps carry only their holding or live field, which license nothing.
 #[test]
 fn test_every_want_that_adds_exposure_carries_its_licence() {
     let strategy = source("common/strategy.rs");
@@ -355,9 +355,10 @@ fn test_every_want_that_adds_exposure_carries_its_licence() {
         licences,
         [
             (
-                "Keep".to_string(),
-                vec!["Holding".to_string(), "Rescore".to_string()]
+                "Hold".to_string(),
+                vec!["Holding".to_string(), "Unscored".to_string()]
             ),
+            ("Keep".to_string(), vec!["HeldField".to_string()]),
             (
                 "Enter".to_string(),
                 vec!["Holding".to_string(), "Expected".to_string()]
@@ -395,8 +396,6 @@ fn test_the_decide_and_the_session_take_the_cost_model() {
         [
             vec!["Decision".to_string(), "CostModel".to_string()],
             vec!["MarketState".to_string()],
-            vec![],
-            vec!["Held".to_string()]
         ]
     );
     let trader = source("trader.rs");

@@ -364,6 +364,11 @@ impl HeldField {
             .plus(self.exit.floor())
             .expect("checked in range when the field was built")
     }
+
+    /// Whether this field's loss strictly clears its reduction cost, floored at zero for a net rebate.
+    pub fn clears_exit(&self) -> bool {
+        self.forecast.negated() > self.reduction().max(PerShare::ZERO)
+    }
 }
 
 /// `read`'s field along a holding on `held`, its exit priced under `cost` by taking the touch's other side at the
@@ -764,5 +769,36 @@ mod tests {
             crate::common::fold::halt::HaltState::Trading,
         );
         assert_eq!(declined(&spreadless), Declined::UnmeasuredTrailingSpread);
+    }
+
+    /// `HeldField::clears_exit` requires a strictly negative forecast past the reduction cost floored at zero for a
+    /// net rebate.
+    #[test]
+    fn test_held_field_clears_exit_past_non_negative_reduction() {
+        use crate::common::cost::model::PricedCost;
+        let per_share = |millionths| PerShare::from_millionths(millionths).unwrap();
+        let positive = PricedCost::of(per_share(10_000), per_share(214));
+        assert!(
+            !HeldField::new(per_share(5_000), positive)
+                .unwrap()
+                .clears_exit()
+        );
+        assert!(
+            !HeldField::new(per_share(-10_214), positive)
+                .unwrap()
+                .clears_exit()
+        );
+        assert!(
+            HeldField::new(per_share(-10_215), positive)
+                .unwrap()
+                .clears_exit()
+        );
+        let rebate = PricedCost::of(per_share(-5_000), per_share(1_000));
+        assert!(
+            !HeldField::new(PerShare::ZERO, rebate)
+                .unwrap()
+                .clears_exit()
+        );
+        assert!(HeldField::new(per_share(-1), rebate).unwrap().clears_exit());
     }
 }

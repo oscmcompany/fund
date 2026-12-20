@@ -255,10 +255,9 @@ impl<D: Decide> Session<D> {
             &self.cost,
         );
         self.viability = self.viability.combine(decided.tally());
-        self.journal_held(now, journal);
         self.journal_tally(now, journal);
         let scored = decided.forecast();
-        let wanted = decided.target();
+        let wanted = decided.target(&self.book);
         let live = &self.live;
         let admitted = entry_spreads(&decided, |symbol| {
             decision_trailing(trigger, symbol, || live.trailing_spread(symbol))
@@ -757,7 +756,7 @@ fn entry_spreads(
                 Want::Exercise { .. } => {
                     measured(symbol).map_or(EntrySpread::Unmeasured, EntrySpread::Exercised)
                 }
-                Want::Keep { .. } => return None,
+                Want::Hold { .. } | Want::Keep(_) => return None,
             };
             Some((symbol.clone(), spread))
         })
@@ -927,7 +926,7 @@ mod tests {
             .unwrap();
         let admitted = entry_spreads(&decided, |_| None);
         assert_eq!(admitted, BTreeMap::from([(name.clone(), entry)]));
-        let order = orders(&Book::default(), &decided.target()).remove(0);
+        let order = orders(&Book::default(), &decided.target(&Book::default())).remove(0);
         let request = OrderRequest::priced(
             order.clone(),
             ClientOrderId::new(RunId::new(Uuid::from_u128(1)), 0),

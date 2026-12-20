@@ -25,7 +25,7 @@ use crate::common::learning::ridge::Ridge;
 use crate::common::market::state::MarketState;
 use crate::common::market::{DollarVolume, PRICE_SCALE, Shares, Symbol};
 use crate::common::storage::EntityTag;
-use crate::common::strategy::forecasting::{Forecasting, Held};
+use crate::common::strategy::forecasting::Forecasting;
 use crate::common::strategy::noise::Noise;
 use crate::common::strategy::{
     Decide, Decided, Decision, Exercised, Paper, Progress, roll_decided,
@@ -718,20 +718,6 @@ impl Decide for Chosen {
             Self::Forecast(forecasting) => forecasting.horizon(state),
         }
     }
-
-    fn held(&self) -> Held {
-        match self {
-            Self::Flat | Self::Exercise(_) => Held::default(),
-            Self::Forecast(forecasting) => forecasting.held(),
-        }
-    }
-
-    fn resume(&mut self, held: &Held) {
-        match self {
-            Self::Flat | Self::Exercise(_) => {}
-            Self::Forecast(forecasting) => forecasting.resume(held),
-        }
-    }
 }
 
 /// A playbook's strategies by the Eastern time each starts trading.
@@ -739,13 +725,6 @@ impl Decide for Chosen {
 pub struct Played<S = Chosen> {
     roll_off: TimeDelta,
     stretches: Vec<(NaiveTime, S)>,
-}
-
-/// What every stretch of a played playbook held open after a decision, journaled whenever it changes so a run restarted
-/// within the session keeps those positions rather than exiting them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HorizonsHeld {
-    stretches: BTreeMap<NaiveTime, Held>,
 }
 
 /// The stretch deciding at a clock: the Eastern time it starts trading, and how far its roll-off has gone, whole for the
@@ -770,34 +749,6 @@ impl<S> Played<S> {
     /// the last, and before any clock none does.
     pub fn stretch_at(&self, state: &MarketState) -> Option<Stretch> {
         self.indexed_stretch_at(state).map(|(_, stretch)| stretch)
-    }
-
-    /// What each stretch holds open, keyed by the Eastern time it starts trading, those holding nothing left out.
-    pub fn horizons_held(&self) -> HorizonsHeld
-    where
-        S: Decide,
-    {
-        HorizonsHeld {
-            stretches: self
-                .stretches
-                .iter()
-                .map(|(from, strategy)| (*from, strategy.held()))
-                .filter(|(_, held)| !held.is_empty())
-                .collect(),
-        }
-    }
-
-    /// Resumes what each stretch held as `horizons` journaled it, matched by the time the stretch starts trading, so a
-    /// stretch this playbook no longer holds resumes nothing.
-    pub fn resume(&mut self, horizons: &HorizonsHeld)
-    where
-        S: Decide,
-    {
-        for (from, strategy) in &mut self.stretches {
-            if let Some(held) = horizons.stretches.get(from) {
-                strategy.resume(held);
-            }
-        }
     }
 
     fn indexed_stretch_at(&self, state: &MarketState) -> Option<(usize, Stretch)> {
@@ -949,7 +900,7 @@ mod tests {
                 },
                 &cost(),
             )
-            .target()
+            .target(book)
     }
 
     /// `playbook` played on paper with no models opened.
@@ -1457,7 +1408,7 @@ note = "Exercise the afternoon on paper"
             );
             match decided.wants()[&aaa] {
                 Want::Enter { holding, .. } => holding.position().units(),
-                Want::Keep { .. } | Want::Exercise { .. } => panic!("{decided:?}"),
+                Want::Hold { .. } | Want::Keep(_) | Want::Exercise { .. } => panic!("{decided:?}"),
             }
         };
         let measured = priced_source(&["AAA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"], 150);

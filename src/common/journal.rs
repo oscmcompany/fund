@@ -33,7 +33,7 @@ use crate::common::order::{
 };
 use crate::common::parameter::Parameter;
 use crate::common::performance::{IndexSharpeRead, LiveRecordRead, TradedSessionsCompared};
-use crate::common::playbook::{HorizonsHeld, PlaybookRead, PlaybookUploaded, VersionUploaded};
+use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
@@ -275,9 +275,9 @@ pub enum Observation {
     BookFlattened(BookFlattened),
     ViabilityRead(Box<ViabilityRead>),
     ReadsTallied(ReadsTallied),
-    /// A snapshot of what the strategy holds open, journaled on change, since the decision records cannot
-    /// rebuild it: `target_decided` repeats are deduplicated and the top-up state is never journaled.
-    HorizonsHeld(HorizonsHeld),
+    /// Retired snapshot of open horizon holdings, no longer written now that the book is the single source of truth;
+    /// kept read-only so historical journals decode without unread lines.
+    HorizonsHeld(Retired),
     /// A run's cumulative tally, journaled on change, so its latest line is the run's whole; a snapshot because the
     /// deduplicated `target_decided` stream cannot replay the decisions that priced it.
     ViabilityTallied(ViabilityTally),
@@ -292,6 +292,21 @@ pub enum Observation {
     IndexSharpeRead(Box<IndexSharpeRead>),
     CouplingsFitted(Box<CouplingsFitted>),
     TradedSessionsCompared(TradedSessionsCompared),
+}
+
+/// Payload of a retired observation variant, accepting any historical JSON object without failing journal readers;
+/// unconstructible outside tests, so retired variants remain read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retired {
+    #[serde(skip)]
+    sealed: (),
+}
+
+#[cfg(test)]
+impl Retired {
+    pub(crate) fn decoded() -> Self {
+        Self { sealed: () }
+    }
 }
 
 impl Observation {
@@ -2790,7 +2805,27 @@ mod tests {
                     }
                     Observation::ArrivalLagRead(lag)
                 }),
+            Just(Observation::HorizonsHeld(Retired::decoded())),
         ]
+    }
+
+    /// Historical `horizons_held` records, both with and without `until`, decode cleanly as the retired variant so
+    /// journal readers never count them as unreadable.
+    #[test]
+    fn test_retired_horizons_held_decodes_historical_records() {
+        let with_until = r#"{"schema_version":1,"run_id":"00000000-0000-0000-0000-000000000001","sequence":1,"timestamp":"2026-10-06T14:10:00Z","commit":null,"event_type":"horizons_held","payload":{"stretches":{"09:30:00":{"AAA":{"side":"buy","shares":1000000,"until":"close"}}}}}"#;
+        let without_until = r#"{"schema_version":1,"run_id":"00000000-0000-0000-0000-000000000001","sequence":2,"timestamp":"2026-12-19T14:10:00Z","commit":null,"event_type":"horizons_held","payload":{"stretches":{"09:30:00":{"AAA":{"side":"buy","shares":1000000}}}}}"#;
+        let lines = read(&format!("{with_until}\n{without_until}"));
+        let mut seen = Vec::new();
+        let unread = observations(&lines, |_, observation| seen.push(observation));
+        assert!(unread.is_empty(), "{unread:?}");
+        assert_eq!(
+            seen,
+            [
+                Observation::HorizonsHeld(Retired::decoded()),
+                Observation::HorizonsHeld(Retired::decoded()),
+            ]
+        );
     }
 
     fn any_record() -> impl Strategy<Value = Record> {
