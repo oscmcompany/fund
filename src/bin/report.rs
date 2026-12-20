@@ -10,9 +10,12 @@ use fund::common::capital::LedgerFolded;
 use fund::common::economics::{AnnualRate, Capital, Economics, EconomicsRefusal};
 use fund::common::journal::{Observation, observations};
 use fund::common::laboratory::sharpe::{
-    DAILY_RETURN_TARGET_BASIS_POINTS, IndexReading, SHARPE_MARGIN_OVER_INDEX,
+    DAILY_RETURN_TARGET_BASIS_POINTS, IndexReading, ResidualReading, SHARPE_MARGIN_OVER_INDEX,
 };
-use fund::common::performance::{LiveRecord, LiveRecordRead, LiveRecordReading};
+use fund::common::performance::{
+    GeometricMean, LiveRecord, LiveRecordRead, LiveRecordReading, MarginReading,
+};
+use fund::common::risk::SinceSchema;
 use fund::common::storage::{ConfigurationKey, Host, JournalKey, ObjectKey, SeriesPrefix};
 use fund::common::time::SessionDate;
 use fund::common::viability::ViabilityRead;
@@ -278,6 +281,19 @@ fn print_record(read: &LiveRecordRead) {
         record.mean_return() * 10_000.0,
         record.losing_share() * 100.0
     );
+    match record.geometric_mean_return() {
+        SinceSchema::Recorded(GeometricMean::Read { mean_return }) => {
+            println!(
+                "  compounded mean {:.2}bp a session",
+                mean_return * 10_000.0
+            )
+        }
+        SinceSchema::Recorded(GeometricMean::Ruined { session, reading }) => println!(
+            "  no compounded mean: {session} returned {:.2}bp",
+            reading * 10_000.0
+        ),
+        SinceSchema::Predated => println!("  no compounded mean: journaled before it was read"),
+    }
     println!(
         "  worst session {} at {:.2}bp; drawdown {:?}",
         record.worst().session(),
@@ -289,17 +305,45 @@ fn print_record(read: &LiveRecordRead) {
 
 fn print_margin(record: &LiveRecord) {
     match record.index() {
-        IndexReading::Read(beside) => println!(
-            "  Sharpe {:.2} beside the index's {:.2}",
-            beside.result().annualized(),
-            beside.index().annualized()
-        ),
+        IndexReading::Read(beside) => {
+            println!(
+                "  Sharpe {:.2} beside the index's {:.2}, a raw margin of {:.2}; the passive bar {:.2}",
+                beside.result().annualized(),
+                beside.index().annualized(),
+                beside.raw_margin(),
+                beside.passive()
+            );
+            match beside.residual() {
+                SinceSchema::Recorded(ResidualReading::Read(residual)) => println!(
+                    "  beta {:.2} to the index; residual Sharpe {:.2}",
+                    residual.beta(),
+                    residual.sharpe().annualized()
+                ),
+                SinceSchema::Recorded(ResidualReading::Refused { cause }) => {
+                    println!("  no residual: {cause}")
+                }
+                SinceSchema::Predated => println!("  no residual: journaled before it was read"),
+            }
+        }
         IndexReading::Refused { cause } => println!("  no Sharpe beside the index: {cause}"),
+    }
+    match record.margin() {
+        MarginReading::Read {
+            beta: SinceSchema::Recorded(error),
+            ..
+        } => println!("  beta's standard error {:.2}", error.standard_error()),
+        MarginReading::Read {
+            beta: SinceSchema::Predated,
+            ..
+        }
+        | MarginReading::Unerrored { .. }
+        | MarginReading::Unfit { .. }
+        | MarginReading::Refused { .. } => {}
     }
     match record.interval() {
         Ok(interval) => println!(
-            "  margin {:.2} over the index, interval {:.2} to {:.2} (standard error {:.2}), against a target of \
-             {SHARPE_MARGIN_OVER_INDEX}",
+            "  residual margin {:.2} over the index or cash, interval {:.2} to {:.2} (standard error {:.2}), against a target \
+             of {SHARPE_MARGIN_OVER_INDEX}",
             interval.margin(),
             interval.lower(),
             interval.upper(),

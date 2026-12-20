@@ -222,7 +222,12 @@ fn average_ranks(values: impl Iterator<Item = f64>) -> Vec<f64> {
 
 /// Whether two values differ by no more than rounding explains, so their order means nothing.
 pub(super) fn equal_up_to_rounding(left: f64, right: f64) -> bool {
-    (right - left).abs() <= ROUNDING_SPREAD * left.abs().max(right.abs())
+    within_rounding_of(right - left, left.abs().max(right.abs()))
+}
+
+/// Whether `difference` is no more than rounding of values as large as `scale` explains.
+pub(super) fn within_rounding_of(difference: f64, scale: f64) -> bool {
+    difference.abs() <= ROUNDING_SPREAD * scale
 }
 
 /// Each value less the mean, or `None` where every value is the same.
