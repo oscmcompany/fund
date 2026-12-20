@@ -496,6 +496,14 @@ impl TargetDecided {
         self
     }
 
+    /// How old each held name's quote was at the decision, `None` on a record journaled before they were.
+    pub fn held_quote_ages(&self) -> Option<&BTreeMap<Symbol, QuoteAge>> {
+        match &self.held_quote_ages {
+            SinceSchema::Recorded(ages) => Some(ages),
+            SinceSchema::Predated => None,
+        }
+    }
+
     /// This decision with the couplings its energy read.
     pub fn with_couplings(mut self, couplings: CouplingsReading) -> Self {
         self.couplings = SinceSchema::Recorded(Box::new(couplings));
@@ -840,12 +848,17 @@ mod tests {
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::problem::{Objective, Venue, formulate};
 
-    /// A quote's age journals in whole microseconds, saturating past the integer range toward its own sign.
+    /// A quote's age journals in whole microseconds, including negative in-range deltas, saturating past the integer
+    /// range toward its own sign.
     #[test]
     fn test_a_quote_age_saturates_toward_its_sign() {
         assert_eq!(
             QuoteAge::of(TimeDelta::milliseconds(61_500)).microseconds(),
             61_500_000
+        );
+        assert_eq!(
+            QuoteAge::of(TimeDelta::milliseconds(-500)).microseconds(),
+            -500_000
         );
         assert_eq!(QuoteAge::of(TimeDelta::MAX).microseconds(), i64::MAX);
         assert_eq!(QuoteAge::of(TimeDelta::MIN).microseconds(), i64::MIN);
@@ -1698,6 +1711,60 @@ mod tests {
             read_back.trigger,
             SinceSchema::Recorded(DecisionTrigger::Bar)
         );
+        assert_eq!(read.held_quote_ages(), None);
+        assert_eq!(read_back.held_quote_ages(), None);
+    }
+
+    /// `held_quote_ages` distinguishes predated, empty recorded, and populated records through JSON round-trips, and
+    /// `repeats` ignores differences in `held_quote_ages`.
+    #[test]
+    fn test_held_quote_ages_serde_and_repeats() {
+        let base = || {
+            TargetDecided::new(
+                DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
+                None,
+                Target::default(),
+                Vec::new(),
+                Solver::Quadratic,
+                Err(ValuationRefusal::Unpriced {
+                    symbol: symbol("SPY"),
+                }),
+            )
+        };
+        let predated = base();
+        assert_eq!(predated.held_quote_ages(), None);
+        let predated_json = serde_json::to_value(&predated).unwrap();
+        assert!(predated_json.get("held_quote_ages").is_none());
+        let predated_round: TargetDecided = serde_json::from_value(predated_json).unwrap();
+        assert_eq!(predated_round.held_quote_ages(), None);
+
+        let empty = base().with_held_quote_ages(BTreeMap::new());
+        assert_eq!(empty.held_quote_ages(), Some(&BTreeMap::new()));
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(empty_json["held_quote_ages"], serde_json::json!({}));
+        let empty_round: TargetDecided = serde_json::from_value(empty_json).unwrap();
+        assert_eq!(empty_round.held_quote_ages(), Some(&BTreeMap::new()));
+
+        let populated = base().with_held_quote_ages(BTreeMap::from([(
+            symbol("AAA"),
+            TimeDelta::milliseconds(61_500),
+        )]));
+        let expected_ages =
+            BTreeMap::from([(symbol("AAA"), QuoteAge::of(TimeDelta::milliseconds(61_500)))]);
+        assert_eq!(populated.held_quote_ages(), Some(&expected_ages));
+        let populated_json = serde_json::to_value(&populated).unwrap();
+        assert_eq!(
+            populated_json["held_quote_ages"],
+            serde_json::json!({"AAA": {"microseconds": 61_500_000}})
+        );
+        let populated_round: TargetDecided = serde_json::from_value(populated_json).unwrap();
+        assert_eq!(populated_round.held_quote_ages(), Some(&expected_ages));
+
+        assert!(populated.repeats(&empty));
+        assert!(populated.repeats(&predated));
+        assert!(empty.repeats(&populated));
     }
 
     /// A decision's couplings ride on its record through the journal's tagged envelope, a priced reading's cash and

@@ -352,6 +352,7 @@ impl HeldField {
         self.forecast
     }
 
+    #[cfg(test)]
     pub fn exit(&self) -> PricedCost {
         self.exit
     }
@@ -572,10 +573,20 @@ mod tests {
         assert!((179_990..=180_010).contains(&assessed.net().millionths()));
     }
 
-    /// A held name's field is its forecast along the side held, a forecast against it negative, and its exit the one an
-    /// entry on that side prices.
+    /// A held name's field is its forecast along the side held, a forecast against it negative, and its exit priced on
+    /// the closing side at the touch with removing fees; sell-only regulatory fees and removing charges distinguish
+    /// closing a long from closing a short, and unpriced names or out-of-range exit sums are refused.
     #[test]
     fn test_a_held_field_prices_the_exit_of_its_side() {
+        use std::collections::BTreeMap;
+
+        use crate::common::cost::fees::{FeeRegime, PassThroughSchedule, RegulatoryFees};
+        use crate::common::cost::model::{CostBasis, CostEstimate, CostModel, PricedCost};
+        use crate::common::market::quote_bars::StandingQuote;
+        use crate::common::market::state::LastQuote;
+        use crate::common::market::{Dollars, Price, Shares};
+        use crate::common::monoid::Monoid;
+
         for (imbalance, held, along) in [
             (1.0, Side::Buy, 200_000),
             (-1.0, Side::Sell, 200_000),
@@ -583,17 +594,94 @@ mod tests {
         ] {
             let scored = read("AAA", 1, imbalance);
             let field = forecast_along(&model(), &cost(), &scored, held, &mut Vec::new()).unwrap();
-            let entered = match held {
-                Side::Buy => 1.0,
-                Side::Sell => -1.0,
-            };
-            let entry = assessed(&model(), &cost(), &read("AAA", 1, entered), &mut Vec::new())
-                .priced
-                .unwrap();
-            assert_eq!(entry.side(), held);
             assert_eq!(field.forecast().millionths(), along);
-            assert_eq!(field.exit(), entry.priced());
+            assert_eq!(
+                field.exit(),
+                PricedCost::of(
+                    PerShare::from_millionths(10_000).unwrap(),
+                    PerShare::from_millionths(214).unwrap(),
+                )
+            );
+            assert_eq!(field.reduction().millionths(), 10_214);
         }
+
+        // Asymmetric touch ($9.98/$10.02) with sell-only regulatory fees ($100/$1M notional + 500/share) and
+        // pass-through fees where removing (1_000 + 3_000 = 4_000) differs from adding (1_000 - 2_000 = -1_000).
+        let estimate = (0..24)
+            .map(|index| match index % 2 == 0 {
+                true => CostEstimate::of(PerShare::from_millionths(9_000).unwrap()),
+                false => CostEstimate::of(PerShare::from_millionths(11_000).unwrap()),
+            })
+            .fold(CostEstimate::empty(), CostEstimate::combine);
+        let schedule = PassThroughSchedule::new(
+            PerShare::from_millionths(1_000).unwrap(),
+            PerShare::from_millionths(3_000).unwrap(),
+            PerShare::from_millionths(2_000).unwrap(),
+        )
+        .unwrap();
+        let regulatory = RegulatoryFees::new(
+            Dollars::from_millionths(100_000_000),
+            PerShare::from_millionths(500).unwrap(),
+        )
+        .unwrap();
+        let fee_cost = CostModel::new(
+            CostBasis::ByName(BTreeMap::from([(symbol("AAA"), estimate)])),
+            FeeRegime::PassThrough {
+                schedule,
+                regulatory,
+            },
+        );
+        let asymmetric = StandingQuote::new(
+            fixtures::instant(0),
+            Price::from_ticks(9_980_000).unwrap(),
+            Price::from_ticks(10_020_000).unwrap(),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap();
+        let scored = read_at(
+            "AAA",
+            1,
+            1.0,
+            DecisionQuote::Quoted(LastQuote::of_standing(&asymmetric)),
+        );
+        let long_field =
+            forecast_along(&model(), &fee_cost, &scored, Side::Buy, &mut Vec::new()).unwrap();
+        assert_eq!(long_field.forecast().millionths(), 200_000);
+        // Long exits by selling at $9.98: 10_000 + 4_000 (removing) + 998 (notional levy) + 500 (per-share) = 15_498.
+        assert_eq!(long_field.exit().point().millionths(), 15_498);
+        assert_eq!(long_field.exit().floor().millionths(), 214);
+        assert_eq!(long_field.reduction().millionths(), 15_712);
+
+        let short_field =
+            forecast_along(&model(), &fee_cost, &scored, Side::Sell, &mut Vec::new()).unwrap();
+        assert_eq!(short_field.forecast().millionths(), -200_000);
+        // Short exits by buying at $10.02: 10_000 + 4_000 (removing) + 0 (no regulatory levy on buy) = 14_000.
+        assert_eq!(short_field.exit().point().millionths(), 14_000);
+        assert_eq!(short_field.exit().floor().millionths(), 214);
+        assert_eq!(short_field.reduction().millionths(), 14_214);
+
+        // Unpriced symbol refusal and `HeldField::new` overflow refusal.
+        let unpriced = read("ZZZ", 1, 1.0);
+        assert_eq!(
+            forecast_along(&model(), &cost(), &unpriced, Side::Buy, &mut Vec::new()),
+            Err(Declined::Expect(ExpectRefusal::Pricing(
+                PricingRefusal::Unpriced {
+                    symbol: symbol("ZZZ"),
+                }
+            )))
+        );
+        let maximum_per_share =
+            PerShare::from_millionths(crate::common::market::MAXIMUM_PRICE_TICKS).unwrap();
+        assert_eq!(
+            HeldField::new(
+                PerShare::ZERO,
+                PricedCost::of(maximum_per_share, PerShare::from_millionths(1).unwrap()),
+            ),
+            Err(PerShareRefusal {
+                millionths: crate::common::market::MAXIMUM_PRICE_TICKS + 1,
+            })
+        );
     }
 
     /// The forecast a read scored is kept whether or not its candidate is admitted: an imbalance of a tenth forecasts

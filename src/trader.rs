@@ -1848,7 +1848,7 @@ mod tests {
         std::fs::remove_dir_all(&stopped_directory).unwrap();
     }
 
-    /// A run that bought to a horizon and then halted flattens its book, so a restart carries no horizon to keep.
+    /// A run that opened a position and then halted flattens its book, so a restart carries no open holding to keep.
     #[tokio::test(start_paused = true)]
     async fn test_a_halt_then_restart_carries_no_horizon() {
         use crate::common::decision::fixtures;
@@ -2643,11 +2643,19 @@ mod tests {
     }
 
     /// What a decision at 14:10:01 holding AAA, forecasting over `horizon`, was offered of AAA and SPY, with each of
-    /// `quoted`'s names quoted at its stamp folded first, and the quote ages it journaled.
+    /// `quoted`'s names quoted at its stamp folded first, and the journaled `TargetDecided` record and raw JSON.
     async fn offered_with(
         quoted: &[(&str, &str)],
         horizon: Option<Horizon>,
-    ) -> (OfferedReads, serde_json::Value) {
+    ) -> (OfferedReads, TargetDecided, serde_json::Value) {
+        offered_with_close(quoted, horizon, NaiveTime::from_hms_opt(16, 0, 0).unwrap()).await
+    }
+
+    async fn offered_with_close(
+        quoted: &[(&str, &str)],
+        horizon: Option<Horizon>,
+        close: NaiveTime,
+    ) -> (OfferedReads, TargetDecided, serde_json::Value) {
         use crate::common::fold::event::{QuoteSides, QuoteUpdate};
         let aaa = Symbol::new("AAA").unwrap();
         let book = Book::reported(
@@ -2655,11 +2663,45 @@ mod tests {
             [(aaa.clone(), Position::from_units(100_000_000))],
         );
         let offered = std::sync::Arc::default();
-        let mut session = session_watching(
-            Offered(std::sync::Arc::clone(&offered), horizon),
-            book.clone(),
-            &[("SPY", 700_000_000), ("AAA", 10_000_000)],
-        );
+        let mut session = match close == NaiveTime::from_hms_opt(16, 0, 0).unwrap() {
+            true => session_watching(
+                Offered(std::sync::Arc::clone(&offered), horizon),
+                book.clone(),
+                &[("SPY", 700_000_000), ("AAA", 10_000_000)],
+            ),
+            false => {
+                let dollars = |count: i128| Cash::from_units(count * DOLLAR);
+                let limits = Limits::new(
+                    dollars(10_000),
+                    dollars(5_000),
+                    dollars(1_000),
+                    dollars(1_000),
+                    TimeDelta::seconds(30),
+                )
+                .unwrap();
+                let settings = SessionSettings::new(
+                    DecisionInterval::FiveMinute,
+                    limits,
+                    Patience::new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+                    Staleness::new(TimeDelta::minutes(5)).unwrap(),
+                    MinuteWait::new(TimeDelta::seconds(2)).unwrap(),
+                    OpeningSettle::new(TimeDelta::zero()).unwrap(),
+                );
+                let mut session = session_deciding(
+                    Offered(std::sync::Arc::clone(&offered), horizon),
+                    settings,
+                    vec![spy(), aaa.clone()],
+                    book.clone(),
+                    dollars(10_000),
+                    NameLosses::default(),
+                    (at("14:00:00"), close),
+                );
+                for (name, ticks) in [("SPY", 700_000_000), ("AAA", 10_000_000)] {
+                    session.fold_in(MarketEvent::Trades(closing(name, "14:09:00", ticks)));
+                }
+                session
+            }
+        };
         for (raw, quoted) in quoted {
             let sides = QuoteSides::of(
                 Some(Price::from_ticks(9_990_000).unwrap()),
@@ -2675,8 +2717,9 @@ mod tests {
         }
         let decided = decided_couplings(session, None, &Filling::new(10_000_000, book)).await;
         let ages = decided[0]["held_quote_ages"].clone();
+        let record: TargetDecided = serde_json::from_value(decided[0].clone()).unwrap();
         let offered = offered.lock().unwrap().clone();
-        (offered, ages)
+        (offered, record, ages)
     }
 
     /// A decision is offered a read of each name the book holds from the live fold, and of no name it does not hold: a
@@ -2707,8 +2750,9 @@ mod tests {
                 unheld.clone(),
             ]
         );
+        let (stale, stale_record, _) = offered_with(&[("AAA", "14:09:00")], None).await;
         assert_eq!(
-            offered(&[("AAA", "14:09:00")]).await,
+            stale,
             [
                 (
                     aaa,
@@ -2720,18 +2764,23 @@ mod tests {
                 unheld,
             ]
         );
+        assert_eq!(stale_record.held_quote_ages(), Some(&BTreeMap::new()));
     }
 
     /// On a fold that is current, a held name whose own quote is older than the horizon its strategy forecasts over is
-    /// refused as aged, and kept within it; each decision journals the held name's quote age either way, and none for a
-    /// name refused before its quote was read.
+    /// refused as aged, and kept at or within it (including against `close - now` for `Horizon::Close` and with no
+    /// ceiling when unforecast); each decision journals the held name's quote age either way, and none for a name
+    /// refused before its quote was read.
     #[tokio::test(start_paused = true)]
     async fn test_a_held_quote_older_than_the_horizon_is_aged() {
+        use crate::common::risk::QuoteAge;
         let aaa = Symbol::new("AAA").unwrap();
         let unheld = (Symbol::new("SPY").unwrap(), Err(Unscored::Unoffered));
         let quoted = [("AAA", "14:09:00"), ("SPY", "14:10:00.500")];
         let after = |seconds| Some(Horizon::After(std::num::NonZeroU32::new(seconds).unwrap()));
-        let (aged, ages) = offered_with(&quoted, after(60)).await;
+        let expected_ages = BTreeMap::from([(aaa.clone(), QuoteAge::of(TimeDelta::seconds(61)))]);
+
+        let (aged, aged_record, raw_ages) = offered_with(&quoted, after(60)).await;
         assert_eq!(
             aged,
             [
@@ -2745,15 +2794,56 @@ mod tests {
                 unheld.clone(),
             ]
         );
-        let journaled = serde_json::json!({"AAA": {"microseconds": 61_000_000}});
-        assert_eq!(ages, journaled);
-        let (within, ages) = offered_with(&quoted, after(120)).await;
+        assert_eq!(
+            raw_ages,
+            serde_json::json!({"AAA": {"microseconds": 61_000_000}})
+        );
+        assert_eq!(aged_record.held_quote_ages(), Some(&expected_ages));
+
+        // Exact boundary (`age == horizon`) is kept.
+        let (boundary, boundary_record, _) = offered_with(&quoted, after(61)).await;
+        assert_eq!(boundary, [(aaa.clone(), Ok(())), unheld.clone()]);
+        assert_eq!(boundary_record.held_quote_ages(), Some(&expected_ages));
+
+        let (within, within_record, _) = offered_with(&quoted, after(120)).await;
         assert_eq!(within, [(aaa.clone(), Ok(())), unheld.clone()]);
-        assert_eq!(ages, journaled);
-        let (to_close, _) = offered_with(&quoted, Some(Horizon::Close)).await;
-        assert_eq!(to_close, [(aaa, Ok(())), unheld]);
-        let (_, unread) = offered_with(&[], after(60)).await;
-        assert_eq!(unread, serde_json::json!({}));
+        assert_eq!(within_record.held_quote_ages(), Some(&expected_ages));
+
+        // Unforecast strategy (`horizon == None`) has no ceiling on a current fold.
+        let (unforecast, unforecast_record, _) = offered_with(&quoted, None).await;
+        assert_eq!(unforecast, [(aaa.clone(), Ok(())), unheld.clone()]);
+        assert_eq!(unforecast_record.held_quote_ages(), Some(&expected_ages));
+
+        // `Horizon::Close` uses `close - now`: kept when younger than time to close, aged when older.
+        let (to_close_kept, _, _) = offered_with(&quoted, Some(Horizon::Close)).await;
+        assert_eq!(to_close_kept, [(aaa.clone(), Ok(())), unheld.clone()]);
+        let short_close = NaiveTime::from_hms_opt(10, 30, 0).unwrap();
+        let older_than_close = [("AAA", "13:45:00"), ("SPY", "14:10:00.500")];
+        let (to_close_aged, to_close_record, _) =
+            offered_with_close(&older_than_close, Some(Horizon::Close), short_close).await;
+        assert_eq!(
+            to_close_aged,
+            [
+                (
+                    aaa.clone(),
+                    Err(Unscored::Aged {
+                        age: TimeDelta::seconds(1_501),
+                        horizon: TimeDelta::seconds(1_199),
+                    })
+                ),
+                unheld.clone(),
+            ]
+        );
+        assert_eq!(
+            to_close_record.held_quote_ages(),
+            Some(&BTreeMap::from([(
+                aaa,
+                QuoteAge::of(TimeDelta::seconds(1_501))
+            )]))
+        );
+
+        let (_, unread_record, _) = offered_with(&[], after(60)).await;
+        assert_eq!(unread_record.held_quote_ages(), Some(&BTreeMap::new()));
     }
 
     /// A read deciding an admitted entry in AAA beside a candidate in BBB inside its own floor, the two moving opposite

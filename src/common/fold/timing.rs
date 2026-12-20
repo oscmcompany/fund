@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::common::parameter::Parameter;
 use crate::common::time::calendar::TradingSession;
 
-/// A horizon a forward label or position runs to: a delay after arrival, or the session's last read.
+/// A horizon a forward label or forecast runs over: a delay after arrival, or the session's last read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Horizon {
     After(NonZeroU32),
@@ -28,16 +28,16 @@ impl Horizon {
     }
 }
 
-/// The longest horizon anything read under a point in time is held for, or none when nothing forecasts.
+/// The longest horizon anything read under a point in time forecasts over, or none when nothing forecasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongestHorizon {
     Within(Horizon),
-    /// Nothing is held to a horizon, so entries run to the flatten.
+    /// Nothing forecasts over a horizon, so entries run to the flatten.
     Unforecast,
 }
 
 impl LongestHorizon {
-    /// Whether a read held for `horizon` ends within it; nothing does when nothing forecasts.
+    /// Whether a read forecasting over `horizon` fits within it; nothing does when nothing forecasts.
     pub fn holds(self, horizon: Horizon) -> bool {
         match self {
             Self::Within(longest) => horizon <= longest,
@@ -101,8 +101,8 @@ impl Display for ModelReadDelay {
     }
 }
 
-/// What a point in time's models were read under and held for: the read delay every forecast was read under and the
-/// longest horizon any holds for, or nothing when nothing forecasts, so the two cannot disagree.
+/// What a point in time's models read under: the read delay every forecast reads under and the longest horizon any
+/// forecasts over, or nothing when nothing forecasts, so the two cannot disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForecastTiming {
     Under {
@@ -216,7 +216,7 @@ pub struct PointInTime {
 }
 
 impl PointInTime {
-    /// A point in time read after `read_delay` and held for at most `longest_horizon`, as a study declares it.
+    /// A point in time read after `read_delay` and forecasting over at most `longest_horizon`, as a study declares it.
     pub fn new(
         read_delay: ReadDelay,
         entry_window: EntryWindow,

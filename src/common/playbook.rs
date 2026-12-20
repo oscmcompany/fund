@@ -772,7 +772,7 @@ impl<S> Played<S> {
         self.indexed_stretch_at(state).map(|(_, stretch)| stretch)
     }
 
-    /// What each stretch holds to a horizon, keyed by the Eastern time it starts trading, those holding nothing left out.
+    /// What each stretch holds open, keyed by the Eastern time it starts trading, those holding nothing left out.
     pub fn horizons_held(&self) -> HorizonsHeld
     where
         S: Decide,

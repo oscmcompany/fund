@@ -2086,4 +2086,46 @@ mod tests {
             prop_assert_eq!(id.to_string().parse::<ClientOrderId>(), Ok(id));
         }
     }
+
+    /// `DecisionQuote::quoted_at` returns the quote timestamp for quoted, one-sided, and crossed touches and `None`
+    /// when unquoted.
+    #[test]
+    fn test_decision_quote_quoted_at_covers_all_variants() {
+        let stamp: DateTime<Utc> = "2026-10-06T14:05:00Z".parse().unwrap();
+        let standing = StandingQuote::new(
+            stamp,
+            Price::from_ticks(9_990_000).unwrap(),
+            Price::from_ticks(10_010_000).unwrap(),
+            Shares::whole(10).unwrap(),
+            Shares::whole(10).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            DecisionQuote::Quoted(crate::common::market::state::LastQuote::of_standing(
+                &standing
+            ))
+            .quoted_at(),
+            Some(stamp)
+        );
+        assert_eq!(
+            DecisionQuote::OneSided { quoted_at: stamp }.quoted_at(),
+            Some(stamp)
+        );
+        assert_eq!(
+            DecisionQuote::Crossed {
+                quoted_at: stamp,
+                bid: Price::from_ticks(10_020_000).unwrap(),
+                ask: Price::from_ticks(10_010_000).unwrap(),
+            }
+            .quoted_at(),
+            Some(stamp)
+        );
+        assert_eq!(
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::NoneFolded,
+            }
+            .quoted_at(),
+            None
+        );
+    }
 }
