@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::book::{Cash, Position};
 use crate::common::constraint::Constraints;
+use crate::common::cost::PerShare;
 use crate::common::covariance::Covariance;
 use crate::common::energy::{Couplings, Energy, HorizonScale, Pull, Temperature};
 use crate::common::guard::Shortability;
@@ -105,8 +106,6 @@ enum Room {
     Held(Position),
     /// Anywhere from flat to this holding, on its side.
     UpTo(Holding),
-    /// A kept name anywhere from `least` to `most`, what the book holds after the cuts, on its side.
-    Between { least: Holding, most: Holding },
 }
 
 /// The holding `position` is, a fractional short truncated toward flat, which no broker lends anyway.
@@ -120,7 +119,8 @@ fn flat_holding() -> Holding {
 
 /// Each wanted or held name's room after the per-name cuts in the order they apply, each that lowers a wanted holding
 /// journaled; a held name no one wants, an excluded name and an unpriced one have room only for flat, so each is still
-/// traded whole where it must be, and a kept name scored live has room up to what the book holds within the cuts.
+/// traded whole where it must be, and a held name scored live has room from flat to what the book holds, whatever its
+/// strategy keeps.
 fn rooms(
     problem: &Problem,
     constraints: &Constraints,
@@ -131,18 +131,29 @@ fn rooms(
     let symbols: BTreeSet<&Symbol> = wanted.holdings().keys().chain(problem.holdings()).collect();
     let mut rooms = BTreeMap::new();
     for symbol in symbols {
-        let want = wanted
-            .holdings()
-            .get(symbol)
-            .copied()
-            .unwrap_or_else(flat_holding);
+        let want = match energy.fields().get(symbol).map(|field| field.pull()) {
+            Some(Pull::Kept { .. }) => holding(problem.held(symbol)),
+            Some(Pull::Priced { .. } | Pull::Held) | None => wanted
+                .holdings()
+                .get(symbol)
+                .copied()
+                .unwrap_or_else(flat_holding),
+        };
         let (whole, borrow) = match problem.trading(symbol) {
             Trading::Untraded(cause) => {
                 let held = problem.held(symbol);
-                if held != want.position() {
+                let desired = match (
+                    energy.clears(symbol),
+                    energy.fields().get(symbol).map(|field| field.pull()),
+                ) {
+                    (false, Some(Pull::Kept { .. })) => flat_holding(),
+                    (true, Some(Pull::Kept { .. } | Pull::Priced { .. } | Pull::Held) | None)
+                    | (false, Some(Pull::Priced { .. } | Pull::Held) | None) => want,
+                };
+                if held != desired.position() {
                     cuts.push(Cut::Untraded {
                         symbol: symbol.clone(),
-                        wanted: want,
+                        wanted: desired,
                         held,
                         cause,
                     });
@@ -217,24 +228,7 @@ fn rooms(
             }
             (Holding::Short(_), false) | (Holding::Long(_), true | false) => capped,
         };
-        let kept = match energy.fields().get(symbol).map(|field| field.pull()) {
-            Some(Pull::Kept(_)) => Some(
-                holding(problem.held(symbol)).capped(constraints.most(price).unwrap_or(u128::MAX)),
-            ),
-            Some(Pull::Priced(_) | Pull::Held) | None => None,
-        };
-        let room = match kept {
-            // A keep never wants past the book on its side, so the book's holding bounds it from above.
-            Some(most) if most.shares() > room.shares() => {
-                debug_assert!(
-                    room.shares().is_zero() || BookSide::of(room) == BookSide::of(most),
-                    "a keep of {symbol} at {room:?} lies on the other side of the book's {most:?}"
-                );
-                Room::Between { least: room, most }
-            }
-            Some(_) | None => Room::UpTo(room),
-        };
-        rooms.insert(symbol.clone(), room);
+        rooms.insert(symbol.clone(), Room::UpTo(room));
     }
     rooms
 }
@@ -289,15 +283,11 @@ fn placed_at(room: Room) -> Placed {
             holding: most,
             movable: true,
         },
-        Room::Between { least, .. } => Placed {
-            holding: least,
-            movable: true,
-        },
     }
 }
 
 /// Each name at its own energy's least within its room: at the room's end when its field clears what adding to the
-/// book costs, else where the book holds it within the room, and a kept name at its holding, since alone it reduces.
+/// book costs, else where the book holds it within the room, and a kept name whose loss clears its exit at flat.
 fn uncoupled(
     problem: &Problem,
     energy: &Energy,
@@ -307,11 +297,20 @@ fn uncoupled(
         .iter()
         .map(|(symbol, room)| {
             let placed = match room {
-                Room::Held(_) | Room::Between { .. } => placed_at(*room),
+                Room::Held(_) => placed_at(*room),
                 Room::UpTo(most) => {
-                    let holding = match energy.clears(symbol) {
-                        true => *most,
-                        false => capped_to(problem.held(symbol), *most),
+                    let holding = match (
+                        energy.clears(symbol),
+                        energy.fields().get(symbol).map(|field| field.pull()),
+                    ) {
+                        (
+                            true,
+                            Some(Pull::Kept { .. } | Pull::Priced { .. } | Pull::Held) | None,
+                        ) => *most,
+                        (false, Some(Pull::Kept { .. })) => flat_holding(),
+                        (false, Some(Pull::Priced { .. } | Pull::Held) | None) => {
+                            capped_to(problem.held(symbol), *most)
+                        }
                     };
                     Placed {
                         holding,
@@ -416,20 +415,18 @@ struct Variable {
     row: usize,
     price: Price,
     side: i128,
-    least: Holding,
     most: Holding,
     start: Holding,
-    /// Worth at the room's start and end, and at the book's holding on the same side within it.
-    floor: i128,
+    /// Worth at the room's end, and at the book's holding on the same side within it.
     extreme: i128,
     booked: i128,
-    /// The field's pull and the transition's threshold per step, zero for a name without variance, which takes no step.
+    /// The field's pull, the threshold adding past the book clears and the one a reduction below it clears, per step;
+    /// zero for a name without variance, which takes no step.
     field: i128,
     threshold: i128,
+    reduction: i128,
     /// The name's own variance, its coordinate's curvature.
     variance: i128,
-    /// Whether the field alone clears the transition, as `Energy::clears` reads it.
-    clears: bool,
 }
 
 /// What a priced solve relaxes over.
@@ -448,10 +445,11 @@ struct Relaxed {
 }
 
 impl Coupled<'_> {
-    /// Lowers each name a priced field pulls by its priced risk: proximal coordinate steps on worth along each name's
-    /// side, swept name by name against the others' latest worth, each step the inverse of the name's own curvature,
-    /// the transition's kink taken exactly by its proximal map and the room by clamping, every other placed name fixed
-    /// exposure; refused when a fixed name has no row in the covariance or a step passes the integer range.
+    /// Relaxes each name a priced or kept field pulls under its priced risk: proximal coordinate steps on worth along
+    /// each name's side, swept name by name against the others' latest worth, taking both the transition kink above the
+    /// book and the reduction kink below it by their proximal map and clamping to the room (which can also raise a kept
+    /// name from flat when hedged), with every other placed name fixed exposure; refused when a fixed name has no row
+    /// in the covariance or a step passes the integer range.
     fn relax(
         &self,
         rooms: &BTreeMap<Symbol, Room>,
@@ -465,21 +463,11 @@ impl Coupled<'_> {
                 room,
                 self.energy.fields().get(symbol).map(|field| field.pull()),
             ) {
-                (Room::UpTo(most), Some(Pull::Priced(value))) => self.variable(
-                    symbol,
-                    (flat_holding(), *most),
-                    placed.holding,
-                    value.millionths().into(),
-                )?,
-                (Room::Between { least, most }, Some(Pull::Kept(value))) => self.variable(
-                    symbol,
-                    (*least, *most),
-                    placed.holding,
-                    value.millionths().into(),
-                )?,
-                (Room::UpTo(_), Some(Pull::Held | Pull::Kept(_)) | None)
-                | (Room::Between { .. }, Some(Pull::Priced(_) | Pull::Held) | None)
-                | (Room::Held(_), _) => None,
+                (
+                    Room::UpTo(most),
+                    Some(Pull::Priced { value, reduction } | Pull::Kept { value, reduction }),
+                ) => self.variable(symbol, *most, placed.holding, (value, reduction))?,
+                (Room::UpTo(_), Some(Pull::Held) | None) | (Room::Held(_), _) => None,
             };
             match (variable, self.problem.price(symbol)) {
                 (Some(variable), _) => variables.push(variable),
@@ -495,12 +483,8 @@ impl Coupled<'_> {
                 (None, Some(_) | None) => {}
             }
         }
-        // Only a name with variance couples, but a kept one without it still moves to its room's end on its field alone.
-        let moves = |variable: &Variable| match variable.variance > 0 {
-            true => true,
-            false => variable.clears && variable.start != variable.most,
-        };
-        if !variables.iter().any(moves) {
+        // Only a name with variance couples; one without it was placed on its field alone.
+        if !variables.iter().any(|variable| variable.variance > 0) {
             return Ok(Relaxed {
                 moves: Vec::new(),
                 relaxation: Relaxation::Skipped,
@@ -518,12 +502,7 @@ impl Coupled<'_> {
             for index in 0..variables.len() {
                 let variable = &variables[index];
                 let proximal = match variable.variance > 0 {
-                    // A name without variance carries no risk of its own, so its field alone places it: a kept name, which
-                    // started at its keep, at its room's end when the field clears.
-                    false => match variable.clears {
-                        true => variable.extreme,
-                        false => along[index],
-                    },
+                    false => along[index],
                     true => {
                         let mut coupled = 0_i128;
                         let others = variables
@@ -546,18 +525,23 @@ impl Coupled<'_> {
                             .map(|pull| pull.div_euclid(variable.variance))
                             .and_then(|pull| variable.field.checked_sub(pull))
                             .ok_or(Uncoupled::BeyondRange)?;
-                        let threshold = variable
+                        // Adding past the book pays the transition and selling below it the reduction.
+                        let above = variable
                             .booked
                             .checked_add(variable.threshold)
                             .ok_or(Uncoupled::BeyondRange)?;
-                        match (stepped > threshold, stepped > variable.booked) {
-                            (true, true | false) => stepped - variable.threshold,
-                            (false, true) => variable.booked,
-                            (false, false) => stepped,
+                        let below = variable
+                            .booked
+                            .checked_sub(variable.reduction)
+                            .ok_or(Uncoupled::BeyondRange)?;
+                        match (stepped > above, stepped < below) {
+                            (true, _) => stepped - variable.threshold,
+                            (false, true) => stepped + variable.reduction,
+                            (false, false) => variable.booked,
                         }
                     }
                 };
-                let proximal = proximal.clamp(variable.floor, variable.extreme);
+                let proximal = proximal.clamp(0, variable.extreme);
                 moved |= proximal != along[index];
                 along[index] = proximal;
             }
@@ -571,14 +555,13 @@ impl Coupled<'_> {
             let kept = match (
                 along == variable.extreme,
                 along == variable.booked,
-                along == variable.floor,
+                along == 0,
             ) {
                 (true, _, _) => variable.most,
                 // A kept name's book is its room's end, so only an entry's worth stops at the book short of it.
                 (false, true, _) => capped_to(self.problem.held(&variable.symbol), variable.most),
-                (false, false, true) => variable.least,
+                (false, false, true) => flat_holding(),
                 (false, false, false) => {
-                    // A worth above the floor, which rounds `least`'s worth down, floors to a holding no less than `least`.
                     let units =
                         along * i128::from(SHARE_SCALE) / i128::from(variable.price.ticks());
                     variable.most.capped(u128::try_from(units).unwrap_or(0))
@@ -612,18 +595,19 @@ impl Coupled<'_> {
             .and_then(|divisor| divisor.checked_mul(i128::from(price.ticks())));
         scaled
             .zip(divisor)
-            .and_then(|(scaled, divisor)| scaled.checked_div(divisor))
+            .and_then(|(scaled, divisor)| scaled.checked_div_euclid(divisor))
             .ok_or(Uncoupled::BeyondRange)
     }
 
-    /// `symbol`'s terms, its room from `least` to `most` on `most`'s side and starting at `start` with a field worth
-    /// `value` per share; none without a price or a row, and refused when a step passes the integer range.
+    /// `symbol`'s terms, its room from flat to `most` on `most`'s side and starting at `start` with a field worth
+    /// `value` per share, each share sold below the book costing `reduction`; none without a price or a row, and
+    /// refused when a step passes the integer range.
     fn variable(
         &self,
         symbol: &Symbol,
-        (least, most): (Holding, Holding),
+        most: Holding,
         start: Holding,
-        value: i128,
+        (value, reduction): (PerShare, PerShare),
     ) -> Result<Option<Variable>, Uncoupled> {
         let (Some(price), Some(row)) = (self.problem.price(symbol), self.covariance.index(symbol))
         else {
@@ -634,30 +618,32 @@ impl Coupled<'_> {
             false => 1,
         };
         let variance = i128::from(self.covariance.entry(row, row));
-        let threshold = self.energy.transition(symbol).millionths().into();
-        let clears = value > threshold;
-        let (field, threshold) = match variance > 0 {
+        let (field, threshold, reduction) = match variance > 0 {
             true => (
-                self.step(value, variance, price)?,
-                self.step(threshold, variance, price)?,
+                self.step(value.millionths().into(), variance, price)?,
+                self.step(
+                    self.energy.transition(symbol).millionths().into(),
+                    variance,
+                    price,
+                )?,
+                // Rounded up, as the threshold is rounded down, so a field short of its exit never sells on rounding.
+                -self.step(-i128::from(reduction.millionths()), variance, price)?,
             ),
-            false => (0, 0),
+            false => (0, 0, 0),
         };
         Ok(Some(Variable {
             symbol: symbol.clone(),
             row,
             price,
             side,
-            least,
             most,
             start,
-            floor: worth(least, price).abs(),
             extreme: worth(most, price).abs(),
             booked: worth(capped_to(self.problem.held(symbol), most), price).abs(),
             field,
             threshold,
+            reduction,
             variance,
-            clears,
         }))
     }
 }
@@ -1204,14 +1190,15 @@ mod tests {
         kept_at(couplings, (whole(100), second), field, 10_000_000, 50_000)
     }
 
-    /// A kept name scored live hedging the rest of the book keeps part of what the book holds when its strategy lets it
-    /// go, as selling it would raise the book's energy; beside a name it moves with, or declared, or unscored, it goes.
+    /// A held name scored live hedging the rest of the book keeps part of what the book holds when its strategy lets it
+    /// go, as selling it would raise the book's energy; beside a name it moves with it goes, unscored it goes, and
+    /// declared, a field that does not clear its exit keeps it all.
     #[test]
     fn test_a_kept_hedge_declines_part_of_its_reduction() {
         let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
         let flat = Holding::Long(Shares::default());
         let aaa = |solution: &Solution| solution.target().holdings().get(&symbol("AAA")).copied();
-        let hedge = kept_beside(priced(90, 100_000), short, kept(flat, 0));
+        let hedge = kept_beside(priced(90, 100_000), short, kept(flat, 0, 0));
         assert_eq!(
             aaa(&hedge),
             Some(Holding::Long(Shares::from_units(90_000_000))),
@@ -1221,18 +1208,35 @@ mod tests {
             hedge.cuts(),
             [Cut::Coupled {
                 symbol: symbol("AAA"),
-                wanted: flat,
+                wanted: whole(100),
                 kept: Holding::Long(Shares::from_units(90_000_000)),
             }]
         );
         for (couplings, second, field) in [
-            (priced(90, 100_000), whole(100), kept(flat, 0)),
-            (Couplings::Declared, short, kept(flat, 0)),
+            (priced(90, 100_000), whole(100), kept(flat, 0, 0)),
             (priced(90, 100_000), short, held(flat)),
         ] {
             let solution = kept_beside(couplings, second, field);
             assert_eq!(aaa(&solution), None, "{solution:?}");
         }
+        let declared = kept_beside(Couplings::Declared, short, kept(flat, 0, 0));
+        assert_eq!(aaa(&declared), Some(whole(100)), "{declared:?}");
+    }
+
+    /// Under declared couplings a held name goes only once its loss strictly clears its exit's cost and error, as an
+    /// entry is admitted only strictly above its floor.
+    #[test]
+    fn test_a_kept_name_goes_once_its_loss_clears_its_exit() {
+        let flat = Holding::Long(Shares::default());
+        let aaa = |value| {
+            kept_beside(Couplings::Declared, flat, kept(flat, value, 10_000))
+                .target()
+                .holdings()
+                .get(&symbol("AAA"))
+                .copied()
+        };
+        assert_eq!(aaa(-10_000), Some(whole(100)));
+        assert_eq!(aaa(-10_001), None);
     }
 
     /// A kept name's forecast holds more of it than its hedge alone, and the solve never keeps it past the book.
@@ -1241,7 +1245,7 @@ mod tests {
         let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
         let flat = Holding::Long(Shares::default());
         let units = |value| {
-            kept_beside(priced(90, 100_000), short, kept(flat, value))
+            kept_beside(priced(90, 100_000), short, kept(flat, value, 0))
                 .target()
                 .holdings()[&symbol("AAA")]
                 .shares()
@@ -1253,24 +1257,96 @@ mod tests {
         assert_eq!(units(1_000_000_000), 100_000_000);
     }
 
-    /// A kept name's field is its forecast alone, so one of half a cent, under a typical one-cent exit, keeps part of it
-    /// beside an uncorrelated partner rather than selling it all to save the exit it pays either way.
+    /// A kept name's field is its forecast alone, so one of half a cent keeps part of it beside an uncorrelated partner
+    /// rather than selling it all to save the exit it pays either way; a one-cent exit charged on each share sold keeps
+    /// more of it.
     #[test]
     fn test_a_kept_field_under_its_exit_cost_still_keeps() {
-        let solution = kept_beside(
-            priced(0, 100_000),
-            whole(100),
-            kept(Holding::Long(Shares::default()), 5_000),
+        let units = |exit| {
+            kept_beside(
+                priced(0, 100_000),
+                whole(100),
+                kept(Holding::Long(Shares::default()), 5_000, exit),
+            )
+            .target()
+            .holdings()[&symbol("AAA")]
+                .shares()
+                .units()
+        };
+        assert_eq!(units(0), 12_902_400);
+        assert_eq!(units(10_000), 38_707_200);
+        // Non-multiples of 5 exercise ceiling rounding on reduction (`-step(-reduction)`) and Euclidean floor on
+        // negative fields (`checked_div_euclid`), and negative fields clearing or short of exit behave as priced.
+        assert_eq!(units(2), 12_907_561);
+        let short = Holding::short(Shares::whole(100).unwrap()).unwrap();
+        let flat = Holding::Long(Shares::default());
+        let tied = kept_beside(priced(100, 100_000), short, kept(flat, -1, 1));
+        assert_eq!(
+            tied.target().holdings()[&symbol("AAA")].shares().units(),
+            100_000_000
+        );
+        assert!(tied.cuts().is_empty(), "{tied:?}");
+        let negative_kept = kept_beside(priced(0, 100_000), whole(100), kept(flat, -5_000, 10_000));
+        assert_eq!(
+            negative_kept.target().holdings()[&symbol("AAA")]
+                .shares()
+                .units(),
+            12_902_400
+        );
+        let negative_clearing =
+            kept_beside(priced(0, 100_000), whole(100), kept(flat, -15_000, 10_000));
+        assert_eq!(
+            negative_clearing.target().holdings().get(&symbol("AAA")),
+            None
+        );
+        // A kept name whose loss clears its exit (so uncoupled places it flat) is still raised back above flat when
+        // hedging a correlated short, journaling `Cut::Coupled` from flat.
+        let hedged_back = kept_beside(priced(90, 100_000), short, kept(flat, -20_000, 10_000));
+        assert_eq!(
+            hedged_back.target().holdings().get(&symbol("AAA")),
+            Some(&Holding::Long(Shares::from_units(64_195_200))),
+            "{hedged_back:?}"
         );
         assert_eq!(
-            solution.target().holdings().get(&symbol("AAA")),
-            Some(&Holding::Long(Shares::from_units(12_902_400))),
-            "{solution:?}"
+            hedged_back.cuts(),
+            [Cut::Coupled {
+                symbol: symbol("AAA"),
+                wanted: flat,
+                kept: Holding::Long(Shares::from_units(64_195_200)),
+            }]
         );
+        // Under declared couplings, `Solver::Clip` and `Solver::Quadratic` agree on `Pull::Kept` whether clearing or
+        // not.
+        for value in [-10_000, -10_001] {
+            let book = Book::reported(
+                Cash::from_units(20_000 * DOLLAR),
+                [(symbol("AAA"), Position::from_units(100_000_000))],
+            );
+            let energy = Energy::assemble([
+                Term::Couplings(Couplings::Declared),
+                Term::Field {
+                    symbol: symbol("AAA"),
+                    field: kept(flat, value, 10_000),
+                },
+            ])
+            .unwrap();
+            let problem = problem(
+                &limits(100_000, 50_000),
+                open(),
+                &book,
+                Objective::Joint(energy),
+                &Venue::Unrestricted,
+            );
+            assert_eq!(
+                Solver::Clip.solve(&problem),
+                Solver::Quadratic.solve(&problem),
+                "value={value}"
+            );
+        }
     }
 
-    /// A kept name with no variance carries no risk, so a field worth anything keeps all the book holds, as an entry's
-    /// clearing field takes its room's end; a field of nothing lets it go.
+    /// A kept name with no variance carries no risk, so a field whose loss does not clear its exit keeps all the book
+    /// holds, as an entry's clearing field takes its room's end; one whose loss clears it lets it go.
     #[test]
     fn test_a_kept_name_without_variance_keeps_the_book_on_its_field() {
         let covariance = Covariance::new(
@@ -1290,7 +1366,7 @@ mod tests {
             kept_beside(
                 priced_over(covariance.clone(), 100_000),
                 short,
-                kept(flat, value),
+                kept(flat, value, 1_000),
             )
             .target()
             .holdings()
@@ -1298,7 +1374,8 @@ mod tests {
             .copied()
         };
         assert_eq!(aaa(10_000), Some(whole(100)));
-        assert_eq!(aaa(0), None);
+        assert_eq!(aaa(-1_000), Some(whole(100)));
+        assert_eq!(aaa(-1_001), None);
     }
 
     /// A kept short hedging a long keeps part of the book's short, its side carried through the relaxation.
@@ -1308,7 +1385,7 @@ mod tests {
         let solution = kept_at(
             priced(90, 100_000),
             (short, whole(100)),
-            kept(Holding::Long(Shares::default()), 0),
+            kept(Holding::Long(Shares::default()), 0, 0),
             10_000_000,
             50_000,
         );
@@ -1319,13 +1396,13 @@ mod tests {
         );
     }
 
-    /// A kept name the book holds past its per-name limit is kept no further than the limit.
+    /// A kept name the book holds past its per-name limit is kept no further than the limit, journaling `Cut::PerName`.
     #[test]
     fn test_a_kept_name_stops_at_its_per_name_limit() {
         let solution = kept_at(
             priced(90, 100_000),
             (whole(1_000), Holding::Long(Shares::default())),
-            kept(Holding::Long(Shares::default()), 1_000_000_000),
+            kept(Holding::Long(Shares::default()), 1_000_000_000, 0),
             10_000_000,
             5_000,
         );
@@ -1334,25 +1411,100 @@ mod tests {
             Some(&whole(500)),
             "{solution:?}"
         );
+        assert_eq!(
+            solution.cuts(),
+            [Cut::PerName {
+                symbol: symbol("AAA"),
+                wanted: whole(1_000),
+                kept: whole(500),
+            }]
+        );
     }
 
-    /// A kept name relaxed onto its keep is placed at the keep exactly, even at a price whose worth of the keep rounds
-    /// down to under a share's unit.
+    /// A kept name relaxed below the book whose positive worth rounds under a share's unit is placed flat, never on the
+    /// side opposite its book.
     #[test]
-    fn test_a_kept_name_relaxed_onto_its_keep_lands_on_it() {
-        let least = Holding::Long(Shares::from_units(1));
-        let solution = kept_at(
-            priced(90, 100_000),
-            (whole(100), whole(100)),
-            kept(least, 0),
-            9_999_999,
-            50_000,
+    fn test_a_kept_name_relaxed_to_nothing_lands_flat() {
+        // At $100,000 a share, a 1-millionth field steps to 2 millionths of worth (> 0), which rounds down to 0 share
+        // units through the sub-unit share-rounding arm; at 100,000 millionths it keeps 2 share units.
+        let sub_unit = kept_at(
+            priced(0, 500_000),
+            (whole(1), Holding::Long(Shares::default())),
+            kept(Holding::Long(Shares::default()), 1, 0),
+            100_000_000_000,
+            200_000,
         );
         assert_eq!(
-            solution.target().holdings().get(&symbol("AAA")),
-            Some(&least),
-            "{solution:?}"
+            sub_unit.target().holdings().get(&symbol("AAA")),
+            None,
+            "{sub_unit:?}"
         );
+        let kept_two = kept_at(
+            priced(0, 500_000),
+            (whole(1), Holding::Long(Shares::default())),
+            kept(Holding::Long(Shares::default()), 100_000, 0),
+            100_000_000_000,
+            200_000,
+        );
+        assert_eq!(
+            kept_two.target().holdings().get(&symbol("AAA")),
+            Some(&Holding::Long(Shares::from_units(2))),
+            "{kept_two:?}"
+        );
+    }
+
+    /// An untraded kept name whose loss clears its exit stays held at the book and journals `Cut::Untraded` wanting flat.
+    #[test]
+    fn test_an_untraded_kept_name_clearing_its_exit_journals_untraded_cut() {
+        use crate::common::fold::halt::HaltSignal;
+        let book = Book::reported(
+            Cash::from_units(20_000 * DOLLAR),
+            [(symbol("AAA"), Position::from_units(100_000_000))],
+        );
+        let energy = Energy::assemble([
+            Term::Couplings(Couplings::Declared),
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: kept(Holding::Long(Shares::default()), -50_000, 10_000),
+            },
+        ])
+        .unwrap();
+        let read = TradabilityRead::new(
+            BTreeMap::from([(symbol("AAA"), Tradability::Fractionable)]),
+            BTreeMap::new(),
+        );
+        let halted = BTreeMap::from([(symbol("AAA"), HaltSignal::Condition)]);
+        let venue = Venue::Read {
+            tradability: &read,
+            halted: &halted,
+        };
+        let problem = problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(energy),
+            &venue,
+        );
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&problem);
+            assert_eq!(
+                solution.target().holdings().get(&symbol("AAA")),
+                Some(&whole(100)),
+                "{solver:?}: {solution:?}"
+            );
+            assert_eq!(
+                solution.cuts(),
+                [Cut::Untraded {
+                    symbol: symbol("AAA"),
+                    wanted: whole(0),
+                    held: Position::from_units(100_000_000),
+                    cause: Untraded::Halted {
+                        signal: HaltSignal::Condition,
+                    },
+                }],
+                "{solver:?}: {solution:?}"
+            );
+        }
     }
 
     /// A holding the solve cannot move and the covariance has no row for leaves the book's risk unpriced, so the priced
@@ -2097,57 +2249,77 @@ mod tests {
     }
 
     proptest! {
-        /// A kept name hedging a short partner it moves with keeps strictly more than its keep, journaled as coupled;
-        /// beside an uncorrelated partner a field worth something keeps at least the keep, and the relaxation converges.
+        /// A kept name hedging a short partner it moves with keeps strictly more than it does beside an uncorrelated
+        /// one, where the relaxation converges.
         #[test]
-        fn property_a_kept_hedge_is_relaxed_above_its_keep(
-            // Under the 25 shares the weakest hedge here, half of a 50-share short, holds alone.
-            wanted in 0_u64..=20_000_000,
+        fn property_a_kept_hedge_keeps_more_than_it_would_alone(
             value in 1_i64..=1_000,
             partner in 50_u64..=100,
             correlation in 50_i64..=99,
         ) {
-            let keep = Holding::Long(Shares::from_units(wanted));
+            let flat = Holding::Long(Shares::default());
             let short = Holding::short(Shares::whole(partner).unwrap()).unwrap();
             let units = |solution: &Solution| {
                 solution.target().holdings().get(&symbol("AAA")).map_or(0, |holding| holding.position().units())
             };
-            let hedged = kept_beside(priced(correlation, 100_000), short, kept(keep, value));
-            prop_assert!(units(&hedged) > i128::from(wanted), "{hedged:?}");
-            prop_assert!(
-                hedged.cuts().iter().any(|cut| matches!(cut, Cut::Coupled { symbol: coupled, .. } if *coupled == symbol("AAA"))),
-                "{hedged:?}"
-            );
-            let alone = kept_beside(priced(0, 100_000), short, kept(keep, value));
-            prop_assert!(units(&alone) >= i128::from(wanted), "{alone:?}");
+            let hedged = kept_beside(priced(correlation, 100_000), short, kept(flat, value, 0));
+            let alone = kept_beside(priced(0, 100_000), short, kept(flat, value, 0));
+            prop_assert!(units(&hedged) > units(&alone), "{hedged:?} {alone:?}");
             prop_assert!(
                 matches!(alone.relaxation(), SinceSchema::Recorded(Relaxation::Converged { .. })),
                 "{alone:?}"
             );
         }
 
-        /// A kept name lands between its keep and what the book holds, whatever its field, its partner and their
-        /// correlation, under limits no book here reaches.
+        /// A kept name (long or short) lands between flat and what the book holds, on the book's side, whatever its
+        /// field, its reduction, its partner and their correlation, under limits no book here reaches; and a dearer
+        /// reduction keeps no less of it.
         #[test]
-        fn property_a_kept_name_stays_between_its_keep_and_the_book(
-            wanted in 0_u64..=100_000_000,
-            value in 0_i64..=1_000_000,
+        fn property_a_kept_name_stays_between_flat_and_the_book(
+            long_book in prop::bool::ANY,
+            value in -1_000_000_i64..=1_000_000,
+            reduction in 0_i64..=1_000_000,
+            dearer in 0_i64..=1_000_000,
             partner in -100_i128..=100,
             correlation in -99_i64..=99,
         ) {
+            let first = match long_book {
+                true => whole(100),
+                false => Holding::short(Shares::whole(100).unwrap()).unwrap(),
+            };
             let count = u64::try_from(partner.unsigned_abs()).unwrap();
             let second = match partner < 0 {
                 true => Holding::short(Shares::whole(count).unwrap()).unwrap(),
                 false => whole(count),
             };
-            let keep = Holding::Long(Shares::from_units(wanted));
-            let solution = kept_beside(priced(correlation, 100_000), second, kept(keep, value));
-            let units = solution
-                .target()
-                .holdings()
-                .get(&symbol("AAA"))
-                .map_or(0, |holding| holding.position().units());
-            prop_assert!((i128::from(wanted)..=100_000_000).contains(&units), "{solution:?}");
+            let flat = Holding::Long(Shares::default());
+            let magnitude = |reduction| {
+                let solution = kept_at(
+                    priced(correlation, 100_000),
+                    (first, second),
+                    kept(flat, value, reduction),
+                    10_000_000,
+                    50_000,
+                );
+                solution
+                    .target()
+                    .holdings()
+                    .get(&symbol("AAA"))
+                    .map_or(0, |holding| {
+                        let units = holding.position().units();
+                        match long_book {
+                            true => units,
+                            false => -units,
+                        }
+                    })
+            };
+            let kept_units = magnitude(reduction);
+            prop_assert!((0..=100_000_000).contains(&kept_units), "{kept_units}");
+            prop_assert!(
+                magnitude(reduction + dearer) >= kept_units,
+                "{} < {kept_units}",
+                magnitude(reduction + dearer)
+            );
         }
 
         /// With couplings declared none the two solvers agree, target and cuts, over books, fields, transitions, limits,
@@ -2232,6 +2404,8 @@ mod tests {
         #[test]
         fn property_the_quadratic_solver_never_breaks_a_hard_cut(
             wants in arbitrary_wants(),
+            kept_flags in prop::collection::vec(prop::bool::ANY, 4),
+            kept_exits in prop::collection::vec(0_i64..=20_000, 4),
             book in arbitrary_book(),
             gross in 1_i128..=20_000,
             per_name in 1_i128..=10_000,
@@ -2243,8 +2417,20 @@ mod tests {
             let (read, halted) = read_of(&tradabilities, &borrows);
             let venue = Venue::Read { tradability: &read, halted: &halted };
             let mut terms = vec![Term::Couplings(priced(correlation, net))];
-            for (symbol, (wanted, value)) in &wants {
-                terms.push(Term::Field { symbol: symbol.clone(), field: field(*wanted, *value) });
+            let mut kept_symbols = BTreeSet::new();
+            for ((raw, keep_it), exit) in NAMES.iter().zip(&kept_flags).zip(&kept_exits) {
+                let name = symbol(raw);
+                if let Some((wanted, value)) = wants.get(&name) {
+                    if *keep_it && book.position(&name).units() != 0 {
+                        kept_symbols.insert(name.clone());
+                        terms.push(Term::Field {
+                            symbol: name,
+                            field: kept(*wanted, *value - 10_000, *exit),
+                        });
+                    } else {
+                        terms.push(Term::Field { symbol: name, field: field(*wanted, *value) });
+                    }
+                }
             }
             let energy = Energy::assemble(terms).unwrap();
             let problem = problem(&limits(gross, per_name), open(), &book, Objective::Joint(energy), &venue);
@@ -2270,7 +2456,10 @@ mod tests {
                         }
                     }
                     Trading::Traded { whole, borrow } => {
-                        let wanted = wants.get(&name).map_or(0, |(holding, _)| holding.position().units());
+                        let wanted = match kept_symbols.contains(&name) {
+                            true => truncated(held),
+                            false => wants.get(&name).map_or(0, |(holding, _)| holding.position().units()),
+                        };
                         if got < 0 && borrow != Some(Shortability::EasyToBorrow) {
                             prop_assert!(got >= truncated(held).min(0));
                         }

@@ -30,7 +30,7 @@ impl From<Target> for Objective {
 }
 
 impl Objective {
-    /// The holdings the objective wants, which no solve exceeds.
+    /// The holdings the objective wants, which no solve exceeds save a kept name's, which may stay at what the book holds.
     pub fn wanted(&self) -> Target {
         match self {
             Self::Nearest(target) => target.clone(),

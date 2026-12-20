@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use strum::IntoEnumIterator;
 
 use super::decay::HalfLife;
@@ -381,6 +381,11 @@ impl Read {
         self.quote
     }
 
+    /// How long before the read its touch was quoted, `None` when unquoted.
+    pub fn quote_age(&self) -> Option<TimeDelta> {
+        self.touch.quoted_at().map(|quoted_at| self.at - quoted_at)
+    }
+
     pub fn at(&self) -> DateTime<Utc> {
         self.at
     }
@@ -675,5 +680,74 @@ mod tests {
         assert!(FeatureSet::WithDepth.features().starts_with(Feature::all()));
         assert!(!FeatureSet::WithoutDepth.holds(Feature::Depth(DepthFeature::ImbalanceTouch)));
         assert!(FeatureSet::WithDepth.holds(Feature::Depth(DepthFeature::ImbalanceTouch)));
+    }
+
+    /// `Read::quote_age` measures positive and negative deltas across quoted, one-sided, and crossed touches and
+    /// returns `None` when unquoted.
+    #[test]
+    fn test_read_quote_age_across_touch_variants() {
+        use crate::common::fold::halt::HaltState;
+        use crate::common::market::quote_bars::StandingQuote;
+        use crate::common::market::state::LastQuote;
+        use crate::common::market::{Price, Shares};
+        use crate::common::order::QuoteAbsence;
+        use chrono::{TimeDelta, TimeZone, Utc};
+
+        let instant = |seconds: i64| {
+            Utc.with_ymd_and_hms(2026, 3, 2, 15, 0, 0).unwrap() + TimeDelta::seconds(seconds)
+        };
+        let standing = |quoted_at| {
+            StandingQuote::new(
+                quoted_at,
+                Price::from_ticks(9_990_000).unwrap(),
+                Price::from_ticks(10_010_000).unwrap(),
+                Shares::whole(10).unwrap(),
+                Shares::whole(10).unwrap(),
+            )
+            .unwrap()
+        };
+        let read_with = |at, touch| {
+            Read::new(
+                Symbol::new("AAA").unwrap(),
+                EventNumber::FIRST,
+                at,
+                touch,
+                Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+                HaltState::Trading,
+            )
+        };
+        let positive = read_with(
+            instant(10),
+            DecisionQuote::Quoted(LastQuote::of_standing(&standing(instant(4)))),
+        );
+        assert_eq!(positive.quote_age(), Some(TimeDelta::seconds(6)));
+        let negative = read_with(
+            instant(4),
+            DecisionQuote::Quoted(LastQuote::of_standing(&standing(instant(10)))),
+        );
+        assert_eq!(negative.quote_age(), Some(TimeDelta::seconds(-6)));
+        let one_sided = read_with(
+            instant(10),
+            DecisionQuote::OneSided {
+                quoted_at: instant(7),
+            },
+        );
+        assert_eq!(one_sided.quote_age(), Some(TimeDelta::seconds(3)));
+        let crossed = read_with(
+            instant(10),
+            DecisionQuote::Crossed {
+                quoted_at: instant(8),
+                bid: Price::from_ticks(10_020_000).unwrap(),
+                ask: Price::from_ticks(10_010_000).unwrap(),
+            },
+        );
+        assert_eq!(crossed.quote_age(), Some(TimeDelta::seconds(2)));
+        let unquoted = read_with(
+            instant(10),
+            DecisionQuote::Unquoted {
+                cause: QuoteAbsence::NoneFolded,
+            },
+        );
+        assert_eq!(unquoted.quote_age(), None);
     }
 }

@@ -395,6 +395,32 @@ pub struct TargetDecided {
     /// The couplings the decision's energy read, `Predated` on a record journaled before couplings were.
     #[serde(default, skip_serializing_if = "SinceSchema::predates")]
     couplings: SinceSchema<Box<CouplingsReading>>,
+    /// How old each held name's quote was at the decision, `Predated` on a record journaled before they were.
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    held_quote_ages: SinceSchema<BTreeMap<Symbol, QuoteAge>>,
+}
+
+/// How long before a decision a read's quote was quoted, in microseconds, saturating past the integer range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteAge {
+    microseconds: i64,
+}
+
+impl QuoteAge {
+    pub fn of(age: TimeDelta) -> Self {
+        Self {
+            microseconds: age
+                .num_microseconds()
+                .unwrap_or(match age < TimeDelta::zero() {
+                    true => i64::MIN,
+                    false => i64::MAX,
+                }),
+        }
+    }
+
+    pub fn microseconds(self) -> i64 {
+        self.microseconds
+    }
 }
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
@@ -456,6 +482,25 @@ impl TargetDecided {
             forecast: None,
             licensed: None,
             couplings: SinceSchema::Predated,
+            held_quote_ages: SinceSchema::Predated,
+        }
+    }
+
+    /// This decision with how old each held name's quote was.
+    pub fn with_held_quote_ages(mut self, ages: BTreeMap<Symbol, TimeDelta>) -> Self {
+        self.held_quote_ages = SinceSchema::Recorded(
+            ages.into_iter()
+                .map(|(symbol, age)| (symbol, QuoteAge::of(age)))
+                .collect(),
+        );
+        self
+    }
+
+    /// How old each held name's quote was at the decision, `None` on a record journaled before they were.
+    pub fn held_quote_ages(&self) -> Option<&BTreeMap<Symbol, QuoteAge>> {
+        match &self.held_quote_ages {
+            SinceSchema::Recorded(ages) => Some(ages),
+            SinceSchema::Predated => None,
         }
     }
 
@@ -802,6 +847,22 @@ mod tests {
     use crate::common::book::{Position, Side};
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::problem::{Objective, Venue, formulate};
+
+    /// A quote's age journals in whole microseconds, including negative in-range deltas, saturating past the integer
+    /// range toward its own sign.
+    #[test]
+    fn test_a_quote_age_saturates_toward_its_sign() {
+        assert_eq!(
+            QuoteAge::of(TimeDelta::milliseconds(61_500)).microseconds(),
+            61_500_000
+        );
+        assert_eq!(
+            QuoteAge::of(TimeDelta::milliseconds(-500)).microseconds(),
+            -500_000
+        );
+        assert_eq!(QuoteAge::of(TimeDelta::MAX).microseconds(), i64::MAX);
+        assert_eq!(QuoteAge::of(TimeDelta::MIN).microseconds(), i64::MIN);
+    }
 
     const DOLLAR: i128 = 1_000_000_000_000;
 
@@ -1650,6 +1711,60 @@ mod tests {
             read_back.trigger,
             SinceSchema::Recorded(DecisionTrigger::Bar)
         );
+        assert_eq!(read.held_quote_ages(), None);
+        assert_eq!(read_back.held_quote_ages(), None);
+    }
+
+    /// `held_quote_ages` distinguishes predated, empty recorded, and populated records through JSON round-trips, and
+    /// `repeats` ignores differences in `held_quote_ages`.
+    #[test]
+    fn test_held_quote_ages_serde_and_repeats() {
+        let base = || {
+            TargetDecided::new(
+                DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
+                None,
+                Target::default(),
+                Vec::new(),
+                Solver::Quadratic,
+                Err(ValuationRefusal::Unpriced {
+                    symbol: symbol("SPY"),
+                }),
+            )
+        };
+        let predated = base();
+        assert_eq!(predated.held_quote_ages(), None);
+        let predated_json = serde_json::to_value(&predated).unwrap();
+        assert!(predated_json.get("held_quote_ages").is_none());
+        let predated_round: TargetDecided = serde_json::from_value(predated_json).unwrap();
+        assert_eq!(predated_round.held_quote_ages(), None);
+
+        let empty = base().with_held_quote_ages(BTreeMap::new());
+        assert_eq!(empty.held_quote_ages(), Some(&BTreeMap::new()));
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(empty_json["held_quote_ages"], serde_json::json!({}));
+        let empty_round: TargetDecided = serde_json::from_value(empty_json).unwrap();
+        assert_eq!(empty_round.held_quote_ages(), Some(&BTreeMap::new()));
+
+        let populated = base().with_held_quote_ages(BTreeMap::from([(
+            symbol("AAA"),
+            TimeDelta::milliseconds(61_500),
+        )]));
+        let expected_ages =
+            BTreeMap::from([(symbol("AAA"), QuoteAge::of(TimeDelta::milliseconds(61_500)))]);
+        assert_eq!(populated.held_quote_ages(), Some(&expected_ages));
+        let populated_json = serde_json::to_value(&populated).unwrap();
+        assert_eq!(
+            populated_json["held_quote_ages"],
+            serde_json::json!({"AAA": {"microseconds": 61_500_000}})
+        );
+        let populated_round: TargetDecided = serde_json::from_value(populated_json).unwrap();
+        assert_eq!(populated_round.held_quote_ages(), Some(&expected_ages));
+
+        assert!(populated.repeats(&empty));
+        assert!(populated.repeats(&predated));
+        assert!(empty.repeats(&populated));
     }
 
     /// A decision's couplings ride on its record through the journal's tagged envelope, a priced reading's cash and

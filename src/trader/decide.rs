@@ -225,9 +225,24 @@ impl<D: Decide> Session<D> {
                 .map_or(TimeDelta::zero(), |folded| now - folded),
             self.live.stale_after(),
         );
+        // A forecast over a horizon from a quote older than it predicts a window its input predates.
+        let ceiling = match forecast {
+            Some(Horizon::After(seconds)) => Some(TimeDelta::seconds(i64::from(seconds.get()))),
+            Some(Horizon::Close) => Some((self.close - now).max(TimeDelta::zero())),
+            None => None,
+        };
         let held = HeldReads::new(self.book.positions().keys(), |symbol| match lag > bound {
             true => Err(Unscored::Stale { lag, bound }),
-            false => fold.read_gated(symbol, at).map_err(Unscored::Unread),
+            false => {
+                let read = fold.read_gated(symbol, at).map_err(Unscored::Unread)?;
+                match (read.quote_age(), ceiling) {
+                    (Some(age), Some(horizon)) => match age > horizon {
+                        true => Err(Unscored::Aged { age, horizon }),
+                        false => Ok(read),
+                    },
+                    (Some(_), None) | (None, Some(_) | None) => Ok(read),
+                }
+            }
         });
         let decided = self.strategy.decide(
             Decision {
@@ -345,7 +360,8 @@ impl<D: Decide> Session<D> {
             Some(licensed) => record.licensed(licensed.record()),
             None => record,
         }
-        .with_couplings(couplings.reading());
+        .with_couplings(couplings.reading())
+        .with_held_quote_ages(held.quote_ages());
         let repeated = self
             .last_journaled
             .as_ref()
