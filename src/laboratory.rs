@@ -8,6 +8,7 @@ pub mod recovery;
 pub mod registry;
 pub mod replay;
 pub mod risk_free;
+pub mod sample_table;
 pub mod source;
 pub mod tape;
 pub mod walk;

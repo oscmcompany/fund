@@ -3538,4 +3538,77 @@ mod tests {
             proptest::prop_assert_eq!(labels, whole_labels);
         }
     }
+
+    /// The sample tables' parallel walk writes, shard for shard, the bytes `walk` writes over the same tape and members,
+    /// in shard order, with the rows each sampled summed.
+    #[test]
+    fn test_walk_tables_writes_what_walk_writes_for_each_shard() {
+        use crate::laboratory::sample_table::{TableWalk, walk_tables};
+        let trading = session();
+        let design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(1_000),
+            EntryWindow::new(0, 0),
+            Horizon::Close,
+            KnownAtSource::SipStamp,
+        );
+        let horizons = ForwardHorizons::default();
+        let features = [Feature::QuoteImbalance];
+        let tape = |index: usize| {
+            let mut events = chunked_events();
+            events.drain(3..3 + index);
+            SessionTape::from_events(events).unwrap()
+        };
+        let direct: Vec<(Vec<u8>, Vec<u8>, u64)> = (0..3)
+            .map(|index| {
+                let mut sample = SampleWriter::new(&features, Vec::new()).unwrap();
+                let mut labels = new_label_writer();
+                walk(
+                    &trading,
+                    &tape(index),
+                    point_in_time,
+                    members(&trading, market_set(&["AAA"])),
+                    &horizons,
+                    RestingWindow::default(),
+                    &[],
+                    &design,
+                    &mut sample,
+                    &mut labels,
+                    halts(),
+                )
+                .unwrap();
+                let (sample, rows) = sample.finish().unwrap();
+                (sample, labels.finish().unwrap().horizons.0, rows)
+            })
+            .collect();
+        let inputs = TableWalk {
+            session: &trading,
+            point_in_time,
+            horizons: &horizons,
+            design: &design,
+            features: &features,
+            halts: halts(),
+        };
+        let tables = walk_tables(&inputs, NonZeroUsize::new(3).unwrap(), 2, |index| {
+            (tape(index), members(&trading, market_set(&["AAA"])))
+        })
+        .unwrap();
+        assert_eq!(tables.shards().len(), 3);
+        for (shard, (sample, horizons, _)) in tables.shards().iter().zip(&direct) {
+            assert_eq!(
+                (shard.sample(), shard.horizons()),
+                (&sample[..], &horizons[..])
+            );
+        }
+        assert_ne!(direct[0].0, direct[2].0);
+        assert_eq!(
+            tables.sample_rows(),
+            direct.iter().map(|(_, _, rows)| rows).sum::<u64>()
+        );
+        assert!(tables.sample_rows() > 0);
+    }
 }

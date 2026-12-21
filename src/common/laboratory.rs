@@ -18,6 +18,7 @@ pub mod recovery;
 pub mod residual;
 pub mod risk_free;
 pub mod sample;
+pub mod sample_table;
 pub mod score;
 pub mod sequential;
 pub mod series;
