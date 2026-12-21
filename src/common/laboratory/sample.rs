@@ -31,7 +31,7 @@ pub(crate) fn mix(mut hash: u32) -> u32 {
 }
 
 /// The declared seed keying quiet-read selection, so a rerun keeps the same quiet reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct SampleSeed(u32);
 
 impl SampleSeed {
@@ -45,7 +45,7 @@ impl SampleSeed {
 }
 
 /// Hundredths of the name's trailing spread a single 5 s mid step must reach to be a spike read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct SpikeFloor(NonZeroU32);
 
 impl SpikeFloor {
@@ -64,7 +64,7 @@ impl SpikeFloor {
 }
 
 /// Of a million quiet reads, how many are kept; a million keeps every one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct InclusionRate(NonZeroU32);
 
 /// Why a rate per million was refused, with the value at fault.
@@ -97,7 +97,7 @@ impl InclusionRate {
 }
 
 /// The declared stratification of a session's reads into the training sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct SampleDesign {
     seed: SampleSeed,
     spike_floor: SpikeFloor,

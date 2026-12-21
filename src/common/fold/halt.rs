@@ -9,7 +9,7 @@ use crate::common::market::quote_conditions::Halt;
 
 /// What tells a name is halted: its quote conditions alone, or those and a silence of a quote gap, for tapes whose
 /// quotes carry no halt codes and pauses a vendor marks only by withdrawing its quotes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum HaltRule {
     /// Conditions alone; a pause no resumption code closes ends at the first firm quote after a print of the name or
     /// `unresumed_pause` into it.
@@ -19,7 +19,7 @@ pub enum HaltRule {
 }
 
 /// A span a halt rule reads by: how long a pause runs unresumed, or a name goes unseen; positive by construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct HaltSpan(TimeDelta);
 
 /// Why a halt span was refused.

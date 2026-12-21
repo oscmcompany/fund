@@ -556,32 +556,32 @@ fn awaiting_at(
 
 /// The two Parquet files a `LabelWriter` produces: one row per resolved `(read, horizon)`, and one per resting window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WrittenLabels<W> {
+pub struct WrittenLabels<W, R = W> {
     pub horizons: (W, u64),
-    pub resting: (W, u64),
+    pub resting: (R, u64),
 }
 
 /// Encodes forward labels as each probe resolves, into one Parquet file for horizon labels and one for resting labels;
 /// reads awaiting the close spill to a local file, joined to their names' close quotes as it finishes.
-pub struct LabelWriter<W: Write + Send> {
+pub struct LabelWriter<W: Write + Send, R: Write + Send = W> {
     horizons: Batched<HorizonRow, W>,
-    resting: Batched<RestingRow, W>,
+    resting: Batched<RestingRow, R>,
     awaiting: Batched<AwaitingRow, File>,
     /// Each name's close quote, keyed by its session as the spill writes it so one writer may span sessions.
     closes: BTreeMap<(String, Symbol), CloseQuote>,
     batch_rows: NonZeroUsize,
 }
 
-impl<W: Write + Send> LabelWriter<W> {
+impl<W: Write + Send, R: Write + Send> LabelWriter<W, R> {
     /// A writer streaming to `horizons` and `resting`, spilling to `spill`, which must be empty and open to read
     /// and write.
-    pub fn new(horizons: W, resting: W, spill: File) -> Result<Self, WriteRefusal> {
+    pub fn new(horizons: W, resting: R, spill: File) -> Result<Self, WriteRefusal> {
         Self::with_batch_rows(horizons, resting, spill, BATCH_ROWS)
     }
 
     pub fn with_batch_rows(
         horizons: W,
-        resting: W,
+        resting: R,
         spill: File,
         batch_rows: NonZeroUsize,
     ) -> Result<Self, WriteRefusal> {
@@ -729,7 +729,7 @@ impl<W: Write + Send> LabelWriter<W> {
     }
 
     /// Reads the spill back a batch at a time, adds each read's close label to the horizons, and finishes both files.
-    pub fn finish(self) -> Result<WrittenLabels<W>, WriteRefusal> {
+    pub fn finish(self) -> Result<WrittenLabels<W, R>, WriteRefusal> {
         let Self {
             mut horizons,
             resting,

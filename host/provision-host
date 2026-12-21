@@ -449,7 +449,8 @@ if [[ "$ROLE" == archiver ]]; then
 fi
 
 # The researcher writes scratch, so its run owns the profile bucket's rules: cleaned ticks are kept for reuse but read
-# in bursts, a study's Databento pull is read hard for a month then rarely, and no rule expires a version under records.
+# in bursts, a study's Databento pull is read hard for a month then rarely, a sample table expires a month after it is
+# written so superseded generations go and a read rebuilds it, and no rule expires a version under records.
 # Glacier Instant bills 90 days, so a pull replaced or deleted sooner after its transition pays the days left.
 if [[ "$ROLE" == researcher ]]; then
   step "Lifecycle rules on $PROFILE_BUCKET"
@@ -458,6 +459,8 @@ if [[ "$ROLE" == researcher ]]; then
    "Transitions":[{"Days":0,"StorageClass":"INTELLIGENT_TIERING"}]},
   {"ID":"databento-to-glacier-instant-retrieval","Filter":{"Prefix":"scratch/databento/"},"Status":"Enabled",
    "Transitions":[{"Days":30,"StorageClass":"GLACIER_IR"}]},
+  {"ID":"expire-sample-tables","Filter":{"Prefix":"scratch/samples/"},"Status":"Enabled",
+   "Expiration":{"Days":30}},
   {"ID":"expire-noncurrent-versions","Filter":{"Prefix":"scratch/"},"Status":"Enabled",
    "NoncurrentVersionExpiration":{"NoncurrentDays":30},"Expiration":{"ExpiredObjectDeleteMarker":true}},
   {"ID":"abort-incomplete-multipart-uploads","Filter":{"Prefix":""},"Status":"Enabled",

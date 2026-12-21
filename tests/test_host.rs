@@ -2921,6 +2921,7 @@ fn test_the_researcher_tiers_cleaned_ticks_and_databento_pulls_in_its_profile_bu
             "abort-incomplete-multipart-uploads",
             "databento-to-glacier-instant-retrieval",
             "expire-noncurrent-versions",
+            "expire-sample-tables",
             "ticks-to-intelligent-tiering"
         ]
     );
@@ -2956,6 +2957,10 @@ fn test_the_researcher_tiers_cleaned_ticks_and_databento_pulls_in_its_profile_bu
         .trim(),
         "all_storage_classes_128K"
     );
+    let samples = rule("expire-sample-tables");
+    assert_eq!(samples["Status"], "Enabled");
+    assert_eq!(samples["Filter"]["Prefix"], "scratch/samples/");
+    assert_eq!(samples["Expiration"]["Days"], 30);
     let versions = rule("expire-noncurrent-versions");
     assert_eq!(versions["Status"], "Enabled");
     // Only scratch: the records keep every version.

@@ -16,7 +16,10 @@ use crate::common::market::Symbol;
 use crate::common::order::DecisionQuote;
 
 /// Why a feature holds no value at a read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Unmeasured {
     /// The window reaches back before the name's first quote, or past fewer updates than it counts.
     BeforeFirstLookback,
