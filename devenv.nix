@@ -109,6 +109,43 @@ in {
     duckdb -init views.sql "$@"
   '';
 
+  scripts.start-inkling.exec = ''
+    set -euo pipefail
+    cd "$DEVENV_ROOT"
+    claude_binary="$(command -v claude || echo "$HOME/.claude/local/claude")"
+    [[ -x "$claude_binary" ]] || {
+      echo "Error: claude is not on PATH or at ~/.claude/local/claude" >&2
+      exit 1
+    }
+    case "''${INKLING_MODEL:-small}" in
+      small) model="thinkingmachines/Inkling-2-Small:peft:262144:serving" ;;
+      mini) model="thinkingmachines/Inkling-2-Mini:peft:262144:serving" ;;
+      *) model="$INKLING_MODEL" ;;
+    esac
+    key="$(secretspec get --reason "Starting Claude Code on Inkling" TINKER_API_KEY)"
+    # A separate configuration directory keeps memory and transcripts out of Anthropic-served sessions.
+    configuration_directory="$HOME/.claude-inkling"
+    mkdir -p "$configuration_directory"
+    for item in CLAUDE.md RTK.md settings.json keybindings.json skills agents plugins; do
+      if [[ -e "$HOME/.claude/$item" && ! -e "$configuration_directory/$item" ]]; then
+        ln -s "$HOME/.claude/$item" "$configuration_directory/$item"
+      fi
+    done
+    unset ANTHROPIC_API_KEY
+    export CLAUDE_CONFIG_DIR="$configuration_directory" \
+      ANTHROPIC_BASE_URL="https://serving.thinkingmachines.dev/prod/anthropic/api" \
+      ANTHROPIC_AUTH_TOKEN="$key" \
+      ANTHROPIC_MODEL="$model" \
+      ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
+      ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
+      ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
+      CLAUDE_CODE_SUBAGENT_MODEL="$model" \
+      ENABLE_TOOL_SEARCH=false \
+      DISABLE_PROMPT_CACHING=1 \
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    exec "$claude_binary" "$@"
+  '';
+
   scripts.check-views.exec = ''
     "$DEVENV_ROOT/checks/views" "$@"
   '';
@@ -262,6 +299,8 @@ in {
       echo "  Scripts:"
       echo "    update-rust-dependencies    Update the Cargo lockfile"
       echo "    start-duckdb                DuckDB with the archive views"
+      echo "    start-inkling [claude args] Claude Code on Inkling (INKLING_MODEL"
+      echo "                                picks mini or small)"
       echo "    check-views                 Fail on any archive view that is empty"
       echo "    mutate-rust <diff>          Mutation-test the lines a diff changes"
       echo "    prove-rust [harness]        Run the Kani proofs in src/common, or"
