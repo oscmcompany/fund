@@ -9,7 +9,7 @@ use crate::common::parameter::Parameter;
 use crate::common::time::calendar::TradingSession;
 
 /// A horizon a forward label or forecast runs over: a delay after arrival, or the session's last read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub enum Horizon {
     After(NonZeroU32),
     Close,
@@ -57,7 +57,7 @@ impl Display for LongestHorizon {
 }
 
 /// The time from an event to the read of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ReadDelay(u32);
 
 impl ReadDelay {
@@ -103,7 +103,7 @@ impl Display for ModelReadDelay {
 
 /// What a point in time's models read under: the read delay every forecast reads under and the longest horizon any
 /// forecasts over, or nothing when nothing forecasts, so the two cannot disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ForecastTiming {
     Under {
         read_delay: ReadDelay,
@@ -137,7 +137,7 @@ pub fn last_read(close: DateTime<Utc>) -> DateTime<Utc> {
 
 /// The session's entry window: open from `after_open` minutes after the open until the earlier of
 /// `flatten_before_close` minutes before close and `last_read`, less the longest finite horizon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct EntryWindow {
     after_open: u16,
     flatten_before_close: u16,
@@ -196,7 +196,7 @@ impl EntryWindow {
 }
 
 /// Which stamp an event's `known_at` is: the SIP's, live and in replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum KnownAtSource {
     SipStamp,
 }
@@ -208,7 +208,7 @@ pub const READ_DELAY_SETTING: &str = "read_delay_milliseconds";
 pub const LONGEST_HORIZON_SETTING: &str = "longest_horizon_seconds";
 
 /// The instants a decision may read, declared once and stated identically by a study and by the trader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct PointInTime {
     forecasting: ForecastTiming,
     entry_window: EntryWindow,

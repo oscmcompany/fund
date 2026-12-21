@@ -571,9 +571,9 @@ struct Buffers {
     labels: Vec<Labeled>,
 }
 
-struct Sinks<'a, S: Write + Send, L: Write + Send> {
+struct Sinks<'a, S: Write + Send, L: Write + Send, R: Write + Send> {
     sample: &'a mut SampleWriter<S>,
-    labels: &'a mut LabelWriter<L>,
+    labels: &'a mut LabelWriter<L, R>,
 }
 
 /// Mutable state threaded through one session walk's fold steps.
@@ -627,12 +627,12 @@ impl<'a> WalkState<'a> {
         }
     }
 
-    fn step<S: Write + Send, L: Write + Send>(
+    fn step<S: Write + Send, L: Write + Send, R: Write + Send>(
         &mut self,
         event: &FoldEvent,
         fold: &mut EventFold,
         labeler: &mut Labeler,
-        sinks: &mut Sinks<'_, S, L>,
+        sinks: &mut Sinks<'_, S, L, R>,
         buffers: &mut Buffers,
     ) -> Result<(), WalkRefusal> {
         match (event, self.features) {
@@ -659,11 +659,11 @@ impl<'a> WalkState<'a> {
         self.resolve_closed()
     }
 
-    fn finish<S: Write + Send, L: Write + Send>(
+    fn finish<S: Write + Send, L: Write + Send, R: Write + Send>(
         &mut self,
         fold: EventFold,
         mut labeler: Labeler,
-        sinks: &mut Sinks<'_, S, L>,
+        sinks: &mut Sinks<'_, S, L, R>,
         buffers: &mut Buffers,
     ) -> Result<(), WalkRefusal> {
         buffers.reads.clear();
@@ -694,11 +694,11 @@ impl<'a> WalkState<'a> {
         }
     }
 
-    fn on_read<S: Write + Send, L: Write + Send>(
+    fn on_read<S: Write + Send, L: Write + Send, R: Write + Send>(
         &mut self,
         read: Read,
         labeler: &mut Labeler,
-        sinks: &mut Sinks<'_, S, L>,
+        sinks: &mut Sinks<'_, S, L, R>,
     ) -> Result<(), WalkRefusal> {
         self.reads += 1;
         for (feature, value) in read.features().iter(self.features) {
@@ -783,10 +783,10 @@ impl<'a> WalkState<'a> {
         Ok(())
     }
 
-    fn on_labeled<L: Write + Send>(
+    fn on_labeled<L: Write + Send, R: Write + Send>(
         &mut self,
         labeled: Labeled,
-        labels: &mut LabelWriter<L>,
+        labels: &mut LabelWriter<L, R>,
     ) -> Result<(), WalkRefusal> {
         labels.push(self.date, &labeled)?;
         match &labeled {
@@ -964,7 +964,7 @@ impl<'a> WalkState<'a> {
     clippy::too_many_arguments,
     reason = "each is one distinct input or sink of a single session walk"
 )]
-pub fn walk<S: Write + Send, L: Write + Send>(
+pub fn walk<S: Write + Send, L: Write + Send, R: Write + Send>(
     session: &TradingSession,
     tape: &SessionTape,
     point_in_time: PointInTime,
@@ -974,7 +974,7 @@ pub fn walk<S: Write + Send, L: Write + Send>(
     arms: &[WalkArm],
     design: &SampleDesign,
     sample: &mut SampleWriter<S>,
-    labels: &mut LabelWriter<L>,
+    labels: &mut LabelWriter<L, R>,
     halts: HaltRule,
 ) -> Result<Walked, WalkRefusal> {
     let depth = match tape.features() {
@@ -1147,11 +1147,11 @@ impl<'a> Walk<'a> {
     }
 
     /// Walks `events`, which continue the tape from the last event stepped.
-    pub fn step<S: Write + Send, L: Write + Send>(
+    pub fn step<S: Write + Send, L: Write + Send, R: Write + Send>(
         &mut self,
         events: &[FoldEvent],
         sample: &mut SampleWriter<S>,
-        labels: &mut LabelWriter<L>,
+        labels: &mut LabelWriter<L, R>,
     ) -> Result<(), WalkRefusal> {
         let features = self.state.features;
         if let Some(column) = sample
@@ -1185,10 +1185,10 @@ impl<'a> Walk<'a> {
     }
 
     /// Folds the books still pending, then closes the fold and labeler and returns the session's trades and tallies.
-    pub fn finish<S: Write + Send, L: Write + Send>(
+    pub fn finish<S: Write + Send, L: Write + Send, R: Write + Send>(
         mut self,
         sample: &mut SampleWriter<S>,
-        labels: &mut LabelWriter<L>,
+        labels: &mut LabelWriter<L, R>,
     ) -> Result<Walked, WalkRefusal> {
         let rest = match &mut self.depth {
             DepthStream::Merged(depth) => depth.rest(),
@@ -3539,13 +3539,16 @@ mod tests {
         }
     }
 
-    /// The sample tables' parallel walk writes, shard for shard, the bytes `walk` writes over the same tape and members,
-    /// in shard order, with the rows each sampled summed.
+    /// The sample tables' parallel walk writes, shard for shard, the bytes and tallies `walk` writes over the same tape
+    /// and members, in shard order, each shard distinct; no workers asked still walks every shard.
     #[test]
     fn test_walk_tables_writes_what_walk_writes_for_each_shard() {
-        use crate::laboratory::sample_table::{TableWalk, walk_tables};
+        use std::num::NonZeroUsize;
+
+        use crate::common::laboratory::sample_table::{ShardPartition, TableDesign};
+        use crate::laboratory::sample_table::walk_tables;
         let trading = session();
-        let design = SampleDesign::new(
+        let sample_design = SampleDesign::new(
             SampleSeed::new(3),
             SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
             InclusionRate::ALL,
@@ -3556,13 +3559,35 @@ mod tests {
             Horizon::Close,
             KnownAtSource::SipStamp,
         );
-        let horizons = ForwardHorizons::default();
         let features = [Feature::QuoteImbalance];
+        let design = |shards: usize| {
+            TableDesign::new(
+                None,
+                point_in_time,
+                ForwardHorizons::default(),
+                sample_design,
+                features.to_vec(),
+                halts(),
+                NonZeroUsize::new(shards).unwrap(),
+                ShardPartition::AlphabeticalRanges,
+                [("test", "seam".to_string())],
+            )
+        };
+        // Each shard's one name picks how many of AAA's mid-session quotes its tape drops, so each walks its own reads.
+        let index = |names: &[Symbol]| match names[0].as_str() {
+            "AAA" => 0,
+            "BBB" => 1,
+            _ => 2,
+        };
         let tape = |index: usize| {
             let mut events = chunked_events();
-            events.drain(3..3 + index);
+            for dropped in [6, 3].into_iter().skip(2 - index) {
+                events.remove(dropped);
+            }
             SessionTape::from_events(events).unwrap()
         };
+        let shard =
+            |names: &[Symbol]| (tape(index(names)), members(&trading, market_set(&["AAA"])));
         let direct: Vec<(Vec<u8>, Vec<u8>, u64)> = (0..3)
             .map(|index| {
                 let mut sample = SampleWriter::new(&features, Vec::new()).unwrap();
@@ -3572,10 +3597,10 @@ mod tests {
                     &tape(index),
                     point_in_time,
                     members(&trading, market_set(&["AAA"])),
-                    &horizons,
+                    &ForwardHorizons::default(),
                     RestingWindow::default(),
                     &[],
-                    &design,
+                    &sample_design,
                     &mut sample,
                     &mut labels,
                     halts(),
@@ -3585,30 +3610,32 @@ mod tests {
                 (sample, labels.finish().unwrap().horizons.0, rows)
             })
             .collect();
-        let inputs = TableWalk {
-            session: &trading,
-            point_in_time,
-            horizons: &horizons,
-            design: &design,
-            features: &features,
-            halts: halts(),
-        };
-        let tables = walk_tables(&inputs, NonZeroUsize::new(3).unwrap(), 2, |index| {
-            (tape(index), members(&trading, market_set(&["AAA"])))
-        })
-        .unwrap();
+        let names = ["CCC", "AAA", "BBB"].map(symbol).to_vec();
+        let tables = walk_tables(&design(3), &trading, names.clone(), 2, shard).unwrap();
+        assert_eq!(
+            (tables.digest(), tables.session()),
+            (&design(3).digest(), trading.date())
+        );
         assert_eq!(tables.shards().len(), 3);
-        for (shard, (sample, horizons, _)) in tables.shards().iter().zip(&direct) {
+        for (shard, (sample, horizons, rows)) in tables.shards().iter().zip(&direct) {
             assert_eq!(
-                (shard.sample(), shard.horizons()),
-                (&sample[..], &horizons[..])
+                (
+                    shard.sample(),
+                    shard.horizons(),
+                    shard.tallies().sample_rows()
+                ),
+                (&sample[..], &horizons[..], *rows)
             );
+            assert!(shard.tallies().reads() > 0);
         }
-        assert_ne!(direct[0].0, direct[2].0);
+        assert!(
+            direct[0].0 != direct[1].0 && direct[1].0 != direct[2].0 && direct[0].0 != direct[2].0
+        );
         assert_eq!(
             tables.sample_rows(),
             direct.iter().map(|(_, _, rows)| rows).sum::<u64>()
         );
-        assert!(tables.sample_rows() > 0);
+        let unthreaded = walk_tables(&design(2), &trading, names[..2].to_vec(), 0, shard).unwrap();
+        assert_eq!(unthreaded.shards().len(), 2);
     }
 }

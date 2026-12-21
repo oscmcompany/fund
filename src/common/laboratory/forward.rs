@@ -28,7 +28,7 @@ use crate::common::time::calendar::TradingSession;
 
 /// The delays after arrival at which the forward targets are read, each named by its whole minutes or else by
 /// `seconds_` and its seconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ForwardHorizons(BTreeSet<NonZeroU32>);
 
 impl ForwardHorizons {
