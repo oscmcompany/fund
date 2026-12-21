@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
-use crate::common::couplings::CouplingsReading;
+use crate::common::couplings::{CouplingsReading, NetExposure};
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
 use crate::common::guard::Shortability;
@@ -428,7 +428,13 @@ impl QuoteAge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Decision {
-    Solution(Solution),
+    Solution {
+        #[serde(flatten)]
+        solution: Box<Solution>,
+        /// The solved targets' net market exposure, `Predated` on a record journaled before it was.
+        #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+        net_exposure: SinceSchema<Box<NetExposure>>,
+    },
     Refused(ValuationRefusal),
 }
 
@@ -448,7 +454,10 @@ impl TargetDecided {
         solution: Result<Solution, ValuationRefusal>,
     ) -> Self {
         let decision = match solution {
-            Ok(solution) => Decision::Solution(solution),
+            Ok(solution) => Decision::Solution {
+                solution: Box::new(solution),
+                net_exposure: SinceSchema::Predated,
+            },
             Err(refusal) => Decision::Refused(refusal),
         };
         Self {
@@ -464,6 +473,32 @@ impl TargetDecided {
             licensed: None,
             couplings: SinceSchema::Predated,
             held_quote_ages: SinceSchema::Predated,
+        }
+    }
+
+    /// This decision with its solved targets' net market exposure; a refused decision solved none, so has none.
+    pub fn with_net_exposure(mut self, exposure: NetExposure) -> Self {
+        match &mut self.decision {
+            Decision::Solution { net_exposure, .. } => {
+                *net_exposure = SinceSchema::Recorded(Box::new(exposure));
+            }
+            Decision::Refused(_) => {}
+        }
+        self
+    }
+
+    /// The solved targets' net market exposure, `None` on a refused decision or one journaled before exposures were.
+    pub fn net_exposure(&self) -> Option<&NetExposure> {
+        match &self.decision {
+            Decision::Solution {
+                net_exposure: SinceSchema::Recorded(exposure),
+                ..
+            } => Some(exposure),
+            Decision::Solution {
+                net_exposure: SinceSchema::Predated,
+                ..
+            }
+            | Decision::Refused(_) => None,
         }
     }
 
@@ -525,7 +560,12 @@ impl TargetDecided {
     /// left out, since the same solution licenses differently once the book has moved toward it.
     pub fn repeats(&self, earlier: &TargetDecided) -> bool {
         let decision = match (&self.decision, &earlier.decision) {
-            (Decision::Solution(solution), Decision::Solution(earlier)) => {
+            (
+                Decision::Solution { solution, .. },
+                Decision::Solution {
+                    solution: earlier, ..
+                },
+            ) => {
                 solution.target() == earlier.target()
                     && solution
                         .cuts()
@@ -534,8 +574,8 @@ impl TargetDecided {
                         .eq(earlier.cuts().iter().map(Cut::kind))
             }
             (Decision::Refused(refusal), Decision::Refused(earlier)) => refusal == earlier,
-            (Decision::Solution(_), Decision::Refused(_))
-            | (Decision::Refused(_), Decision::Solution(_)) => false,
+            (Decision::Solution { .. }, Decision::Refused(_))
+            | (Decision::Refused(_), Decision::Solution { .. }) => false,
         };
         self.wanted == earlier.wanted && self.barred == earlier.barred && decision
     }
@@ -826,6 +866,7 @@ mod tests {
 
     use super::*;
     use crate::common::book::{Position, Side};
+    use crate::common::couplings::{MarketExposure, NetExposure};
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::problem::{Objective, Venue, formulate};
 
@@ -1694,6 +1735,74 @@ mod tests {
         );
         assert_eq!(read.held_quote_ages(), None);
         assert_eq!(read_back.held_quote_ages(), None);
+        assert_eq!(read.net_exposure(), None);
+    }
+
+    /// A solved decision's net exposure is journaled inside its solution, in the shape the `net_exposure` view reads,
+    /// and round-trips; a solution journaled before exposures still decodes as predating them, and a refused decision
+    /// has no exposure to journal.
+    #[test]
+    fn test_net_exposure_journals_inside_the_solution() {
+        let decided = |solution| {
+            TargetDecided::new(
+                DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
+                None,
+                target(&[("SPY", 3_000_000)]),
+                Vec::new(),
+                Solver::Clip,
+                solution,
+            )
+        };
+        let solved = || {
+            decided(
+                formulate(
+                    &limits(10_000, 10_000),
+                    open(),
+                    dollars(10_000),
+                    &funded(10_000),
+                    Ok(&NameLosses::default()),
+                    prices(&[("SPY", 500_000_000)]),
+                    Objective::Nearest(target(&[("SPY", 3_000_000)])),
+                    &Venue::Unrestricted,
+                )
+                .map(|problem| Solver::Clip.solve(&problem)),
+            )
+        };
+        let legacy = serde_json::to_value(solved()).unwrap();
+        assert!(legacy["solution"].is_object() && legacy.get("net_exposure").is_none());
+        assert!(legacy["solution"].get("net_exposure").is_none());
+        let read_legacy: TargetDecided = serde_json::from_value(legacy).unwrap();
+        assert_eq!(read_legacy, solved());
+        assert_eq!(read_legacy.net_exposure(), None);
+
+        let read = solved().with_net_exposure(NetExposure::Read {
+            ground: MarketExposure::default(),
+            licensed: MarketExposure::default(),
+        });
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            json["solution"]["net_exposure"],
+            serde_json::json!({
+                "exposure": "read",
+                "ground": {"net": "0"},
+                "licensed": {"net": "0"}
+            })
+        );
+        assert!(json["solution"]["target"].is_object());
+        let read_back: TargetDecided = serde_json::from_value(json).unwrap();
+        assert_eq!(read_back, read);
+        assert!(read_back.net_exposure().is_some());
+
+        let refused = decided(Err(ValuationRefusal::Unpriced {
+            symbol: symbol("SPY"),
+        }))
+        .with_net_exposure(NetExposure::Unpriced);
+        assert_eq!(refused.net_exposure(), None);
+        let refused_json = serde_json::to_value(&refused).unwrap();
+        assert!(refused_json.get("net_exposure").is_none());
+        assert!(refused_json["refused"].get("net_exposure").is_none());
     }
 
     /// `held_quote_ages` distinguishes predated, empty recorded, and populated records through JSON round-trips, and

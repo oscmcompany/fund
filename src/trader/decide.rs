@@ -323,6 +323,13 @@ impl<D: Decide> Session<D> {
             },
         )
         .map(|problem| solve_licensed(solver, &problem, &self.book, &decided));
+        // Marked at the same closes the solve was formulated with, so the reading values the book as the solve did.
+        let net_exposure = solved.as_ref().ok().map(|(solution, licensed)| {
+            self.couplings
+                .net_exposure(solution.target(), licensed.target(), |symbol| {
+                    self.fresh_price(symbol, now)
+                })
+        });
         let solution = solved
             .as_ref()
             .map(|(solution, _)| solution.clone())
@@ -361,6 +368,10 @@ impl<D: Decide> Session<D> {
         }
         .with_couplings(couplings.reading())
         .with_held_quote_ages(held.quote_ages());
+        let record = match net_exposure {
+            Some(exposure) => record.with_net_exposure(exposure),
+            None => record,
+        };
         let repeated = self
             .last_journaled
             .as_ref()

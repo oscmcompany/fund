@@ -364,6 +364,62 @@ decided AS (
 )
 SELECT * FROM fitted FULL OUTER JOIN decided USING (session);
 
+-- Each solved decision's net market exposure under the boot fit's market loadings, for the solve's ground state and the
+-- target it licensed: loading-weighted dollars and their fraction of the run's opening equity; the worth and count of
+-- the uncovered names that carry a worth, and the count of those with no close to mark, whose worth is unread; and the
+-- couplings the energy read. An unpriced decision has none of these; a refused one, or one journaled before
+-- exposures were, has no row.
+CREATE OR REPLACE VIEW net_exposure AS
+WITH opened AS (
+    SELECT run_id, trillionths(payload ->> '$.opening') AS opening
+    FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type = 'session_opened'
+    QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY timestamp DESC) = 1
+),
+decided AS (
+    SELECT
+        session,
+        run_id,
+        CAST(payload ->> '$.bar' AS TIMESTAMPTZ) AS decided_at,
+        payload ->> '$.couplings.couplings' AS couplings,
+        payload ->> '$.solution.net_exposure.exposure' AS exposure,
+        payload -> '$.solution.net_exposure.ground' AS ground,
+        payload -> '$.solution.net_exposure.licensed' AS licensed
+    FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type = 'target_decided' AND (payload -> '$.solution.net_exposure') IS NOT NULL
+),
+worths AS (
+    SELECT
+        *,
+        json_extract_string(ground, '$.uncovered.*.worth') AS ground_worths,
+        json_extract_string(licensed, '$.uncovered.*.worth') AS licensed_worths
+    FROM decided
+)
+SELECT
+    session,
+    decided_at,
+    couplings,
+    exposure,
+    trillionths(ground ->> '$.net') AS ground_dollars,
+    ground_dollars / nullif(opening, 0) AS ground_fraction,
+    CASE WHEN exposure = 'read' THEN coalesce(
+        list_sum(list_transform(ground_worths, lambda worth: trillionths(worth))), 0
+    ) END AS ground_uncovered_dollars,
+    CASE WHEN exposure = 'read' THEN CAST(len(ground_worths) AS UINTEGER) END AS ground_uncovered_names,
+    CASE WHEN exposure = 'read' THEN CAST(
+        coalesce(len(json_keys(ground -> '$.uncovered')), 0) - len(ground_worths) AS UINTEGER
+    ) END AS ground_unquoted_names,
+    trillionths(licensed ->> '$.net') AS licensed_dollars,
+    licensed_dollars / nullif(opening, 0) AS licensed_fraction,
+    CASE WHEN exposure = 'read' THEN coalesce(
+        list_sum(list_transform(licensed_worths, lambda worth: trillionths(worth))), 0
+    ) END AS licensed_uncovered_dollars,
+    CASE WHEN exposure = 'read' THEN CAST(len(licensed_worths) AS UINTEGER) END AS licensed_uncovered_names,
+    CASE WHEN exposure = 'read' THEN CAST(
+        coalesce(len(json_keys(licensed -> '$.uncovered')), 0) - len(licensed_worths) AS UINTEGER
+    ) END AS licensed_unquoted_names
+FROM worths LEFT JOIN opened USING (run_id);
+
 -- Every service's logs, one row per line; a file holds the runs that started in its session.
 CREATE OR REPLACE VIEW logs AS
 SELECT * FROM sessions('profile_bucket', 'records/logs/producer=*/service=*/');
