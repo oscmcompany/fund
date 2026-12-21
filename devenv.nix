@@ -127,8 +127,10 @@ in {
     configuration_directory="$HOME/.claude-inkling"
     mkdir -p "$configuration_directory"
     for item in CLAUDE.md RTK.md settings.json keybindings.json skills agents plugins; do
-      if [[ -e "$HOME/.claude/$item" && ! -e "$configuration_directory/$item" ]]; then
-        ln -s "$HOME/.claude/$item" "$configuration_directory/$item"
+      link="$configuration_directory/$item"
+      # -e follows the link, so a dangling one reads as absent and -sfn replaces it; a real file or live link is kept.
+      if [[ -e "$HOME/.claude/$item" && ! -e "$link" ]]; then
+        ln -sfn "$HOME/.claude/$item" "$link"
       fi
     done
     unset ANTHROPIC_API_KEY
@@ -143,7 +145,7 @@ in {
       ENABLE_TOOL_SEARCH=false \
       DISABLE_PROMPT_CACHING=1 \
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-    exec "$claude_binary" "$@"
+    exec "$claude_binary" --model "$model" "$@"
   '';
 
   scripts.check-views.exec = ''
