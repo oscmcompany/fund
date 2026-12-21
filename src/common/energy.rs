@@ -6,38 +6,33 @@ use std::num::NonZeroU32;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::common::book::{CASH_PER_DOLLAR, Cash};
+use crate::common::book::{Book, CASH_PER_DOLLAR, Cash, Position};
 use crate::common::cost::PerShare;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE, VarianceError};
+use crate::common::decision::clears_reduction;
 use crate::common::fold::timing::Horizon;
 use crate::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
 };
 use crate::common::market::{MAXIMUM_PRICE_TICKS, Symbol};
 use crate::common::risk::{DollarLimit, DollarLimitRefusal};
-use crate::common::strategy::{Decided, Holding, Rescore, Target, Want};
+use crate::common::strategy::{Decided, Holding, Target, Want};
 use crate::common::time::{REGULAR_CLOSE, REGULAR_OPEN, SessionDate};
 
-/// One name's field: each share toward `wanted`, on its side and no further, pulls as `pull` says, while a kept name's
-/// field pulls on every share from flat to what the book holds; any other share is worth nothing.
+/// One name's field in an energy: a priced entry pulling up to `wanted`, a fixed holding at `wanted`, or a held name
+/// scored live across flat to what the book holds; any other share is worth nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Field {
-    wanted: Holding,
-    pull: Pull,
-}
-
-/// What each share toward a field's holding is worth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pull {
-    /// A priced entry: each share is worth `value` (its forecast along the entry's side), adding past the book pays
-    /// the transition cost, and selling an already-held share below the book pays `reduction`.
+pub enum Field {
+    /// A priced entry: each share toward `wanted` is worth `value` (its forecast along the entry's side), adding past
+    /// the book pays the transition cost, and selling an already-held share below the book pays `reduction`.
     Priced {
+        wanted: Holding,
         value: PerShare,
         reduction: PerShare,
     },
-    /// Wanted at its holding with no price on it, as an unscored keep, a paper exercise or a nearest target's holding
-    /// is, so a priced solve holds it as fixed exposure rather than read it as worth nothing.
-    Held,
+    /// Wanted at `wanted` with no price on it, as an unscored hold, a paper exercise or a nearest target's holding is,
+    /// so a priced solve holds it as fixed exposure rather than read it as worth nothing.
+    Held { wanted: Holding },
     /// A held name scored live: each share the book holds is worth `value`, negative when the forecast is against it,
     /// and each share sold costs `reduction`, the exit's priced cost and its error, so the name goes only once its
     /// field clears that, the mirror of an entry's admission.
@@ -47,14 +42,15 @@ pub enum Pull {
     },
 }
 
-impl Field {
-    pub fn wanted(&self) -> Holding {
-        self.wanted
-    }
-
-    pub fn pull(&self) -> Pull {
-        self.pull
-    }
+/// Where one name lands within its room on its own field alone, with no couplings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// At the room's end, because the field clears its transition, is held fixed, or keeps the book.
+    RoomEnd,
+    /// Where the book holds it within the room, because a priced entry's field does not clear its transition.
+    Book,
+    /// Flat, because a kept name's loss strictly clears its reduction cost.
+    Flat,
 }
 
 /// The price of a book's variance in dollars per dollar squared, derived from the target Sharpe ratio, the daily
@@ -443,11 +439,11 @@ impl Energy {
         for term in terms {
             match term {
                 Term::Field { symbol, field } => {
-                    match field.pull {
-                        Pull::Priced { value, .. } if value < PerShare::ZERO => {
+                    match field {
+                        Field::Priced { value, .. } if value < PerShare::ZERO => {
                             return Err(AssemblyRefusal::Negative { symbol, value });
                         }
-                        Pull::Priced { reduction, .. } | Pull::Kept { reduction, .. }
+                        Field::Priced { reduction, .. } | Field::Kept { reduction, .. }
                             if reduction < PerShare::ZERO =>
                         {
                             return Err(AssemblyRefusal::Negative {
@@ -455,7 +451,7 @@ impl Energy {
                                 value: reduction,
                             });
                         }
-                        Pull::Priced { .. } | Pull::Kept { .. } | Pull::Held => {}
+                        Field::Priced { .. } | Field::Kept { .. } | Field::Held { .. } => {}
                     }
                     if fields.insert(symbol.clone(), field).is_some() {
                         return Err(AssemblyRefusal::TwoFields { symbol });
@@ -512,27 +508,22 @@ impl Energy {
     /// with its exit cost and error as its reduction below the book and the round-trip cost plus error as its
     /// transition above the book, so the field clears the transition exactly when the net clears the floor; a held name
     /// scored live is kept at its forecast along its holding, selling only past its reduction cost; and an unscored
-    /// keep or a paper exercise is held at its holding, with no transition. A net rebate floors a reduction or
+    /// hold or a paper exercise is held at its holding, with no transition. A net rebate floors a reduction or
     /// transition cost at zero, so selling a held share still requires a strictly negative forecast rather than selling
     /// for a rebate alone.
     pub fn of(decided: &Decided, couplings: Couplings) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
-            let pull = match want {
-                Want::Keep {
-                    rescore: Rescore::Priced(field),
-                    ..
-                } => Pull::Kept {
+            let field = match want {
+                Want::Keep(field) => Field::Kept {
                     value: field.forecast(),
-                    reduction: field.reduction().max(PerShare::ZERO),
+                    reduction: field.non_negative_reduction(),
                 },
-                Want::Keep {
-                    rescore: Rescore::Unscored(_),
-                    ..
+                Want::Hold { holding, .. } | Want::Exercise { holding, .. } => {
+                    Field::Held { wanted: *holding }
                 }
-                | Want::Exercise { .. } => Pull::Held,
-                Want::Enter { expected, .. } => {
+                Want::Enter { holding, expected } => {
                     let entry = expected.entry();
                     let exit = expected.priced();
                     let value = expected
@@ -542,12 +533,12 @@ impl Energy {
                     let reduction = non_negative_sum(&[exit.point(), exit.floor()]);
                     let cost = non_negative_sum(&[entry, exit.point(), exit.floor()]);
                     transitions.insert(symbol.clone(), cost);
-                    Pull::Priced { value, reduction }
+                    Field::Priced {
+                        wanted: *holding,
+                        value,
+                        reduction,
+                    }
                 }
-            };
-            let field = Field {
-                wanted: want.holding(),
-                pull,
             };
             fields.insert(symbol.clone(), field);
         }
@@ -564,13 +555,7 @@ impl Energy {
             fields: target
                 .holdings()
                 .iter()
-                .map(|(symbol, holding)| {
-                    let field = Field {
-                        wanted: *holding,
-                        pull: Pull::Held,
-                    };
-                    (symbol.clone(), field)
-                })
+                .map(|(symbol, holding)| (symbol.clone(), Field::Held { wanted: *holding }))
                 .collect(),
             transitions: BTreeMap::new(),
             couplings: Couplings::Declared,
@@ -589,17 +574,23 @@ impl Energy {
             .unwrap_or(PerShare::ZERO)
     }
 
-    /// Whether `symbol` is taken to its room's end: no field, a held one, a priced one strictly above its transition,
-    /// as `PricedCost::admit` admits a net strictly above its floor, or a kept one whose loss falls short of strictly
-    /// clearing its reduction cost.
-    pub fn clears(&self, symbol: &Symbol) -> bool {
-        match self.fields.get(symbol).map(Field::pull) {
-            None | Some(Pull::Held) => true,
-            Some(Pull::Kept { value, reduction }) => value.negated() <= reduction,
-            Some(Pull::Priced { value, .. }) => self
-                .transitions
-                .get(symbol)
-                .is_none_or(|cost| value > *cost),
+    /// Where `symbol` lands within its room on its own field alone: at its room's end when absent, held fixed, priced
+    /// strictly above its transition (as `PricedCost::admit` admits a net strictly above its floor), or kept without
+    /// clearing its reduction; at what the book holds when priced at or below its transition; and flat when a kept
+    /// name's loss strictly clears its reduction.
+    pub fn placement(&self, symbol: &Symbol) -> Placement {
+        match self.fields.get(symbol) {
+            None | Some(Field::Held { .. }) => Placement::RoomEnd,
+            Some(Field::Kept { value, reduction }) => match clears_reduction(*value, *reduction) {
+                true => Placement::Flat,
+                false => Placement::RoomEnd,
+            },
+            Some(Field::Priced { value, .. }) => {
+                match self.transitions.get(symbol).is_none_or(|cost| value > cost) {
+                    true => Placement::RoomEnd,
+                    false => Placement::Book,
+                }
+            }
         }
     }
 
@@ -607,12 +598,24 @@ impl Energy {
         &self.couplings
     }
 
-    /// The holdings the fields want, which no solve exceeds save a kept name's, which may stay at what the book holds.
-    pub fn wanted(&self) -> Target {
+    /// The holdings the fields want against `book`, each kept field resolved to what `book` holds on its side, which
+    /// no solve exceeds.
+    pub fn wanted(&self, book: &Book) -> Target {
+        self.wanted_for(|symbol| book.position(symbol))
+    }
+
+    /// The holdings the fields want when each name is held at `held`, which no solve exceeds.
+    pub(crate) fn wanted_for(&self, held: impl Fn(&Symbol) -> Position) -> Target {
         Target::new(
             self.fields
                 .iter()
-                .map(|(symbol, field)| (symbol.clone(), field.wanted))
+                .map(|(symbol, field)| {
+                    let holding = match field {
+                        Field::Priced { wanted, .. } | Field::Held { wanted } => *wanted,
+                        Field::Kept { .. } => Holding::of_position(held(symbol)),
+                    };
+                    (symbol.clone(), holding)
+                })
                 .collect::<BTreeMap<_, _>>(),
         )
     }
@@ -627,7 +630,7 @@ fn non_negative_sum(terms: &[PerShare]) -> PerShare {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::{Cash, DollarLimit, Field, Holding, NetBand, PerShare, Pull, VarianceError};
+    use super::{Cash, DollarLimit, Field, Holding, NetBand, PerShare, VarianceError};
 
     /// A band of exactly `dollars`, derived from a daily loss of `dollars` under an error of one squared return.
     pub fn band(dollars: i128) -> NetBand {
@@ -640,29 +643,21 @@ pub(crate) mod fixtures {
     }
 
     pub fn field(wanted: Holding, value: i64) -> Field {
-        Field {
+        Field::Priced {
             wanted,
-            pull: Pull::Priced {
-                value: PerShare::from_millionths(value).unwrap(),
-                reduction: PerShare::ZERO,
-            },
+            value: PerShare::from_millionths(value).unwrap(),
+            reduction: PerShare::ZERO,
         }
     }
 
     pub fn held(wanted: Holding) -> Field {
-        Field {
-            wanted,
-            pull: Pull::Held,
-        }
+        Field::Held { wanted }
     }
 
-    pub fn kept(wanted: Holding, value: i64, reduction: i64) -> Field {
-        Field {
-            wanted,
-            pull: Pull::Kept {
-                value: PerShare::from_millionths(value).unwrap(),
-                reduction: PerShare::from_millionths(reduction).unwrap(),
-            },
+    pub fn kept(value: i64, reduction: i64) -> Field {
+        Field::Kept {
+            value: PerShare::from_millionths(value).unwrap(),
+            reduction: PerShare::from_millionths(reduction).unwrap(),
         }
     }
 }
@@ -759,32 +754,31 @@ mod tests {
                 value: per_share(-1)
             })
         );
-        let negative = Pull::Kept {
+        let negative = Field::Kept {
             value: per_share(-2),
             reduction: per_share(1),
         };
         let kept = Energy::assemble([
             Term::Field {
                 symbol: symbol("AAA"),
-                field: Field {
-                    wanted: long(1),
-                    pull: negative,
-                },
+                field: negative,
             },
             terms[2].clone(),
         ])
         .unwrap();
-        assert_eq!(kept.fields()[&symbol("AAA")].pull(), negative);
-        let negative_reduction = Pull::Kept {
+        assert_eq!(kept.fields()[&symbol("AAA")], negative);
+        let negative_reduction = Field::Kept {
             value: per_share(1),
             reduction: per_share(-2),
         };
-        let negative_priced_reduction = Pull::Priced {
+        let negative_priced_reduction = Field::Priced {
+            wanted: long(1),
             value: per_share(1),
             reduction: per_share(-2),
         };
-        for pull in [
-            Pull::Priced {
+        for bad in [
+            Field::Priced {
+                wanted: long(1),
                 value: per_share(-2),
                 reduction: PerShare::ZERO,
             },
@@ -795,10 +789,7 @@ mod tests {
                 Energy::assemble([
                     Term::Field {
                         symbol: symbol("AAA"),
-                        field: Field {
-                            wanted: long(1),
-                            pull,
-                        },
+                        field: bad,
                     },
                     terms[2].clone()
                 ]),
@@ -806,7 +797,7 @@ mod tests {
                     symbol: symbol("AAA"),
                     value: per_share(-2)
                 }),
-                "{pull:?}"
+                "{bad:?}"
             );
         }
     }
@@ -1058,14 +1049,19 @@ mod tests {
         };
         let zero_energy = keep_at(0);
         assert_eq!(
-            zero_energy.fields()[&symbol("AAA")].pull(),
-            Pull::Kept {
+            zero_energy.fields()[&symbol("AAA")],
+            Field::Kept {
                 value: PerShare::ZERO,
                 reduction: PerShare::ZERO,
             }
         );
-        assert!(zero_energy.clears(&symbol("AAA")));
-        assert!(!keep_at(-1).clears(&symbol("AAA")));
+        assert_eq!(zero_energy.placement(&symbol("AAA")), Placement::RoomEnd);
+        assert_eq!(keep_at(-1).placement(&symbol("AAA")), Placement::Flat);
+        assert_eq!(
+            zero_energy.wanted(&book),
+            Target::new(BTreeMap::from([(symbol("AAA"), long(10))]))
+        );
+        assert_eq!(zero_energy.wanted(&Book::default()), Target::default());
 
         let rebate_estimate = (0..24)
             .map(|index| match index % 2 == 0 {
@@ -1098,14 +1094,33 @@ mod tests {
             .unwrap();
         let enter_energy = Energy::of(&entered, Couplings::Declared);
         assert_eq!(
-            enter_energy.fields()[&symbol("AAA")].pull(),
-            Pull::Priced {
+            enter_energy.fields()[&symbol("AAA")],
+            Field::Priced {
+                wanted: long(10),
                 value: per_share(15_000),
                 reduction: PerShare::ZERO,
             }
         );
         // entry = 10_000, exit.point = -5_000, exit.floor = 214 => transition = 5_214.
         assert_eq!(enter_energy.transition(&symbol("AAA")), per_share(5_214));
-        assert!(enter_energy.clears(&symbol("AAA")));
+        assert_eq!(enter_energy.placement(&symbol("AAA")), Placement::RoomEnd);
+        assert_eq!(enter_energy.placement(&symbol("ZZZ")), Placement::RoomEnd);
+        let blocked = Energy::assemble([
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: Field::Priced {
+                    wanted: long(10),
+                    value: per_share(5_214),
+                    reduction: PerShare::ZERO,
+                },
+            },
+            Term::Transition {
+                symbol: symbol("AAA"),
+                cost: per_share(5_214),
+            },
+            Term::Couplings(Couplings::Declared),
+        ])
+        .unwrap();
+        assert_eq!(blocked.placement(&symbol("AAA")), Placement::Book);
     }
 }

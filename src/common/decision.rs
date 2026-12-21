@@ -342,6 +342,11 @@ pub struct HeldField {
     exit: PricedCost,
 }
 
+/// Whether a held forecast's loss strictly clears `reduction`, floored at zero for a net rebate.
+pub(crate) fn clears_reduction(value: PerShare, reduction: PerShare) -> bool {
+    value.negated() > reduction.max(PerShare::ZERO)
+}
+
 impl HeldField {
     pub(crate) fn new(forecast: PerShare, exit: PricedCost) -> Result<Self, PerShareRefusal> {
         exit.point().plus(exit.floor())?;
@@ -363,6 +368,16 @@ impl HeldField {
             .point()
             .plus(self.exit.floor())
             .expect("checked in range when the field was built")
+    }
+
+    /// This field's reduction cost floored at zero for a net rebate, so selling still requires a negative forecast.
+    pub(crate) fn non_negative_reduction(&self) -> PerShare {
+        self.reduction().max(PerShare::ZERO)
+    }
+
+    /// Whether this field's loss strictly clears its reduction cost, floored at zero for a net rebate.
+    pub fn clears_exit(&self) -> bool {
+        clears_reduction(self.forecast, self.reduction())
     }
 }
 
@@ -764,5 +779,36 @@ mod tests {
             crate::common::fold::halt::HaltState::Trading,
         );
         assert_eq!(declined(&spreadless), Declined::UnmeasuredTrailingSpread);
+    }
+
+    /// `HeldField::clears_exit` requires a strictly negative forecast past the reduction cost floored at zero for a
+    /// net rebate.
+    #[test]
+    fn test_held_field_clears_exit_past_non_negative_reduction() {
+        use crate::common::cost::model::PricedCost;
+        let per_share = |millionths| PerShare::from_millionths(millionths).unwrap();
+        let positive = PricedCost::of(per_share(10_000), per_share(214));
+        assert!(
+            !HeldField::new(per_share(5_000), positive)
+                .unwrap()
+                .clears_exit()
+        );
+        assert!(
+            !HeldField::new(per_share(-10_214), positive)
+                .unwrap()
+                .clears_exit()
+        );
+        assert!(
+            HeldField::new(per_share(-10_215), positive)
+                .unwrap()
+                .clears_exit()
+        );
+        let rebate = PricedCost::of(per_share(-5_000), per_share(1_000));
+        assert!(
+            !HeldField::new(PerShare::ZERO, rebate)
+                .unwrap()
+                .clears_exit()
+        );
+        assert!(HeldField::new(per_share(-1), rebate).unwrap().clears_exit());
     }
 }

@@ -30,11 +30,19 @@ impl From<Target> for Objective {
 }
 
 impl Objective {
-    /// The holdings the objective wants, which no solve exceeds save a kept name's, which may stay at what the book holds.
-    pub fn wanted(&self) -> Target {
+    /// The holdings the objective wants against `book`, which no solve exceeds.
+    pub fn wanted(&self, book: &Book) -> Target {
         match self {
             Self::Nearest(target) => target.clone(),
-            Self::Joint(energy) => energy.wanted(),
+            Self::Joint(energy) => energy.wanted(book),
+        }
+    }
+
+    /// The holdings the objective wants when each name is held at `held`, which no solve exceeds.
+    pub(crate) fn wanted_for(&self, held: impl Fn(&Symbol) -> Position) -> Target {
+        match self {
+            Self::Nearest(target) => target.clone(),
+            Self::Joint(energy) => energy.wanted_for(held),
         }
     }
 
@@ -157,7 +165,7 @@ impl Problem {
             Risk::Flat(_) => BTreeSet::new(),
             Risk::Capped { .. } => self
                 .objective
-                .wanted()
+                .wanted_for(|symbol| self.held(symbol))
                 .holdings()
                 .keys()
                 .filter(|symbol| !self.prices.contains_key(*symbol))
@@ -250,7 +258,7 @@ pub fn formulate(
 ) -> Result<Problem, ValuationRefusal> {
     let objective = objective.into();
     let risk = limits.risk(phase, opening, book, &price)?;
-    let wanted = objective.wanted();
+    let wanted = objective.wanted(book);
     let named: BTreeSet<&Symbol> = wanted
         .holdings()
         .keys()
@@ -281,4 +289,74 @@ pub fn formulate(
         held: book.positions().clone(),
         trading,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+
+    use super::*;
+    use crate::common::energy::{Term, fixtures};
+    use crate::common::market::Shares;
+    use crate::common::strategy::Holding;
+
+    /// A joint problem excludes an unpriced wanted symbol while admitting a priced kept holding.
+    #[test]
+    fn test_joint_problem_constraints_exclude_unpriced_want_and_admit_kept_holding() {
+        let dollar = 1_000_000_000_000_i128;
+        let aaa = Symbol::new("AAA").unwrap();
+        let bbb = Symbol::new("BBB").unwrap();
+        let book = Book::reported(
+            Cash::from_units(20_000 * dollar),
+            [(aaa.clone(), Position::from_units(10_000_000))],
+        );
+        let energy = Energy::assemble([
+            Term::Field {
+                symbol: aaa.clone(),
+                field: fixtures::kept(0, 10_000),
+            },
+            Term::Field {
+                symbol: bbb.clone(),
+                field: fixtures::field(Holding::Long(Shares::whole(5).unwrap()), 10_000),
+            },
+            Term::Couplings(Couplings::Declared),
+        ])
+        .unwrap();
+        let limits = Limits::new(
+            Cash::from_units(100_000 * dollar),
+            Cash::from_units(50_000 * dollar),
+            Cash::from_units(1_000 * dollar),
+            Cash::from_units(1_000 * dollar),
+            TimeDelta::minutes(15),
+        )
+        .unwrap();
+        let price = |symbol: &Symbol| match symbol.as_str() {
+            "AAA" => Some(Price::from_ticks(10_000_000).unwrap()),
+            _ => None,
+        };
+        let problem = formulate(
+            &limits,
+            SessionPhase::Open {
+                until_close: TimeDelta::hours(2),
+            },
+            book.value(price).unwrap(),
+            &book,
+            Ok(&NameLosses::default()),
+            price,
+            Objective::Joint(energy),
+            &Venue::Unrestricted,
+        )
+        .unwrap();
+        let constraints = problem.constraints();
+        let kept_only = Target::new(BTreeMap::from([(
+            aaa.clone(),
+            Holding::Long(Shares::whole(10).unwrap()),
+        )]));
+        let with_unpriced = Target::new(BTreeMap::from([
+            (aaa, Holding::Long(Shares::whole(10).unwrap())),
+            (bbb, Holding::Long(Shares::whole(5).unwrap())),
+        ]));
+        assert_eq!(constraints.admits(&kept_only, price), Ok(true));
+        assert_eq!(constraints.admits(&with_unpriced, price), Ok(false));
+    }
 }
