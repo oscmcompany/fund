@@ -9,6 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::common::book::{Book, CASH_PER_DOLLAR, Cash, Position};
 use crate::common::cost::PerShare;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE, VarianceError};
+use crate::common::decision::clears_reduction;
 use crate::common::fold::timing::Horizon;
 use crate::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_HUNDREDTHS, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
@@ -517,7 +518,7 @@ impl Energy {
             let field = match want {
                 Want::Keep(field) => Field::Kept {
                     value: field.forecast(),
-                    reduction: field.reduction().max(PerShare::ZERO),
+                    reduction: field.non_negative_reduction(),
                 },
                 Want::Hold { holding, .. } | Want::Exercise { holding, .. } => {
                     Field::Held { wanted: *holding }
@@ -580,9 +581,9 @@ impl Energy {
     pub fn placement(&self, symbol: &Symbol) -> Placement {
         match self.fields.get(symbol) {
             None | Some(Field::Held { .. }) => Placement::RoomEnd,
-            Some(Field::Kept { value, reduction }) => match value.negated() <= *reduction {
-                true => Placement::RoomEnd,
-                false => Placement::Flat,
+            Some(Field::Kept { value, reduction }) => match clears_reduction(*value, *reduction) {
+                true => Placement::Flat,
+                false => Placement::RoomEnd,
             },
             Some(Field::Priced { value, .. }) => {
                 match self.transitions.get(symbol).is_none_or(|cost| value > cost) {

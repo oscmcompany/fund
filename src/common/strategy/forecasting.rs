@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::common::book::{Position, Side};
-use crate::common::cost::admission::Expected;
+use crate::common::cost::admission::{Admitted, Expected};
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::decision::{ForecastModel, Sizing, assessed, forecast_along};
 use crate::common::fold::timing::Horizon;
@@ -13,23 +13,24 @@ use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Tally;
 use crate::common::strategy::{Decide, Decided, Decision, Trigger, Unscored};
 
-/// One name's active top-up: the entered share target and the admitted candidate that priced it, kept only while an
-/// admitted entry is unfilled or partially filled.
+/// One name's active top-up: the entered share target and the admitted candidate that priced it, inserted on an
+/// admitted entry and retained across decisions only while the book holds a partial position on its side and any
+/// offered live read remains admitted on that side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TopUp {
     shares: Shares,
-    expected: Expected,
+    admitted: Admitted,
 }
 
 /// How a priced triggering read may act against the book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadAdmission {
     /// Admitted alone on a side the book does not hold: enters and starts topping up.
-    Enter,
+    Enter(Admitted),
     /// Admitted alone on a side the book already holds: sizes fresh and tops up only past what the book holds.
-    Renew,
+    Renew(Admitted),
     /// Inside its own floor on a side the book does not hold: offered for this decision's whole-delta solve only.
-    Delta,
+    Delta(Expected),
 }
 
 /// Whether `held` is a holding on `side`.
@@ -111,10 +112,11 @@ impl Forecasting {
         };
         let floor = expected.priced().floor();
         let symbol = read.symbol().clone();
-        let held_on_side = holds_on(decision.book.position(&symbol), expected.side());
+        let side = expected.side();
+        let held_on_side = holds_on(decision.book.position(&symbol), side);
         let admission = match (expected.clone().admit(), held_on_side) {
-            (Ok(_), true) => ReadAdmission::Renew,
-            (Ok(_), false) => ReadAdmission::Enter,
+            (Ok(admitted), true) => ReadAdmission::Renew(admitted),
+            (Ok(admitted), false) => ReadAdmission::Enter(admitted),
             // On a held name a field inside its floor leaves it to live rescoring rather than emitting an entry.
             (Err(AdmissionRefusal::InsideFloor { .. }), true) => {
                 self.unentered.add(Unentered::Declined);
@@ -122,7 +124,7 @@ impl Forecasting {
             }
             (Err(AdmissionRefusal::InsideFloor { .. }), false) => {
                 self.unentered.add(Unentered::Declined);
-                ReadAdmission::Delta
+                ReadAdmission::Delta(expected)
             }
             (Err(AdmissionRefusal::OutOfRange(_)), true | false) => {
                 self.unentered.add(Unentered::Declined);
@@ -133,39 +135,41 @@ impl Forecasting {
             .touch()
             .standing()
             .expect("a priced read was priced at a standing touch");
-        let entry = match expected.side() {
+        let entry = match side {
             Side::Buy => touch.ask(),
             Side::Sell => touch.bid(),
         };
         // A short opens only whole shares, as the laboratory's ledger opens one.
         let shares = self
             .sizing
-            .shares(&touch, expected.side(), entry)
-            .map(|sized| match expected.side() {
+            .shares(&touch, side, entry)
+            .map(|sized| match side {
                 Side::Buy => sized,
                 Side::Sell => Shares::from_units(sized.units() - sized.units() % SHARE_SCALE),
             })
             .filter(|shares| !shares.is_zero());
         let Some(shares) = shares else {
             match admission {
-                ReadAdmission::Enter | ReadAdmission::Renew => {
+                ReadAdmission::Enter(_) | ReadAdmission::Renew(_) => {
                     self.unentered.add(Unentered::Unsized);
                 }
-                ReadAdmission::Delta => {}
+                ReadAdmission::Delta(_) => {}
             }
             return decided.priced(floor);
         };
         match admission {
-            ReadAdmission::Renew => {
-                if holds_at_least(decision.book.position(&symbol), expected.side(), shares) {
+            ReadAdmission::Renew(admitted) => {
+                if holds_at_least(decision.book.position(&symbol), side, shares) {
                     return decided.priced(floor);
                 }
-                match decided
-                    .clone()
-                    .hold(decision.book, symbol.clone(), shares, expected.clone())
-                {
+                match decided.clone().top_up(
+                    decision.book,
+                    symbol.clone(),
+                    shares,
+                    admitted.expected().clone(),
+                ) {
                     Ok(renewed) => {
-                        self.topping_up.insert(symbol, TopUp { shares, expected });
+                        self.topping_up.insert(symbol, TopUp { shares, admitted });
                         renewed.priced(floor)
                     }
                     Err(_) => {
@@ -174,13 +178,15 @@ impl Forecasting {
                     }
                 }
             }
-            ReadAdmission::Enter => {
-                match decided
-                    .clone()
-                    .enter(decision.book, symbol.clone(), shares, expected.clone())
-                {
+            ReadAdmission::Enter(admitted) => {
+                match decided.clone().enter(
+                    decision.book,
+                    symbol.clone(),
+                    shares,
+                    admitted.expected().clone(),
+                ) {
                     Ok(entered) => {
-                        self.topping_up.insert(symbol, TopUp { shares, expected });
+                        self.topping_up.insert(symbol, TopUp { shares, admitted });
                         entered
                     }
                     Err(_) => {
@@ -189,7 +195,7 @@ impl Forecasting {
                     }
                 }
             }
-            ReadAdmission::Delta => {
+            ReadAdmission::Delta(expected) => {
                 match decided
                     .clone()
                     .enter(decision.book, symbol, shares, expected)
@@ -208,31 +214,32 @@ impl Decide for Forecasting {
             Trigger::Read(read) => Some(read.symbol()),
             Trigger::Bar { .. } => None,
         };
-        // A triggering read supersedes its name's top-up; otherwise keep a top-up only while the book holds a partial
-        // position on its side and its held read neither fails nor clears its exit.
-        let mut evaluated_held = BTreeMap::new();
+        // A triggering read supersedes its name's top-up; otherwise keep a top-up only on a partial same-side position
+        // whose offered live read remains admitted on that side, refreshing the admission while keeping the size.
         self.topping_up.retain(|symbol, top_up| {
             if trigger_symbol == Some(symbol) {
                 return false;
             }
-            let side = top_up.expected.side();
+            let side = top_up.admitted.expected().side();
             let held = decision.book.position(symbol);
             if !holds_on(held, side) || holds_at_least(held, side, top_up.shares) {
                 return false;
             }
             match decision.held.get(symbol) {
-                Ok(read) => match forecast_along(&self.model, cost, read, side, &mut self.buffer) {
-                    Ok(field) => {
-                        let keep_topping_up = !field.clears_exit();
-                        if !keep_topping_up {
-                            evaluated_held.insert(symbol.clone(), Ok(field));
+                Ok(read) => match assessed(&self.model, cost, read, &mut self.buffer).priced {
+                    Ok(live_expected) if live_expected.side() == side => {
+                        match live_expected.admit() {
+                            Ok(live_admitted) => {
+                                top_up.admitted = live_admitted;
+                                true
+                            }
+                            Err(
+                                AdmissionRefusal::InsideFloor { .. }
+                                | AdmissionRefusal::OutOfRange(_),
+                            ) => false,
                         }
-                        keep_topping_up
                     }
-                    Err(declined) => {
-                        evaluated_held.insert(symbol.clone(), Err(Unscored::Declined(declined)));
-                        false
-                    }
+                    Ok(_) | Err(_) => false,
                 },
                 Err(Unscored::Unoffered) => true,
                 Err(
@@ -246,16 +253,16 @@ impl Decide for Forecasting {
                 ) => false,
             }
         });
-        // Every surviving active top-up wants its entered size under the candidate that priced it.
+        // Every surviving active top-up wants its entered size under its live admitted candidate.
         let kept = self
             .topping_up
             .iter()
             .fold(Decided::flat(), |decided, (symbol, top_up)| {
-                match decided.clone().hold(
+                match decided.clone().top_up(
                     decision.book,
                     symbol.clone(),
                     top_up.shares,
-                    top_up.expected.clone(),
+                    top_up.admitted.expected().clone(),
                 ) {
                     Ok(holding) => holding,
                     // Unreachable while the side is checked and shorts are whole, leaving rescore below to keep it.
@@ -271,9 +278,6 @@ impl Decide for Forecasting {
             .keys()
             .fold(decided, |decided, symbol| {
                 decided.rescored(decision.book, symbol, |held| {
-                    if let Some(evaluated) = evaluated_held.remove(symbol) {
-                        return evaluated;
-                    }
                     let read = decision.held.get(symbol)?;
                     forecast_along(&self.model, cost, read, held, &mut self.buffer)
                         .map_err(Unscored::Declined)
@@ -415,6 +419,11 @@ mod tests {
         on_read(&mut strategy, &book(&[]), "AAA", 1, 1.0);
         let opposed = on_read(&mut strategy, &long, "AAA", 2, -1.0);
         assert_eq!(opposed.wants()[&symbol("AAA")], unoffered(50_000_000));
+        assert_eq!(opposed.tally().floor().unwrap().candidates().get(), 1);
+        assert_eq!(
+            strategy.unentered().counts().keys().collect::<Vec<_>>(),
+            [&Unentered::Refused]
+        );
         assert_eq!(strategy.unentered().total(), 1);
     }
 
@@ -817,6 +826,15 @@ mod tests {
             ),
             "{at_higher:?}"
         );
+        // Renewing a partial fill stores the refreshed top-up so another symbol's read keeps topping up to 49.975012.
+        let continued = on_read(&mut strategy, &partial, "BBB", 4, 0.0);
+        assert!(
+            matches!(
+                continued.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::Long(Shares::from_units(49_975_012))
+            ),
+            "{continued:?}"
+        );
         // When the book already holds at least the fresh size (60 >= 49.975012), renewal keeps without emitting Enter.
         let larger = book(&[("AAA", 60_000_000)]);
         let kept = strategy.decide(
@@ -960,10 +978,10 @@ mod tests {
         assert_eq!(solve(&partial, &renewed), 6_000_000);
     }
 
-    /// A partially filled top-up retires when its held read is refused or when its live forecast clears its exit, and
-    /// a fresh admitted read on that name renews it again.
+    /// A partially filled top-up retires when its held read is refused or no longer clears same-side entry admission,
+    /// refreshes its admission while it still clears, and a fresh admitted read on that name renews it again.
     #[test]
-    fn test_a_partially_filled_top_up_retires_when_its_held_read_is_refused_or_clears_exit() {
+    fn test_a_partially_filled_top_up_retires_when_its_held_read_loses_admission() {
         use crate::common::cost::PerShare;
         use crate::common::energy::{Couplings, Energy, Placement};
         use crate::common::fold::ReadRefusal;
@@ -1040,11 +1058,91 @@ mod tests {
             ),
             "{decided:?}"
         );
-        // A non-clearing negative live forecast (-10_000 vs reduction 10_214) keeps topping up, while an exit-clearing
-        // reversal (-12_000 > 10_214) retires the top-up into a live-scored `Want::Keep` that places flat.
-        let mut reversal = forecasting();
-        on_read(&mut reversal, &book(&[]), "AAA", 0, 1.0);
-        let mild = reversal.decide(
+        // A same-side admitted read refreshes `Expected`; an inside-floor same-side read, an opposing-side admitted
+        // read, or a mild/clearing adverse read retires the top-up into live `Want::Keep`.
+        let mut live_gate = forecasting();
+        let initial = on_read(&mut live_gate, &book(&[]), "AAA", 0, 1.0);
+        let Want::Enter {
+            expected: initial_expected,
+            ..
+        } = initial.wants()[&symbol("AAA")].clone()
+        else {
+            panic!("{initial:?}");
+        };
+        let refreshed = live_gate.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial,
+                trigger: Trigger::Read(&read("BBB", 10, 0.0)),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::new([&symbol("AAA")], |_| Ok(read("AAA", 10, 2.0))),
+            },
+            &cost(),
+        );
+        let Want::Enter {
+            holding: refreshed_holding,
+            expected: refreshed_expected,
+        } = refreshed.wants()[&symbol("AAA")].clone()
+        else {
+            panic!("{refreshed:?}");
+        };
+        assert_eq!(
+            refreshed_holding,
+            Holding::Long(Shares::from_units(99_900_099))
+        );
+        assert_ne!(refreshed_expected, initial_expected);
+        assert_eq!(
+            refreshed_expected.edge(),
+            PerShare::from_millionths(390_000).unwrap()
+        );
+        // Same-side inside-floor live read (+0.05 -> +10_000 along long) retires via `admit()` refusal into RoomEnd.
+        let inside_same_side = live_gate.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial,
+                trigger: Trigger::Read(&read("BBB", 11, 0.0)),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::new([&symbol("AAA")], |_| Ok(read("AAA", 11, 0.05))),
+            },
+            &cost(),
+        );
+        assert!(
+            live_gate.topping_up.is_empty(),
+            "{:?}",
+            live_gate.topping_up
+        );
+        let Want::Keep(inside_field) = inside_same_side.wants()[&symbol("AAA")] else {
+            panic!("{inside_same_side:?}");
+        };
+        assert_eq!(
+            inside_field.forecast(),
+            PerShare::from_millionths(10_000).unwrap()
+        );
+        assert_eq!(
+            Energy::of(&inside_same_side, Couplings::Declared).placement(&symbol("AAA")),
+            Placement::RoomEnd
+        );
+        // Strong opposing-side admitted live read (-1.0) must still retire via side mismatch into Flat.
+        let mut opposing = forecasting();
+        on_read(&mut opposing, &book(&[]), "AAA", 0, 1.0);
+        let opposite_admitted = opposing.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial,
+                trigger: Trigger::Read(&read("BBB", 11, 0.0)),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::new([&symbol("AAA")], |_| Ok(read("AAA", 11, -1.0))),
+            },
+            &cost(),
+        );
+        assert!(opposing.topping_up.is_empty(), "{:?}", opposing.topping_up);
+        assert_eq!(
+            Energy::of(&opposite_admitted, Couplings::Declared).placement(&symbol("AAA")),
+            Placement::Flat
+        );
+        let mut mild_strategy = forecasting();
+        on_read(&mut mild_strategy, &book(&[]), "AAA", 0, 1.0);
+        let mild = mild_strategy.decide(
             Decision {
                 state: &MarketState::default(),
                 book: &partial,
@@ -1055,9 +1153,23 @@ mod tests {
             &cost(),
         );
         assert!(
-            matches!(mild.wants()[&symbol("AAA")], Want::Enter { .. }),
-            "{mild:?}"
+            mild_strategy.topping_up.is_empty(),
+            "{:?}",
+            mild_strategy.topping_up
         );
+        let Want::Keep(mild_field) = mild.wants()[&symbol("AAA")] else {
+            panic!("{mild:?}");
+        };
+        assert_eq!(
+            mild_field.forecast(),
+            PerShare::from_millionths(-10_000).unwrap()
+        );
+        assert_eq!(
+            Energy::of(&mild, Couplings::Declared).placement(&symbol("AAA")),
+            Placement::RoomEnd
+        );
+        let mut reversal = forecasting();
+        on_read(&mut reversal, &book(&[]), "AAA", 0, 1.0);
         let exited = reversal.decide(
             Decision {
                 state: &MarketState::default(),
@@ -1197,5 +1309,212 @@ mod tests {
             Some(Holding::Long(Shares::from_units(99_900_099)))
         );
         assert!(strategy.topping_up.contains_key(&symbol("AAA")));
+    }
+
+    /// `PartialEq` for `Forecasting` compares model, horizon, sizing, and active top-ups, ignoring `unentered` and the
+    /// scratch buffer.
+    #[test]
+    fn test_forecasting_equality_tracks_active_top_ups() {
+        let mut left = forecasting();
+        let right = forecasting();
+        assert_eq!(left, right);
+        on_read(&mut left, &book(&[]), "AAA", 0, 1.0);
+        assert_ne!(left, right);
+        // Evicting the unfilled top-up on another symbol's read restores equality even though `unentered` differs.
+        on_read(&mut left, &book(&[]), "BBB", 1, 0.0);
+        assert_eq!(left.unentered().total(), 1);
+        assert_eq!(right.unentered().total(), 0);
+        assert_eq!(left, right);
+    }
+
+    /// A notional too small to open one whole short share counts `Unentered::Unsized` on both `Enter` and `Renew` and
+    /// counts `Unentered::Declined` (never `Unsized`) on an inside-floor `Delta` candidate, pricing each floor.
+    #[test]
+    fn test_unsized_short_candidates_tally_unsized_on_admitted_reads_only() {
+        let tiny_sizing = Sizing::new(
+            DollarVolume::from_units(5 * 1_000_000_000_000),
+            DepthCap::Uncapped,
+        )
+        .unwrap();
+        let mut enter_strategy = Forecasting::new(
+            model(),
+            Horizon::After(NonZeroU32::new(60).unwrap()),
+            tiny_sizing,
+        );
+        let entered = on_read(&mut enter_strategy, &book(&[]), "AAA", 1, -1.0);
+        assert!(entered.wants().is_empty(), "{entered:?}");
+        assert_eq!(entered.tally().floor().unwrap().candidates().get(), 1);
+        assert_eq!(
+            enter_strategy
+                .unentered()
+                .counts()
+                .keys()
+                .collect::<Vec<_>>(),
+            [&Unentered::Unsized]
+        );
+
+        let mut renew_strategy = Forecasting::new(
+            model(),
+            Horizon::After(NonZeroU32::new(60).unwrap()),
+            tiny_sizing,
+        );
+        let short_book = book(&[("AAA", -1_000_000)]);
+        let renewed = on_read(&mut renew_strategy, &short_book, "AAA", 2, -1.0);
+        assert_eq!(
+            renewed.wants()[&symbol("AAA")],
+            Want::Hold {
+                holding: Holding::short(Shares::whole(1).unwrap()).unwrap(),
+                cause: Unscored::Unoffered,
+            }
+        );
+        assert_eq!(renewed.tally().floor().unwrap().candidates().get(), 1);
+        assert_eq!(
+            renew_strategy
+                .unentered()
+                .counts()
+                .keys()
+                .collect::<Vec<_>>(),
+            [&Unentered::Unsized]
+        );
+
+        let mut delta_strategy = Forecasting::new(
+            model(),
+            Horizon::After(NonZeroU32::new(60).unwrap()),
+            tiny_sizing,
+        );
+        let delta = on_read(&mut delta_strategy, &book(&[]), "AAA", 3, -0.1);
+        assert!(delta.wants().is_empty(), "{delta:?}");
+        assert_eq!(delta.tally().floor().unwrap().candidates().get(), 1);
+        assert_eq!(
+            delta_strategy
+                .unentered()
+                .counts()
+                .keys()
+                .collect::<Vec<_>>(),
+            [&Unentered::Declined]
+        );
+    }
+
+    /// Short-side lifecycle: admitted sell enters whole shares, partial short fill keeps topping up on another symbol's
+    /// read, fresh same-side renewal resizes at a new touch, an inside-floor sell keeps at book without entering, and
+    /// live weakening or reversal retires the top-up cleanly.
+    #[test]
+    fn test_short_side_lifecycle_top_up_renewal_and_live_retirement() {
+        use crate::common::cost::PerShare;
+        use crate::common::decision::fixtures::{instant, read_at};
+        use crate::common::energy::{Couplings, Energy, Placement};
+        use crate::common::market::Price;
+        use crate::common::market::quote_bars::StandingQuote;
+        use crate::common::market::state::LastQuote;
+        use crate::common::order::DecisionQuote;
+
+        let mut strategy = forecasting();
+        let entered = on_read(&mut strategy, &book(&[]), "AAA", 0, -1.0);
+        assert_eq!(entered.tally().admitted_count(), 1);
+        assert!(
+            matches!(
+                entered.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::short(Shares::whole(100).unwrap()).unwrap()
+            ),
+            "{entered:?}"
+        );
+        // Partial short fill (-50 shares) continues topping up on another symbol's read while live read stays admitted.
+        let partial_short = book(&[("AAA", -50_000_000)]);
+        let continued = strategy.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial_short,
+                trigger: Trigger::Read(&read("BBB", 1, 0.0)),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::new([&symbol("AAA")], |_| Ok(read("AAA", 1, -2.0))),
+            },
+            &cost(),
+        );
+        assert!(
+            matches!(
+                &continued.wants()[&symbol("AAA")],
+                Want::Enter { holding, expected }
+                    if *holding == Holding::short(Shares::whole(100).unwrap()).unwrap()
+                        && expected.side() == Side::Sell
+                        && expected.edge() == PerShare::from_millionths(390_000).unwrap()
+            ),
+            "{continued:?}"
+        );
+        // Fresh same-side renewal at $12.50 bid ($1,000 -> 80 whole shares short) resizes fresh to 80 shares.
+        let higher_touch = StandingQuote::new(
+            instant(2),
+            Price::from_ticks(12_500_000).unwrap(),
+            Price::from_ticks(12_520_000).unwrap(),
+            Shares::whole(100).unwrap(),
+            Shares::whole(100).unwrap(),
+        )
+        .unwrap();
+        let higher_sell = read_at(
+            "AAA",
+            2,
+            -1.0,
+            DecisionQuote::Quoted(LastQuote::of_standing(&higher_touch)),
+        );
+        let renewed = strategy.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial_short,
+                trigger: Trigger::Read(&higher_sell),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::default(),
+            },
+            &cost(),
+        );
+        assert!(
+            matches!(
+                renewed.wants()[&symbol("AAA")],
+                Want::Enter { holding, .. } if holding == Holding::short(Shares::whole(80).unwrap()).unwrap()
+            ),
+            "{renewed:?}"
+        );
+        // Inside-floor sell on the held short keeps at book without entering.
+        let inside = on_read(&mut strategy, &partial_short, "AAA", 3, -0.1);
+        assert_eq!(
+            inside.wants()[&symbol("AAA")],
+            Want::Hold {
+                holding: Holding::short(Shares::whole(50).unwrap()).unwrap(),
+                cause: Unscored::Unoffered,
+            }
+        );
+        assert!(strategy.topping_up.is_empty(), "{:?}", strategy.topping_up);
+        // Re-arm short top-up, then verify mild adverse (+0.05 -> -10_000 along short) retires to RoomEnd and
+        // clearing reversal (+0.06 -> -12_000 along short) retires to Flat.
+        on_read(&mut strategy, &book(&[]), "AAA", 4, -1.0);
+        let weakened = strategy.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial_short,
+                trigger: Trigger::Read(&read("BBB", 5, 0.0)),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::new([&symbol("AAA")], |_| Ok(read("AAA", 5, 0.05))),
+            },
+            &cost(),
+        );
+        assert!(strategy.topping_up.is_empty(), "{:?}", strategy.topping_up);
+        assert_eq!(
+            Energy::of(&weakened, Couplings::Declared).placement(&symbol("AAA")),
+            Placement::RoomEnd
+        );
+        on_read(&mut strategy, &book(&[]), "AAA", 6, -1.0);
+        let reversed = strategy.decide(
+            Decision {
+                state: &MarketState::default(),
+                book: &partial_short,
+                trigger: Trigger::Read(&read("BBB", 7, 0.0)),
+                couplings: &crate::common::couplings::CouplingsSource::declared(),
+                held: &HeldReads::new([&symbol("AAA")], |_| Ok(read("AAA", 7, 0.06))),
+            },
+            &cost(),
+        );
+        assert!(strategy.topping_up.is_empty(), "{:?}", strategy.topping_up);
+        assert_eq!(
+            Energy::of(&reversed, Couplings::Declared).placement(&symbol("AAA")),
+            Placement::Flat
+        );
     }
 }

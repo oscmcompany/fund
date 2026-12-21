@@ -937,6 +937,37 @@ mod tests {
             submitted.entry_spread(),
             &crate::common::risk::SinceSchema::Recorded(entry)
         );
+        // Holds and live-scored keeps carry no entry spread, so `entry_spreads` returns only `Want::Enter`.
+        use crate::common::book::{Cash, Position, Side};
+        let held_book = Book::reported(
+            Cash::default(),
+            [
+                (fixtures::symbol("BBB"), Position::from_units(2_000_000)),
+                (fixtures::symbol("CCC"), Position::from_units(3_000_000)),
+            ],
+        );
+        let mixed = decided
+            .rescored(&held_book, &fixtures::symbol("BBB"), |_| {
+                Err(Unscored::Unoffered)
+            })
+            .rescored(&held_book, &fixtures::symbol("CCC"), |_| {
+                crate::common::decision::forecast_along(
+                    &fixtures::model(),
+                    &fixtures::cost(),
+                    &fixtures::read("CCC", 1, 0.5),
+                    Side::Buy,
+                    &mut Vec::new(),
+                )
+                .map_err(Unscored::Declined)
+            });
+        assert_eq!(
+            mixed.wants().keys().collect::<Vec<_>>(),
+            [&name, &fixtures::symbol("BBB"), &fixtures::symbol("CCC")]
+        );
+        assert_eq!(
+            entry_spreads(&mixed, |_| Some(Spread::from_ticks(20_000))),
+            BTreeMap::from([(name, entry)])
+        );
     }
 
     /// A paper entry journals the trailing spread read at its decision, 30 basis points here, so the refit folds its exit

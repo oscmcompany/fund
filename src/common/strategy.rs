@@ -240,7 +240,7 @@ fn rescore_of_entry(expected: &Expected, held: Side) -> Result<HeldField, Unscor
         .map_err(Unscored::OutOfRange)
 }
 
-/// Why a kept name carries no live field.
+/// Why an unscored hold carries no live field.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Unscored {
     /// The strategy forecasts nothing, so it keeps a name with no field of its own.
@@ -321,7 +321,8 @@ impl Decided {
         Self::default()
     }
 
-    /// Keeps `wanted` of `symbol`, capped to what `book` holds on that side, so a hold never raises exposure.
+    /// Holds `wanted` of `symbol`, capped to what `book` holds on that side, so a hold never raises exposure.
+    #[cfg(test)]
     pub fn keep(mut self, book: &Book, symbol: Symbol, wanted: Holding) -> Self {
         let kept = capped_to(book.position(&symbol), wanted);
         self.wants.insert(
@@ -389,14 +390,14 @@ impl Decided {
             Err(AdmissionRefusal::InsideFloor { floor, .. }) => ViabilityTally::priced(floor),
             Err(AdmissionRefusal::OutOfRange(_)) => ViabilityTally::default(),
         };
-        let mut entered = self.hold(book, symbol, shares, expected)?;
+        let mut entered = self.top_up(book, symbol, shares, expected)?;
         entered.tally = entered.tally.combine(tally);
         Ok(entered)
     }
 
     /// Wants `shares` of `symbol` under `expected` without tallying an admission, for continuing or renewing a top-up;
     /// refused as `enter` refuses.
-    pub fn hold(
+    pub fn top_up(
         mut self,
         book: &Book,
         symbol: Symbol,
@@ -513,6 +514,27 @@ pub enum Clearing {
     Jointly,
 }
 
+/// The target a decision rolls from or toward: an exit-clearing keep resolves to flat rather than the book's holding,
+/// while every other want resolves as `Decided::target` does.
+fn roll_target(decided: &Decided, book: &Book) -> Target {
+    Target::new(
+        decided
+            .wants
+            .iter()
+            .map(|(symbol, want)| {
+                let holding = match want {
+                    Want::Keep(field) if field.clears_exit() => Holding::Long(Shares::default()),
+                    Want::Keep(_)
+                    | Want::Hold { .. }
+                    | Want::Enter { .. }
+                    | Want::Exercise { .. } => want.holding_for(book.position(symbol)),
+                };
+                (symbol.clone(), holding)
+            })
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
 /// The decision `progress` of the way from `from` to `to` with the entries `clearing` offers, each name rolled as `roll`
 /// rolls a target; a rolled holding past what `book` holds keeps the candidate or attestation of whichever decision
 /// wanted at least as much on that side, the incoming one first, so a candidate never prices more than it sized, and
@@ -525,7 +547,7 @@ pub fn roll_decided(
     clearing: Clearing,
 ) -> Decided {
     let (from, to) = (&from.clearing(clearing), &to.clearing(clearing));
-    let rolled = roll(&from.target(book), &to.target(book), progress);
+    let rolled = roll(&roll_target(from, book), &roll_target(to, book), progress);
     let symbols: BTreeSet<&Symbol> = from.wants.keys().chain(to.wants.keys()).collect();
     let wants = symbols
         .into_iter()
@@ -872,18 +894,28 @@ impl Holding {
         }
     }
 
-    /// The most whole shares short within `units` millionths, flat when that is none, so zero has one form.
+    /// The most whole shares short within `units` millionths, capped at `i64::MAX` and flat when none, so zero has one
+    /// form and every short fits `WholeShares`.
     fn short_at_most(units: u64) -> Self {
-        let whole = units - units % SHARE_SCALE;
+        let capped = units.min(i64::MAX as u64);
+        let whole = capped - capped % SHARE_SCALE;
         match whole {
             0 => Self::Long(Shares::default()),
             1.. => Self::Short(WholeShares(Shares::from_units(whole))),
         }
     }
 
-    /// The holding `position` is, a fractional short truncated toward flat, which no broker lends anyway.
+    /// The holding `position` is, truncating fractional shorts toward flat and saturating beyond-range counts within
+    /// what a holding can represent.
     pub(crate) fn of_position(position: Position) -> Self {
-        Self::try_from(position).unwrap_or_else(|_| Self::truncated(position))
+        match Self::try_from(position) {
+            Ok(holding) => holding,
+            Err(HoldingRefusal::FractionalShort { .. }) => Self::truncated(position),
+            Err(HoldingRefusal::BeyondRange { .. }) => match position.units() >= 0 {
+                true => Self::Long(Shares::from_units(u64::MAX)),
+                false => Self::short_at_most(u64::MAX),
+            },
+        }
     }
 
     /// The holding at `position`, a short truncated toward zero to whole shares; only for a count between two holdings.
@@ -1423,6 +1455,23 @@ mod tests {
                 .unwrap()
             )
         );
+        // When both rolled targets are flat (`None`), an incoming flat hold or clearing keep still preserves its
+        // rescore in `roll_decided` rather than dropping the symbol.
+        let flat_hold = Decided::flat()
+            .keep(&book, symbol("AAA"), Holding::Long(Shares::default()))
+            .rescored(&book, &symbol("AAA"), |_| Err(Unscored::Unoffered));
+        assert_eq!(
+            rolled(&Decided::flat(), &flat_hold),
+            Want::Hold {
+                holding: Holding::Long(Shares::default()),
+                cause: Unscored::Unoffered,
+            }
+        );
+        let clearing_keep = keeping(Ok(costless(-50_000)));
+        assert_eq!(
+            rolled(&Decided::flat(), &clearing_keep),
+            Want::Keep(costless(-50_000))
+        );
     }
 
     /// Rolling a scored held position halfway into flat under declared couplings blends the target to half the book
@@ -1488,6 +1537,59 @@ mod tests {
             solution.target().holdings().get(&symbol("AAA")),
             Some(&Holding::Long(Shares::whole(50).unwrap())),
             "{solution:?}"
+        );
+    }
+
+    /// Rolling an outgoing admitted entry into an incoming exit-clearing keep preserves the incoming keep (wanting
+    /// flat) rather than adding exposure; rolling an outgoing exit-clearing keep into flat exits immediately instead
+    /// of holding half the book.
+    #[test]
+    fn test_a_roll_respects_exit_clearing_keeps_on_both_sides() {
+        use crate::common::cost::model::PricedCost;
+        use crate::common::energy::{Couplings, Energy, Placement};
+
+        let book = Book::reported(
+            Cash::default(),
+            [(symbol("AAA"), Position::from_units(50_000_000))],
+        );
+        let clearing = HeldField::new(
+            per_share(-20_000),
+            PricedCost::of(per_share(10_000), per_share(214)),
+        )
+        .unwrap();
+        let enter_100 = Decided::flat()
+            .enter(
+                &book,
+                symbol("AAA"),
+                Shares::whole(100).unwrap(),
+                priced_buy(),
+            )
+            .unwrap();
+        let keep_clearing = Decided::flat().rescored(&book, &symbol("AAA"), |_| Ok(clearing));
+        let half = Progress::new(500_000).unwrap();
+
+        let incoming_clearing =
+            roll_decided(&enter_100, &keep_clearing, &book, half, Clearing::Alone);
+        assert_eq!(
+            incoming_clearing.wants()[&symbol("AAA")],
+            Want::Keep(clearing),
+            "{incoming_clearing:?}"
+        );
+        assert_eq!(
+            Energy::of(&incoming_clearing, Couplings::Declared).placement(&symbol("AAA")),
+            Placement::Flat
+        );
+
+        let outgoing_clearing = roll_decided(
+            &keep_clearing,
+            &Decided::flat(),
+            &book,
+            half,
+            Clearing::Alone,
+        );
+        assert!(
+            !outgoing_clearing.wants().contains_key(&symbol("AAA")),
+            "{outgoing_clearing:?}"
         );
     }
 
@@ -1603,9 +1705,10 @@ mod tests {
                 (symbol("BBB"), Position::from_units(-3_000_000)),
                 (symbol("CCC"), Position::from_units(1_000_000)),
                 (symbol("EEE"), Position::from_units(4_000_000)),
+                (symbol("FFF"), Position::from_units(2_000_000)),
             ],
         );
-        let entered = Decided::flat()
+        let mut entered = Decided::flat()
             .enter(
                 &book,
                 symbol("AAA"),
@@ -1618,26 +1721,36 @@ mod tests {
                 symbol("EEE"),
                 Holding::Long(Shares::whole(1).unwrap()),
             );
+        let exercised = Want::Exercise {
+            holding: Holding::Long(Shares::whole(2).unwrap()),
+            paper: Paper::attested(),
+        };
+        entered.wants.insert(symbol("FFF"), exercised.clone());
         let rescored = entered
             .clone()
             .rescored(&book, &symbol("AAA"), |held| forecast("AAA", held))
             .rescored(&book, &symbol("BBB"), |held| forecast("BBB", held))
             .rescored(&book, &symbol("CCC"), |_| Err(Unscored::Unoffered))
             .rescored(&book, &symbol("DDD"), |held| forecast("DDD", held))
-            .rescored(&book, &symbol("EEE"), |_| Err(Unscored::Unoffered));
+            .rescored(&book, &symbol("EEE"), |_| Err(Unscored::Unoffered))
+            .rescored(&book, &symbol("FFF"), |_| {
+                panic!("exercised wants must not be rescored")
+            });
         assert_eq!(
             rescored.wants().keys().collect::<Vec<_>>(),
             [
                 &symbol("AAA"),
                 &symbol("BBB"),
                 &symbol("CCC"),
-                &symbol("EEE")
+                &symbol("EEE"),
+                &symbol("FFF"),
             ]
         );
         assert_eq!(
             rescored.wants()[&symbol("AAA")],
             entered.wants()[&symbol("AAA")]
         );
+        assert_eq!(rescored.wants()[&symbol("FFF")], exercised);
         let rescored_bbb = kept_field(&rescored.wants()[&symbol("BBB")]);
         assert_eq!(rescored_bbb.forecast(), per_share(-200_000));
         assert_eq!(rescored_bbb.reduction(), per_share(10_214));
@@ -1665,6 +1778,7 @@ mod tests {
                 ),
                 (symbol("CCC"), Holding::Long(Shares::whole(1).unwrap())),
                 (symbol("EEE"), Holding::Long(Shares::whole(1).unwrap())),
+                (symbol("FFF"), Holding::Long(Shares::whole(2).unwrap())),
             ]))
         );
         let fallback = rescored.rescored(&book, &symbol("BBB"), |_| Err(Unscored::Unoffered));
@@ -2176,7 +2290,7 @@ mod tests {
             refused
         );
         assert_eq!(
-            Decided::flat().hold(&Book::default(), symbol("BBB"), shares, priced_buy()),
+            Decided::flat().top_up(&Book::default(), symbol("BBB"), shares, priced_buy()),
             refused
         );
         assert_eq!(
@@ -2301,6 +2415,27 @@ mod tests {
                 position: Position::from_units(-(1_i128 << 64))
             })
         );
+        // `Holding::of_position` saturates beyond-range positions cleanly without constructing an unserializable short.
+        let just_past_short =
+            Holding::of_position(Position::from_units(-(i128::from(i64::MAX) + 1_000_000)));
+        assert_eq!(
+            serde_json::from_value::<Holding>(serde_json::to_value(just_past_short).unwrap())
+                .unwrap(),
+            just_past_short
+        );
+        assert_eq!(
+            just_past_short.position().units(),
+            -9_223_372_036_854_000_000
+        );
+        let far_past_short = Holding::of_position(Position::from_units(-(1_i128 << 65)));
+        assert_eq!(far_past_short, just_past_short);
+        let far_past_long = Holding::of_position(Position::from_units(1_i128 << 65));
+        assert_eq!(
+            serde_json::from_value::<Holding>(serde_json::to_value(far_past_long).unwrap())
+                .unwrap(),
+            far_past_long
+        );
+        assert_eq!(far_past_long, Holding::Long(Shares::from_units(u64::MAX)));
     }
 
     /// A short target sells the book through zero in two orders: 3 held and 2 short wanted sells the 3, then 2 short.

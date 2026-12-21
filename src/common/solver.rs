@@ -108,11 +108,6 @@ enum Room {
     UpTo(Holding),
 }
 
-/// The holding `position` is, a fractional short truncated toward flat, which no broker lends anyway.
-fn holding(position: Position) -> Holding {
-    Holding::of_position(position)
-}
-
 fn flat_holding() -> Holding {
     Holding::Long(Default::default())
 }
@@ -270,7 +265,7 @@ fn flat(problem: &Problem, risk: Risk, cause: Cut) -> Solution {
 fn placed_at(room: Room) -> Placed {
     match room {
         Room::Held(position) => Placed {
-            holding: holding(position),
+            holding: Holding::of_position(position),
             movable: false,
         },
         Room::UpTo(most) => Placed {
@@ -914,7 +909,7 @@ fn whole_trade(held: Position, wanted: Holding) -> Holding {
         .flatten()
     {
         Some(holding) => holding,
-        None => self::holding(Position::from_units(held % scale)),
+        None => Holding::of_position(Position::from_units(held % scale)),
     }
 }
 
@@ -1459,7 +1454,7 @@ mod tests {
             tradability: &read,
             halted: &halted,
         };
-        let problem = problem(
+        let clearing_problem = problem(
             &limits(100_000, 50_000),
             open(),
             &book,
@@ -1467,7 +1462,7 @@ mod tests {
             &venue,
         );
         for solver in [Solver::Clip, Solver::Quadratic] {
-            let solution = solver.solve(&problem);
+            let solution = solver.solve(&clearing_problem);
             assert_eq!(
                 solution.target().holdings().get(&symbol("AAA")),
                 Some(&whole(100)),
@@ -1479,6 +1474,68 @@ mod tests {
                     symbol: symbol("AAA"),
                     wanted: whole(0),
                     held: Position::from_units(100_000_000),
+                    cause: Untraded::Halted {
+                        signal: HaltSignal::Condition,
+                    },
+                }],
+                "{solver:?}: {solution:?}"
+            );
+        }
+        // An untraded kept name that does not clear its exit (`Placement::RoomEnd`) wants what it holds: no cut.
+        let non_clearing = Energy::assemble([
+            Term::Couplings(Couplings::Declared),
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: kept(-5_000, 10_000),
+            },
+        ])
+        .unwrap();
+        let kept_problem = problem(
+            &limits(100_000, 50_000),
+            open(),
+            &book,
+            Objective::Joint(non_clearing),
+            &venue,
+        );
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&kept_problem);
+            assert_eq!(
+                solution.target().holdings().get(&symbol("AAA")),
+                Some(&whole(100))
+            );
+            assert!(solution.cuts().is_empty(), "{solver:?}: {solution:?}");
+        }
+        // An untraded priced entry inside its transition (`Placement::Book`) on a flat book still records
+        // `Cut::Untraded` naming its room-end want (`whole(100)`).
+        let flat_book = Book::funded(Cash::from_units(20_000 * DOLLAR));
+        let inside_entry = Energy::assemble([
+            Term::Couplings(Couplings::Declared),
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: field(whole(100), 5_000),
+            },
+            Term::Transition {
+                symbol: symbol("AAA"),
+                cost: PerShare::from_millionths(10_000).unwrap(),
+            },
+        ])
+        .unwrap();
+        let entry_problem = problem(
+            &limits(100_000, 50_000),
+            open(),
+            &flat_book,
+            Objective::Joint(inside_entry),
+            &venue,
+        );
+        for solver in [Solver::Clip, Solver::Quadratic] {
+            let solution = solver.solve(&entry_problem);
+            assert_eq!(solution.target().holdings().get(&symbol("AAA")), None);
+            assert_eq!(
+                solution.cuts(),
+                [Cut::Untraded {
+                    symbol: symbol("AAA"),
+                    wanted: whole(100),
+                    held: Position::from_units(0),
                     cause: Untraded::Halted {
                         signal: HaltSignal::Condition,
                     },
@@ -2005,6 +2062,14 @@ mod tests {
             tradability: &read,
             halted: &halted,
         };
+        let joint_energy = Energy::assemble([
+            Term::Couplings(Couplings::Declared),
+            Term::Field {
+                symbol: symbol("AAA"),
+                field: kept(0, 10_000),
+            },
+        ])
+        .unwrap();
         for solver in [Solver::Clip, Solver::Quadratic] {
             let solution = solver.solve(&problem(
                 &limits(100_000, 50_000),
@@ -2018,6 +2083,32 @@ mod tests {
                 &Target::new(BTreeMap::from([(symbol("AAA"), whole(5))]))
             );
             assert_eq!(solution.cuts().len(), 2);
+            let joint_solution = solver.solve(&problem(
+                &limits(100_000, 50_000),
+                SessionPhase::AfterClose,
+                &book,
+                Objective::Joint(joint_energy.clone()),
+                &venue,
+            ));
+            assert_eq!(
+                joint_solution.target(),
+                &Target::new(BTreeMap::from([(symbol("AAA"), whole(5))]))
+            );
+            assert_eq!(
+                joint_solution.cuts(),
+                [
+                    Cut::OutsideTradingWindow {
+                        phase: SessionPhase::AfterClose,
+                    },
+                    Cut::Untraded {
+                        symbol: symbol("AAA"),
+                        wanted: whole(5),
+                        held: Position::from_units(5_000_000),
+                        cause: Untraded::Unread,
+                    },
+                ],
+                "{solver:?}: {joint_solution:?}"
+            );
         }
     }
 

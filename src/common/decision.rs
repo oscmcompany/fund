@@ -342,6 +342,11 @@ pub struct HeldField {
     exit: PricedCost,
 }
 
+/// Whether a held forecast's loss strictly clears `reduction`, floored at zero for a net rebate.
+pub(crate) fn clears_reduction(value: PerShare, reduction: PerShare) -> bool {
+    value.negated() > reduction.max(PerShare::ZERO)
+}
+
 impl HeldField {
     pub(crate) fn new(forecast: PerShare, exit: PricedCost) -> Result<Self, PerShareRefusal> {
         exit.point().plus(exit.floor())?;
@@ -365,9 +370,14 @@ impl HeldField {
             .expect("checked in range when the field was built")
     }
 
+    /// This field's reduction cost floored at zero for a net rebate, so selling still requires a negative forecast.
+    pub(crate) fn non_negative_reduction(&self) -> PerShare {
+        self.reduction().max(PerShare::ZERO)
+    }
+
     /// Whether this field's loss strictly clears its reduction cost, floored at zero for a net rebate.
     pub fn clears_exit(&self) -> bool {
-        self.forecast.negated() > self.reduction().max(PerShare::ZERO)
+        clears_reduction(self.forecast, self.reduction())
     }
 }
 

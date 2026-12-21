@@ -270,7 +270,7 @@ fn test_an_admission_is_bound_to_the_name_it_priced() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/common/strategy.rs"),
     )
     .unwrap();
-    let hold = syn::parse_file(&strategy)
+    let top_up = syn::parse_file(&strategy)
         .unwrap()
         .items
         .into_iter()
@@ -280,12 +280,12 @@ fn test_an_admission_is_bound_to_the_name_it_priced() {
         })
         .flat_map(|item| item.items)
         .find_map(|item| match item {
-            syn::ImplItem::Fn(function) if function.sig.ident == "hold" => Some(function),
+            syn::ImplItem::Fn(function) if function.sig.ident == "top_up" => Some(function),
             _ => None,
         })
-        .expect("strategy.rs declares `Decided::hold`");
+        .expect("strategy.rs declares `Decided::top_up`");
     let mut refusals = Refusals::default();
-    refusals.visit_impl_item_fn(&hold);
+    refusals.visit_impl_item_fn(&top_up);
     assert_eq!(refusals.other_symbol, 1);
 }
 

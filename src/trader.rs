@@ -1567,7 +1567,7 @@ mod tests {
     /// stopped run's journal adds that run's tally to its own and reads the markout that run ended unread once the fold
     /// passes it.
     #[tokio::test(start_paused = true)]
-    async fn test_a_restart_resumes_an_open_horizon_position_and_a_pending_markout() {
+    async fn test_a_restart_keeps_broker_holdings_and_carries_tally_and_markout() {
         use crate::common::decision::fixtures;
         use crate::common::market::state::LastQuote;
         use crate::common::order::{DecisionQuote, FillId, OrderFilled};
