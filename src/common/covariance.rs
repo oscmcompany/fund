@@ -683,6 +683,24 @@ impl CovarianceModel {
         }
     }
 
+    /// This model with `symbol`'s market loading set to `market`.
+    #[cfg(test)]
+    pub(crate) fn with_market_loading(mut self, symbol: &Symbol, market: f64) -> Self {
+        self.loadings
+            .get_mut(symbol)
+            .expect("the name is measured")
+            .market = market;
+        self
+    }
+
+    /// The market loading of `symbol`: one for the market's own symbol, else the measured name's, or why it has none.
+    pub fn market_loading(&self, symbol: &Symbol) -> Result<f64, CovarianceAbsence> {
+        match self.exposure(symbol)? {
+            Exposure::Market => Ok(1.0),
+            Exposure::Name(loading) => Ok(loading.market),
+        }
+    }
+
     pub fn loading(&self, symbol: &Symbol) -> Result<&Loading, CovarianceAbsence> {
         match (self.loadings.get(symbol), self.unmeasured.get(symbol)) {
             (Some(loading), _) => Ok(loading),

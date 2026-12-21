@@ -23,8 +23,9 @@ use crate::common::market::record::Partition;
 use crate::common::market::security_details::DetailsSnapshot;
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{Price, Symbol};
+use crate::common::monoid::Monoid;
 use crate::common::risk::DollarLimit;
-use crate::common::strategy::Clearing;
+use crate::common::strategy::{Clearing, Target};
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
 
@@ -479,6 +480,118 @@ impl CouplingsSource {
             Err(cause) => CouplingsPriced::Fallback { cause },
         }
     }
+}
+
+impl CouplingsSource {
+    /// The market exposure of the solve's `ground` state and the `licensed` target, each name worth what `price` quotes
+    /// it, against a book worth `equity`; read from the boot fit whether or not this decision's couplings were priced.
+    pub fn net_exposure(
+        &self,
+        ground: &Target,
+        licensed: &Target,
+        equity: Cash,
+        price: impl Fn(&Symbol) -> Option<Price>,
+    ) -> NetExposure {
+        match &self.fit {
+            CouplingsFit::Priced { model, .. } => NetExposure::Read {
+                equity,
+                ground: MarketExposure::of(model, ground, &price),
+                licensed: MarketExposure::of(model, licensed, &price),
+            },
+            CouplingsFit::Declared | CouplingsFit::Refused { .. } => NetExposure::Unpriced,
+        }
+    }
+}
+
+/// A decision's net exposure to the market under the boot fit's market loadings, journaled with the decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "exposure")]
+pub enum NetExposure {
+    /// Risk could not price the book, so no target was solved.
+    Unsolved,
+    /// The run fitted no covariance, so no name carries a market loading.
+    Unpriced,
+    Read {
+        /// The equity the exposure is a fraction of.
+        equity: Cash,
+        ground: MarketExposure,
+        licensed: MarketExposure,
+    },
+}
+
+/// A target's market exposure: each covered name's signed worth at its quote times its market loading, rounded to whole
+/// units and summed, beside every held name it could not cover.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketExposure {
+    net: Cash,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    uncovered: BTreeMap<Symbol, Uncovered>,
+}
+
+impl MarketExposure {
+    fn of(
+        model: &CovarianceModel,
+        target: &Target,
+        price: &impl Fn(&Symbol) -> Option<Price>,
+    ) -> Self {
+        let mut exposure = Self::default();
+        for (symbol, holding) in target.holdings() {
+            let position = holding.position();
+            if position.units() == 0 {
+                continue;
+            }
+            let worth = match price(symbol) {
+                Some(price) => position.worth(price),
+                None => {
+                    exposure
+                        .uncovered
+                        .insert(symbol.clone(), Uncovered::Unquoted);
+                    continue;
+                }
+            };
+            match model.market_loading(symbol) {
+                Ok(loading) if loading.is_finite() => {
+                    let weighted = (worth.units() as f64 * loading).round() as i128;
+                    exposure.net = exposure.net.combine(Cash::from_units(weighted));
+                }
+                Ok(_) => {
+                    exposure
+                        .uncovered
+                        .insert(symbol.clone(), Uncovered::Unfinite { worth });
+                }
+                Err(cause) => {
+                    exposure
+                        .uncovered
+                        .insert(symbol.clone(), Uncovered::Unloaded { worth, cause });
+                }
+            }
+        }
+        exposure
+    }
+
+    /// The loading-weighted worth, positive when the target is net long the market.
+    pub fn net(&self) -> Cash {
+        self.net
+    }
+
+    pub fn uncovered(&self) -> &BTreeMap<Symbol, Uncovered> {
+        &self.uncovered
+    }
+}
+
+/// Why a held name's worth is outside a target's market exposure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "uncovered")]
+pub enum Uncovered {
+    /// The covariance gives the name no loading; its signed worth is what the exposure leaves out.
+    Unloaded {
+        worth: Cash,
+        cause: CovarianceAbsence,
+    },
+    /// The name's loading is not a finite number, so its signed worth is left out rather than weighted.
+    Unfinite { worth: Cash },
+    /// The name had no fresh quote, so its worth was not read.
+    Unquoted,
 }
 
 /// One decision's couplings: declared, priced with what they were priced at, or declared for why pricing fell back.
@@ -1329,5 +1442,134 @@ mod tests {
         )
         .unwrap();
         Solver::Quadratic.solve(&problem).target().clone()
+    }
+
+    /// A source fitted over the lettered names with SPY as the market and each named loading's market loading set by
+    /// hand, so an exposure's expected sum is written as a literal.
+    fn loaded(market: &[(&str, f64)]) -> CouplingsSource {
+        let (periods, industries) = co_moving(&LETTERED, 40, 1.0);
+        let CouplingsFit::Priced {
+            size,
+            lookback,
+            model,
+            null,
+        } = fitted(&periods, &industries, session(39).regular_close())
+        else {
+            panic!("the lettered panel is priced");
+        };
+        let model = market.iter().fold(
+            model.with_market(symbol("SPY")),
+            |model, (name, loading)| model.with_market_loading(&symbol(name), *loading),
+        );
+        CouplingsSource::new(
+            CouplingsFit::Priced {
+                size,
+                lookback,
+                model: Box::new(model),
+                null,
+            },
+            None,
+        )
+    }
+
+    /// A target holding each name's signed whole shares.
+    fn holding(shares: &[(&str, i128)]) -> Target {
+        Target::new(
+            shares
+                .iter()
+                .map(|(name, count)| {
+                    let position = crate::common::book::Position::from_units(count * 1_000_000);
+                    (
+                        symbol(name),
+                        crate::common::strategy::Holding::try_from(position).unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+
+    fn at_ten_dollars(_: &Symbol) -> Option<Price> {
+        Some(Price::from_dollars(10.0).unwrap())
+    }
+
+    fn read(exposure: NetExposure) -> (MarketExposure, MarketExposure) {
+        match exposure {
+            NetExposure::Read {
+                ground, licensed, ..
+            } => (ground, licensed),
+            NetExposure::Unsolved | NetExposure::Unpriced => panic!("{exposure:?} is not read"),
+        }
+    }
+
+    /// $1,000 long a name at loading two and $1,000 short one at loading one nets $1,000 long the market.
+    #[test]
+    fn test_net_exposure_weights_each_worth_by_its_market_loading() {
+        let source = loaded(&[("NA", 2.0), ("NB", 1.0)]);
+        let target = holding(&[("NA", 100), ("NB", -100)]);
+        let (ground, licensed) =
+            read(source.net_exposure(&target, &holding(&[]), dollars(20_000), at_ten_dollars));
+        assert_eq!(ground.net(), Cash::from_units(1_000_000_000_000_000));
+        assert!(ground.uncovered().is_empty());
+        assert_eq!(licensed, MarketExposure::default());
+    }
+
+    /// The market's own symbol held short as a hedge enters at loading one, netting a long at loading two to zero.
+    #[test]
+    fn test_net_exposure_reads_the_index_at_loading_one() {
+        let source = loaded(&[("NA", 2.0)]);
+        let target = holding(&[("NA", 50), ("SPY", -100)]);
+        let (ground, _) =
+            read(source.net_exposure(&target, &target, dollars(20_000), at_ten_dollars));
+        assert_eq!(ground.net(), Cash::default());
+        assert!(ground.uncovered().is_empty());
+    }
+
+    /// A name the covariance never saw is reported with its worth rather than read as zero, and an unquoted one by name.
+    #[test]
+    fn test_net_exposure_reports_uncovered_names_beside_the_sum() {
+        let source = loaded(&[("NA", 2.0), ("NC", f64::NAN)]);
+        let target = holding(&[("NA", 100), ("QQQX", -30), ("NB", 10), ("NC", 5)]);
+        let price = |symbol: &Symbol| match symbol.as_str() {
+            "NB" => None,
+            _ => Some(Price::from_dollars(10.0).unwrap()),
+        };
+        let (ground, _) = read(source.net_exposure(&target, &target, dollars(20_000), price));
+        assert_eq!(ground.net(), dollars(2_000));
+        assert_eq!(
+            ground.uncovered(),
+            &BTreeMap::from([
+                (symbol("NB"), Uncovered::Unquoted),
+                (
+                    symbol("NC"),
+                    Uncovered::Unfinite {
+                        worth: Cash::from_units(50_000_000_000_000)
+                    }
+                ),
+                (
+                    symbol("QQQX"),
+                    Uncovered::Unloaded {
+                        worth: Cash::from_units(-300_000_000_000_000),
+                        cause: CovarianceAbsence::Unseen {
+                            symbol: symbol("QQQX")
+                        },
+                    }
+                ),
+            ])
+        );
+    }
+
+    /// A run that fitted no covariance reads every decision's exposure as unpriced.
+    #[test]
+    fn test_net_exposure_under_declared_couplings_is_unpriced() {
+        let target = holding(&[("NA", 100)]);
+        assert_eq!(
+            CouplingsSource::declared().net_exposure(
+                &target,
+                &target,
+                dollars(20_000),
+                at_ten_dollars
+            ),
+            NetExposure::Unpriced
+        );
     }
 }

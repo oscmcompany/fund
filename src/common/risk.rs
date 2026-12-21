@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::book::{Book, Cash, Fill, Position, ValuationRefusal};
 use crate::common::constraint::{Constraint, Constraints};
-use crate::common::couplings::CouplingsReading;
+use crate::common::couplings::{CouplingsReading, NetExposure};
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
 use crate::common::guard::Shortability;
@@ -399,6 +399,9 @@ pub struct TargetDecided {
     /// How old each held name's quote was at the decision, `Predated` on a record journaled before they were.
     #[serde(default, skip_serializing_if = "SinceSchema::predates")]
     held_quote_ages: SinceSchema<BTreeMap<Symbol, QuoteAge>>,
+    /// The ground state's and licensed target's net market exposure, `Predated` on a record journaled before it was.
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    net_exposure: SinceSchema<Box<NetExposure>>,
 }
 
 /// How long before a decision a read's quote was quoted, in microseconds, saturating past the integer range.
@@ -464,6 +467,21 @@ impl TargetDecided {
             licensed: None,
             couplings: SinceSchema::Predated,
             held_quote_ages: SinceSchema::Predated,
+            net_exposure: SinceSchema::Predated,
+        }
+    }
+
+    /// This decision with its net market exposure.
+    pub fn with_net_exposure(mut self, exposure: NetExposure) -> Self {
+        self.net_exposure = SinceSchema::Recorded(Box::new(exposure));
+        self
+    }
+
+    /// The decision's net market exposure, `None` on a record journaled before it was.
+    pub fn net_exposure(&self) -> Option<&NetExposure> {
+        match &self.net_exposure {
+            SinceSchema::Recorded(exposure) => Some(exposure),
+            SinceSchema::Predated => None,
         }
     }
 
@@ -826,6 +844,7 @@ mod tests {
 
     use super::*;
     use crate::common::book::{Position, Side};
+    use crate::common::couplings::MarketExposure;
     use crate::common::market::{DollarVolume, Shares};
     use crate::common::problem::{Objective, Venue, formulate};
 
@@ -1694,6 +1713,50 @@ mod tests {
         );
         assert_eq!(read.held_quote_ages(), None);
         assert_eq!(read_back.held_quote_ages(), None);
+        assert_eq!(read.net_exposure(), None);
+    }
+
+    /// A decision's net exposure is journaled in the shape the `net_beta` view reads and round-trips, an unsolved one
+    /// by its kind alone.
+    #[test]
+    fn test_net_exposure_journals_in_the_shape_the_view_reads() {
+        let base = || {
+            TargetDecided::new(
+                DateTime::UNIX_EPOCH,
+                DecisionTrigger::Bar,
+                DecideLatency::new(1_200, None),
+                None,
+                Target::default(),
+                Vec::new(),
+                Solver::Quadratic,
+                Err(ValuationRefusal::Unpriced {
+                    symbol: symbol("SPY"),
+                }),
+            )
+        };
+        let unsolved =
+            serde_json::to_value(base().with_net_exposure(NetExposure::Unsolved)).unwrap();
+        assert_eq!(
+            unsolved["net_exposure"],
+            serde_json::json!({"exposure": "unsolved"})
+        );
+        let read = base().with_net_exposure(NetExposure::Read {
+            equity: Cash::from_units(7),
+            ground: MarketExposure::default(),
+            licensed: MarketExposure::default(),
+        });
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            json["net_exposure"],
+            serde_json::json!({
+                "exposure": "read",
+                "equity": "7",
+                "ground": {"net": "0"},
+                "licensed": {"net": "0"}
+            })
+        );
+        let read_back: TargetDecided = serde_json::from_value(json).unwrap();
+        assert_eq!(read_back, read);
     }
 
     /// `held_quote_ages` distinguishes predated, empty recorded, and populated records through JSON round-trips, and

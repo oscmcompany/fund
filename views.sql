@@ -364,6 +364,46 @@ decided AS (
 )
 SELECT * FROM fitted FULL OUTER JOIN decided USING (session);
 
+-- Each decision's net market exposure under the boot fit's market loadings, for the solve's ground state and the target
+-- it licensed: loading-weighted dollars, their fraction of equity, the worth and count of each one's uncovered
+-- names, and the couplings the energy read; an unsolved or unpriced decision has none of these, and one journaled before
+-- exposures were has no row.
+CREATE OR REPLACE VIEW net_beta AS
+WITH decided AS (
+    SELECT
+        session,
+        CAST(payload ->> '$.bar' AS TIMESTAMPTZ) AS decided_at,
+        payload ->> '$.couplings.couplings' AS couplings,
+        payload ->> '$.net_exposure.exposure' AS exposure,
+        trillionths(payload ->> '$.net_exposure.equity') AS equity,
+        payload -> '$.net_exposure.ground' AS ground,
+        payload -> '$.net_exposure.licensed' AS licensed
+    FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+    WHERE event_type = 'target_decided' AND (payload -> '$.net_exposure') IS NOT NULL
+)
+SELECT
+    session,
+    decided_at,
+    couplings,
+    exposure,
+    trillionths(ground ->> '$.net') AS ground_dollars,
+    ground_dollars / nullif(equity, 0) AS ground_fraction,
+    CASE WHEN exposure = 'read' THEN coalesce(list_sum(list_transform(
+        json_extract_string(ground, '$.uncovered.*.worth'), lambda worth: trillionths(worth)
+    )), 0) END AS ground_uncovered_dollars,
+    CASE WHEN exposure = 'read' THEN CAST(
+        coalesce(len(json_keys(ground -> '$.uncovered')), 0) AS UINTEGER
+    ) END AS ground_uncovered_names,
+    trillionths(licensed ->> '$.net') AS licensed_dollars,
+    licensed_dollars / nullif(equity, 0) AS licensed_fraction,
+    CASE WHEN exposure = 'read' THEN coalesce(list_sum(list_transform(
+        json_extract_string(licensed, '$.uncovered.*.worth'), lambda worth: trillionths(worth)
+    )), 0) END AS licensed_uncovered_dollars,
+    CASE WHEN exposure = 'read' THEN CAST(
+        coalesce(len(json_keys(licensed -> '$.uncovered')), 0) AS UINTEGER
+    ) END AS licensed_uncovered_names
+FROM decided;
+
 -- Every service's logs, one row per line; a file holds the runs that started in its session.
 CREATE OR REPLACE VIEW logs AS
 SELECT * FROM sessions('profile_bucket', 'records/logs/producer=*/service=*/');
