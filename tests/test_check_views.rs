@@ -136,6 +136,7 @@ fn test_every_view_in_views_sql_is_checked() {
         ("capital_flows", Answer::Rows(0)),
         ("ledger", Answer::Rows(0)),
         ("bar_seam", Answer::Rows(0)),
+        ("samples", Answer::Rows(0)),
     ]);
     let (status, output) = real(&answers, "");
     assert_eq!(
@@ -179,7 +180,8 @@ fn test_every_view_in_views_sql_is_checked() {
             "runs",
             "capital_flows",
             "ledger",
-            "bar_seam"
+            "bar_seam",
+            "samples"
         ]
     );
     assert!(
@@ -396,7 +398,7 @@ fn test_every_view_ends_on_its_first_line_ending_in_a_semicolon() {
         );
         ended.push(view);
     }
-    assert_eq!(ended.len(), 39, "{ended:?}");
+    assert_eq!(ended.len(), 40, "{ended:?}");
 }
 
 /// Each `(bucket, series)` the views of `views.sql` pass to the `sessions`, `snapshots` and `preferred` macros, in file

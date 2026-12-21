@@ -24,11 +24,11 @@ fi
 case "${FUND_PROFILE:-}" in
   # A developer's studies may ship researcher journals and a developer's paper trader its journal and logs.
   development | development/*)
-    optional=" journal logs experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger "
+    optional=" journal logs experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger samples "
     ;;
   # The archiver ships production's journal and logs nightly; the researcher and trader records may be absent.
   *)
-    optional=" experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger "
+    optional=" experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger samples "
     ;;
 esac
 

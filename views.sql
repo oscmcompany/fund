@@ -618,3 +618,36 @@ WHERE event_type = 'ledger_folded';
 -- The seam over every session, which reads every partition of both series; `bar_seam_on` reads one.
 CREATE OR REPLACE VIEW bar_seam AS
 SELECT * FROM bar_seam_over('year=*/month=*/day=*');
+
+-- Each session's built sample tables in the profile bucket's scratch, one row per design sidecar, with its shard
+-- count and per-shard tallies summed and `design` kept as JSON for `json_extract`; filter on `digest` or a `session`
+-- range, which prunes files, never on `year(session)`, which reads all.
+CREATE OR REPLACE VIEW samples AS
+WITH sidecars AS (
+    SELECT
+        design AS digest,
+        session,
+        json,
+        CAST(json -> '$.tallies' AS JSON[]) AS tallies
+    FROM read_json_objects(
+        's3://' || getvariable('profile_bucket') || '/scratch/samples/design=*/session=*/sidecar.json',
+        hive_partitioning = true,
+        hive_types = {'design': VARCHAR, 'session': DATE}
+    )
+)
+SELECT
+    digest,
+    session,
+    json ->> '$.build' AS build,
+    CAST(len(tallies) AS UINTEGER) AS shards,
+    CAST(list_sum(list_transform(tallies, lambda tally: CAST(tally ->> '$.reads' AS UBIGINT))) AS UBIGINT) AS reads,
+    CAST(
+        list_sum(list_transform(tallies, lambda tally: CAST(tally ->> '$.sample_rows' AS UBIGINT))) AS UBIGINT
+    ) AS sample_rows,
+    CAST(
+        list_sum(list_transform(tallies, lambda tally: CAST(tally ->> '$.spanning' AS UBIGINT))) AS UBIGINT
+    ) AS spanning,
+    CAST(json ->> '$.design.walk' AS USMALLINT) AS walk_version,
+    CAST(json -> '$.design.horizons' AS UINTEGER[]) AS horizons,
+    json -> '$.design' AS design
+FROM sidecars;

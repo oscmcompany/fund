@@ -25,6 +25,9 @@ promoted into the archive.
 - Before believing a result, try to produce it from nothing — permute the labels, shuffle the target, feed the
   pipeline noise, or run it on an input that cannot contain the effect — and confirm the effect disappears;
   whatever it still reports is the machinery's own bias, and every real reading has to clear it
+- Before journaling a live verdict, name before reading it and check at least one side effect the declared
+  mechanism predicts on data we hold (for a spike fade: dilution filings before the spike, put skew, ETF against
+  constituent gaps) — each is an independent read at no data cost, and a miss kills or narrows the claim as a null does
 - A control must differ from the treatment in exactly one respect, and it must be able to vary — a control
   that cannot fail is not a control
 - When a null is floored or clipped until it reads exactly zero, it can no longer measure an arm's bias, so run the
