@@ -4,14 +4,27 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+backstop_hours=72
+backstop_minutes=$((backstop_hours * 60))
+backstop_margin_minutes=10
+iteration_timeout_minutes=$((backstop_minutes - backstop_margin_minutes))
+iteration_timeout_seconds=$((iteration_timeout_minutes * 60))
+crash_loop_limit=3
+default_crash_loop_seconds=600
+default_crash_loop_minutes=$((default_crash_loop_seconds / 60))
+crash_loop_seconds="${FUND_CRASH_LOOP_SECONDS:-$default_crash_loop_seconds}"
+default_maximum_iterations=20
+maximum_iterations_limit=100
+maximum_iterations="${FUND_MAXIMUM_ITERATIONS:-$default_maximum_iterations}"
+
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage: researcher <command>
   start                               hold the box with fund-hold, start it for at most 12 hours, wait for SSH
   push                                copy this working tree's files to ~/working-tree on the box
   run <study> [arguments]             push, then run it on the box with its output here
-  detach <study> [arguments]          push, then run in the background, resuming on non-zero exit until exit 0, then power off
-                                      (72-hour backstop re-armed each iteration; crash-loop stop after 3 consecutive runs under 10 minutes)
+  detach <study> [arguments]          push, build once, then run in the background, resuming on exit 75 or signals (>= 128) until exit 0, then power off
+                                      (${backstop_hours}-hour backstop and ${iteration_timeout_minutes}-minute timeout per iteration; crash-loop stop after ${crash_loop_limit} consecutive runs under ${default_crash_loop_minutes} minutes [FUND_CRASH_LOOP_SECONDS]; ${default_maximum_iterations}-iteration cap [FUND_MAXIMUM_ITERATIONS])
   detach <hours> <study> [arguments]  push, then run it once in the background, killed after <hours>, then power off
   log <study>                         follow a detached run's output
 A study is the binary studies/src/bin/<study>.rs, or the script studies/jobs/<study>.sh run with the built binaries on PATH.
@@ -20,12 +33,6 @@ A study is the binary studies/src/bin/<study>.rs, or the script studies/jobs/<st
 EOF
   exit "${1:-0}"
 }
-
-backstop_hours=72
-backstop_minutes=$((backstop_hours * 60))
-backstop_seconds=$((backstop_minutes * 60))
-crash_loop_limit=3
-crash_loop_seconds="${FUND_CRASH_LOOP_SECONDS:-600}"
 
 hours=""
 command="${1:-}"
@@ -52,8 +59,8 @@ esac
 case "$command" in
   run | detach | log)
     study="$1"
-    if [[ ! "$study" =~ ^[a-z0-9_]+$ ]]; then
-      echo "Error: the study is \"$study\", not a name of lowercase letters, digits and underscores" >&2
+    if [[ ! "$study" =~ ^[a-z][a-z0-9_]*$ ]]; then
+      echo "Error: the study is \"$study\", not a name starting with a lowercase letter followed by lowercase letters, digits or underscores" >&2
       exit 1
     fi
     if [[ "$command" != log && -f "studies/jobs/$study.sh" && -f "studies/src/bin/$study.rs" ]]; then
@@ -64,8 +71,12 @@ case "$command" in
 esac
 
 if [[ "$command" == detach && -z "$hours" ]]; then
-  if [[ ! "$crash_loop_seconds" =~ ^[1-9][0-9]*$ || ${#crash_loop_seconds} -gt ${#backstop_seconds} || "$crash_loop_seconds" -gt "$backstop_seconds" ]]; then
-    echo "Error: FUND_CRASH_LOOP_SECONDS must be a whole number from 1 to $backstop_seconds; got \"$crash_loop_seconds\"" >&2
+  if [[ ! "$crash_loop_seconds" =~ ^[1-9][0-9]*$ || ${#crash_loop_seconds} -gt ${#iteration_timeout_seconds} || "$crash_loop_seconds" -gt "$iteration_timeout_seconds" ]]; then
+    echo "Error: FUND_CRASH_LOOP_SECONDS must be a whole number from 1 to $iteration_timeout_seconds; got \"$crash_loop_seconds\"" >&2
+    exit 1
+  fi
+  if [[ ! "$maximum_iterations" =~ ^[1-9][0-9]*$ || ${#maximum_iterations} -gt ${#maximum_iterations_limit} || "$maximum_iterations" -gt "$maximum_iterations_limit" ]]; then
+    echo "Error: FUND_MAXIMUM_ITERATIONS must be a whole number from 1 to $maximum_iterations_limit; got \"$maximum_iterations\"" >&2
     exit 1
   fi
 fi
@@ -220,55 +231,103 @@ case "$command" in
     ;;
   detach)
     push
-    # Only the run is backgrounded, so a backstop or directory that fails fails this command rather than the run.
     if [[ -n "$hours" ]]; then
-      connect "$owned && sudo shutdown -P +$((hours * 60 + 10)) && mkdir -p ~/runs && { setsid nohup bash -c $(quoted "$(remote "Running the study $1 detached" \
-        "$(logged "$1" "timeout --kill-after=60 ${hours}h bash -c $(quoted "$(program "$@")")")"); sudo systemctl poweroff") \
-        > ~/runs/$1.log 2>&1 < /dev/null & }"
-      echo "Started $1 for at most $hours h, then power-off; follow it with: researcher log $1"
+      shutdown_minutes=$((hours * 60 + backstop_margin_minutes))
+      detach_body="$(logged "$study" "timeout --kill-after=60 ${hours}h bash -c $(quoted "$(program "$@")")")"
+      detach_redirect=">"
+      detach_started="Started $study for at most $hours h, then power-off; follow it with: researcher log $study"
     else
-      run_once="$(remote "Running the study $1 detached" "$(logged "$1" "$(program "$@")")")"
-      resuming_loop="$(cat <<EOF
+      shift
+      shutdown_minutes="$backstop_minutes"
+      if [[ -f "studies/jobs/$study.sh" ]]; then
+        build_command="cargo build -q --profile study --workspace"
+        run_command="PATH=\"\$PWD/target/study:\$PATH\" bash studies/jobs/$study.sh $(quoted "$@")"
+      else
+        build_command="cargo build -q --profile study -p studies --bin $study"
+        run_command="./target/study/$study $(quoted "$@")"
+      fi
+      detach_body="$(cat <<EOF
+study=$study
+log_directory="\${FUND_LOG_DIRECTORY:-/var/log/fund}"
+mkdir -p "\$log_directory" || { echo 'Error: the log directory was not made, so the study did not run' >&2; exit 1; }
+note() {
+  printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$1" | tee -a "\$log_directory/\$study-\$(TZ=America/New_York date +%F).log"
+}
+ship() {
+  cargo run -q --profile study -p fund --bin ship_study_log -- "\$study" ||
+    echo 'Error: the study log was not shipped' >&2
+}
+monotonic_seconds() {
+  if [ -r /proc/uptime ]; then
+    awk '{print int(\$1)}' /proc/uptime
+  else
+    printf '%s\n' "\$SECONDS"
+  fi
+}
+{ $build_command; } 2>&1 | tee -a "\$log_directory/\$study-\$(TZ=America/New_York date +%F).log"
+build_status="\${PIPESTATUS[0]}"
+if [ "\$build_status" -ne 0 ]; then
+  note "Stopping: build failed with exit \$build_status; powering off"
+  ship
+  exit "\$build_status"
+fi
 iteration=0
 short_failures=0
 while true; do
   iteration=\$((iteration + 1))
-  if [ "\$iteration" -gt 1 ] && ! sudo shutdown -P +$backstop_minutes; then
-    printf '%s Stopping: could not re-arm the ${backstop_hours}-hour backstop power-off; powering off\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if ! sudo shutdown -P +$backstop_minutes; then
+    note "Stopping: could not re-arm the ${backstop_hours}-hour backstop power-off; powering off"
     break
   fi
-  started=\$SECONDS
-  printf '%s Iteration %d starting\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration"
-  status=0
-  ( $run_once ) || status=\$?
-  elapsed=\$((SECONDS - started))
+  started="\$(monotonic_seconds)"
+  note "Iteration \$iteration starting"
+  session_log="\$log_directory/\$study-\$(TZ=America/New_York date +%F).log"
+  { timeout --kill-after=60 ${iteration_timeout_minutes}m bash -c $(quoted "$run_command"); } 2>&1 | tee -a "\$session_log"
+  status="\${PIPESTATUS[0]}"
+  elapsed=\$((\$(monotonic_seconds) - started))
   if [ "\$status" -eq 0 ]; then
-    printf '%s Iteration %d exited 0 after %d s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$elapsed"
-    printf '%s Study completed cleanly; powering off\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    note "Iteration \$iteration exited 0 after \$elapsed s"
+    note "Study completed cleanly; powering off"
+    break
+  fi
+  if [ "\$status" -eq 124 ] || { [ "\$status" -eq 137 ] && [ "\$elapsed" -ge $iteration_timeout_seconds ]; }; then
+    note "Iteration \$iteration timed out (exit \$status) after \$elapsed s"
+    note "Stopping: iteration exceeded the ${iteration_timeout_minutes}-minute timeout; powering off"
+    break
+  fi
+  if [ "\$status" -ne 75 ] && [ "\$status" -lt 128 ]; then
+    note "Iteration \$iteration exited \$status after \$elapsed s"
+    note "Stopping: exit \$status is not resumable; powering off"
     break
   fi
   if [ "\$elapsed" -lt $crash_loop_seconds ]; then
     short_failures=\$((short_failures + 1))
-    printf '%s Iteration %d exited %d after %d s (short failure %d of $crash_loop_limit)\n' \
-      "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$status" "\$elapsed" "\$short_failures"
+    note "Iteration \$iteration exited \$status after \$elapsed s (short failure \$short_failures of $crash_loop_limit)"
     if [ "\$short_failures" -ge $crash_loop_limit ]; then
-      printf '%s Stopping: crash loop ($crash_loop_limit consecutive iterations under $crash_loop_seconds s); powering off\n' \
-        "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      note "Stopping: crash loop ($crash_loop_limit consecutive iterations under $crash_loop_seconds s); powering off"
       break
     fi
   else
     short_failures=0
-    printf '%s Iteration %d exited %d after %d s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$status" "\$elapsed"
+    note "Iteration \$iteration exited \$status after \$elapsed s"
   fi
-  printf '%s Resuming $1\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [ "\$iteration" -ge $maximum_iterations ]; then
+    note "Stopping: reached the $maximum_iterations-iteration cap; powering off"
+    break
+  fi
+  note "Resuming \$study"
+  ship
 done
-sudo systemctl poweroff
+ship
 EOF
       )"
-      connect "$owned && sudo shutdown -P +$backstop_minutes && mkdir -p ~/runs && { setsid nohup bash -c $(quoted "$resuming_loop") \
-        >> ~/runs/$1.log 2>&1 < /dev/null & }"
-      echo "Started $1, resuming until exit 0 (${backstop_hours} h backstop per iteration), then power-off; follow it with: researcher log $1"
+      detach_redirect=">>"
+      detach_started="Started $study, resuming on exit 75 or signals until exit 0 (${backstop_hours} h backstop per iteration, ${maximum_iterations}-iteration cap), then power-off; follow it with: researcher log $study"
     fi
+    # Only the run is backgrounded, and the log path is verified before arming the backstop so a failure leaves no
+    # extended shutdown timer behind.
+    connect "$owned && mkdir -p ~/runs && : >> ~/runs/$study.log && sudo shutdown -P +$shutdown_minutes && { setsid nohup bash -c $(quoted "$(remote "Running the study $study detached" "$detach_body"); sudo systemctl poweroff") $detach_redirect ~/runs/$study.log 2>&1 < /dev/null & }"
+    echo "$detach_started"
     ;;
   log) connect -t "tail -n 100 -f ~/runs/$1.log" ;;
   shell)
