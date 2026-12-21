@@ -2556,9 +2556,9 @@ mod tests {
         assert_eq!(read(&universe, false).await, [CouplingsReading::Declared]);
     }
 
-    /// The same runs journal each decision's net market exposure: a priced run reads the held QQQ through its fitted
-    /// loading against its $10,000, a run whose fit never saw SPY still reads it with SPY uncovered rather than at zero,
-    /// and a declared run reads unpriced.
+    /// The same runs journal each solved decision's net market exposure inside its solution: a priced run reads the
+    /// held QQQ through its fitted loading, a run whose fit never saw SPY still reads it with SPY uncovered rather than
+    /// at zero, and a declared run reads unpriced.
     #[tokio::test(start_paused = true)]
     async fn test_each_decision_journals_its_net_exposure() {
         use crate::common::couplings::{NetExposure, panel};
@@ -2568,7 +2568,7 @@ mod tests {
         );
         let ranked = [Symbol::new("IWM").unwrap(), Symbol::new("DIA").unwrap()];
         let held = BTreeSet::from([Symbol::new("QQQ").unwrap()]);
-        let read = async |universe: &BTreeSet<Symbol>, priced: bool| {
+        let read = async |book: &Book, universe: &BTreeSet<Symbol>, priced: bool| {
             let members = panel(&ranked, UniverseSize::try_from(2).unwrap(), &held, universe);
             let names: Vec<(&str, f64, Industry)> = members
                 .iter()
@@ -2582,23 +2582,27 @@ mod tests {
             );
             let broker = Filling::new(700_000_000, book.clone());
             let source = priced.then(|| couplings_source(&periods, &industries));
-            decided_couplings(session, source, &broker)
-                .await
+            decided_couplings(session, source, &broker).await
+        };
+        let exposures = |decided: Vec<serde_json::Value>| {
+            decided
                 .into_iter()
                 .map(|decided| {
-                    serde_json::from_value::<NetExposure>(decided["net_exposure"].clone()).unwrap()
+                    serde_json::from_value::<NetExposure>(
+                        decided["solution"]["net_exposure"].clone(),
+                    )
+                    .unwrap()
                 })
                 .collect::<Vec<_>>()
         };
         let universe = BTreeSet::from([spy()]);
-        let priced = read(&universe, true).await;
-        let [NetExposure::Read { equity, ground, .. }] = priced.as_slice() else {
+        let priced = exposures(read(&book, &universe, true).await);
+        let [NetExposure::Read { ground, .. }] = priced.as_slice() else {
             panic!("a priced run reads its exposure");
         };
-        assert_eq!(*equity, Cash::from_units(10_000 * DOLLAR));
         assert!(ground.uncovered().is_empty(), "{ground:?}");
-        assert_ne!(ground.net(), Cash::default());
-        let fallback = read(&BTreeSet::new(), true).await;
+        assert_eq!(ground.net(), Cash::from_units(712_310_200_000_000));
+        let fallback = exposures(read(&book, &BTreeSet::new(), true).await);
         let [NetExposure::Read { ground, .. }] = fallback.as_slice() else {
             panic!("a fallback run still reads its exposure");
         };
@@ -2607,7 +2611,10 @@ mod tests {
             [&spy()],
             "{ground:?}"
         );
-        assert_eq!(read(&universe, false).await, [NetExposure::Unpriced]);
+        assert_eq!(
+            exposures(read(&book, &universe, false).await),
+            [NetExposure::Unpriced]
+        );
     }
 
     /// Wants what it was built with, whatever it is asked.
@@ -3986,8 +3993,8 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    /// A stale price on a held name leaves the loss unreadable: risk refuses, the refusal is journaled, and the book is
-    /// left alone.
+    /// A stale price on a held name leaves the loss unreadable: risk refuses, the refusal is journaled without an
+    /// exposure, and the book is left alone.
     #[tokio::test(start_paused = true)]
     async fn test_a_stale_price_on_a_holding_leaves_the_book_alone() {
         let holding = Book::reported(
@@ -4012,6 +4019,7 @@ mod tests {
             payloads(&directory)[2]["refused"],
             serde_json::json!({"unpriced": {"symbol": "SPY"}})
         );
+        assert!(!payloads(&directory)[2].to_string().contains("net_exposure"));
         assert_eq!(&session.book, &holding);
         std::fs::remove_dir_all(&directory).unwrap();
     }

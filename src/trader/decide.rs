@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use crate::broker::Broker;
 use crate::common::book::Book;
-use crate::common::couplings::{CouplingsPriced, NetExposure};
+use crate::common::couplings::CouplingsPriced;
 use crate::common::decision::read_trailing_spread;
 use crate::common::drift::{ForecastJournaled, ForecastRead};
 use crate::common::energy::{Energy, HorizonScale};
@@ -323,15 +323,13 @@ impl<D: Decide> Session<D> {
             },
         )
         .map(|problem| solve_licensed(solver, &problem, &self.book, &decided));
-        let net_exposure = match &solved {
-            Ok((solution, licensed)) => self.couplings.net_exposure(
-                solution.target(),
-                licensed.target(),
-                self.opening,
-                |symbol| self.fresh_price(symbol, now),
-            ),
-            Err(_) => NetExposure::Unsolved,
-        };
+        // Marked at the same closes the solve was formulated with, so the reading values the book as the solve did.
+        let net_exposure = solved.as_ref().ok().map(|(solution, licensed)| {
+            self.couplings
+                .net_exposure(solution.target(), licensed.target(), |symbol| {
+                    self.fresh_price(symbol, now)
+                })
+        });
         let solution = solved
             .as_ref()
             .map(|(solution, _)| solution.clone())
@@ -369,8 +367,11 @@ impl<D: Decide> Session<D> {
             None => record,
         }
         .with_couplings(couplings.reading())
-        .with_held_quote_ages(held.quote_ages())
-        .with_net_exposure(net_exposure);
+        .with_held_quote_ages(held.quote_ages());
+        let record = match net_exposure {
+            Some(exposure) => record.with_net_exposure(exposure),
+            None => record,
+        };
         let repeated = self
             .last_journaled
             .as_ref()

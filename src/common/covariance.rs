@@ -265,6 +265,9 @@ impl TryFrom<CovarianceModelFields> for CovarianceModel {
     }
 }
 
+/// The market's loading on its own factor.
+const MARKET_SELF_LOADING: f64 = 1.0;
+
 /// What a priced name is exposed to the factors through: the market itself, or a measured name's loading.
 #[derive(Debug, Clone, Copy)]
 enum Exposure<'a> {
@@ -696,7 +699,7 @@ impl CovarianceModel {
     /// The market loading of `symbol`: one for the market's own symbol, else the measured name's, or why it has none.
     pub fn market_loading(&self, symbol: &Symbol) -> Result<f64, CovarianceAbsence> {
         match self.exposure(symbol)? {
-            Exposure::Market => Ok(1.0),
+            Exposure::Market => Ok(MARKET_SELF_LOADING),
             Exposure::Name(loading) => Ok(loading.market),
         }
     }
@@ -724,7 +727,7 @@ impl CovarianceModel {
         let row = |exposure: Exposure<'_>| {
             let mut row = [0.0; FACTORS];
             match exposure {
-                Exposure::Market => row[0] = 1.0,
+                Exposure::Market => row[0] = MARKET_SELF_LOADING,
                 Exposure::Name(loading) => {
                     row[0] = loading.market;
                     if let Ok(industry) = loading.industry_loading {
