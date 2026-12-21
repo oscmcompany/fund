@@ -15,10 +15,10 @@ use crate::common::book::{Fill, Side};
 use crate::common::cost::admission::Expected;
 use crate::common::drift::Priced;
 use crate::common::journal::RunId;
+use crate::common::journal::SinceSchema;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
 use crate::common::market::state::{LastQuote, MarketState};
 use crate::common::market::{DollarVolume, Price, Shares, Symbol, SymbolRefusal};
-use crate::common::risk::SinceSchema;
 use crate::common::strategy::{Leg, Order};
 
 /// Alpaca's limit, measured against the paper account on 2026-09-25: 128 characters accepted, 129 refused.

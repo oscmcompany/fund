@@ -936,7 +936,7 @@ mod tests {
         let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
         assert_eq!(
             submitted.entry_spread(),
-            &crate::common::risk::SinceSchema::Recorded(entry)
+            &crate::common::journal::SinceSchema::Recorded(entry)
         );
     }
 

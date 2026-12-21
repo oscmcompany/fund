@@ -14,10 +14,10 @@ use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, Origin};
 use super::refit::{
     CostModelRefitted, Reach, RefitRefusal, Refitting, after, costed, reached, refit_into,
 };
+use crate::common::journal::SinceSchema;
 use crate::common::journal::{Observation, ReadLine, RunId};
 use crate::common::learning::registry::{Digest, ModelName};
 use crate::common::monoid::Monoid;
-use crate::common::risk::SinceSchema;
 use crate::common::time::SessionDate;
 
 /// How a playbook names the cost model every decision is priced with.

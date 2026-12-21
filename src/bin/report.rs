@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use fund::common::book::Cash;
 use fund::common::capital::LedgerFolded;
 use fund::common::economics::{AnnualRate, Capital, Economics, EconomicsRefusal};
+use fund::common::journal::SinceSchema;
 use fund::common::journal::{Observation, observations};
 use fund::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_BASIS_POINTS, IndexReading, ResidualReading, SHARPE_MARGIN_OVER_INDEX,
@@ -15,7 +16,6 @@ use fund::common::laboratory::sharpe::{
 use fund::common::performance::{
     GeometricMean, LiveRecord, LiveRecordRead, LiveRecordReading, MarginReading,
 };
-use fund::common::risk::SinceSchema;
 use fund::common::storage::{ConfigurationKey, Host, JournalKey, ObjectKey, SeriesPrefix};
 use fund::common::time::SessionDate;
 use fund::common::viability::ViabilityRead;

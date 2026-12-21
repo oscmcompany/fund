@@ -12,11 +12,11 @@ use crate::common::cost::PerShare;
 use crate::common::cost::admission::Expected;
 use crate::common::cost::model::PricedCost;
 use crate::common::cost::refit::realized;
+use crate::common::journal::SinceSchema;
 use crate::common::journal::{self, Observation, ReadLine};
 use crate::common::market::{MAXIMUM_PRICE_TICKS, Price, Shares};
 use crate::common::monoid::Monoid;
 use crate::common::order::{ClientOrderId, EntrySpread, FillId, Marked};
-use crate::common::risk::SinceSchema;
 use crate::common::time::SessionDate;
 use crate::common::viability::{Coverage, ViabilityRead, per_share_times};
 

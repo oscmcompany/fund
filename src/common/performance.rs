@@ -1,7 +1,6 @@
-//! The live record's reading of a series of session returns on capital: the mean, the share of sessions lost, the worst
-//! session, the deepest drawdown, and the Sharpe beside the index's over the same sessions with the residual margin's
-//! and the beta's block errors. It is descriptive and gates nothing: unlike `risk`, the pre-trade guard, it never blocks
-//! a trade.
+//! The live record's reading of session returns on capital: the mean, the share of sessions lost, the worst session,
+//! the deepest drawdown, and the Sharpe beside the index's with the residual margin's and the beta's block errors.
+//! It is descriptive and gates nothing: unlike `risk`, the pre-trade guard, it never blocks a trade.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -12,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::capital::LedgerRow;
 use crate::common::energy::IndexSharpe;
 use crate::common::fetch::FetchError;
+use crate::common::journal::SinceSchema;
 use crate::common::laboratory::blocks::{
     BlocksRefusal, Clustered, Coarsening, Grouping, Observations, QuotedRefusal, coarsen,
 };
@@ -19,10 +19,9 @@ use crate::common::laboratory::experiment::SourceDigest;
 use crate::common::laboratory::haircut::Haircut;
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{
-    BesideIndex, BesideIndexRefusal, Fit, IndexReadRefusal, IndexReading, ResidualReading,
+    BesideIndex, BesideIndexRefusal, Fit, IndexReadRefusal, IndexReading, Passive, ResidualReading,
     ResidualUnread, SESSIONS_PER_YEAR, SharpeRefusal, beside_index, sharpe,
 };
-use crate::common::risk::SinceSchema;
 use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
 
@@ -126,7 +125,7 @@ impl GeometricMean {
 /// first cause, a residual that was not read and so carries no error, or why the Sharpe beside the index was never
 /// read.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "MarginReadingFields")]
 pub enum MarginReading {
     Read {
         beside: BesideIndex,
@@ -147,6 +146,60 @@ pub enum MarginReading {
     Refused {
         cause: BesideIndexRefusal,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MarginReadingFields {
+    Read {
+        beside: BesideIndex,
+        error: Clustered,
+        #[serde(default)]
+        beta: SinceSchema<Clustered>,
+    },
+    Unerrored {
+        beside: BesideIndex,
+        cause: MarginErrorRefusal,
+    },
+    Unfit {
+        beside: BesideIndex,
+    },
+    Refused {
+        cause: BesideIndexRefusal,
+    },
+}
+
+/// Why a stored margin reading was refused: it holds an unfit reading whose residual was read.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("an unfit margin reading carries a residual that was read")]
+pub struct FitButUnfit;
+
+impl TryFrom<MarginReadingFields> for MarginReading {
+    type Error = FitButUnfit;
+
+    fn try_from(fields: MarginReadingFields) -> Result<Self, Self::Error> {
+        match fields {
+            MarginReadingFields::Read {
+                beside,
+                error,
+                beta,
+            } => Ok(Self::Read {
+                beside,
+                error,
+                beta,
+            }),
+            MarginReadingFields::Unerrored { beside, cause } => {
+                Ok(Self::Unerrored { beside, cause })
+            }
+            MarginReadingFields::Unfit { beside } => match beside.residual() {
+                SinceSchema::Recorded(ResidualReading::Read(_)) => Err(FitButUnfit),
+                SinceSchema::Recorded(ResidualReading::Refused { .. }) | SinceSchema::Predated => {
+                    Ok(Self::Unfit { beside })
+                }
+            },
+            MarginReadingFields::Refused { cause } => Ok(Self::Refused { cause }),
+        }
+    }
 }
 
 /// Why the margin or the beta carries no block error though both Sharpes were read.
@@ -175,7 +228,8 @@ pub enum MarginErrorRefusal {
     RiskFreeMissing { session: SessionDate },
 }
 
-/// The residual margin over the index's Sharpe and the interval its block error spans at a single test's bar.
+/// The residual margin over the better of the index's Sharpe and cash's and the interval its block error spans at a
+/// single test's bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MarginInterval {
     margin: f64,
@@ -551,7 +605,7 @@ pub fn live_record(
         margin: match beside_index(returns, index, risk_free) {
             Ok(beside) => match beside.residual() {
                 SinceSchema::Recorded(ResidualReading::Read(_)) => {
-                    match margin_error(returns, index, risk_free) {
+                    match margin_error(returns, index, risk_free, beside.passive_alternative()) {
                         Ok((error, beta)) => MarginReading::Read {
                             beside,
                             error,
@@ -605,15 +659,16 @@ pub enum LiveRecordUnread {
 
 /// The block errors of the annualized residual margin and of the beta, each read by `coarsen` as a mean's error from
 /// each session's influence on it and quoted with week admitted, the only grouping of one reading per session that
-/// spans sessions: the residual's influence on its Sharpe (`(x − μ)/σ − S/2 · ((x − μ)²/σ² − 1)`) less the index's,
-/// and the beta's `n (x − x̄) ε / Σ(x − x̄)²`, `ε` the fit's centered residual. The margin's influences take the fitted
-/// beta as given, so the error leaves out the beta's own uncertainty.
+/// spans sessions: the residual's influence on its Sharpe (`(x − μ)/σ − S/2 · ((x − μ)²/σ² − 1)`), plus the fitted
+/// beta's through the Sharpe's slope in it, `−x̄/σ`, less the index's where the index is the passive bar, and the
+/// beta's `n (x − x̄) ε / Σ(x − x̄)²`, `ε` the fit's centered residual.
 fn margin_error(
     returns: &Series,
     index: &Series,
     risk_free: &Series,
+    passive: Passive,
 ) -> Result<(Clustered, Clustered), MarginErrorRefusal> {
-    let (margin, beta) = margin_coarsenings(returns, index, risk_free)?;
+    let (margin, beta) = margin_coarsenings(returns, index, risk_free, passive)?;
     let quoted = |coarsening: Coarsening| {
         coarsening
             .quoted_by_week()
@@ -632,6 +687,7 @@ fn margin_coarsenings(
     returns: &Series,
     index: &Series,
     risk_free: &Series,
+    passive: Passive,
 ) -> Result<(Coarsening, Coarsening), MarginErrorRefusal> {
     let mut excess: Vec<(SessionDate, f64, f64)> = Vec::new();
     for (session, reading) in returns.readings() {
@@ -660,29 +716,37 @@ fn margin_coarsenings(
             .map(|(_, result, index)| (*index, *result))
             .collect::<Vec<_>>(),
     );
-    let residual = influences(
-        excess
-            .iter()
-            .map(|(_, result, index)| result - fit.beta * index),
-    );
-    let index_influences = influences(excess.iter().map(|(_, _, index)| *index));
+    let left = excess
+        .iter()
+        .map(|(_, result, index)| result - fit.beta * index);
+    let residual = influences(left.clone());
+    let (_, residual_deviation) = mean_and_deviation(left);
+    let index_influences: Vec<f64> = match passive {
+        Passive::Index => influences(excess.iter().map(|(_, _, index)| *index)),
+        Passive::Cash => vec![0.0; excess.len()],
+    };
+    let beta_influences: Vec<f64> = excess
+        .iter()
+        .map(|(_, result, index)| {
+            let centered = index - fit.mean_index;
+            let fitted = result - fit.mean_result - fit.beta * centered;
+            count * centered * fitted / fit.index_variation
+        })
+        .collect();
     let margin = excess
         .iter()
-        .zip(residual.iter().zip(&index_influences))
-        .map(|((session, ..), (residual, index))| {
+        .zip(residual.iter().zip(&index_influences).zip(&beta_influences))
+        .map(|((session, ..), ((residual, index), beta))| {
+            let through_beta = -fit.mean_index / residual_deviation * beta;
             (
                 session.regular_close(),
-                Some((residual - index) * SESSIONS_PER_YEAR.sqrt()),
+                Some((residual + through_beta - index) * SESSIONS_PER_YEAR.sqrt()),
             )
         });
-    let beta = excess.iter().map(|(session, result, index)| {
-        let centered = index - fit.mean_index;
-        let fitted = result - fit.mean_result - fit.beta * centered;
-        (
-            session.regular_close(),
-            Some(count * centered * fitted / fit.index_variation),
-        )
-    });
+    let beta = excess
+        .iter()
+        .zip(&beta_influences)
+        .map(|((session, ..), beta)| (session.regular_close(), Some(*beta)));
     let coarsened = |readings: Vec<_>| {
         let observations = Observations::book(readings).map_err(blocks_refused)?;
         coarsen(&observations).map_err(blocks_refused)
@@ -710,16 +774,17 @@ fn blocks_refused(refusal: BlocksRefusal) -> MarginErrorRefusal {
     }
 }
 
+/// The mean of `values` and their sample deviation.
+fn mean_and_deviation(values: impl Iterator<Item = f64> + Clone) -> (f64, f64) {
+    let count = values.clone().count() as f64;
+    let mean = values.clone().sum::<f64>() / count;
+    let variance = values.map(|value| (value - mean).powi(2)).sum::<f64>() / (count - 1.0);
+    (mean, variance.sqrt())
+}
+
 /// Each daily excess return's influence on the daily Sharpe of all of them, over their sample deviation.
 fn influences(excess: impl Iterator<Item = f64> + Clone) -> Vec<f64> {
-    let count = excess.clone().count() as f64;
-    let mean = excess.clone().sum::<f64>() / count;
-    let variance = excess
-        .clone()
-        .map(|value| (value - mean).powi(2))
-        .sum::<f64>()
-        / (count - 1.0);
-    let deviation = variance.sqrt();
+    let (mean, deviation) = mean_and_deviation(excess.clone());
     let sharpe = mean / deviation;
     excess
         .map(|value| {
@@ -832,11 +897,15 @@ impl LiveRecord {
                     * error.standard_error(),
             }),
             MarginReading::Unerrored { cause, .. } => Err(IntervalUnread::Error(cause)),
-            MarginReading::Unfit { beside } => {
-                Err(IntervalUnread::Residual(beside.margin().expect_err(
-                    "a reading is unfit only when its residual was not read",
-                )))
-            }
+            MarginReading::Unfit { beside } => match beside.residual() {
+                SinceSchema::Recorded(ResidualReading::Refused { cause }) => {
+                    Err(IntervalUnread::Residual(ResidualUnread::Refused(cause)))
+                }
+                SinceSchema::Predated => Err(IntervalUnread::Residual(ResidualUnread::Predated)),
+                SinceSchema::Recorded(ResidualReading::Read(_)) => {
+                    unreachable!("live_record and the decoder build an unfit reading only unread")
+                }
+            },
             MarginReading::Refused { cause } => Err(IntervalUnread::Index(cause)),
         }
     }
@@ -1228,6 +1297,82 @@ mod tests {
         );
     }
 
+    /// A stored unfit reading whose residual was read is refused at decoding, since its interval would have no cause.
+    #[test]
+    fn test_an_unfit_reading_with_a_read_residual_is_refused() {
+        let mut journaled = serde_json::to_value(patterned(60)).unwrap();
+        let beside = journaled["margin"]["read"]["beside"].clone();
+        assert!(beside["residual"]["read"].is_object(), "{beside}");
+        journaled["margin"] = serde_json::json!({ "unfit": { "beside": beside } });
+        let refused = serde_json::from_value::<LiveRecord>(journaled).unwrap_err();
+        assert!(
+            refused.to_string().contains(&FitButUnfit.to_string()),
+            "{refused}"
+        );
+    }
+
+    /// Sixty sessions of an index swinging 30bp, -10bp, 10bp and -20bp, or their mirror, at a 1bp rate, beside a book
+    /// of 10bp a session, ±2 times the index and 20bp of alternating noise; the expectations are computed by hand from
+    /// the fit, each Sharpe's influence `(x − μ)/σ − S/2 · ((x − μ)²/σ² − 1)` and the beta's `n (x − x̄) ε / Σ(x − x̄)²`.
+    fn swinging(mirror: f64, beta: f64) -> LiveRecord {
+        let index: Vec<f64> = (0..60)
+            .map(|at| mirror * [0.003, -0.001, 0.001, -0.002][at % 4])
+            .collect();
+        let result: Vec<f64> = index
+            .iter()
+            .enumerate()
+            .map(|(at, value)| 0.001 + beta * value + if at % 2 == 0 { 0.002 } else { -0.002 })
+            .collect();
+        live_record(&series(&result), &series(&index), &series(&[0.0001; 60])).unwrap()
+    }
+
+    /// Beside a falling index cash sets the bar, so the margin's error carries no index term: with the beta held fixed
+    /// it would be the residual's own, 1.7969359325841718, and the fitted beta's slope `−x̄/σ` brings it to
+    /// 1.7362587263870823. Beside the rising mirror the index sets the bar and its influences are taken off.
+    #[test]
+    fn test_the_margin_error_follows_the_passive_bar_and_the_fitted_beta() {
+        let falling = swinging(-1.0, -2.0);
+        let MarginReading::Read { beside, beta, .. } = falling.margin() else {
+            panic!("{falling:?}");
+        };
+        let SinceSchema::Recorded(ResidualReading::Read(residual)) = beside.residual() else {
+            panic!("{beside:?}");
+        };
+        assert!(
+            (residual.beta() + 2.949152542372882).abs() < 1e-12,
+            "{beside:?}"
+        );
+        assert!((residual.sharpe().annualized() - 7.0316036577725365).abs() < 1e-9);
+        assert!((beside.index().annualized() + 2.8691462144686875).abs() < 1e-9);
+        assert_eq!(beside.passive(), 0.0);
+        let SinceSchema::Recorded(beta) = beta else {
+            panic!("{falling:?}");
+        };
+        assert!(
+            (beta.standard_error() - 0.03898091748629551).abs() < 1e-12,
+            "{beta:?}"
+        );
+        let interval = falling.interval().unwrap();
+        assert!(
+            (interval.margin() - 7.0316036577725365).abs() < 1e-9,
+            "{interval:?}"
+        );
+        assert!(
+            (interval.standard_error() - 1.7362587263870823).abs() < 1e-9,
+            "{interval:?}"
+        );
+        let rising = swinging(1.0, 2.0);
+        let interval = rising.interval().unwrap();
+        assert!(
+            (interval.margin() - 17.07845838108707).abs() < 1e-9,
+            "{interval:?}"
+        );
+        assert!(
+            (interval.standard_error() - 2.7367952798559103).abs() < 1e-9,
+            "{interval:?}"
+        );
+    }
+
     /// A record reads back as journaled, and one journaled before the residual, the beta's error and the compounded mean
     /// decodes with each predated and carries no interval rather than one on the raw margin.
     #[test]
@@ -1308,7 +1453,8 @@ mod tests {
             margin_error(
                 &series(&result[..19]),
                 &series(&index[..19]),
-                &series(&[0.0; 19])
+                &series(&[0.0; 19]),
+                Passive::Index
             ),
             Err(MarginErrorRefusal::TooFewBlocks { most_blocks: 19 })
         );
@@ -1358,13 +1504,13 @@ mod tests {
         );
         let returns = returns(&rows).unwrap();
         assert_eq!(
-            margin_error(&returns, &index, &rates),
+            margin_error(&returns, &index, &rates, Passive::Index),
             Err(MarginErrorRefusal::IndexMissing { session: day(30) })
         );
         let gapped_rates =
             Series::new((1..62).filter(|of| *of != 7).map(|of| (day(of), Some(0.0)))).unwrap();
         assert_eq!(
-            margin_error(&returns, &series(&[0.0; 62]), &gapped_rates),
+            margin_error(&returns, &series(&[0.0; 62]), &gapped_rates, Passive::Index),
             Err(MarginErrorRefusal::RiskFreeMissing { session: day(7) })
         );
     }
@@ -1452,16 +1598,16 @@ mod tests {
     #[test]
     fn test_the_margin_quotes_the_weekly_error_once_it_has_twenty_weeks() {
         let (result, index, rates) = weekly(20);
-        let (coarsening, _) = margin_coarsenings(&result, &index, &rates).unwrap();
+        let (coarsening, _) = margin_coarsenings(&result, &index, &rates, Passive::Index).unwrap();
         let by_session = coarsening.quoted().unwrap();
-        let (quoted, _) = margin_error(&result, &index, &rates).unwrap();
+        let (quoted, _) = margin_error(&result, &index, &rates, Passive::Index).unwrap();
         assert_eq!((quoted.grouping(), quoted.blocks()), (Grouping::Week, 20));
         assert!(
             quoted.standard_error() > by_session.standard_error(),
             "{quoted:?} against {by_session:?}"
         );
         let (result, index, rates) = weekly(19);
-        let (short, _) = margin_error(&result, &index, &rates).unwrap();
+        let (short, _) = margin_error(&result, &index, &rates, Passive::Index).unwrap();
         assert_ne!(short.grouping(), Grouping::Week);
         assert_eq!(short.blocks(), 133);
     }

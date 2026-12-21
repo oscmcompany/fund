@@ -9,9 +9,10 @@ use crate::common::cost::PerShare;
 use crate::common::covariance::Covariance;
 use crate::common::energy::{Couplings, Energy, HorizonScale, Pull, Temperature};
 use crate::common::guard::Shortability;
+use crate::common::journal::SinceSchema;
 use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Symbol};
 use crate::common::problem::{Problem, Trading};
-use crate::common::risk::{Cut, Risk, SCALE_GRID, SinceSchema, Uncoupled};
+use crate::common::risk::{Cut, Risk, SCALE_GRID, Uncoupled};
 use crate::common::strategy::{Holding, Target, capped_to};
 
 /// The most proximal coordinate sweeps a priced solve takes before stopping even without an integer fixed point.

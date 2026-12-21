@@ -11,10 +11,10 @@ use sha2::{Digest as _, Sha256};
 use crate::common::fold::halt::HaltRule;
 use crate::common::fold::market::MarketUniverseSize;
 use crate::common::fold::timing::ReadDelay;
+use crate::common::journal::SinceSchema;
 use crate::common::journal::{Commit, RunId};
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::ridge::Ridge;
-use crate::common::risk::SinceSchema;
 use crate::common::time::{SessionDate, SessionRange, SessionRangeRefusal};
 
 /// Every model lives under this directory, one subdirectory per name and below it one per version.

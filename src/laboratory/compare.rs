@@ -881,6 +881,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::common::book::{Book, Cash};
     use crate::common::cost::{BasisPoints, FillStyle};
+    use crate::common::journal::SinceSchema;
     use crate::common::journal::{Observation, ReadLine, read};
     use crate::common::laboratory::blocks::{Grouping, GroupingRefusal};
     use crate::common::laboratory::experiment::{ExperimentRan, Label};
@@ -889,7 +890,6 @@ pub(crate) mod tests {
     };
     use crate::common::market::state::MarketState;
     use crate::common::market::{Shares, Symbol};
-    use crate::common::risk::SinceSchema;
     use crate::common::strategy::Target;
     use crate::common::time::SessionDate;
     use crate::laboratory::dataset::tests::{
@@ -1253,9 +1253,8 @@ pub(crate) mod tests {
             comparison.checks().null(),
             &NullReading::Measured(Metric::new(1.0 / 10_000.0).unwrap())
         );
-        // The index's alternation explains part of the candidate's, so taking it out leaves a steadier residual; the fit
-        // and its Sharpe are pinned by the same independent computation, the share filled the session after its entry
-        // was decided, by least squares with an intercept.
+        // The index's alternation explains part of the candidate's, so the residual is steadier; the fit and its Sharpe
+        // are pinned by the same independent least-squares computation, the share filled the session after its decision.
         let SinceSchema::Recorded(ResidualReading::Read(residual)) = beside.residual() else {
             panic!("{beside:?}");
         };
@@ -1265,7 +1264,7 @@ pub(crate) mod tests {
         );
         assert!((beside.raw_margin() - 15.13237293628153).abs() < 1e-9);
         let targets = comparison.against_targets().unwrap();
-        let (margin, daily_return) = (targets.sharpe_margin(), targets.daily_return());
+        let (margin, daily_return) = (targets.sharpe_margin().unwrap(), targets.daily_return());
         assert_eq!((margin.target(), daily_return.target()), (2.0, 8.0));
         assert!(
             (margin.reading() - 63.71029514208774).abs() < 1e-9,
@@ -1330,7 +1329,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             comparison.against_targets(),
-            Err(IndexUnread::Refused {
+            Err(IndexUnread {
                 cause: BesideIndexRefusal::IndexMissing {
                     session: session(0)
                 }

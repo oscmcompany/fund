@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::common::journal::SinceSchema;
 use crate::common::laboratory::READING_BOUND;
 use crate::common::laboratory::score::{equal_up_to_rounding, within_rounding_of};
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::market::record::{Partition, PartitionRefusal};
 use crate::common::market::trade_bars::TradeBar;
 use crate::common::market::{IndexName, Price, Symbol};
-use crate::common::risk::SinceSchema;
 use crate::common::storage::Provider;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
@@ -22,7 +22,8 @@ pub const SESSIONS_PER_YEAR: f64 = 252.0;
 /// The fewest sessions a Sharpe is read over.
 pub const MINIMUM_SESSIONS: usize = 60;
 
-/// How far a result's Sharpe must clear the index's over the same sessions.
+/// How far the Sharpe of a result's residual on the index must clear the better of the index's and cash's over the same
+/// sessions.
 pub const SHARPE_MARGIN_OVER_INDEX: f64 = 2.0;
 
 /// The index the live record and the market fold set a result beside.
@@ -91,7 +92,8 @@ impl Sharpe {
         self.annualized
     }
 
-    /// The mean daily return over the sessions read, before the risk-free rate is taken off.
+    /// The mean daily return over the sessions read: the raw mean for a result or the index, before the risk-free rate
+    /// is taken off; the alpha, already excess, for a residual.
     pub fn mean_return(self) -> f64 {
         self.mean_return
     }
@@ -341,7 +343,8 @@ impl TryFrom<BesideIndexFields> for BesideIndex {
 
 /// The result's daily excess return fit on the index's by least squares with an intercept over the matched sessions,
 /// and the Sharpe of what is left, `y − beta · x`, whose mean is the alpha; the fit is read in sample, so the residual
-/// lends it one degree of freedom its Sharpe does not take off.
+/// lends it one degree of freedom its Sharpe does not take off. That Sharpe is Treynor and Black's (1973) appraisal
+/// ratio, the alpha over the residual's own deviation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Residual {
     beta: f64,
@@ -376,6 +379,13 @@ pub enum ResidualUnread {
     Refused(SharpeRefusal),
 }
 
+/// The passive alternative a residual's Sharpe is set against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passive {
+    Index,
+    Cash,
+}
+
 /// Why a result could not be set beside the index.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -403,15 +413,27 @@ impl BesideIndex {
         self.residual
     }
 
-    /// The Sharpe of the better passive alternative over the same sessions: the index's, or cash's, whose excess
-    /// Sharpe is zero by definition, so a falling index never lowers the bar below holding cash.
+    /// The better passive alternative over the same sessions: the index where its Sharpe is at or above cash's, whose
+    /// excess Sharpe is zero by definition, so a falling index never lowers the bar below holding cash.
+    pub fn passive_alternative(self) -> Passive {
+        match self.index.annualized >= 0.0 {
+            true => Passive::Index,
+            false => Passive::Cash,
+        }
+    }
+
+    /// The Sharpe of the better passive alternative over the same sessions.
     pub fn passive(self) -> f64 {
-        self.index.annualized.max(0.0)
+        match self.passive_alternative() {
+            Passive::Index => self.index.annualized,
+            Passive::Cash => 0.0,
+        }
     }
 
     /// The residual's Sharpe less the better of the index's and cash's, the margin the target reads, refused when the
     /// residual was not read rather than read as the raw margin. In a window where the index alone runs hot a real
-    /// alpha can read short, as the raw margin read a book with no beta, so this is no stricter than that.
+    /// alpha can read short, as the raw margin read a book with no beta, so this is no stricter than the raw margin
+    /// whenever the index's Sharpe is non-negative.
     pub fn margin(self) -> Result<f64, ResidualUnread> {
         match self.residual {
             SinceSchema::Recorded(ResidualReading::Read(residual)) => {
@@ -583,17 +605,21 @@ impl Gate {
     }
 }
 
-/// A result against both targets; a target is a gate a result passes, never a quantity to search toward.
+/// A result against both targets; a target is a gate a result passes, never a quantity to search toward. The target
+/// is the Sharpe level `Temperature::derived` sizes the whole book toward, while the residual measures what the book
+/// earned independent of the index, so the two diverge either way: alpha above the aim, or a raw margin cleared on
+/// beta alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Targets {
-    sharpe_margin: Gate,
+    sharpe_margin: Result<Gate, ResidualUnread>,
     daily_return: Gate,
 }
 
 impl Targets {
     /// The residual's annualized Sharpe less the better of the index's and cash's, against `SHARPE_MARGIN_OVER_INDEX`,
-    /// so no margin is cleared on exposure to the index, nor on the index falling.
-    pub fn sharpe_margin(self) -> Gate {
+    /// so no margin is cleared on exposure to the index, nor on the index falling; refused when the residual was not
+    /// read.
+    pub fn sharpe_margin(self) -> Result<Gate, ResidualUnread> {
         self.sharpe_margin
     }
 
@@ -604,33 +630,33 @@ impl Targets {
     }
 }
 
-/// Why a result could not be gated on its targets: it was never set beside the index, or its residual was not read.
+/// Why a result could not be gated on its targets: it was never set beside the index.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-pub enum IndexUnread {
-    #[error("no reading beside the index to gate: {cause}")]
-    Refused { cause: BesideIndexRefusal },
-    #[error(transparent)]
-    Residual(ResidualUnread),
+#[error("no reading beside the index to gate: {cause}")]
+pub struct IndexUnread {
+    pub cause: BesideIndexRefusal,
 }
 
 /// The result's residual Sharpe margin over the better of the index and cash and its whole mean daily return on
-/// capital, each against its target, refused when the residual was not read.
-pub fn against_targets(beside: BesideIndex) -> Result<Targets, ResidualUnread> {
-    Ok(Targets {
-        sharpe_margin: Gate::of(beside.margin()?, SHARPE_MARGIN_OVER_INDEX),
+/// capital, each against its target; only the margin's gate is refused when the residual was not read.
+pub fn against_targets(beside: BesideIndex) -> Targets {
+    Targets {
+        sharpe_margin: beside
+            .margin()
+            .map(|margin| Gate::of(margin, SHARPE_MARGIN_OVER_INDEX)),
         daily_return: Gate::of(
             beside.result.mean_return * 10_000.0,
             DAILY_RETURN_TARGET_BASIS_POINTS,
         ),
-    })
+    }
 }
 
 impl IndexReading {
     /// The reading against both targets, or the cause it cannot be gated.
     pub fn against_targets(self) -> Result<Targets, IndexUnread> {
         match self {
-            Self::Read(beside) => against_targets(beside).map_err(IndexUnread::Residual),
-            Self::Refused { cause } => Err(IndexUnread::Refused { cause }),
+            Self::Read(beside) => Ok(against_targets(beside)),
+            Self::Refused { cause } => Err(IndexUnread { cause }),
         }
     }
 }
@@ -843,18 +869,16 @@ mod tests {
                 undefined: 0,
             },
         );
-        let targets = against_targets(beside).unwrap();
+        let targets = against_targets(beside);
         assert_eq!(targets.daily_return().verdict(), Verdict::Clears);
         assert!((targets.daily_return().reading() - 10.0).abs() < 1e-12);
-        assert!((targets.sharpe_margin().reading() - 1.5).abs() < 1e-12);
+        let margin = targets.sharpe_margin().unwrap();
+        assert!((margin.reading() - 1.5).abs() < 1e-12);
         assert_eq!(
-            (
-                targets.sharpe_margin().target(),
-                targets.daily_return().target()
-            ),
+            (margin.target(), targets.daily_return().target()),
             (2.0, 8.0)
         );
-        match targets.sharpe_margin().verdict() {
+        match margin.verdict() {
             Verdict::Short { by } => assert!((by - 0.5).abs() < 1e-12),
             Verdict::Clears => panic!("a margin of 1.5 is short of 2"),
         }
@@ -882,10 +906,10 @@ mod tests {
                 undefined: 0,
             },
         );
-        let reached = against_targets(at_the_targets).unwrap();
+        let reached = against_targets(at_the_targets);
         assert_eq!(
             (
-                reached.sharpe_margin().verdict(),
+                reached.sharpe_margin().unwrap().verdict(),
                 reached.daily_return().verdict()
             ),
             (Verdict::Clears, Verdict::Clears)
@@ -920,7 +944,7 @@ mod tests {
 
     /// The residual margin's gate, which must be short, and by how much.
     fn short_by(beside: BesideIndex) -> (f64, f64) {
-        let gate = against_targets(beside).unwrap().sharpe_margin();
+        let gate = against_targets(beside).sharpe_margin().unwrap();
         match gate.verdict() {
             Verdict::Short { by } => (gate.reading(), by),
             Verdict::Clears => panic!("{gate:?}"),
@@ -930,7 +954,7 @@ mod tests {
     /// A book twice the index with no alpha is short of the margin whichever way the index ran: short a falling index
     /// its raw margin clears two on that exposure alone, yet its residual's Sharpe of nothing reads a margin of nothing
     /// over cash; long a rising one both margins are short, the residual's by the index's Sharpe more than two. By hand,
-    /// with `r = √(252 × 59/60)`: the index's Sharpe is `∓5bp / 50bp × r`, the book's `10bp / √(100bp² + 2bp²) × √252 ×
+    /// with `r = √(252 × 59/60)`: the index's Sharpe is `∓5bp / 50bp × r`, the book's `10bp / √(100bp² + 20bp²) × √252 ×
     /// √(59/60)`, its beta exactly ∓2 and its residual the noise, whose Sharpe is nothing.
     #[test]
     fn test_the_margin_is_read_on_what_the_index_does_not_explain() {
@@ -980,7 +1004,8 @@ mod tests {
     }
 
     /// The index explaining the whole result leaves a residual that does not vary: the raw reading is kept, the
-    /// residual is refused inside it, and only the gate is unread, with that cause.
+    /// residual is refused inside it, and only the margin's gate is unread, with that cause, while the daily return's
+    /// is still read.
     #[test]
     fn test_a_result_the_index_wholly_explains_keeps_its_raw_reading() {
         let index = falling();
@@ -994,9 +1019,11 @@ mod tests {
         assert!(beside.raw_margin().abs() < 1e-9, "{beside:?}");
         assert_eq!(beside.margin(), Err(ResidualUnread::Refused(cause)));
         let reading = IndexReading::Read(beside);
-        assert_eq!(
-            reading.against_targets(),
-            Err(IndexUnread::Residual(ResidualUnread::Refused(cause)))
+        let targets = reading.against_targets().unwrap();
+        assert_eq!(targets.sharpe_margin(), Err(ResidualUnread::Refused(cause)));
+        assert!(
+            (targets.daily_return().reading() + 15.0).abs() < 1e-9,
+            "{targets:?}"
         );
         let written = serde_json::to_string(&reading).unwrap();
         assert_eq!(
@@ -1027,10 +1054,9 @@ mod tests {
         assert_eq!(beside.residual(), SinceSchema::Predated);
         assert_eq!(beside.raw_margin(), 0.0);
         assert_eq!(beside.margin(), Err(ResidualUnread::Predated));
-        assert_eq!(
-            predated.against_targets(),
-            Err(IndexUnread::Residual(ResidualUnread::Predated))
-        );
+        let targets = predated.against_targets().unwrap();
+        assert_eq!(targets.sharpe_margin(), Err(ResidualUnread::Predated));
+        assert!((targets.daily_return().reading() - 10.0).abs() < 1e-12);
         assert!(
             !serde_json::to_string(&predated)
                 .unwrap()
@@ -1044,7 +1070,16 @@ mod tests {
                 sharpe(residual_sessions)
             ))
         };
-        assert!(stored(60, "-2.0").is_ok());
+        let IndexReading::Read(decoded) = stored(60, "-2.0").unwrap() else {
+            panic!("a stored residual over the result's sessions is read");
+        };
+        let SinceSchema::Recorded(ResidualReading::Read(residual)) = decoded.residual() else {
+            panic!("{decoded:?}");
+        };
+        assert_eq!(
+            (residual.beta(), residual.sharpe().annualized()),
+            (-2.0, 1.5)
+        );
         assert!(stored(61, "-2.0").is_err());
     }
 
@@ -1055,7 +1090,7 @@ mod tests {
         };
         assert_eq!(
             IndexReading::Refused { cause }.against_targets(),
-            Err(IndexUnread::Refused { cause })
+            Err(IndexUnread { cause })
         );
     }
 
