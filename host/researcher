@@ -23,6 +23,7 @@ EOF
 
 backstop_hours=72
 backstop_minutes=$((backstop_hours * 60))
+backstop_seconds=$((backstop_minutes * 60))
 crash_loop_limit=3
 crash_loop_seconds="${FUND_CRASH_LOOP_SECONDS:-600}"
 
@@ -62,9 +63,11 @@ case "$command" in
     ;;
 esac
 
-if [[ "$command" == detach && -z "$hours" && ! "$crash_loop_seconds" =~ ^[1-9][0-9]*$ ]]; then
-  echo "Error: FUND_CRASH_LOOP_SECONDS must be a positive whole number; got \"$crash_loop_seconds\"" >&2
-  exit 1
+if [[ "$command" == detach && -z "$hours" ]]; then
+  if [[ ! "$crash_loop_seconds" =~ ^[1-9][0-9]*$ || ${#crash_loop_seconds} -gt ${#backstop_seconds} || "$crash_loop_seconds" -gt "$backstop_seconds" ]]; then
+    echo "Error: FUND_CRASH_LOOP_SECONDS must be a whole number from 1 to $backstop_seconds; got \"$crash_loop_seconds\"" >&2
+    exit 1
+  fi
 fi
 
 profile="${FUND_PROFILE:-}"
@@ -173,49 +176,6 @@ remote() {
   echo "$setup && devenv shell -- secretspec run --profile \"\$FUND_PROFILE\" --reason $(quoted "$1") -- bash -c $(quoted "$2")"
 }
 
-# The command that repeats `$2` (the study `$1`) until exit 0, re-arming the backstop before each retry and stopping on
-# a crash loop, then powers off.
-resuming() {
-  local study="$1"
-  local run="$2"
-  cat <<EOF
-iteration=0
-short_failures=0
-while true; do
-  iteration=\$((iteration + 1))
-  if [ "\$iteration" -gt 1 ] && ! sudo shutdown -P +$backstop_minutes; then
-    printf '%s Stopping: could not re-arm the ${backstop_hours}-hour backstop power-off; powering off\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    break
-  fi
-  started=\$SECONDS
-  printf '%s Iteration %d starting\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration"
-  status=0
-  ( $run ) || status=\$?
-  elapsed=\$((SECONDS - started))
-  if [ "\$status" -eq 0 ]; then
-    printf '%s Iteration %d exited 0 after %d s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$elapsed"
-    printf '%s Study completed cleanly; powering off\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    break
-  fi
-  if [ "\$elapsed" -lt $crash_loop_seconds ]; then
-    short_failures=\$((short_failures + 1))
-    printf '%s Iteration %d exited %d after %d s (short failure %d of $crash_loop_limit)\n' \
-      "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$status" "\$elapsed" "\$short_failures"
-    if [ "\$short_failures" -ge $crash_loop_limit ]; then
-      printf '%s Stopping: crash loop ($crash_loop_limit consecutive iterations under $crash_loop_seconds s); powering off\n' \
-        "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-      break
-    fi
-  else
-    short_failures=0
-    printf '%s Iteration %d exited %d after %d s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$status" "\$elapsed"
-  fi
-  printf '%s Resuming $study\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-done
-sudo systemctl poweroff
-EOF
-}
-
 case "$command" in
   start)
     current="$(state)"
@@ -267,8 +227,45 @@ case "$command" in
         > ~/runs/$1.log 2>&1 < /dev/null & }"
       echo "Started $1 for at most $hours h, then power-off; follow it with: researcher log $1"
     else
-      connect "$owned && sudo shutdown -P +$backstop_minutes && mkdir -p ~/runs && { setsid nohup bash -c $(quoted "$(resuming "$1" "$(remote "Running the study $1 detached" \
-        "$(logged "$1" "$(program "$@")")")")") \
+      run_once="$(remote "Running the study $1 detached" "$(logged "$1" "$(program "$@")")")"
+      resuming_loop="$(cat <<EOF
+iteration=0
+short_failures=0
+while true; do
+  iteration=\$((iteration + 1))
+  if [ "\$iteration" -gt 1 ] && ! sudo shutdown -P +$backstop_minutes; then
+    printf '%s Stopping: could not re-arm the ${backstop_hours}-hour backstop power-off; powering off\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    break
+  fi
+  started=\$SECONDS
+  printf '%s Iteration %d starting\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration"
+  status=0
+  ( $run_once ) || status=\$?
+  elapsed=\$((SECONDS - started))
+  if [ "\$status" -eq 0 ]; then
+    printf '%s Iteration %d exited 0 after %d s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$elapsed"
+    printf '%s Study completed cleanly; powering off\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    break
+  fi
+  if [ "\$elapsed" -lt $crash_loop_seconds ]; then
+    short_failures=\$((short_failures + 1))
+    printf '%s Iteration %d exited %d after %d s (short failure %d of $crash_loop_limit)\n' \
+      "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$status" "\$elapsed" "\$short_failures"
+    if [ "\$short_failures" -ge $crash_loop_limit ]; then
+      printf '%s Stopping: crash loop ($crash_loop_limit consecutive iterations under $crash_loop_seconds s); powering off\n' \
+        "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      break
+    fi
+  else
+    short_failures=0
+    printf '%s Iteration %d exited %d after %d s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$iteration" "\$status" "\$elapsed"
+  fi
+  printf '%s Resuming $1\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+done
+sudo systemctl poweroff
+EOF
+      )"
+      connect "$owned && sudo shutdown -P +$backstop_minutes && mkdir -p ~/runs && { setsid nohup bash -c $(quoted "$resuming_loop") \
         >> ~/runs/$1.log 2>&1 < /dev/null & }"
       echo "Started $1, resuming until exit 0 (${backstop_hours} h backstop per iteration), then power-off; follow it with: researcher log $1"
     fi

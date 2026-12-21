@@ -228,7 +228,13 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
         assert_eq!(text.lines().next(), Some(refusal.as_str()), "{arguments:?}");
     }
-    for bad_seconds in ["0", "abc"] {
+    for bad_seconds in [
+        "0",
+        "abc",
+        "259201",
+        "9223372036854775808",
+        "18446744073709551616",
+    ] {
         let output = Command::new("bash")
             .arg(script("researcher"))
             .args(["detach", "probe"])
@@ -244,14 +250,27 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
         );
         assert_eq!(output.status.code(), Some(1), "{bad_seconds}");
         assert_eq!(
-            text.lines().next(),
-            Some(
-                format!(
-                    "Error: FUND_CRASH_LOOP_SECONDS must be a positive whole number; got \"{bad_seconds}\""
-                )
-                .as_str()
+            text,
+            format!(
+                "Error: FUND_CRASH_LOOP_SECONDS must be a whole number from 1 to 259200; got \"{bad_seconds}\"\n"
             ),
             "{bad_seconds}"
+        );
+    }
+    for valid_seconds in ["1", "259200"] {
+        let output = Command::new("bash")
+            .arg(script("researcher"))
+            .args(["detach", "probe"])
+            .env("PATH", &path)
+            .env("FUND_PROFILE", "development/a.b")
+            .env("FUND_CRASH_LOOP_SECONDS", valid_seconds)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(99),
+            "{valid_seconds}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
     std::fs::remove_dir_all(&directory).unwrap();
@@ -601,7 +620,7 @@ fn test_a_resuming_detached_study_repeats_until_zero_and_rearms_the_backstop() {
          echo \"attempt $count\"\n\
          case \"$count\" in\n\
            1) exit 75 ;;\n\
-           2) exit 137 ;;\n\
+           2) kill -KILL \"$$\" ;;\n\
            *) exit 0 ;;\n\
          esac\n"
     );
@@ -645,7 +664,13 @@ fn test_a_resuming_detached_study_repeats_until_zero_and_rearms_the_backstop() {
             "missing {expected:?} in:\n{detached}"
         );
     }
-    assert_eq!(logged.unwrap(), "attempt 1\nattempt 2\nattempt 3\n");
+    let logged = logged.unwrap();
+    let logged_lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(logged_lines.len(), 4, "{logged}");
+    assert_eq!(logged_lines[0], "attempt 1");
+    assert_eq!(logged_lines[1], "attempt 2");
+    assert!(logged_lines[2].contains("Killed"), "{logged}");
+    assert_eq!(logged_lines[3], "attempt 3");
     assert_eq!(
         seen.unwrap().lines().collect::<Vec<_>>(),
         [
