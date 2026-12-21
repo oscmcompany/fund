@@ -935,7 +935,7 @@ mod tests {
         let submitted = OrderSubmitted::of(&request, quote, admitted[&name]);
         assert_eq!(
             submitted.entry_spread(),
-            &crate::common::risk::SinceSchema::Recorded(entry)
+            &crate::common::journal::SinceSchema::Recorded(entry)
         );
         // Holds and live-scored keeps carry no entry spread, so `entry_spreads` returns only `Want::Enter`.
         use crate::common::book::{Cash, Position, Side};

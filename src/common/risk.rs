@@ -12,6 +12,7 @@ use crate::common::couplings::CouplingsReading;
 use crate::common::drift::ForecastRead;
 use crate::common::fold::event::EventNumber;
 use crate::common::guard::Shortability;
+use crate::common::journal::SinceSchema;
 use crate::common::market::{Price, Symbol};
 use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::DecisionQuote;
@@ -420,26 +421,6 @@ impl QuoteAge {
 
     pub fn microseconds(self) -> i64 {
         self.microseconds
-    }
-}
-
-/// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
-/// statement that the value was unmeasurable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SinceSchema<T> {
-    Recorded(T),
-    #[default]
-    Predated,
-}
-
-impl<T> SinceSchema<T> {
-    /// Whether the record predates the field, so it is written absent.
-    pub fn predates(&self) -> bool {
-        match self {
-            Self::Recorded(_) => false,
-            Self::Predated => true,
-        }
     }
 }
 

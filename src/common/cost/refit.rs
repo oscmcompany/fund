@@ -12,6 +12,7 @@ use std::num::NonZeroU32;
 use super::model::{CostKey, CostModel, CostPin, Folding, KeyedEstimate, Origin};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
+use crate::common::journal::SinceSchema;
 use crate::common::journal::{self, Observation, ReadLine, RunId, Unread};
 use crate::common::learning::registry::ModelName;
 use crate::common::market::quote_bars::{Spread, StandingQuote};
@@ -20,7 +21,6 @@ use crate::common::monoid::{Monoid, Tally};
 use crate::common::order::{
     ClientOrderId, EntrySpread, OrderFilled, OrderSubmitted, UncostedCause,
 };
-use crate::common::risk::SinceSchema;
 use crate::common::strategy::Leg;
 use crate::common::time::SessionDate;
 

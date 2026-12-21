@@ -41,6 +41,26 @@ use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
 use crate::common::viability::{ViabilityRead, ViabilityTally};
 
+/// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
+/// statement that the value was unmeasurable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SinceSchema<T> {
+    Recorded(T),
+    #[default]
+    Predated,
+}
+
+impl<T> SinceSchema<T> {
+    /// Whether the record predates the field, so it is written absent.
+    pub fn predates(&self) -> bool {
+        match self {
+            Self::Recorded(_) => false,
+            Self::Predated => true,
+        }
+    }
+}
+
 /// Stamped on every record this build writes.
 const SCHEMA_VERSION: u64 = 1;
 

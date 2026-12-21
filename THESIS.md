@@ -16,7 +16,8 @@
 - The system corrects itself from its own fills, and it widens as it earns the right to
 - Rebuild it from its records and it lands in the same state; feed it noise and it reports nothing
 - Risk-adjusted return over the index on the same sessions, net of every cost
-- The target is the index's Sharpe plus two, read on the sessions we traded and nowhere else
+- The target is two over the better of the index's Sharpe and cash's on the same sessions, read on the return the
+  index does not explain, on the sessions we traded and nowhere else
 - An edge inside the measurement's error does not count, however large the sample
 - Net per session is the goal, and every trade must beat cash
 - We think, we talk, we tinker
@@ -25,8 +26,9 @@
 - Work runs in parallel, on a laptop or a box, and the box runs what the laptop ran
 - An agent sits in every session, in the same headspace as us
 - Not a process-heavy shop
-- The target equation gates a result on its margin over the index's Sharpe and its mean daily net return,
-  `SHARPE_MARGIN_OVER_INDEX` and `DAILY_RETURN_TARGET_BASIS_POINTS` in `src/common/laboratory/sharpe.rs`
+- The target equation gates a result on its residual's margin over the better of the index's Sharpe and zero and its
+  mean daily net return, `SHARPE_MARGIN_OVER_INDEX` and `DAILY_RETURN_TARGET_BASIS_POINTS` in
+  `src/common/laboratory/sharpe.rs`
 - The measurement equations take a reading's error as the largest among its well-supported block groupings and
   raise the bar it is read against with every test in its family: `QUOTED_BLOCKS` in
   `src/common/laboratory/blocks.rs` and `FAMILY_WISE_ERROR_RATE` in `src/common/laboratory/haircut.rs`
