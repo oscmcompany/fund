@@ -309,7 +309,7 @@ pub enum EventsRefusal {
 }
 
 /// The instant an event may first be read: its SIP stamp, or a clock's own instant.
-fn instant(event: &FoldEvent) -> DateTime<Utc> {
+pub(crate) fn instant(event: &FoldEvent) -> DateTime<Utc> {
     match event {
         FoldEvent::Quote(update) => update.known_at(),
         FoldEvent::Print(print) => print.known_at(),

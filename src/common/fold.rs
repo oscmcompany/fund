@@ -73,6 +73,11 @@ impl Members {
         self
     }
 
+    /// The declared traded names, the only ones read.
+    pub fn traded(&self) -> impl Iterator<Item = &Symbol> {
+        self.traded.keys()
+    }
+
     /// The names folded only for their quote in force, never read.
     pub fn watched(&self) -> &BTreeSet<Symbol> {
         &self.watched

@@ -3,8 +3,9 @@
 //! generation it vouches for, and the pure judgment of what a fetch found.
 
 use std::collections::BTreeMap;
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -20,7 +21,8 @@ use crate::common::time::SessionDate;
 
 /// The version of the rows a walk writes for a design, raised by hand whenever a change to the fold, its features, the
 /// labeler or the writers changes them, so every table written before it is keyed apart and rebuilt.
-pub const WALK_OUTPUT_VERSION: WalkOutputVersion = WalkOutputVersion(NonZeroU16::MIN);
+pub const WALK_OUTPUT_VERSION: WalkOutputVersion =
+    WalkOutputVersion(NonZeroU16::new(2).expect("non-zero"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -72,9 +74,54 @@ impl ShardPartition {
     }
 }
 
+/// Whether a design writes the panel beside its sample, every traded member read at each instant of a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelClock {
+    /// Only the sample and its labels are written.
+    Unwritten,
+    /// Read at each whole multiple of `seconds` after the open and before the close, plus the read delay.
+    Every { seconds: NonZeroU32 },
+}
+
+impl PanelClock {
+    /// The instants this clock reads at in a session of `hours`, each delayed by `read_delay` as a scheduled read is.
+    pub fn instants(
+        self,
+        hours: (DateTime<Utc>, DateTime<Utc>),
+        read_delay: TimeDelta,
+    ) -> Vec<DateTime<Utc>> {
+        let (open, close) = hours;
+        match self {
+            Self::Unwritten => Vec::new(),
+            Self::Every { seconds } => (1..)
+                .map(|multiple| open + TimeDelta::seconds(i64::from(seconds.get()) * multiple))
+                .take_while(|tick| *tick < close)
+                .map(|tick| tick + read_delay)
+                .collect(),
+        }
+    }
+}
+
+/// Why a traded member had no panel row at a clock instant, which the walk tallies and never writes as zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelRefusal {
+    /// The name had held no valid quote by the instant.
+    Unquoted,
+    /// A quote condition held the name halted at the instant.
+    Halted,
+    /// No firm quote or print for the halt rule's gap, which the rule reads as a halt.
+    Silent,
+    /// The quote in force or the instant fell outside the entry window.
+    OutsideEntryWindow,
+    /// The instant fell after the session's last read.
+    AfterLastRead,
+}
+
 /// Everything that shapes a session table's rows: the walk's output version, the ticks' fold version where their
-/// partition stamps one, each typed input of the walk, how many shards and how names are split into them, and a
-/// study's own knobs by name.
+/// partition stamps one, each typed input of the walk, the panel's clock, how many shards and how names are split into
+/// them, and a study's own knobs by name.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TableDesign {
     walk: WalkOutputVersion,
@@ -82,6 +129,7 @@ pub struct TableDesign {
     point_in_time: PointInTime,
     horizons: ForwardHorizons,
     sample: SampleDesign,
+    panel: PanelClock,
     #[serde(serialize_with = "columns")]
     features: Vec<Feature>,
     halts: HaltRule,
@@ -105,6 +153,7 @@ impl TableDesign {
         point_in_time: PointInTime,
         horizons: ForwardHorizons,
         sample: SampleDesign,
+        panel: PanelClock,
         features: Vec<Feature>,
         halts: HaltRule,
         shards: NonZeroUsize,
@@ -117,6 +166,7 @@ impl TableDesign {
             point_in_time,
             horizons,
             sample,
+            panel,
             features,
             halts,
             shards,
@@ -138,6 +188,10 @@ impl TableDesign {
 
     pub fn sample(&self) -> &SampleDesign {
         &self.sample
+    }
+
+    pub fn panel(&self) -> PanelClock {
+        self.panel
     }
 
     pub fn features(&self) -> &[Feature] {
@@ -215,12 +269,15 @@ pub struct TableKey {
     session: SessionDate,
 }
 
-/// One file of a session's tables: the sidecar, or a shard's sampled reads or horizon labels under its build.
+/// One file of a session's tables: the sidecar, or a shard's sampled reads, panel reads or either's horizon labels
+/// under its build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableFile {
     Sidecar,
     Sample { build: BuildId, shard: usize },
     Horizons { build: BuildId, shard: usize },
+    Panel { build: BuildId, shard: usize },
+    PanelHorizons { build: BuildId, shard: usize },
 }
 
 /// One object of a session's tables.
@@ -250,6 +307,12 @@ impl ObjectKey for TableObject<'_> {
             TableFile::Horizons { build, shard } => {
                 format!("build={build}/shard={shard:03}/horizons.parquet")
             }
+            TableFile::Panel { build, shard } => {
+                format!("build={build}/shard={shard:03}/panel.parquet")
+            }
+            TableFile::PanelHorizons { build, shard } => {
+                format!("build={build}/shard={shard:03}/panel_horizons.parquet")
+            }
         };
         format!(
             "scratch/samples/design={}/session={}/{name}",
@@ -272,6 +335,12 @@ pub struct WalkTallies {
     strata: Vec<(Stratum, u64)>,
     /// Each feature by its column name, why it was unmeasured, and how often.
     unmeasured: Vec<(String, Unmeasured, u64)>,
+    /// The panel rows written, zero where none were or the sidecar predates the panel.
+    #[serde(default)]
+    panel_rows: u64,
+    /// Each cause a member had no panel row at an instant, and how often.
+    #[serde(default)]
+    panel_refused: Vec<(PanelRefusal, u64)>,
 }
 
 impl WalkTallies {
@@ -291,6 +360,21 @@ impl WalkTallies {
                 .into_iter()
                 .map(|(feature, cause, count)| (feature.column(), cause, count))
                 .collect(),
+            panel_rows: 0,
+            panel_refused: Vec::new(),
+        }
+    }
+
+    /// These tallies with the panel rows a walk wrote and each cause it refused a member's row.
+    pub fn with_panel(
+        self,
+        rows: u64,
+        refused: impl IntoIterator<Item = (PanelRefusal, u64)>,
+    ) -> Self {
+        Self {
+            panel_rows: rows,
+            panel_refused: refused.into_iter().collect(),
+            ..self
         }
     }
 
@@ -313,23 +397,49 @@ impl WalkTallies {
     pub fn unmeasured(&self) -> &[(String, Unmeasured, u64)] {
         &self.unmeasured
     }
+
+    pub fn panel_rows(&self) -> u64 {
+        self.panel_rows
+    }
+
+    pub fn panel_refused(&self) -> &[(PanelRefusal, u64)] {
+        &self.panel_refused
+    }
 }
 
-/// One shard's sampled reads and horizon labels, each one Parquet file, with what its walk tallied.
+/// A shard's panel reads and their horizon labels, each one Parquet file, or none under a design that writes none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardPanel {
+    Unwritten,
+    Written { rows: Vec<u8>, horizons: Vec<u8> },
+}
+
+/// One shard's sampled reads, horizon labels and panel, each a Parquet file, with what its walk tallied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardTables {
     sample: Vec<u8>,
     horizons: Vec<u8>,
+    panel: ShardPanel,
     tallies: WalkTallies,
 }
 
 impl ShardTables {
-    pub fn new(sample: Vec<u8>, horizons: Vec<u8>, tallies: WalkTallies) -> Self {
+    pub fn new(
+        sample: Vec<u8>,
+        horizons: Vec<u8>,
+        panel: ShardPanel,
+        tallies: WalkTallies,
+    ) -> Self {
         Self {
             sample,
             horizons,
+            panel,
             tallies,
         }
+    }
+
+    pub fn panel(&self) -> &ShardPanel {
+        &self.panel
     }
 
     pub fn sample(&self) -> &[u8] {
@@ -379,6 +489,14 @@ impl SessionTables {
         self.shards
             .iter()
             .map(|shard| shard.tallies.sample_rows)
+            .sum()
+    }
+
+    /// The panel rows every shard wrote.
+    pub fn panel_rows(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| shard.tallies.panel_rows)
             .sum()
     }
 }
@@ -514,22 +632,39 @@ pub fn judge(encoded: Option<&[u8]>, design: &TableDesign, session: SessionDate)
     }
 }
 
-/// A shard's sample and horizons bytes as fetched, each `None` where the object was missing.
-pub type FetchedShard = (Option<Vec<u8>>, Option<Vec<u8>>);
+/// A shard's objects as fetched, each `None` where it was missing or, for the panel's, not fetched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchedShard {
+    pub sample: Option<Vec<u8>>,
+    pub horizons: Option<Vec<u8>>,
+    pub panel: Option<Vec<u8>>,
+    pub panel_horizons: Option<Vec<u8>>,
+}
 
-/// A vouched sidecar's tables from each of its shards' sample and horizons bytes, or the first shard missing either.
-pub fn assemble(sidecar: Sidecar, shards: Vec<FetchedShard>) -> Result<SessionTables, Unvouched> {
+/// A vouched sidecar's tables from each of its shards' objects, or the first shard missing one that `clock` writes.
+pub fn assemble(
+    sidecar: Sidecar,
+    clock: PanelClock,
+    shards: Vec<FetchedShard>,
+) -> Result<SessionTables, Unvouched> {
     let mut stored = shards.into_iter();
     let mut assembled = Vec::with_capacity(sidecar.shards());
     for (shard, tallies) in sidecar.tallies.into_iter().enumerate() {
-        match stored.next() {
-            Some((Some(sample), Some(horizons))) => {
-                assembled.push(ShardTables::new(sample, horizons, tallies))
+        let missing = Unvouched::MissingShard { shard };
+        let fetched = stored.next().ok_or(missing.clone())?;
+        let (Some(sample), Some(horizons)) = (fetched.sample, fetched.horizons) else {
+            return Err(missing);
+        };
+        let panel = match (clock, fetched.panel, fetched.panel_horizons) {
+            (PanelClock::Unwritten, _, _) => ShardPanel::Unwritten,
+            (PanelClock::Every { .. }, Some(rows), Some(horizons)) => {
+                ShardPanel::Written { rows, horizons }
             }
-            Some((None, _) | (_, None)) | None => {
-                return Err(Unvouched::MissingShard { shard });
+            (PanelClock::Every { .. }, None, _) | (PanelClock::Every { .. }, _, None) => {
+                return Err(missing);
             }
-        }
+        };
+        assembled.push(ShardTables::new(sample, horizons, panel, tallies));
     }
     Ok(SessionTables::new(
         sidecar.digest,
@@ -625,6 +760,7 @@ mod tests {
             point_in_time(1_000),
             horizons(30),
             sample(7),
+            PanelClock::Unwritten,
             vec![Feature::QuoteImbalance],
             halts(60),
             shards(3),
@@ -643,6 +779,7 @@ mod tests {
                     ShardTables::new(
                         vec![marker, 1],
                         vec![marker, 2],
+                        ShardPanel::Unwritten,
                         WalkTallies::new(
                             10,
                             4,
@@ -669,17 +806,18 @@ mod tests {
     fn test_the_digest_is_pinned_to_its_literal() {
         assert_eq!(
             design().digest().to_string(),
-            "9de3d6a4f4dbeaa727c10397f1ed3e5be1e3a67a661451cf2da8d56ccaf6b55c"
+            "2062abee26e6899ef6ffecc55752dbae5d21ef653a11d41bebd760c93a93ca94"
         );
     }
 
-    /// Every typed input, the walk's version, the ticks' fold version and a study's knob each move the digest.
+    /// Every typed input, the walk's version, the ticks' fold version, the panel's clock and a study's knob each move the
+    /// digest.
     #[test]
     fn test_each_input_moves_the_digest() {
         let base = design().digest();
         let varied = [
             TableDesign {
-                walk: WalkOutputVersion(NonZeroU16::new(2).unwrap()),
+                walk: WalkOutputVersion(NonZeroU16::new(3).unwrap()),
                 ..design()
             },
             TableDesign {
@@ -696,6 +834,12 @@ mod tests {
             },
             TableDesign {
                 sample: sample(8),
+                ..design()
+            },
+            TableDesign {
+                panel: PanelClock::Every {
+                    seconds: NonZeroU32::new(30).unwrap(),
+                },
                 ..design()
             },
             TableDesign {
@@ -716,7 +860,7 @@ mod tests {
             },
         ];
         let digests: BTreeSet<DesignDigest> = varied.iter().map(TableDesign::digest).collect();
-        assert_eq!(digests.len(), 9);
+        assert_eq!(digests.len(), 10);
         assert!(!digests.contains(&base));
     }
 
@@ -743,6 +887,22 @@ mod tests {
             })
             .path(),
             format!("{generation}/shard=031/horizons.parquet")
+        );
+        assert_eq!(
+            key.object(TableFile::Panel {
+                build: build(),
+                shard: 2
+            })
+            .path(),
+            format!("{generation}/shard=002/panel.parquet")
+        );
+        assert_eq!(
+            key.object(TableFile::PanelHorizons {
+                build: build(),
+                shard: 2
+            })
+            .path(),
+            format!("{generation}/shard=002/panel_horizons.parquet")
         );
         assert_eq!(
             key.object(TableFile::Sidecar).path(),
@@ -857,21 +1017,28 @@ mod tests {
     fn test_assemble_names_the_first_missing_shard() {
         let stored = tables(15, 3);
         let sidecar = sidecar_for(&design(), &stored);
-        let bytes =
-            |shard: &ShardTables| (Some(shard.sample.clone()), Some(shard.horizons.clone()));
+        let bytes = |shard: &ShardTables| FetchedShard {
+            sample: Some(shard.sample.clone()),
+            horizons: Some(shard.horizons.clone()),
+            ..FetchedShard::default()
+        };
         let whole: Vec<_> = stored.shards.iter().map(bytes).collect();
-        assert_eq!(assemble(sidecar.clone(), whole.clone()), Ok(stored.clone()));
+        let unwritten = PanelClock::Unwritten;
+        assert_eq!(
+            assemble(sidecar.clone(), unwritten, whole.clone()),
+            Ok(stored.clone())
+        );
         assert_eq!(stored.sample_rows(), 12);
         let mut no_sample = whole.clone();
-        no_sample[1].0 = None;
+        no_sample[1].sample = None;
         assert_eq!(
-            assemble(sidecar.clone(), no_sample),
+            assemble(sidecar.clone(), unwritten, no_sample),
             Err(Unvouched::MissingShard { shard: 1 })
         );
         let mut no_horizons = whole;
-        no_horizons[0].1 = None;
+        no_horizons[0].horizons = None;
         assert_eq!(
-            assemble(sidecar, no_horizons),
+            assemble(sidecar, unwritten, no_horizons),
             Err(Unvouched::MissingShard { shard: 0 })
         );
     }
@@ -892,5 +1059,94 @@ mod tests {
             plan(Fetched::Unvouched(cause.clone())),
             Plan::Build(TableRead::Rebuilt { cause: rebuilt }) if rebuilt == cause
         ));
+    }
+
+    fn hours(open: (u32, u32), close: (u32, u32)) -> (DateTime<Utc>, DateTime<Utc>) {
+        use crate::common::time::calendar::TradingSession;
+        let at = |(hour, minute)| chrono::NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+        TradingSession::new(session(15), at(open), at(close))
+            .unwrap()
+            .hours()
+    }
+
+    /// A 30-second clock lands 779 times in a full session and 419 in a 13:00 close, each instant a whole multiple
+    /// after the open plus the read delay and strictly before the close; an unwritten panel lands nowhere.
+    #[test]
+    fn test_a_panel_clock_lands_inside_the_session() {
+        let every = PanelClock::Every {
+            seconds: NonZeroU32::new(30).unwrap(),
+        };
+        let delay = TimeDelta::milliseconds(1_000);
+        let full = hours((9, 30), (16, 0));
+        let instants = every.instants(full, delay);
+        assert_eq!(instants.len(), 779);
+        assert_eq!(instants[0], full.0 + TimeDelta::seconds(31));
+        assert_eq!(instants[778], full.1 - TimeDelta::seconds(29));
+        assert!(
+            instants
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == TimeDelta::seconds(30))
+        );
+        assert_eq!(every.instants(hours((9, 30), (13, 0)), delay).len(), 419);
+        assert!(PanelClock::Unwritten.instants(full, delay).is_empty());
+    }
+
+    /// A sidecar stored before the panel existed decodes with no panel rows and no refusals.
+    #[test]
+    fn test_a_sidecar_without_panel_tallies_decodes() {
+        let mut encoded = serde_json::to_value(sidecar_for(&design(), &tables(15, 1))).unwrap();
+        for tallies in encoded["tallies"].as_array_mut().unwrap() {
+            let tallies = tallies.as_object_mut().unwrap();
+            assert!(tallies.remove("panel_rows").is_some());
+            assert!(tallies.remove("panel_refused").is_some());
+        }
+        let decoded: Sidecar = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.tallies[0].panel_rows(), 0);
+        assert_eq!(decoded.tallies[0].panel_refused(), []);
+        assert_eq!(decoded.tallies[0].sample_rows(), 4);
+    }
+
+    /// Under a written clock a shard assembles with its panel and is missing without either panel object; under an
+    /// unwritten clock panel objects are not read.
+    #[test]
+    fn test_assemble_requires_the_panel_its_clock_writes() {
+        let every = PanelClock::Every {
+            seconds: NonZeroU32::new(30).unwrap(),
+        };
+        let stored = tables(15, 1);
+        let sidecar = sidecar_for(&design(), &stored);
+        let whole = FetchedShard {
+            sample: Some(vec![0, 1]),
+            horizons: Some(vec![0, 2]),
+            panel: Some(vec![0, 3]),
+            panel_horizons: Some(vec![0, 4]),
+        };
+        let assembled = assemble(sidecar.clone(), every, vec![whole.clone()]).unwrap();
+        assert_eq!(
+            assembled.shards()[0].panel(),
+            &ShardPanel::Written {
+                rows: vec![0, 3],
+                horizons: vec![0, 4]
+            }
+        );
+        assert_eq!(
+            assemble(sidecar.clone(), PanelClock::Unwritten, vec![whole.clone()]),
+            Ok(stored)
+        );
+        for missing in [
+            FetchedShard {
+                panel: None,
+                ..whole.clone()
+            },
+            FetchedShard {
+                panel_horizons: None,
+                ..whole
+            },
+        ] {
+            assert_eq!(
+                assemble(sidecar.clone(), every, vec![missing]),
+                Err(Unvouched::MissingShard { shard: 0 })
+            );
+        }
     }
 }
