@@ -1,7 +1,7 @@
 //! What the `host/` scripts answer for each role and command, and what the provisioner writes, run whole against a
 //! scripted `aws` in place of AWS.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fund::common::storage::{Host, Service};
@@ -193,6 +193,13 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
             study("../trader"),
         ),
         (vec!["log", "Study"], "development/a.b", study("Study")),
+        (vec!["detach"], "development/a.b", usage.to_string()),
+        (vec!["detach", "a b"], "development/a.b", study("a b")),
+        (
+            vec!["detach", "../trader"],
+            "development/a.b",
+            study("../trader"),
+        ),
         (vec!["detach", "0", "probe"], "development/a.b", hours("0")),
         (
             vec!["detach", "25", "probe"],
@@ -210,6 +217,7 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
             .args(&arguments)
             .env("PATH", &path)
             .env("FUND_PROFILE", fund_profile)
+            .env_remove("FUND_CRASH_LOOP_SECONDS")
             .output()
             .unwrap();
         let text = format!(
@@ -219,6 +227,32 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
         );
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
         assert_eq!(text.lines().next(), Some(refusal.as_str()), "{arguments:?}");
+    }
+    for bad_seconds in ["0", "abc"] {
+        let output = Command::new("bash")
+            .arg(script("researcher"))
+            .args(["detach", "probe"])
+            .env("PATH", &path)
+            .env("FUND_PROFILE", "development/a.b")
+            .env("FUND_CRASH_LOOP_SECONDS", bad_seconds)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(1), "{bad_seconds}");
+        assert_eq!(
+            text.lines().next(),
+            Some(
+                format!(
+                    "Error: FUND_CRASH_LOOP_SECONDS must be a positive whole number; got \"{bad_seconds}\""
+                )
+                .as_str()
+            ),
+            "{bad_seconds}"
+        );
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
@@ -245,7 +279,7 @@ fn researcher_home() -> PathBuf {
         ),
         (
             "sudo",
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$HOME/sudoed\"\n[[ -e \"$HOME/sudo_succeeds\" ]]\n",
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$HOME/sudo_history\"\nprintf '%s\\n' \"$@\" > \"$HOME/sudoed\"\n[[ -e \"$HOME/sudo_succeeds\" ]]\n",
         ),
         (
             "flock",
@@ -289,6 +323,7 @@ fn researcher(home: &PathBuf, arguments: &[&str]) -> std::process::Output {
         .env("HOME", home)
         .env("FUND_PROFILE", "development/a.b")
         .env("FUND_LOG_DIRECTORY", home.join("logs"))
+        .env_remove("FUND_CRASH_LOOP_SECONDS")
         .output()
         .unwrap()
 }
@@ -482,27 +517,14 @@ fn test_a_detached_study_logs_its_output_and_ships_it() {
     let _pushing = PUSHING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let home = researcher_home();
-    std::fs::write(home.join("sudo_succeeds"), "").unwrap();
-    let setsid = home.join("setsid");
-    std::fs::write(&setsid, "#!/usr/bin/env bash\nexec \"$@\"\n").unwrap();
-    let mut permissions = std::fs::metadata(&setsid).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&setsid, permissions).unwrap();
+    let home = detached_home();
     let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
     let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
     std::fs::create_dir_all(&jobs).unwrap();
     std::fs::write(jobs.join(format!("{job}.sh")), "echo 'detached 2.1'\n").unwrap();
     let output = researcher(&home, &["detach", "1", job.as_str()]);
     std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
-    let powered_off = (0..300).any(|_| {
-        let sudoed = std::fs::read_to_string(home.join("sudoed")).unwrap_or_default();
-        let done = sudoed == "systemctl\npoweroff\n";
-        if !done {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        done
-    });
+    let powered_off = wait_for_poweroff(&home);
     let session = SessionDate::at(chrono::Utc::now());
     let logged = std::fs::read_to_string(
         home.join("logs")
@@ -530,6 +552,320 @@ fn test_a_detached_study_logs_its_output_and_ships_it() {
             format!("run -q --profile study -p fund --bin ship_study_log -- {job}"),
             String::new()
         ]
+    );
+}
+
+/// Prepares a temporary researcher home for a detached run with a pass-through `setsid` and succeeding `sudo`.
+fn detached_home() -> PathBuf {
+    let home = researcher_home();
+    std::fs::write(home.join("sudo_succeeds"), "").unwrap();
+    let setsid = home.join("setsid");
+    std::fs::write(&setsid, "#!/usr/bin/env bash\nexec \"$@\"\n").unwrap();
+    let mut permissions = std::fs::metadata(&setsid).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&setsid, permissions).unwrap();
+    home
+}
+
+/// Polls until the detached run in `home` invokes `sudo systemctl poweroff`, returning whether it did within 30 s.
+fn wait_for_poweroff(home: &Path) -> bool {
+    (0..300).any(|_| {
+        let sudoed = std::fs::read_to_string(home.join("sudoed")).unwrap_or_default();
+        let done = sudoed == "systemctl\npoweroff\n";
+        if !done {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        done
+    })
+}
+
+/// A resuming detached run repeats on non-zero exits (including signals) until exit 0, re-arming the 72-hour backstop
+/// and preserving arguments, secretspec, lock and log append across every iteration.
+#[test]
+fn test_a_resuming_detached_study_repeats_until_zero_and_rearms_the_backstop() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = detached_home();
+    std::fs::create_dir_all(home.join("runs")).unwrap();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(home.join(format!("runs/{job}.log")), "prior run\n").unwrap();
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let script_body = format!(
+        "count=0\n\
+         [[ -f \"$HOME/count\" ]] && count=\"$(cat \"$HOME/count\")\"\n\
+         count=$((count + 1))\n\
+         echo \"$count\" > \"$HOME/count\"\n\
+         printf '%s|%s|%s|%s|%s|%s\\n' \"${{UNDER_SECRETSPEC:-no}}\" \"$({TRY_LOCK} \"$HOME/working-tree.lock\")\" \"$#\" \"$1\" \"$2\" \"$3:$4\" >> \"$HOME/seen\"\n\
+         echo \"attempt $count\"\n\
+         case \"$count\" in\n\
+           1) exit 75 ;;\n\
+           2) exit 137 ;;\n\
+           *) exit 0 ;;\n\
+         esac\n"
+    );
+    std::fs::write(jobs.join(format!("{job}.sh")), script_body).unwrap();
+    let output = researcher(&home, &["detach", job.as_str(), "a b", "it's", "", "$HOME"]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let powered_off = wait_for_poweroff(&home);
+    let session = SessionDate::at(chrono::Utc::now());
+    let logged = std::fs::read_to_string(
+        home.join("logs")
+            .join(log_file_name(&Service::new(&job).unwrap(), session)),
+    );
+    let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
+    let sudo_history = std::fs::read_to_string(home.join("sudo_history"));
+    let seen = std::fs::read_to_string(home.join("seen"));
+    let cargo = std::fs::read_to_string(home.join("cargo"));
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(powered_off, "the detached run never ended: {detached:?}");
+    let detached = detached.unwrap();
+    assert_eq!(detached.lines().next(), Some("prior run"), "{detached}");
+    for expected in [
+        "Iteration 1 starting",
+        "Iteration 1 exited 75 after ",
+        "(short failure 1 of 3)",
+        &format!("Resuming {job}"),
+        "Iteration 2 starting",
+        "Iteration 2 exited 137 after ",
+        "(short failure 2 of 3)",
+        "Iteration 3 starting",
+        "Iteration 3 exited 0 after ",
+        "Study completed cleanly; powering off",
+    ] {
+        assert!(
+            detached.contains(expected),
+            "missing {expected:?} in:\n{detached}"
+        );
+    }
+    assert_eq!(logged.unwrap(), "attempt 1\nattempt 2\nattempt 3\n");
+    assert_eq!(
+        seen.unwrap().lines().collect::<Vec<_>>(),
+        [
+            "yes|held|4|a b|it's|:$HOME",
+            "yes|held|4|a b|it's|:$HOME",
+            "yes|held|4|a b|it's|:$HOME",
+        ]
+    );
+    assert_eq!(
+        sudo_history.unwrap().lines().collect::<Vec<_>>(),
+        [
+            "shutdown -P +4320",
+            "shutdown -P +4320",
+            "shutdown -P +4320",
+            "systemctl poweroff",
+        ]
+    );
+    let ship = format!("run -q --profile study -p fund --bin ship_study_log -- {job}");
+    assert_eq!(
+        cargo
+            .unwrap()
+            .split("\n\n")
+            .map(|call| call.replace('\n', " "))
+            .collect::<Vec<_>>(),
+        [
+            "build -q --profile study --workspace".to_string(),
+            ship.clone(),
+            "build -q --profile study --workspace".to_string(),
+            ship.clone(),
+            "build -q --profile study --workspace".to_string(),
+            ship,
+            String::new()
+        ]
+    );
+}
+
+/// Three consecutive short failures power off with the crash-loop cause logged, while an iteration reaching the
+/// threshold resets the consecutive count so a later recovery can finish cleanly.
+#[test]
+fn test_a_resuming_detached_study_stops_on_a_crash_loop_and_resets_after_a_long_run() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+
+    let crash_home = detached_home();
+    let crash_job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(
+        jobs.join(format!("{crash_job}.sh")),
+        "count=0\n[[ -f \"$HOME/count\" ]] && count=\"$(cat \"$HOME/count\")\"\ncount=$((count + 1))\necho \"$count\" > \"$HOME/count\"\nexit 1\n",
+    )
+    .unwrap();
+    let crashed = researcher(&crash_home, &["detach", crash_job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{crash_job}.sh"))).unwrap();
+    let crash_powered_off = wait_for_poweroff(&crash_home);
+    let crash_count = std::fs::read_to_string(crash_home.join("count"));
+    let crash_log = std::fs::read_to_string(crash_home.join(format!("runs/{crash_job}.log")));
+    std::fs::remove_dir_all(&crash_home).unwrap();
+    assert_eq!(
+        crashed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&crashed.stderr)
+    );
+    assert!(
+        crash_powered_off,
+        "crash loop never powered off: {crash_log:?}"
+    );
+    assert_eq!(crash_count.unwrap().trim(), "3");
+    let crash_log = crash_log.unwrap();
+    for expected in [
+        "Iteration 1 exited 1 after ",
+        "(short failure 1 of 3)",
+        "Iteration 2 exited 1 after ",
+        "(short failure 2 of 3)",
+        "Iteration 3 exited 1 after ",
+        "(short failure 3 of 3)",
+        "Stopping: crash loop (3 consecutive iterations under 600 s); powering off",
+    ] {
+        assert!(
+            crash_log.contains(expected),
+            "missing {expected:?} in:\n{crash_log}"
+        );
+    }
+
+    let reset_home = detached_home();
+    let reset_job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(
+        jobs.join(format!("{reset_job}.sh")),
+        "count=0\n[[ -f \"$HOME/count\" ]] && count=\"$(cat \"$HOME/count\")\"\ncount=$((count + 1))\necho \"$count\" > \"$HOME/count\"\ncase \"$count\" in\n  3) sleep 3; exit 137 ;;\n  6) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+    let reset = Command::new("bash")
+        .arg(script("researcher"))
+        .args(["detach", reset_job.as_str()])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                reset_home.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("HOME", &reset_home)
+        .env("FUND_PROFILE", "development/a.b")
+        .env("FUND_LOG_DIRECTORY", reset_home.join("logs"))
+        .env("FUND_CRASH_LOOP_SECONDS", "2")
+        .output()
+        .unwrap();
+    std::fs::remove_file(jobs.join(format!("{reset_job}.sh"))).unwrap();
+    let reset_powered_off = wait_for_poweroff(&reset_home);
+    let reset_count = std::fs::read_to_string(reset_home.join("count"));
+    let reset_log = std::fs::read_to_string(reset_home.join(format!("runs/{reset_job}.log")));
+    std::fs::remove_dir_all(&reset_home).unwrap();
+    assert_eq!(
+        reset.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert!(
+        reset_powered_off,
+        "reset run never powered off: {reset_log:?}"
+    );
+    assert_eq!(reset_count.unwrap().trim(), "6");
+    let reset_log = reset_log.unwrap();
+    let iteration_line = |iteration: usize| -> &str {
+        let marker = format!("Iteration {iteration} exited ");
+        reset_log
+            .lines()
+            .find(|line| line.contains(&marker))
+            .unwrap_or_else(|| panic!("missing {marker:?} in:\n{reset_log}"))
+    };
+    assert!(
+        iteration_line(1).ends_with("(short failure 1 of 3)"),
+        "{reset_log}"
+    );
+    assert!(
+        iteration_line(2).ends_with("(short failure 2 of 3)"),
+        "{reset_log}"
+    );
+    assert!(
+        iteration_line(3).contains("Iteration 3 exited 137 after ")
+            && !iteration_line(3).contains("short failure"),
+        "{reset_log}"
+    );
+    assert!(
+        iteration_line(4).ends_with("(short failure 1 of 3)"),
+        "{reset_log}"
+    );
+    assert!(
+        iteration_line(5).ends_with("(short failure 2 of 3)"),
+        "{reset_log}"
+    );
+    assert!(
+        iteration_line(6).contains("Iteration 6 exited 0 after "),
+        "{reset_log}"
+    );
+    assert!(
+        reset_log.contains("Study completed cleanly; powering off"),
+        "{reset_log}"
+    );
+    assert!(!reset_log.contains("crash loop"), "{reset_log}");
+}
+
+/// If the initial backstop fails, `detach` refuses before launching; if re-arming fails before a retry, the loop
+/// leaves the prior backstop intact and powers off rather than running unprotected.
+#[test]
+fn test_a_resuming_detached_study_powers_off_when_rearming_the_backstop_fails() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let unarmed_home = researcher_home();
+    let unarmed = researcher(&unarmed_home, &["detach", "probe"]);
+    let unarmed_started = unarmed_home.join("runs").exists() || unarmed_home.join("cargo").exists();
+    std::fs::remove_dir_all(&unarmed_home).unwrap();
+    assert_eq!(unarmed.status.code(), Some(1));
+    assert!(
+        !unarmed_started,
+        "resuming detach launched without an initial backstop"
+    );
+
+    let home = detached_home();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(
+        jobs.join(format!("{job}.sh")),
+        "count=0\n[[ -f \"$HOME/count\" ]] && count=\"$(cat \"$HOME/count\")\"\ncount=$((count + 1))\necho \"$count\" > \"$HOME/count\"\nrm -f \"$HOME/sudo_succeeds\"\nexit 1\n",
+    )
+    .unwrap();
+    let output = researcher(&home, &["detach", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let powered_off = wait_for_poweroff(&home);
+    let count = std::fs::read_to_string(home.join("count"));
+    let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
+    let sudo_history = std::fs::read_to_string(home.join("sudo_history"));
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(powered_off, "never powered off: {detached:?}");
+    assert_eq!(count.unwrap().trim(), "1");
+    assert_eq!(
+        sudo_history.unwrap().lines().collect::<Vec<_>>(),
+        [
+            "shutdown -P +4320",
+            "shutdown -P +4320",
+            "systemctl poweroff",
+        ]
+    );
+    let detached = detached.unwrap();
+    assert!(
+        detached
+            .contains("Stopping: could not re-arm the 72-hour backstop power-off; powering off"),
+        "{detached}"
     );
 }
 
@@ -650,20 +986,23 @@ fn test_a_detach_refuses_a_tree_another_push_replaced_before_it_started() {
     let _pushing = PUSHING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let home = researcher_home();
-    std::fs::write(home.join("replace"), "").unwrap();
-    let output = researcher(&home, &["detach", "1", "probe"]);
-    let started = home.join("runs").exists() || home.join("sudoed").exists();
-    std::fs::remove_dir_all(&home).unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr).lines().last(),
-        Some("Error: another push replaced this upload before it could run")
-    );
-    assert!(
-        !started,
-        "the detached run started from another push's files"
-    );
+    for arguments in [&["detach", "1", "probe"][..], &["detach", "probe"][..]] {
+        let home = researcher_home();
+        std::fs::write(home.join("replace"), "").unwrap();
+        let output = researcher(&home, arguments);
+        let started = home.join("runs").exists() || home.join("sudoed").exists();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().last(),
+            Some("Error: another push replaced this upload before it could run"),
+            "{arguments:?}"
+        );
+        assert!(
+            !started,
+            "the detached run started from another push's files: {arguments:?}"
+        );
+    }
 }
 
 #[test]
