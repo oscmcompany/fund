@@ -165,13 +165,12 @@ impl<Row, W: Write + Send> Batched<Row, W> {
     }
 }
 
-struct SampleRow {
+/// A read's key, screen touch and feature values, the columns a sampled row and a panel row share.
+struct ReadRow {
     symbol: String,
     session: String,
     quote_number: u64,
     at_nanoseconds: i64,
-    stratum: &'static str,
-    inclusion_rate: u32,
     bid_ticks: Option<i64>,
     ask_ticks: Option<i64>,
     bid_share_units: Option<u64>,
@@ -180,44 +179,123 @@ struct SampleRow {
     values: Vec<Option<f64>>,
 }
 
-fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
-    let feature_count = rows[0].values.len();
-    let mut columns: Vec<ArrayRef> = vec![
+impl ReadRow {
+    fn of(session: SessionDate, read: &Read, features: &[Feature]) -> Result<Self, WriteRefusal> {
+        let (bid_ticks, ask_ticks, bid_share_units, ask_share_units, quoted_at_nanoseconds) =
+            match read.touch().standing() {
+                Some(standing) => (
+                    Some(standing.bid().ticks()),
+                    Some(standing.ask().ticks()),
+                    Some(standing.bid_size().units()),
+                    Some(standing.ask_size().units()),
+                    Some(nanoseconds(standing.since())?),
+                ),
+                None => (None, None, None, None, None),
+            };
+        Ok(Self {
+            symbol: read.symbol().as_str().to_string(),
+            session: session.to_string(),
+            quote_number: read.quote().get(),
+            at_nanoseconds: nanoseconds(read.at())?,
+            bid_ticks,
+            ask_ticks,
+            bid_share_units,
+            ask_share_units,
+            quoted_at_nanoseconds,
+            values: features
+                .iter()
+                .map(|feature| read.features().get(*feature).ok())
+                .collect(),
+        })
+    }
+}
+
+fn read_key_columns<'r>(rows: impl Iterator<Item = &'r ReadRow> + Clone) -> Vec<ArrayRef> {
+    vec![
         Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|row| row.symbol.as_str()),
+            rows.clone().map(|row| row.symbol.as_str()),
         )),
         Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|row| row.session.as_str()),
+            rows.clone().map(|row| row.session.as_str()),
         )),
         Arc::new(UInt64Array::from_iter_values(
-            rows.iter().map(|row| row.quote_number),
+            rows.clone().map(|row| row.quote_number),
         )),
         Arc::new(TimestampNanosecondArray::from_iter_values(
-            rows.iter().map(|row| row.at_nanoseconds),
+            rows.map(|row| row.at_nanoseconds),
         )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|row| row.stratum),
-        )),
-        Arc::new(UInt32Array::from_iter_values(
-            rows.iter().map(|row| row.inclusion_rate),
-        )),
-        Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.bid_ticks))),
-        Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.ask_ticks))),
+    ]
+}
+
+fn read_value_columns<'r>(rows: impl Iterator<Item = &'r ReadRow> + Clone) -> Vec<ArrayRef> {
+    let feature_count = rows.clone().next().map_or(0, |row| row.values.len());
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter(rows.clone().map(|row| row.bid_ticks))),
+        Arc::new(Int64Array::from_iter(rows.clone().map(|row| row.ask_ticks))),
         Arc::new(UInt64Array::from_iter(
-            rows.iter().map(|row| row.bid_share_units),
+            rows.clone().map(|row| row.bid_share_units),
         )),
         Arc::new(UInt64Array::from_iter(
-            rows.iter().map(|row| row.ask_share_units),
+            rows.clone().map(|row| row.ask_share_units),
         )),
         Arc::new(TimestampNanosecondArray::from_iter(
-            rows.iter().map(|row| row.quoted_at_nanoseconds),
+            rows.clone().map(|row| row.quoted_at_nanoseconds),
         )),
     ];
     columns.extend((0..feature_count).map(|index| {
         Arc::new(Float64Array::from_iter(
-            rows.iter().map(|row| row.values[index]),
+            rows.clone().map(|row| row.values[index]),
         )) as ArrayRef
     }));
+    columns
+}
+
+/// The screen touch's and `features`' fields, refusing a feature listed twice.
+fn read_value_fields(features: &[Feature]) -> Result<Vec<Field>, WriteRefusal> {
+    let mut seen = BTreeSet::new();
+    for feature in features {
+        let column = feature.column();
+        if !seen.insert(column.clone()) {
+            return Err(WriteRefusal::DuplicateFeature { column });
+        }
+    }
+    let mut fields = vec![
+        Field::new("screen_bid_ticks", DataType::Int64, true),
+        Field::new("screen_ask_ticks", DataType::Int64, true),
+        Field::new("screen_bid_share_units", DataType::UInt64, true),
+        Field::new("screen_ask_share_units", DataType::UInt64, true),
+        Field::new("screen_quoted_at", instant_type(), true),
+    ];
+    fields.extend(
+        features
+            .iter()
+            .map(|feature| Field::new(feature.column(), DataType::Float64, true)),
+    );
+    Ok(fields)
+}
+
+struct SampleRow {
+    read: ReadRow,
+    stratum: &'static str,
+    inclusion_rate: u32,
+}
+
+fn sample_columns(rows: &[SampleRow]) -> Vec<ArrayRef> {
+    let reads = rows.iter().map(|row| &row.read);
+    let mut columns = read_key_columns(reads.clone());
+    columns.push(Arc::new(StringArray::from_iter_values(
+        rows.iter().map(|row| row.stratum),
+    )));
+    columns.push(Arc::new(UInt32Array::from_iter_values(
+        rows.iter().map(|row| row.inclusion_rate),
+    )));
+    columns.extend(read_value_columns(reads));
+    columns
+}
+
+fn panel_columns(rows: &[ReadRow]) -> Vec<ArrayRef> {
+    let mut columns = read_key_columns(rows.iter());
+    columns.extend(read_value_columns(rows.iter()));
     columns
 }
 
@@ -237,29 +315,13 @@ impl<W: Write + Send> SampleWriter<W> {
         sink: W,
         batch_rows: NonZeroUsize,
     ) -> Result<Self, WriteRefusal> {
-        let mut seen = BTreeSet::new();
-        for feature in features {
-            let column = feature.column();
-            if !seen.insert(column.clone()) {
-                return Err(WriteRefusal::DuplicateFeature { column });
-            }
-        }
         let mut fields = Vec::with_capacity(11 + features.len());
         fields.extend(key_fields());
         fields.extend([
             Field::new("stratum", DataType::Utf8, false),
             Field::new("inclusion_rate", DataType::UInt32, false),
-            Field::new("screen_bid_ticks", DataType::Int64, true),
-            Field::new("screen_ask_ticks", DataType::Int64, true),
-            Field::new("screen_bid_share_units", DataType::UInt64, true),
-            Field::new("screen_ask_share_units", DataType::UInt64, true),
-            Field::new("screen_quoted_at", instant_type(), true),
         ]);
-        fields.extend(
-            features
-                .iter()
-                .map(|feature| Field::new(feature.column(), DataType::Float64, true)),
-        );
+        fields.extend(read_value_fields(features)?);
         let schema = Arc::new(Schema::new(fields));
         let batched = Batched::new(schema, sink, batch_rows, sample_columns)?;
         Ok(Self {
@@ -274,35 +336,10 @@ impl<W: Write + Send> SampleWriter<W> {
         read: &Read,
         inclusion: Inclusion,
     ) -> Result<(), WriteRefusal> {
-        let (bid_ticks, ask_ticks, bid_share_units, ask_share_units, quoted_at_nanoseconds) =
-            match read.touch().standing() {
-                Some(standing) => (
-                    Some(standing.bid().ticks()),
-                    Some(standing.ask().ticks()),
-                    Some(standing.bid_size().units()),
-                    Some(standing.ask_size().units()),
-                    Some(nanoseconds(standing.since())?),
-                ),
-                None => (None, None, None, None, None),
-            };
-        let values = self
-            .features
-            .iter()
-            .map(|feature| read.features().get(*feature).ok())
-            .collect();
         self.batched.push(SampleRow {
-            symbol: read.symbol().as_str().to_string(),
-            session: session.to_string(),
-            quote_number: read.quote().get(),
-            at_nanoseconds: nanoseconds(read.at())?,
+            read: ReadRow::of(session, read, &self.features)?,
             stratum: inclusion.stratum().into(),
             inclusion_rate: inclusion.rate().value().get(),
-            bid_ticks,
-            ask_ticks,
-            bid_share_units,
-            ask_share_units,
-            quoted_at_nanoseconds,
-            values,
         })
     }
 
@@ -312,6 +349,45 @@ impl<W: Write + Send> SampleWriter<W> {
     }
 
     /// The sink holding the whole file and how many sampled rows it holds.
+    pub fn finish(self) -> Result<(W, u64), WriteRefusal> {
+        self.batched.finish()
+    }
+}
+
+/// Encodes panel reads as they arrive, a batch at a time, into one Parquet file streamed to its sink: a sampled row's
+/// columns without the inclusion columns, since a panel read enters no stratum.
+pub struct PanelWriter<W: Write + Send> {
+    features: Vec<Feature>,
+    batched: Batched<ReadRow, W>,
+}
+
+impl<W: Write + Send> PanelWriter<W> {
+    pub fn new(features: &[Feature], sink: W) -> Result<Self, WriteRefusal> {
+        Self::with_batch_rows(features, sink, BATCH_ROWS)
+    }
+
+    pub fn with_batch_rows(
+        features: &[Feature],
+        sink: W,
+        batch_rows: NonZeroUsize,
+    ) -> Result<Self, WriteRefusal> {
+        let mut fields = Vec::with_capacity(9 + features.len());
+        fields.extend(key_fields());
+        fields.extend(read_value_fields(features)?);
+        let schema = Arc::new(Schema::new(fields));
+        let batched = Batched::new(schema, sink, batch_rows, panel_columns)?;
+        Ok(Self {
+            features: features.to_vec(),
+            batched,
+        })
+    }
+
+    pub fn push(&mut self, session: SessionDate, read: &Read) -> Result<(), WriteRefusal> {
+        self.batched
+            .push(ReadRow::of(session, read, &self.features)?)
+    }
+
+    /// The sink holding the whole file and how many panel rows it holds.
     pub fn finish(self) -> Result<(W, u64), WriteRefusal> {
         self.batched.finish()
     }

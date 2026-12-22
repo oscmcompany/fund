@@ -73,6 +73,11 @@ impl Members {
         self
     }
 
+    /// The declared traded names, the only ones read.
+    pub fn traded(&self) -> impl Iterator<Item = &Symbol> {
+        self.traded.keys()
+    }
+
     /// The names folded only for their quote in force, never read.
     pub fn watched(&self) -> &BTreeSet<Symbol> {
         &self.watched
@@ -370,6 +375,11 @@ impl EventFold {
 
     pub fn point_in_time(&self) -> PointInTime {
         self.point_in_time
+    }
+
+    /// The session's open and close, which the fold's reads fall between.
+    pub fn hours(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+        self.hours
     }
 
     pub fn halts(&self) -> FoldHalts {
