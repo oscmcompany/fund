@@ -9,17 +9,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common::fold::Members;
 use crate::common::laboratory::forward::RestingWindow;
+use crate::common::laboratory::panel::{PanelClock, PanelTallies};
 use crate::common::laboratory::sample_table::{
-    BuildId, DesignDigest, Fetched, FetchedShard, Judged, PanelClock, PartitionRefusal, Plan,
-    SessionTables, ShardPanel, ShardTables, Sidecar, TableDesign, TableFile, TableKey, TableRead,
-    WalkTallies, assemble, judge, plan,
+    BuildId, DesignDigest, Fetched, FetchedShard, Judged, PartitionRefusal, Plan, SessionTables,
+    ShardPanel, ShardTables, Sidecar, TableDesign, TableFile, TableKey, TableRead, WalkTallies,
+    assemble, judge, plan,
 };
 use crate::common::market::Symbol;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::tape::SessionTape;
 use crate::laboratory::walk::write::{LabelWriter, PanelWriter, SampleWriter, WriteRefusal};
-use crate::laboratory::walk::{Panel, WalkRefusal, Walked, walk, walk_paneled};
+use crate::laboratory::walk::{Walk, WalkRefusal, Walked, walk};
 use crate::storage::{Bucket, BucketError};
 
 /// Why a session's tables were not walked.
@@ -117,32 +118,31 @@ fn walk_shard(
                 design.halts(),
             )
             .map_err(walk_refused)?;
-            (walked, ShardPanel::Unwritten, 0, Vec::new())
+            (walked, ShardPanel::Unwritten, PanelTallies::Unwritten)
         }
         clock @ PanelClock::Every { .. } => {
-            let panel = Panel::new(
-                session,
-                clock,
-                design.point_in_time(),
-                design.horizons(),
-                design.halts(),
-                PanelWriter::new(design.features(), Vec::new()).map_err(write)?,
-                LabelWriter::new(Vec::new(), std::io::sink(), spilled()?).map_err(write)?,
-            );
-            let (walked, panel) = walk_paneled(
+            let mut walk = Walk::of_tape(
                 session,
                 tape,
                 design.point_in_time(),
                 members,
                 design.horizons(),
+                RestingWindow::default(),
                 &[],
                 design.sample(),
-                &mut sample,
-                &mut labels,
                 design.halts(),
-                panel,
             )
-            .map_err(walk_refused)?;
+            .map_err(walk_refused)?
+            .paneled(
+                clock,
+                PanelWriter::new(design.features(), Vec::new()).map_err(write)?,
+                LabelWriter::new(Vec::new(), std::io::sink(), spilled()?).map_err(write)?,
+            );
+            walk.step(tape.events(), &mut sample, &mut labels)
+                .map_err(walk_refused)?;
+            let (walked, panel) = walk
+                .finish_paneled(&mut sample, &mut labels)
+                .map_err(walk_refused)?;
             let refused = panel
                 .refused
                 .counts()
@@ -153,13 +153,20 @@ fn walk_shard(
                 rows: panel.rows.0,
                 horizons: panel.labels.horizons.0,
             };
-            (walked, written, panel.rows.1, refused)
+            (
+                walked,
+                written,
+                PanelTallies::Written {
+                    rows: panel.rows.1,
+                    refused,
+                },
+            )
         }
     };
-    let (walked, panel, panel_rows, panel_refused) = walked;
+    let (walked, panel, panel_tallies) = walked;
     let (sample, rows) = sample.finish().map_err(write)?;
     let labelled = labels.finish().map_err(write)?;
-    let tallies = tallies(&walked, rows).with_panel(panel_rows, panel_refused);
+    let tallies = tallies(&walked, rows).with_panel(panel_tallies);
     Ok(ShardTables::new(
         sample,
         labelled.horizons.0,
@@ -303,12 +310,14 @@ pub enum ObtainRefusal<E> {
         asked: SessionDate,
         built: SessionDate,
     },
-    #[error("shard {shard}'s panel is not what the design's clock {clock:?} writes")]
+    #[error(
+        "shard {shard}'s panel or its tallies are not what the design's clock {clock:?} writes"
+    )]
     WrongPanel { clock: PanelClock, shard: usize },
 }
 
 /// `tables` when they were walked under `design`, in its shard count, from the session `asked` for, each shard holding
-/// the panel the design's clock writes, or the first that was not.
+/// the panel and panel tallies the design's clock writes, or the first that did not.
 fn checked<E>(
     tables: SessionTables,
     design: &TableDesign,
@@ -316,15 +325,30 @@ fn checked<E>(
 ) -> Result<SessionTables, ObtainRefusal<E>> {
     let digest = design.digest();
     let clock = design.panel();
-    let unpaneled = tables
-        .shards()
-        .iter()
-        .position(|shard| match (clock, shard.panel()) {
-            (PanelClock::Unwritten, ShardPanel::Unwritten)
-            | (PanelClock::Every { .. }, ShardPanel::Written { .. }) => false,
-            (PanelClock::Unwritten, ShardPanel::Written { .. })
-            | (PanelClock::Every { .. }, ShardPanel::Unwritten) => true,
-        });
+    let unpaneled = tables.shards().iter().position(|shard| {
+        match (clock, shard.panel(), shard.tallies().panel()) {
+            (PanelClock::Unwritten, ShardPanel::Unwritten, PanelTallies::Unwritten)
+            | (
+                PanelClock::Every { .. },
+                ShardPanel::Written { .. },
+                PanelTallies::Written { .. },
+            ) => false,
+            (
+                PanelClock::Unwritten,
+                ShardPanel::Written { .. },
+                PanelTallies::Unwritten | PanelTallies::Written { .. },
+            )
+            | (PanelClock::Unwritten, ShardPanel::Unwritten, PanelTallies::Written { .. })
+            | (
+                PanelClock::Every { .. },
+                ShardPanel::Unwritten,
+                PanelTallies::Unwritten | PanelTallies::Written { .. },
+            )
+            | (PanelClock::Every { .. }, ShardPanel::Written { .. }, PanelTallies::Unwritten) => {
+                true
+            }
+        }
+    });
     match (
         *tables.digest() == digest,
         tables.shards().len() == design.shards().get(),
@@ -426,7 +450,7 @@ mod tests {
         ));
     }
 
-    fn design(seed: u32, shards: usize) -> TableDesign {
+    fn design(seed: u32, shards: usize, panel: PanelClock) -> TableDesign {
         use std::num::NonZeroU32;
 
         use crate::common::fold::halt::HaltSpan;
@@ -454,7 +478,7 @@ mod tests {
                 SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
                 InclusionRate::ALL,
             ),
-            PanelClock::Unwritten,
+            panel,
             vec![Feature::QuoteImbalance],
             HaltRule::Conditions {
                 unresumed_pause: HaltSpan::new(chrono::TimeDelta::seconds(60)).unwrap(),
@@ -469,7 +493,9 @@ mod tests {
     /// the panel its clock writes; each other build is refused naming both sides, the design checked first.
     #[test]
     fn test_tables_built_for_another_design_shard_count_or_session_are_refused() {
-        let asked = design(3, 1);
+        use std::num::NonZeroU32;
+
+        let asked = design(3, 1, PanelClock::Unwritten);
         let tables = SessionTables::new(asked.digest(), session(16), vec![shard(0)]);
         assert!(matches!(
             checked::<std::convert::Infallible>(tables.clone(), &asked, session(16)),
@@ -480,11 +506,11 @@ mod tests {
             Err(ObtainRefusal::WrongSession { asked, built })
                 if asked == session(15) && built == session(16)
         ));
-        let other = design(4, 1);
+        let other = design(4, 1, PanelClock::Unwritten);
         assert!(matches!(
             checked::<std::convert::Infallible>(tables.clone(), &other, session(15)),
             Err(ObtainRefusal::WrongDesign { asked, built })
-                if asked == other.digest() && built == design(3, 1).digest()
+                if asked == other.digest() && built == design(3, 1, PanelClock::Unwritten).digest()
         ));
         let paneled = SessionTables::new(
             asked.digest(),
@@ -506,6 +532,56 @@ mod tests {
                 shard: 0
             })
         ));
+        let every = design(
+            3,
+            2,
+            PanelClock::Every {
+                seconds: NonZeroU32::new(30).unwrap(),
+            },
+        );
+        let written = || {
+            ShardTables::new(
+                vec![0],
+                vec![0],
+                ShardPanel::Written {
+                    rows: vec![0],
+                    horizons: vec![0],
+                },
+                WalkTallies::default().with_panel(PanelTallies::Written {
+                    rows: 1,
+                    refused: Vec::new(),
+                }),
+            )
+        };
+        let second_unwritten =
+            SessionTables::new(every.digest(), session(16), vec![written(), shard(1)]);
+        assert!(matches!(
+            checked::<std::convert::Infallible>(second_unwritten, &every, session(16)),
+            Err(ObtainRefusal::WrongPanel {
+                clock: PanelClock::Every { .. },
+                shard: 1
+            })
+        ));
+        let untallied = ShardTables::new(
+            vec![0],
+            vec![0],
+            ShardPanel::Written {
+                rows: vec![0],
+                horizons: vec![0],
+            },
+            WalkTallies::default(),
+        );
+        let tallies_disagree =
+            SessionTables::new(every.digest(), session(16), vec![written(), untallied]);
+        assert!(matches!(
+            checked::<std::convert::Infallible>(tallies_disagree, &every, session(16)),
+            Err(ObtainRefusal::WrongPanel {
+                clock: PanelClock::Every { .. },
+                shard: 1
+            })
+        ));
+        let both = SessionTables::new(every.digest(), session(16), vec![written(), written()]);
+        assert!(checked::<std::convert::Infallible>(both, &every, session(16)).is_ok());
         let empty = SessionTables::new(asked.digest(), session(16), Vec::new());
         assert!(matches!(
             checked::<std::convert::Infallible>(empty, &asked, session(15)),
@@ -544,7 +620,10 @@ mod tests {
                     rows: vec![marker, 3],
                     horizons: vec![marker, 4],
                 },
-                WalkTallies::default().with_panel(1, []),
+                WalkTallies::default().with_panel(PanelTallies::Written {
+                    rows: 1,
+                    refused: Vec::new(),
+                }),
             )
         };
 

@@ -377,6 +377,11 @@ impl EventFold {
         self.point_in_time
     }
 
+    /// The session's open and close, which the fold's reads fall between.
+    pub fn hours(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+        self.hours
+    }
+
     pub fn halts(&self) -> FoldHalts {
         self.halts
     }

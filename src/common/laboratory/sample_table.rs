@@ -3,9 +3,8 @@
 //! generation it vouches for, and the pure judgment of what a fetch found.
 
 use std::collections::BTreeMap;
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroUsize};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -14,6 +13,7 @@ use crate::common::fold::read::{Feature, Unmeasured};
 use crate::common::fold::timing::PointInTime;
 use crate::common::heal::FoldVersion;
 use crate::common::laboratory::forward::{ForwardHorizons, HaltRule};
+use crate::common::laboratory::panel::{PanelClock, PanelTallies};
 use crate::common::laboratory::sample::{SampleDesign, Stratum};
 use crate::common::market::Symbol;
 use crate::common::storage::{ObjectKey, StorageClass};
@@ -72,51 +72,6 @@ impl ShardPartition {
             }
         }
     }
-}
-
-/// Whether a design writes the panel beside its sample, every traded member read at each instant of a clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelClock {
-    /// Only the sample and its labels are written.
-    Unwritten,
-    /// Read at each whole multiple of `seconds` after the open and before the close, plus the read delay.
-    Every { seconds: NonZeroU32 },
-}
-
-impl PanelClock {
-    /// The instants this clock reads at in a session of `hours`, each delayed by `read_delay` as a scheduled read is.
-    pub fn instants(
-        self,
-        hours: (DateTime<Utc>, DateTime<Utc>),
-        read_delay: TimeDelta,
-    ) -> Vec<DateTime<Utc>> {
-        let (open, close) = hours;
-        match self {
-            Self::Unwritten => Vec::new(),
-            Self::Every { seconds } => (1..)
-                .map(|multiple| open + TimeDelta::seconds(i64::from(seconds.get()) * multiple))
-                .take_while(|tick| *tick < close)
-                .map(|tick| tick + read_delay)
-                .collect(),
-        }
-    }
-}
-
-/// Why a traded member had no panel row at a clock instant, which the walk tallies and never writes as zeros.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelRefusal {
-    /// The name had held no valid quote by the instant.
-    Unquoted,
-    /// A quote condition held the name halted at the instant.
-    Halted,
-    /// No firm quote or print for the halt rule's gap, which the rule reads as a halt.
-    Silent,
-    /// The quote in force or the instant fell outside the entry window.
-    OutsideEntryWindow,
-    /// The instant fell after the session's last read.
-    AfterLastRead,
 }
 
 /// Everything that shapes a session table's rows: the walk's output version, the ticks' fold version where their
@@ -335,12 +290,9 @@ pub struct WalkTallies {
     strata: Vec<(Stratum, u64)>,
     /// Each feature by its column name, why it was unmeasured, and how often.
     unmeasured: Vec<(String, Unmeasured, u64)>,
-    /// The panel rows written, zero where none were or the sidecar predates the panel.
+    /// What the walk wrote of the panel, unwritten where the design's clock writes none.
     #[serde(default)]
-    panel_rows: u64,
-    /// Each cause a member had no panel row at an instant, and how often.
-    #[serde(default)]
-    panel_refused: Vec<(PanelRefusal, u64)>,
+    panel: PanelTallies,
 }
 
 impl WalkTallies {
@@ -360,22 +312,13 @@ impl WalkTallies {
                 .into_iter()
                 .map(|(feature, cause, count)| (feature.column(), cause, count))
                 .collect(),
-            panel_rows: 0,
-            panel_refused: Vec::new(),
+            panel: PanelTallies::Unwritten,
         }
     }
 
-    /// These tallies with the panel rows a walk wrote and each cause it refused a member's row.
-    pub fn with_panel(
-        self,
-        rows: u64,
-        refused: impl IntoIterator<Item = (PanelRefusal, u64)>,
-    ) -> Self {
-        Self {
-            panel_rows: rows,
-            panel_refused: refused.into_iter().collect(),
-            ..self
-        }
+    /// These tallies with what the walk wrote of the panel.
+    pub fn with_panel(self, panel: PanelTallies) -> Self {
+        Self { panel, ..self }
     }
 
     pub fn reads(&self) -> u64 {
@@ -398,12 +341,8 @@ impl WalkTallies {
         &self.unmeasured
     }
 
-    pub fn panel_rows(&self) -> u64 {
-        self.panel_rows
-    }
-
-    pub fn panel_refused(&self) -> &[(PanelRefusal, u64)] {
-        &self.panel_refused
+    pub fn panel(&self) -> &PanelTallies {
+        &self.panel
     }
 }
 
@@ -492,11 +431,14 @@ impl SessionTables {
             .sum()
     }
 
-    /// The panel rows every shard wrote.
+    /// The panel rows every shard that wrote a panel wrote.
     pub fn panel_rows(&self) -> u64 {
         self.shards
             .iter()
-            .map(|shard| shard.tallies.panel_rows)
+            .map(|shard| match &shard.tallies.panel {
+                PanelTallies::Unwritten => 0,
+                PanelTallies::Written { rows, .. } => *rows,
+            })
             .sum()
     }
 }
@@ -711,11 +653,12 @@ mod tests {
     use std::collections::BTreeSet;
     use std::num::NonZeroU32;
 
-    use chrono::NaiveDate;
+    use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 
     use super::*;
     use crate::common::fold::halt::HaltSpan;
     use crate::common::fold::timing::{EntryWindow, Horizon, KnownAtSource, ReadDelay};
+    use crate::common::laboratory::panel::PanelRefusal;
     use crate::common::laboratory::sample::{InclusionRate, SampleSeed, SpikeFloor};
 
     fn session(day: u32) -> SessionDate {
@@ -1091,18 +1034,28 @@ mod tests {
         assert!(PanelClock::Unwritten.instants(full, delay).is_empty());
     }
 
-    /// A sidecar stored before the panel existed decodes with no panel rows and no refusals.
+    /// A shard's panel tallies are journaled under one key, and a sidecar stored before the panel existed decodes with
+    /// the panel unwritten rather than as zero rows.
     #[test]
     fn test_a_sidecar_without_panel_tallies_decodes() {
+        let written = WalkTallies::new(1, 1, 0, [], []).with_panel(PanelTallies::Written {
+            rows: 2,
+            refused: vec![(PanelRefusal::InvalidQuote, 3)],
+        });
+        assert_eq!(
+            serde_json::to_value(&written).unwrap()["panel"],
+            serde_json::json!({"written": {"rows": 2, "refused": [["invalid_quote", 3]]}})
+        );
         let mut encoded = serde_json::to_value(sidecar_for(&design(), &tables(15, 1))).unwrap();
         for tallies in encoded["tallies"].as_array_mut().unwrap() {
             let tallies = tallies.as_object_mut().unwrap();
-            assert!(tallies.remove("panel_rows").is_some());
-            assert!(tallies.remove("panel_refused").is_some());
+            assert_eq!(
+                tallies.remove("panel"),
+                Some(serde_json::json!("unwritten"))
+            );
         }
         let decoded: Sidecar = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded.tallies[0].panel_rows(), 0);
-        assert_eq!(decoded.tallies[0].panel_refused(), []);
+        assert_eq!(decoded.tallies[0].panel(), &PanelTallies::Unwritten);
         assert_eq!(decoded.tallies[0].sample_rows(), 4);
     }
 

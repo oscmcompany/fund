@@ -34,8 +34,8 @@ use crate::common::laboratory::forward::{
     AtHorizon, CloseMismatch, CloseQuote, EventRowRefusal, Forward, ForwardHorizons, HaltRule,
     IndexAtRead, Labeled, Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
 };
+use crate::common::laboratory::panel::{PanelClock, PanelRefusal};
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
-use crate::common::laboratory::sample_table::{PanelClock, PanelRefusal};
 use crate::common::laboratory::trades::{Trade, TradeShape};
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::component::{Component, Diagnostics};
@@ -982,42 +982,23 @@ pub struct PanelWritten<P, H, R> {
 }
 
 impl<P: Write + Send, H: Write + Send, R: Write + Send> Panel<P, H, R> {
-    /// A panel of `session` on `clock`, its instants delayed as `point_in_time`'s reads are, labeled at `horizons`.
-    pub fn new(
-        session: &TradingSession,
-        clock: PanelClock,
-        point_in_time: PointInTime,
-        horizons: &ForwardHorizons,
-        halts: HaltRule,
-        rows: PanelWriter<P>,
-        labels: LabelWriter<H, R>,
-    ) -> Self {
-        Self {
-            instants: clock
-                .instants(session.hours(), point_in_time.read_delay().duration())
-                .into(),
-            labeler: Labeler::new(horizons, RestingWindow::default(), session, halts),
-            rows,
-            labels,
-            refused: Tally::empty(),
-            labeled: Vec::new(),
-        }
-    }
-
-    /// Reads every traded member at each instant before `through`, with `fold` folded through every event known by
-    /// that instant and none after, as a scheduled read at it sees.
+    /// Reads every traded member at each instant `reach` admits, with `fold` folded through every event known by that
+    /// instant and none after, as a scheduled read at it sees.
     fn read_through(
         &mut self,
-        through: DateTime<Utc>,
+        reach: Reach,
         fold: &EventFold,
         date: SessionDate,
     ) -> Result<(), WalkRefusal> {
-        while let Some(at) = self.instants.pop_front_if(|at| *at < through) {
+        while let Some(at) = self.instants.pop_front_if(|at| reach.admits(*at)) {
             for symbol in fold.members().traded() {
                 let refusal = match fold.read_gated(symbol, at) {
                     Ok(read) => match read.halted() {
                         HaltState::Halted(HaltSignal::Condition) => PanelRefusal::Halted,
                         HaltState::Halted(HaltSignal::QuoteGap) => PanelRefusal::Silent,
+                        HaltState::Trading if read.touch().standing().is_none() => {
+                            PanelRefusal::InvalidQuote
+                        }
                         HaltState::Trading => {
                             self.rows.push(date, &read)?;
                             let awaiting = self.labeler.track(&read)?;
@@ -1046,6 +1027,34 @@ impl<P: Write + Send, H: Write + Send, R: Write + Send> Panel<P, H, R> {
             }
         }
         Ok(())
+    }
+}
+
+/// The panel instants a read takes: those before an event that folds a quote, print, book or halt, or those at or
+/// before a clock, which folds none, so the state is the same either side of it.
+#[derive(Debug, Clone, Copy)]
+enum Reach {
+    Before(DateTime<Utc>),
+    Through(DateTime<Utc>),
+}
+
+impl Reach {
+    /// The reach of the panel's reads before `event` is folded.
+    fn of(event: &FoldEvent) -> Self {
+        match event {
+            FoldEvent::Clock(now) => Self::Through(*now),
+            FoldEvent::Quote(_)
+            | FoldEvent::Print(_)
+            | FoldEvent::Depth(_)
+            | FoldEvent::Halt(_) => Self::Before(instant(event)),
+        }
+    }
+
+    fn admits(self, at: DateTime<Utc>) -> bool {
+        match self {
+            Self::Before(bound) => at < bound,
+            Self::Through(bound) => at <= bound,
+        }
     }
 }
 
@@ -1102,7 +1111,7 @@ impl<P: Write + Send, H: Write + Send, R: Write + Send> PanelSlot for Panel<P, H
         fold: &EventFold,
         date: SessionDate,
     ) -> Result<(), WalkRefusal> {
-        self.read_through(instant(event), fold, date)
+        self.read_through(Reach::of(event), fold, date)
     }
 
     fn observe(&mut self, event: &FoldEvent, date: SessionDate) -> Result<(), WalkRefusal> {
@@ -1116,7 +1125,7 @@ impl<P: Write + Send, H: Write + Send, R: Write + Send> PanelSlot for Panel<P, H
 
     /// Reads the instants left, then closes the labeler and both writers.
     fn finish(mut self, fold: &EventFold, date: SessionDate) -> Result<Self::Written, WalkRefusal> {
-        self.read_through(DateTime::<Utc>::MAX_UTC, fold, date)?;
+        self.read_through(Reach::Through(DateTime::<Utc>::MAX_UTC), fold, date)?;
         let labeled = &mut self.labeled;
         self.labeler.close(|label| labeled.push(label));
         for label in self.labeled.drain(..) {
@@ -1165,47 +1174,6 @@ pub fn walk<S: Write + Send, L: Write + Send, R: Write + Send>(
     walk.finish(sample, labels)
 }
 
-/// `walk` writing `panel` beside the sample, returned written with the session's trades and tallies.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is one distinct input or sink of a single session walk"
-)]
-pub fn walk_paneled<
-    S: Write + Send,
-    L: Write + Send,
-    R: Write + Send,
-    P: Write + Send,
-    H: Write + Send,
-    Q: Write + Send,
->(
-    session: &TradingSession,
-    tape: &SessionTape,
-    point_in_time: PointInTime,
-    members: Members,
-    horizons: &ForwardHorizons,
-    arms: &[WalkArm],
-    design: &SampleDesign,
-    sample: &mut SampleWriter<S>,
-    labels: &mut LabelWriter<L, R>,
-    halts: HaltRule,
-    panel: Panel<P, H, Q>,
-) -> Result<(Walked, PanelWritten<P, H, Q>), WalkRefusal> {
-    let mut walk = Walk::of_tape(
-        session,
-        tape,
-        point_in_time,
-        members,
-        horizons,
-        RestingWindow::default(),
-        arms,
-        design,
-        halts,
-    )?
-    .paneled(panel);
-    walk.step(tape.events(), sample, labels)?;
-    walk.finish_paneled(sample, labels)
-}
-
 /// One session's `walk` taken a run of events at a time, so a tape too large to hold is walked as it streams.
 pub struct Walk<'a, Slot: PanelSlot = Unpaneled> {
     state: WalkState<'a>,
@@ -1222,7 +1190,7 @@ impl<'a> Walk<'a> {
         clippy::too_many_arguments,
         reason = "each is one distinct input of a single session walk"
     )]
-    fn of_tape(
+    pub fn of_tape(
         session: &TradingSession,
         tape: &SessionTape,
         point_in_time: PointInTime,
@@ -1250,11 +1218,27 @@ impl<'a> Walk<'a> {
         )
     }
 
-    /// This walk writing `panel` beside its sample.
+    /// This walk writing a panel on `clock` beside its sample, to `rows` and `labels`: its instants delayed as the fold's
+    /// reads are, labeled by a labeler of the walk's own session, horizons, resting window and halt rule.
     pub fn paneled<P: Write + Send, H: Write + Send, R: Write + Send>(
         self,
-        panel: Panel<P, H, R>,
+        clock: PanelClock,
+        rows: PanelWriter<P>,
+        labels: LabelWriter<H, R>,
     ) -> Walk<'a, Panel<P, H, R>> {
+        let panel = Panel {
+            instants: clock
+                .instants(
+                    self.fold.hours(),
+                    self.fold.point_in_time().read_delay().duration(),
+                )
+                .into(),
+            labeler: self.labeler.unobserved(),
+            rows,
+            labels,
+            refused: Tally::empty(),
+            labeled: Vec::new(),
+        };
         Walk {
             state: self.state,
             fold: self.fold,
@@ -3934,8 +3918,9 @@ mod tests {
         assert_eq!(unthreaded.shards().len(), 2);
     }
 
-    /// Two traded names on a 30-second panel: AAA quoted from the open and at a panel instant, BBB first
-    /// quoted at 100 s and paused from 200 s to 260 s, with prints so the tape is not quotes only.
+    /// Two traded names on a 30-second panel: AAA quoted from the open and at a panel instant, its ask withdrawn from
+    /// 400 s to 500 s, BBB first quoted at 100 s and paused from 200 s to 260 s with its ask withdrawn in the pause, and
+    /// prints so the tape is not quotes only.
     fn panel_events() -> Vec<FoldEvent> {
         let halt = |seconds, halt| {
             FoldEvent::Halt(crate::common::fold::event::HaltUpdate::new(
@@ -3956,9 +3941,40 @@ mod tests {
             print("BBB", 110, 2_002, 100),
             quote("AAA", 150, 1_004, 1_006, 100),
             halt(200, Halt::Paused),
+            // A halted name's quote one-sided, which the panel tallies as the halt rather than the missing touch.
+            FoldEvent::Quote(
+                QuoteUpdate::new(
+                    symbol("BBB"),
+                    instant(205),
+                    instant(205),
+                    QuoteSides::of(
+                        Some(price(2_000)),
+                        None,
+                        Shares::whole(100).unwrap(),
+                        Shares::whole(100).unwrap(),
+                    ),
+                )
+                .unwrap(),
+            ),
             halt(260, Halt::Resumed),
             sided_quote("BBB", 260, 2_010, 2_014, 100, 300),
             print("AAA", 300, 1_005, 100),
+            // The ask withdrawn from 400 s to 500 s, so the three instants between have no touch to read.
+            FoldEvent::Quote(
+                QuoteUpdate::new(
+                    symbol("AAA"),
+                    instant(400),
+                    instant(400),
+                    QuoteSides::of(
+                        Some(price(1_004)),
+                        None,
+                        Shares::whole(100).unwrap(),
+                        Shares::whole(100).unwrap(),
+                    ),
+                )
+                .unwrap(),
+            ),
+            quote("AAA", 500, 1_006, 1_008, 100),
             quote("AAA", 23_390, 1_020, 1_022, 100),
             FoldEvent::Clock(session().hours().1),
         ]
@@ -3966,7 +3982,7 @@ mod tests {
 
     /// One shard's tables over `panel_events` under a design on `clock`, with a 30-second horizon.
     fn panel_tables(
-        clock: crate::common::laboratory::sample_table::PanelClock,
+        clock: crate::common::laboratory::panel::PanelClock,
         halts: HaltRule,
     ) -> crate::common::laboratory::sample_table::SessionTables {
         use std::num::NonZeroUsize;
@@ -4012,8 +4028,23 @@ mod tests {
         .unwrap()
     }
 
-    fn every(seconds: u32) -> crate::common::laboratory::sample_table::PanelClock {
-        crate::common::laboratory::sample_table::PanelClock::Every {
+    /// A shard's panel rows and refusals, which a written panel must have tallied.
+    fn panel_tallies(
+        shard: &crate::common::laboratory::sample_table::ShardTables,
+    ) -> (
+        u64,
+        Vec<(crate::common::laboratory::panel::PanelRefusal, u64)>,
+    ) {
+        use crate::common::laboratory::panel::PanelTallies;
+
+        match shard.tallies().panel() {
+            PanelTallies::Written { rows, refused } => (*rows, refused.clone()),
+            PanelTallies::Unwritten => panic!("a written panel is tallied"),
+        }
+    }
+
+    fn every(seconds: u32) -> crate::common::laboratory::panel::PanelClock {
+        crate::common::laboratory::panel::PanelClock::Every {
             seconds: NonZeroU32::new(seconds).unwrap(),
         }
     }
@@ -4077,12 +4108,25 @@ mod tests {
         rows
     }
 
-    /// The SHA-256 of a Parquet file's rows as `parquet_rows` renders them, in file order, so the writer's version
-    /// stamp does not move it.
+    /// The SHA-256 of a Parquet file's schema, each field's name, type and nullability, then its rows as `parquet_rows`
+    /// renders them in file order, so the writer's version stamp does not move it.
     fn row_digest(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
 
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
         let mut hasher = Sha256::new();
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes)).unwrap();
+        for field in builder.schema().fields() {
+            hasher.update(format!(
+                "{}:{}:{}\u{1f}",
+                field.name(),
+                field.data_type(),
+                field.is_nullable()
+            ));
+        }
+        hasher.update("\u{1e}");
         for (_, values) in parquet_rows(bytes) {
             hasher.update(values.join("\u{1f}"));
             hasher.update("\u{1e}");
@@ -4098,7 +4142,8 @@ mod tests {
     /// and on a one-second clock whose instants land on scheduled reads, so no quote-update read moves.
     #[test]
     fn test_writing_the_panel_leaves_every_sampled_row_unchanged() {
-        use crate::common::laboratory::sample_table::{PanelClock, ShardPanel};
+        use crate::common::laboratory::panel::{PanelClock, PanelTallies};
+        use crate::common::laboratory::sample_table::ShardPanel;
 
         let unwritten = panel_tables(PanelClock::Unwritten, halts());
         let [alone] = unwritten.shards() else {
@@ -4112,24 +4157,27 @@ mod tests {
                 panic!("one shard")
             };
             assert!(matches!(shard.panel(), ShardPanel::Written { .. }));
-            assert!(shard.tallies().panel_rows() > 0);
+            assert!(panel_tallies(shard).0 > 0);
             assert_eq!(
                 (shard.sample(), shard.horizons()),
                 (alone.sample(), alone.horizons()),
                 "a {seconds}-second panel moved the sample"
             );
             assert_eq!(
-                shard.tallies().clone().with_panel(0, []),
+                shard.tallies().clone().with_panel(PanelTallies::Unwritten),
                 alone.tallies().clone()
             );
         }
     }
 
-    /// Every traded member is read at each of the 779 instants of a 30-second clock or tallied by cause: BBB unquoted
-    /// before 100 s and paused through 241 s, both outside the entry window at the last instant, and each row labeled.
+    /// Every traded member is read at each of the 779 instants of a 30-second clock or tallied by cause: AAA with no
+    /// touch at 421 s, 451 s and 481 s, BBB unquoted before 100 s and paused through 241 s (tallied as halted though its
+    /// quote is one-sided), both outside the entry window at the last instant, no row without a touch, and each row
+    /// labeled once at each horizon.
     #[test]
     fn test_the_panel_reads_every_member_at_each_instant_or_tallies_why_not() {
-        use crate::common::laboratory::sample_table::{PanelRefusal, ShardPanel};
+        use crate::common::laboratory::panel::PanelRefusal;
+        use crate::common::laboratory::sample_table::ShardPanel;
 
         let tables = panel_tables(every(30), halts());
         let [shard] = tables.shards() else {
@@ -4146,7 +4194,9 @@ mod tests {
         };
         let mut expected = BTreeSet::new();
         for multiple in 1..779 {
-            expected.insert(("AAA".to_string(), at(multiple)));
+            if !(14..=16).contains(&multiple) {
+                expected.insert(("AAA".to_string(), at(multiple)));
+            }
             if multiple >= 4 && !(7..=8).contains(&multiple) {
                 expected.insert(("BBB".to_string(), at(multiple)));
             }
@@ -4155,29 +4205,46 @@ mod tests {
         let keys: BTreeSet<(String, i64)> = read.iter().map(|(key, _)| key.clone()).collect();
         assert_eq!(keys.len(), read.len(), "a key repeats");
         assert_eq!(keys, expected);
-        assert_eq!(shard.tallies().panel_rows(), 1_551);
+        let (panel_rows, panel_refused) = panel_tallies(shard);
+        assert_eq!(panel_rows, 1_548);
         assert_eq!(
-            shard.tallies().panel_refused(),
+            panel_refused,
             [
                 (PanelRefusal::Unquoted, 3),
+                (PanelRefusal::InvalidQuote, 3),
                 (PanelRefusal::Halted, 2),
                 (PanelRefusal::OutsideEntryWindow, 2),
             ]
         );
-        let total: u64 = shard.tallies().panel_rows()
-            + shard
-                .tallies()
-                .panel_refused()
-                .iter()
-                .map(|(_, count)| count)
-                .sum::<u64>();
+        let total: u64 = panel_rows + panel_refused.iter().map(|(_, count)| count).sum::<u64>();
         assert_eq!(total, 2 * 779);
+        assert_eq!(read.len(), 1_548);
+        assert_eq!(
+            read.iter()
+                .filter(|(_, values)| values.contains(&"screen_bid_ticks=null".to_string()))
+                .count(),
+            0
+        );
         let labeled = parquet_rows(horizons);
-        let labeled_keys: BTreeSet<(String, i64)> =
-            labeled.iter().map(|(key, _)| key.clone()).collect();
-        assert_eq!(labeled_keys, expected);
-        // One 30-second label and one close label per row.
-        assert_eq!(labeled.len(), 2 * 1_551);
+        let horizon = |values: &[String]| {
+            values
+                .iter()
+                .find_map(|value| value.strip_prefix("horizon="))
+                .unwrap()
+                .to_string()
+        };
+        let labeled_keys: BTreeSet<(String, i64, String)> = labeled
+            .iter()
+            .map(|((ticker, at), values)| (ticker.clone(), *at, horizon(values)))
+            .collect();
+        assert_eq!(labeled.len(), labeled_keys.len(), "a label repeats");
+        let expected_labels: BTreeSet<(String, i64, String)> = expected
+            .iter()
+            .flat_map(|(ticker, at)| {
+                ["seconds_30", "close"].map(|horizon| (ticker.clone(), *at, horizon.to_string()))
+            })
+            .collect();
+        assert_eq!(labeled_keys, expected_labels);
         let first = read
             .iter()
             .find(|(key, _)| *key == ("AAA".to_string(), at(1)))
@@ -4190,12 +4257,13 @@ mod tests {
         );
     }
 
-    /// Under the quote-gap rule a name silent past the gap is refused as silent, apart from a condition's halt, and
-    /// every member-instant is still a row or a refusal.
+    /// Under a 60-second quote-gap rule a name with no firm quote or print for the gap is refused as silent, apart from
+    /// a condition's halt: AAA 770 times (91 s, 121 s, 211 s to 271 s, 361 s to 481 s under its one-sided quote, and
+    /// every instant from 571 s) and BBB 769 (181 s and every instant from 331 s), leaving AAA 8 rows and BBB 4.
     #[test]
     fn test_a_silent_member_is_refused_apart_from_a_halted_one() {
         use crate::common::fold::halt::HaltSpan;
-        use crate::common::laboratory::sample_table::PanelRefusal;
+        use crate::common::laboratory::panel::PanelRefusal;
 
         let tables = panel_tables(
             every(30),
@@ -4204,16 +4272,79 @@ mod tests {
         let [shard] = tables.shards() else {
             panic!("one shard")
         };
-        let refused: BTreeMap<PanelRefusal, u64> =
-            shard.tallies().panel_refused().iter().copied().collect();
-        assert!(
-            refused
-                .get(&PanelRefusal::Silent)
-                .is_some_and(|count| *count > 700)
+        let (panel_rows, panel_refused) = panel_tallies(shard);
+        assert_eq!(panel_rows, 12);
+        assert_eq!(
+            panel_refused,
+            [
+                (PanelRefusal::Unquoted, 3),
+                (PanelRefusal::Halted, 2),
+                (PanelRefusal::Silent, 1_539),
+                (PanelRefusal::OutsideEntryWindow, 2),
+            ]
         );
         assert_eq!(
-            shard.tallies().panel_rows() + refused.values().sum::<u64>(),
+            panel_rows + panel_refused.iter().map(|(_, count)| count).sum::<u64>(),
             2 * 779
+        );
+    }
+
+    /// A clock at the last read with an instant of a one-second panel on it reads that instant before the panel's
+    /// labeler sees the clock and closes, so the walk finishes and writes the row there rather than refusing it.
+    #[test]
+    fn test_a_clock_on_a_panel_instant_reads_the_instant_before_the_close() {
+        use crate::common::laboratory::panel::PanelClock;
+        use crate::laboratory::walk::write::PanelWriter;
+
+        let trading = session();
+        let close = trading.hours().1;
+        let last = close - TimeDelta::seconds(1);
+        let tape = SessionTape::from_events(vec![
+            quote("SPY", 0, 50_000, 50_002, 100),
+            quote("AAA", 0, 1_000, 1_002, 100),
+            print("AAA", 5, 1_000, 100),
+            FoldEvent::Clock(last),
+            FoldEvent::Clock(close),
+        ])
+        .unwrap();
+        let point_in_time = PointInTime::new(
+            ReadDelay::from_milliseconds(0),
+            EntryWindow::new(0, 0),
+            Horizon::Close,
+            KnownAtSource::SipStamp,
+        );
+        let sample_design = SampleDesign::new(
+            SampleSeed::new(3),
+            SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
+            InclusionRate::ALL,
+        );
+        let mut sample = SampleWriter::new(&[], Vec::new()).unwrap();
+        let mut labels = new_label_writer();
+        let mut walk = Walk::of_tape(
+            &trading,
+            &tape,
+            point_in_time,
+            members_of(&trading, &["AAA"], market_set(&["AAA"])),
+            &ForwardHorizons::default(),
+            RestingWindow::default(),
+            &[],
+            &sample_design,
+            halts(),
+        )
+        .unwrap()
+        .paneled(
+            PanelClock::Every {
+                seconds: NonZeroU32::MIN,
+            },
+            PanelWriter::new(&[], Vec::new()).unwrap(),
+            new_label_writer(),
+        );
+        walk.step(tape.events(), &mut sample, &mut labels).unwrap();
+        let (_, panel) = walk.finish_paneled(&mut sample, &mut labels).unwrap();
+        let rows = parquet_rows(&panel.rows.0);
+        assert_eq!(
+            rows.last().map(|(key, _)| key.clone()),
+            Some(("AAA".to_string(), 1_772_485_199_000_000_000))
         );
     }
 
@@ -4239,10 +4370,10 @@ mod tests {
                 row_digest(horizons),
             ],
             [
-                "1d5f631be757d303f5a0deef441fb44b3e23dfd58d979c7781fe0bc3c11853b2",
-                "289173538bf9ff55768294c5561d36aae0cf78a80c536c152d3b178e2e9e0073",
-                "73ba179d73d046e0b5e1d35c2ad8fdfc92e39af7d67355659369fe495e2354df",
-                "9699f979b2283eb6d76dba38c463d8cf2dc6d249b86d77fb0b99e7d325029d28",
+                "c941e8d129cbaecc45841d3ecf86852bae8542a110ec0d79c4d92f457d1a83dd",
+                "7950ad9a83eeb4db488f699559aee8f2314e2c149d44fc6d8c79b94b95cdf468",
+                "1544941ee8296609d000b3844635cfd08da7af1ecfe7a6273bc23ee3d97e16cc",
+                "6a5edcc8de6bdfbfcbc24bfa677aaf7b4207875306769cdedf6bbb4894573efa",
             ]
         );
     }
