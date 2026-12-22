@@ -325,6 +325,7 @@ fn cost_record(observation: Observation) -> Option<CostRecord> {
         | Observation::BookFlattened(_)
         | Observation::ViabilityRead(_)
         | Observation::DriftRead(_)
+        | Observation::DriftFollowed(_)
         | Observation::ReadsTallied(_)
         | Observation::HorizonsHeld(_)
         | Observation::ViabilityTallied(_)

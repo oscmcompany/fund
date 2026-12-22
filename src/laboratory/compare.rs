@@ -980,6 +980,7 @@ pub(crate) mod tests {
                         | Observation::OrderClosed(_)
                         | Observation::MarkoutRead(_)
                         | Observation::DriftRead(_)
+                        | Observation::DriftFollowed(_)
                         | Observation::EquityObserved(_)
                         | Observation::CapitalFlowsRead(_)
                         | Observation::LedgerFolded(_)

@@ -375,6 +375,7 @@ pub fn session_arrival_lag(lines: &[ReadLine]) -> ArrivalLag {
         | Observation::ViabilityTallied(_)
         | Observation::MarkoutRead(_)
         | Observation::DriftRead(_)
+        | Observation::DriftFollowed(_)
         | Observation::SessionClosed(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)

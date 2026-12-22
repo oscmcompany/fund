@@ -128,6 +128,7 @@ fn test_every_view_in_views_sql_is_checked() {
         ("experiments", Answer::Rows(1)),
         ("verdicts", Answer::Rows(0)),
         ("drift", Answer::Rows(0)),
+        ("drift_followed", Answer::Rows(0)),
         ("relaxations", Answer::Rows(0)),
         ("couplings", Answer::Rows(0)),
         ("net_exposure", Answer::Rows(0)),
@@ -170,6 +171,7 @@ fn test_every_view_in_views_sql_is_checked() {
             "borrow_flags",
             "journal",
             "drift",
+            "drift_followed",
             "relaxations",
             "couplings",
             "net_exposure",
@@ -268,6 +270,10 @@ fn test_an_optional_view_passes_empty_or_read_but_fails_when_broken() {
     );
     assert!(
         output.contains("drift: optional, nothing written\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("drift_followed: optional, nothing written\n"),
         "{output}"
     );
     let mut answers = bars(Answer::Rows(5), Answer::Rows(7));
@@ -399,7 +405,7 @@ fn test_every_view_ends_on_its_first_line_ending_in_a_semicolon() {
         );
         ended.push(view);
     }
-    assert_eq!(ended.len(), 40, "{ended:?}");
+    assert_eq!(ended.len(), 41, "{ended:?}");
 }
 
 /// Each `(bucket, series)` the views of `views.sql` pass to the `sessions`, `snapshots` and `preferred` macros, in file
@@ -486,9 +492,9 @@ fn test_every_series_views_sql_reads_is_a_key_series() {
     }
     let called = macro_series();
     // 12 bar and 7 reference series views, the six neutral views' two reads each, `journal`, `drift`,
-    // `relaxations`, `couplings`' two reads, `net_exposure`'s two reads, `logs`, `experiments`, `verdicts`,
-    // `bar_seam`'s two reads, and the five bookkeeping views' one each.
-    assert_eq!(called.len(), 48, "{called:?}");
+    // `drift_followed`, `relaxations`, `couplings`' two reads, `net_exposure`'s two reads, `logs`, `experiments`,
+    // `verdicts`, `bar_seam`'s two reads, and the five bookkeeping views' one each.
+    assert_eq!(called.len(), 49, "{called:?}");
     for (bucket, series) in &called {
         let expected_bucket = if series.starts_with("records/") {
             "profile_bucket"

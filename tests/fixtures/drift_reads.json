@@ -1,10 +1,23 @@
 [
   {
+    "model": {
+      "key": {
+        "name": "short_ridge",
+        "version": 1
+      },
+      "kind": "keyed"
+    },
     "session": "2026-11-02",
     "tally": {
       "edge": "2000000000000",
       "marked": 1,
       "markout": "1500000000000",
+      "moments": {
+        "edge_squared": "4000000000000000000000000",
+        "markout_edge": "3000000000000000000000000",
+        "markout_squared": "2250000000000000000000000",
+        "state": "exact"
+      },
       "priced": "500000000000",
       "unmarked": {
         "ended": 0,
@@ -18,11 +31,24 @@
     "valued": null
   },
   {
+    "model": {
+      "key": {
+        "name": "short_ridge",
+        "version": 1
+      },
+      "kind": "keyed"
+    },
     "session": "2026-11-02",
     "tally": {
       "edge": "2000000000000",
       "marked": 1,
       "markout": "1500000000000",
+      "moments": {
+        "edge_squared": "4000000000000000000000000",
+        "markout_edge": "3000000000000000000000000",
+        "markout_squared": "2250000000000000000000000",
+        "state": "exact"
+      },
       "priced": "500000000000",
       "unmarked": {
         "ended": 0,
@@ -41,11 +67,20 @@
     }
   },
   {
+    "model": {
+      "kind": "unforecast"
+    },
     "session": "2026-11-03",
     "tally": {
       "edge": "0",
       "marked": 0,
       "markout": "0",
+      "moments": {
+        "edge_squared": "0",
+        "markout_edge": "0",
+        "markout_squared": "0",
+        "state": "exact"
+      },
       "priced": "0",
       "unmarked": {
         "ended": 0,
@@ -62,5 +97,36 @@
       },
       "net": "-1000000000000"
     }
+  },
+  {
+    "model": {
+      "key": {
+        "name": "short_ridge",
+        "version": 1
+      },
+      "kind": "keyed"
+    },
+    "session": "2026-11-04",
+    "tally": {
+      "edge": "1000000000000",
+      "marked": 3,
+      "markout": "600000000000",
+      "moments": {
+        "edge_squared": "380000000000000000000000",
+        "markout_edge": "250000000000000000000000",
+        "markout_squared": "180000000000000000000000",
+        "state": "exact"
+      },
+      "priced": "200000000000",
+      "unmarked": {
+        "ended": 0,
+        "missed": 0,
+        "unjournaled": 0,
+        "unquoted": 0,
+        "unrealized": 0
+      }
+    },
+    "unread": 0,
+    "valued": null
   }
 ]

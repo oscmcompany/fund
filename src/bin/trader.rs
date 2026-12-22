@@ -22,7 +22,10 @@ use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::RefitRefusal;
 use fund::common::couplings::{CouplingsFit, CouplingsRule, CouplingsSource};
-use fund::common::drift::drift;
+use fund::common::drift::{
+    DriftFollowReading, DriftFollowed, DriftFollower, DriftModel, DriftUnkeyed, IntervalWidth,
+    drift,
+};
 use fund::common::energy::IndexSharpe;
 use fund::common::fold::arrival::{
     ArrivalBounds, ArrivalLag, fold_prior_arrival_lag, prior_sessions, session_arrival_lag,
@@ -747,6 +750,16 @@ async fn trade(
         journal,
     )
     .await;
+    journal_drift_followed(
+        today,
+        DriftModel::of_models(playbook.forecast_models()),
+        &shipped,
+        journal,
+        async |journal, shipped, session| {
+            session_journal(profile, Host::Trader, journal, shipped, session).await
+        },
+    )
+    .await;
     // The stream opens before the open so a pause a name carries into the session reaches the fold, and from the open
     // the tape counts it down until it first subscribes, so a run started late reads back what it missed.
     let tape = Arc::new(StreamedTape::new(open));
@@ -907,6 +920,7 @@ async fn trade(
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
     journal_drift(
         today,
+        DriftModel::of_models(playbook.forecast_models()),
         journal,
         shipped_sessions(profile, Host::Trader).await,
         async |journal, shipped, session| {
@@ -1060,11 +1074,125 @@ async fn carry(
     }
 }
 
+/// Folds prior sessions' `drift_read` records for the playbook's forecast model at boot and journals the result as
+/// `drift_followed`; an unkeyed playbook, failed listing, unread prior journal, or refused write is logged and never
+/// fails the run, since drift gates nothing yet.
+async fn journal_drift_followed(
+    today: SessionDate,
+    model: DriftModel,
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    journal: &mut Journal,
+    read: impl AsyncFn(
+        &Journal,
+        &BTreeSet<SessionDate>,
+        SessionDate,
+    ) -> Result<SessionLines, SessionJournalRefusal>,
+) {
+    let followed = read_drift_followed(today, model, shipped, journal, read).await;
+    match followed.reading() {
+        DriftFollowReading::Followed {
+            model,
+            sessions,
+            ratio,
+            ..
+        } => tracing::info!(
+            model = %model.name(),
+            version = model.version().get(),
+            sessions = sessions.len(),
+            ?ratio,
+            "Drift followed"
+        ),
+        DriftFollowReading::Unkeyed { cause } => {
+            tracing::info!(
+                ?cause,
+                "Drift not followed: playbook has no single forecast model"
+            );
+        }
+        DriftFollowReading::SessionsUnlisted { model, cause } => {
+            tracing::warn!(
+                model = %model.name(),
+                version = model.version().get(),
+                %cause,
+                "Drift not followed: prior journals were not listed"
+            );
+        }
+        DriftFollowReading::JournalUnread {
+            model,
+            session,
+            cause,
+        } => {
+            tracing::warn!(
+                model = %model.name(),
+                version = model.version().get(),
+                %session,
+                %cause,
+                "Drift not followed: a prior session journal did not read"
+            );
+        }
+    }
+    if let Err(error) = journal.append(Utc::now(), Observation::DriftFollowed(Box::new(followed))) {
+        tracing::error!(%error, "Followed drift was not journaled");
+    }
+}
+
+/// Reads every prior session journal (and today's, in case a prior session's close was kept past Eastern midnight)
+/// and folds `drift_read` tallies for `model` into a boot `DriftFollowed` record.
+async fn read_drift_followed(
+    today: SessionDate,
+    model: DriftModel,
+    shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    journal: &Journal,
+    read: impl AsyncFn(
+        &Journal,
+        &BTreeSet<SessionDate>,
+        SessionDate,
+    ) -> Result<SessionLines, SessionJournalRefusal>,
+) -> DriftFollowed {
+    let key = match model {
+        DriftModel::Keyed { key } => key,
+        DriftModel::Unforecast => {
+            return DriftFollowed::unkeyed(today, DriftUnkeyed::Unforecast);
+        }
+        DriftModel::Multiple { models } => {
+            return DriftFollowed::unkeyed(today, DriftUnkeyed::Multiple { models });
+        }
+    };
+    let shipped = match shipped {
+        Ok(shipped) => shipped,
+        Err(error) => {
+            return DriftFollowed::sessions_unlisted(today, key, error.to_string());
+        }
+    };
+    let local = match journal.sessions() {
+        Ok(local) => local,
+        Err(error) => {
+            return DriftFollowed::sessions_unlisted(today, key, error.to_string());
+        }
+    };
+    let candidate_sessions: BTreeSet<SessionDate> = local
+        .into_iter()
+        .chain(shipped.iter().copied())
+        .filter(|session| *session <= today)
+        .collect();
+    let mut follower = DriftFollower::new(today, key.clone());
+    for session in candidate_sessions {
+        let lines = match read(journal, shipped, session).await {
+            Ok(lines) => lines,
+            Err(error) => {
+                return DriftFollowed::journal_unread(today, key, session, error.to_string());
+            }
+        };
+        follower.read_lines(&lines.lines());
+    }
+    follower.finish(IntervalWidth::DEFAULT)
+}
+
 /// Journals the session's drift read once every markout is in, from its journal as `read` merges this host's with the
 /// copies `shipped` lists, so a replaced host reads the earlier runs' entries too; a listing that failed, an unread
 /// journal or a refused write is logged, and the next run's end reads the session again.
 async fn journal_drift(
     today: SessionDate,
+    model: DriftModel,
     journal: &mut Journal,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
     read: impl AsyncFn(
@@ -1087,7 +1215,7 @@ async fn journal_drift(
             return;
         }
     };
-    let read = drift(today, &lines);
+    let read = drift(today, model, &lines);
     if let Err(error) = journal.append(Utc::now(), Observation::DriftRead(read)) {
         tracing::error!(%error, "Drift read was not journaled");
     }
@@ -2885,6 +3013,7 @@ mod tests {
         );
         journal_drift(
             today,
+            DriftModel::Unforecast,
             &mut journal,
             Ok(BTreeSet::from([today])),
             async |journal, listed, today| merged(journal, listed, today, &shipped).await,
@@ -2904,5 +3033,166 @@ mod tests {
         std::fs::remove_dir_all(&directory).ok();
         assert_eq!(drifted.len(), 1);
         assert_eq!(drifted[0]["unread"], serde_json::json!(1));
+        assert_eq!(
+            drifted[0]["model"],
+            serde_json::json!({"kind": "unforecast"})
+        );
+    }
+
+    /// Boot drift follow folds shipped prior sessions under the playbook's model key and journals `drift_followed`,
+    /// skips reading any session when the playbook is unkeyed, and journals its cause when listing or reading fails.
+    #[tokio::test]
+    async fn test_boot_drift_follow_journals_folded_unkeyed_and_refused_outcomes() {
+        use fund::common::learning::registry::{ModelKey, ModelName};
+        use std::num::NonZeroU32;
+
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-follow-{}", uuid::Uuid::new_v4()));
+        let mut journal = Journal::open(
+            &directory,
+            fund::common::journal::RunId::new(uuid::Uuid::from_u128(9)),
+        )
+        .unwrap();
+        let today = session(8);
+        let key = ModelKey::new(ModelName::new("short_ridge").unwrap(), NonZeroU32::MIN);
+        let other = ModelKey::new(
+            ModelName::new("short_ridge").unwrap(),
+            NonZeroU32::new(2).unwrap(),
+        );
+        let session_four_past_midnight = run_line(
+            4,
+            1,
+            "2026-10-08T04:05:00Z",
+            Observation::DriftRead(drift(
+                session(4),
+                DriftModel::Keyed { key: key.clone() },
+                &[],
+            )),
+        );
+        let session_eight_today = run_line(
+            5,
+            1,
+            "2026-10-08T15:00:00Z",
+            Observation::DriftRead(drift(today, DriftModel::Keyed { key: key.clone() }, &[])),
+        );
+        let session_five = run_line(
+            1,
+            1,
+            "2026-10-05T20:05:00Z",
+            Observation::DriftRead(drift(
+                session(5),
+                DriftModel::Keyed { key: key.clone() },
+                &[],
+            )),
+        );
+        let session_six = run_line(
+            2,
+            1,
+            "2026-10-06T20:05:00Z",
+            Observation::DriftRead(drift(
+                session(6),
+                DriftModel::Keyed { key: other.clone() },
+                &[],
+            )),
+        );
+        let session_seven = run_line(
+            3,
+            1,
+            "2026-10-07T20:05:00Z",
+            Observation::DriftRead(drift(session(7), DriftModel::Unforecast, &[])),
+        );
+        let prior = BTreeMap::from([
+            (session(5), vec![session_five]),
+            (session(6), vec![session_six]),
+            (session(7), vec![session_seven]),
+            (today, vec![session_four_past_midnight, session_eight_today]),
+        ]);
+        let shipped = Ok(BTreeSet::from([
+            session(5),
+            session(6),
+            session(7),
+            today,
+            session(9),
+        ]));
+        journal_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            &mut journal,
+            async |_, _, day| {
+                assert!(day <= today, "future session {day} should not be read");
+                Ok(SessionLines::of(Vec::new(), prior.get(&day).cloned()))
+            },
+        )
+        .await;
+        journal_drift_followed(
+            today,
+            DriftModel::Unforecast,
+            &shipped,
+            &mut journal,
+            async |_, _, day| panic!("unkeyed playbook should not read session {day}"),
+        )
+        .await;
+        journal_drift_followed(
+            today,
+            DriftModel::Multiple {
+                models: BTreeSet::from([key.clone(), other]),
+            },
+            &shipped,
+            &mut journal,
+            async |_, _, day| panic!("multi-model playbook should not read session {day}"),
+        )
+        .await;
+        let unlisted = Err(BucketError::List {
+            series: SeriesPrefix::journals(Host::Trader),
+            reason: "throttled".to_string(),
+        });
+        journal_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &unlisted,
+            &mut journal,
+            async |_, _, _| panic!("failed listing should not read any session"),
+        )
+        .await;
+        journal_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            &mut journal,
+            async |_, _, day| Err(SessionJournalRefusal::ListedButGone { session: day }),
+        )
+        .await;
+
+        let records: Vec<serde_json::Value> = journal
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .flat_map(|session| journal.session_lines(session).unwrap())
+            .filter_map(|line| match line {
+                ReadLine::Read(line) if line.event_type() == "drift_followed" => {
+                    Some(line.payload().clone())
+                }
+                ReadLine::Read(_) | ReadLine::Unreadable { .. } => None,
+            })
+            .collect();
+        std::fs::remove_dir_all(&directory).ok();
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0]["reading"]["reading"], "followed");
+        assert_eq!(
+            records[0]["reading"]["sessions"],
+            serde_json::json!(["2026-10-04", "2026-10-05"])
+        );
+        assert_eq!(
+            records[0]["reading"]["skipped"],
+            serde_json::json!({"other_model": 1, "unforecast": 1})
+        );
+        assert_eq!(records[1]["reading"]["reading"], "unkeyed");
+        assert_eq!(records[1]["reading"]["cause"]["kind"], "unforecast");
+        assert_eq!(records[2]["reading"]["reading"], "unkeyed");
+        assert_eq!(records[2]["reading"]["cause"]["kind"], "multiple");
+        assert_eq!(records[3]["reading"]["reading"], "sessions_unlisted");
+        assert_eq!(records[4]["reading"]["reading"], "journal_unread");
+        assert_eq!(records[4]["reading"]["session"], "2026-10-05");
     }
 }

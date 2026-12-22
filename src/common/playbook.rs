@@ -19,7 +19,7 @@ use crate::common::fold::timing::{ForecastTiming, Horizon, ReadDelay};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::registry::{
-    Digest, Manifest, Model, ModelName, ModelPin, TrainedUnder, TrainingRefusal,
+    Digest, Manifest, Model, ModelKey, ModelName, ModelPin, TrainedUnder, TrainingRefusal,
 };
 use crate::common::learning::ridge::Ridge;
 use crate::common::market::state::MarketState;
@@ -480,6 +480,21 @@ impl Playbook {
             .iter()
             .filter_map(|entry| match &entry.choice {
                 Choice::Forecast(forecast) => Some((forecast.model.clone(), forecast.scorer)),
+                Choice::Flat | Choice::Noise { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The distinct pinned models read by forecast entries, ignoring unused pins.
+    pub fn forecast_models(&self) -> BTreeSet<ModelKey> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.choice {
+                Choice::Forecast(forecast) => self
+                    .models
+                    .iter()
+                    .find(|pin| pin.key().name() == &forecast.model)
+                    .map(|pin| pin.key().clone()),
                 Choice::Flat | Choice::Noise { .. } => None,
             })
             .collect()
@@ -1892,6 +1907,41 @@ note = "Exercise the afternoon on paper"
             playbook
                 .play(&universe(), &BTreeMap::new(), Some(Paper::attested()))
                 .is_ok()
+        );
+    }
+
+    /// Forecast models return the distinct pinned keys read by forecast entries, omitting unused pins and empty for
+    /// flat or noise playbooks.
+    #[test]
+    fn test_forecast_models_lists_only_pinned_models_read_by_forecast_entries() {
+        assert!(
+            Playbook::parse(TWO_ENTRIES)
+                .unwrap()
+                .forecast_models()
+                .is_empty()
+        );
+        let single = format!(
+            "{}{}{}",
+            written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", FORECAST)]),
+            pin("short_ridge"),
+            pin("unused_model"),
+        );
+        let short_key = ModelKey::new(ModelName::new("short_ridge").unwrap(), NonZeroU32::MIN);
+        assert_eq!(
+            Playbook::parse(&single).unwrap().forecast_models(),
+            BTreeSet::from([short_key.clone()])
+        );
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let both = format!(
+            "{}{}{}",
+            written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", long)]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        let long_key = ModelKey::new(ModelName::new("long_ridge").unwrap(), NonZeroU32::MIN);
+        assert_eq!(
+            Playbook::parse(&both).unwrap().forecast_models(),
+            BTreeSet::from([long_key, short_key])
         );
     }
 
