@@ -773,14 +773,19 @@ impl CovarianceModel {
     }
 
     /// The mean share of each measured name's variance the market and industry factors carry, over the names that file
-    /// an industry, so a name read against the market alone never moves the null the couplings clear.
+    /// an industry, so a name read against the market alone never moves the null the couplings clear; over every
+    /// measured name when none files one, since a fit measures at least one.
     pub fn explained(&self) -> f64 {
-        mean(
-            self.loadings
-                .values()
-                .filter(|loading| loading.industry.is_some())
-                .map(|loading| loading.explained),
-        )
+        let filed: Vec<f64> = self
+            .loadings
+            .values()
+            .filter(|loading| loading.industry.is_some())
+            .map(|loading| loading.explained)
+            .collect();
+        match filed.is_empty() {
+            true => mean(self.loadings.values().map(|loading| loading.explained)),
+            false => mean(filed.into_iter()),
+        }
     }
 
     /// The covariance of two priced names' returns.
@@ -1502,6 +1507,22 @@ mod tests {
         }
         assert_eq!(with.factors, alone.factors);
         assert_eq!(with.explained(), alone.explained());
+    }
+
+    /// A fit of names that file no industry reads its explained share over all of them, the market's alone, rather
+    /// than a mean over no name.
+    #[test]
+    fn test_a_fit_with_no_filed_name_reads_its_market_share() {
+        let (periods, _) = dispersed(120, true);
+        let model = CovarianceModel::fit(&periods, |_, _| None, at(1_000)).unwrap();
+        let shares: Vec<f64> = model
+            .loadings
+            .values()
+            .map(|loading| loading.explained)
+            .collect();
+        assert_eq!(shares.len(), 5);
+        assert!(model.explained() > 0.1, "{shares:?}");
+        assert_eq!(model.explained(), mean(shares.into_iter()));
     }
 
     /// A model journaled before names without an industry were fitted, in the shape the trader wrote then, reads back
