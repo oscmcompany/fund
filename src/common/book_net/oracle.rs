@@ -15,7 +15,7 @@ use crate::common::energy::{
     Couplings, Energy, Field, HorizonScale, RiskPrice, SharpeHundredths, Term,
 };
 use crate::common::laboratory::estimate::{Control, Treatment};
-use crate::common::laboratory::recovery::{Attempt, Direction, Recovery, Shortfall};
+use crate::common::laboratory::recovery::{Attempt, Direction, Recovery};
 use crate::common::laboratory::series::Series;
 use crate::common::learning::boosting::Penalty;
 use crate::common::learning::loss::Loss;
@@ -36,6 +36,7 @@ const PLANTED: usize = 4;
 const INSTANTS: usize = 60;
 const FIT_SESSIONS: usize = 16;
 const READ_SESSIONS: usize = 16;
+const STATED_SESSIONS: usize = 512;
 const EQUITY_DOLLARS: i128 = 2_000_000;
 const PRICE_TICKS: i64 = 10_000_000;
 /// The index's and each name's own deviation over the horizon, and the planted edge per unit of the feature.
@@ -89,9 +90,10 @@ fn symbol(index: usize) -> Symbol {
     Symbol::new(&format!("N{}", char::from(b'A' + index as u8))).unwrap()
 }
 
-/// Betas averaging one, so the index's move nets out of the names' on average.
+/// Every name moves one for one with the index, so the net move, the raw less the index's, is each name's residual
+/// and an index-tracking feature carries nothing about it under any weighting of the names.
 fn betas() -> [f64; NAMES] {
-    std::array::from_fn(|index| 0.65 + 0.1 * index as f64)
+    [1.0; NAMES]
 }
 
 /// The one-day covariance the names are drawn under, `index variance x beta beta' + residual variance`.
@@ -290,8 +292,12 @@ fn fitted(covariance: &Covariance, sessions: &[Vec<Instant>], label: Label) -> R
     Ridge::fit_coupled(&coupled, NonZeroUsize::MIN, penalty).unwrap()
 }
 
-/// Each read session's net in basis points of equity, from the book `ridge`'s field solves to at every instant.
-fn net_per_session(covariance: &Covariance, ridge: &Ridge, sessions: &[Vec<Instant>]) -> Series {
+/// Each read session's net in basis points of equity, from the book `field`'s forecasts solve to at every instant.
+fn net_per_session(
+    covariance: &Covariance,
+    field: impl Fn(&Instant) -> [f64; NAMES],
+    sessions: &[Vec<Instant>],
+) -> Series {
     let risk = PricedRisk::of(covariance, risk_price(), HorizonScale::day());
     let closes: BTreeMap<Symbol, Price> = (0..NAMES)
         .map(|name| (symbol(name), price(&symbol(name)).unwrap()))
@@ -305,7 +311,7 @@ fn net_per_session(covariance: &Covariance, ridge: &Ridge, sessions: &[Vec<Insta
         let net: f64 = instants
             .iter()
             .map(|instant| {
-                let (_, solution) = solved(covariance, &forecasts(ridge, instant));
+                let (_, solution) = solved(covariance, &field(instant));
                 BookNet::of(
                     solution.target(),
                     &flat,
@@ -324,26 +330,49 @@ fn net_per_session(covariance: &Covariance, ridge: &Ridge, sessions: &[Vec<Insta
     .unwrap()
 }
 
-/// The net per session in basis points a book under the planted field earns: at each instant the ground state is
-/// `couplings^-1 field / (2 x risk price)`, so it expects `edge^2 x trace` of the planted names' block of the inverse
-/// couplings over twice the risk price per dollar, the features being independent with unit variance.
-fn stated(covariance: &Covariance) -> f64 {
+/// The net per session in basis points a book under the planted field itself earns through the same solve, its mean
+/// and standard error over `STATED_SESSIONS`; each name's room lies on its forecast's side, so it is no analytic trace.
+fn stated(covariance: &Covariance) -> (f64, f64) {
+    let planted = panel(101, STATED_SESSIONS, Planting::Residual { edge: EDGE });
+    let known = net_per_session(
+        covariance,
+        |instant| instant.features.map(|feature| EDGE * feature),
+        &planted,
+    );
+    let readings: Vec<f64> = known.readings().values().flatten().copied().collect();
+    let count = readings.len() as f64;
+    let mean = readings.iter().sum::<f64>() / count;
+    let variance = readings
+        .iter()
+        .map(|reading| (reading - mean).powi(2))
+        .sum::<f64>()
+        / (count - 1.0);
+    (mean, (variance / count).sqrt())
+}
+
+/// An unconstrained planted book's expected net per session holding the planted names alone and every name: the ground
+/// state is `couplings^-1 field / (2 x risk price)`, expecting `edge^2 x trace` of the set's inverse couplings over
+/// twice the risk price per dollar; the sign-constrained book earns at most the second, the first only a reference.
+fn traces(covariance: &Covariance) -> (f64, f64) {
     let risk = PricedRisk::of(covariance, risk_price(), HorizonScale::day());
-    let symbols: Vec<Symbol> = (0..NAMES).map(symbol).collect();
-    let factored = Cholesky::of(
-        risk.couplings(&symbols.iter().collect::<Vec<_>>()).unwrap(),
-        NAMES,
-    )
-    .unwrap();
-    let trace: f64 = (0..PLANTED)
-        .map(|name| {
-            let mut unit = vec![0.0; NAMES];
-            unit[name] = 1.0;
-            factored.solve(unit)[name]
-        })
-        .sum();
-    let per_instant = EDGE.powi(2) * trace / (2.0 * risk.per_dollar);
-    10_000.0 * INSTANTS as f64 * per_instant / EQUITY_DOLLARS as f64
+    let expected = |names: usize| {
+        let symbols: Vec<Symbol> = (0..names).map(symbol).collect();
+        let factored = Cholesky::of(
+            risk.couplings(&symbols.iter().collect::<Vec<_>>()).unwrap(),
+            names,
+        )
+        .unwrap();
+        let trace: f64 = (0..PLANTED)
+            .map(|name| {
+                let mut unit = vec![0.0; names];
+                unit[name] = 1.0;
+                factored.solve(unit)[name]
+            })
+            .sum();
+        let per_instant = EDGE.powi(2) * trace / (2.0 * risk.per_dollar);
+        10_000.0 * INSTANTS as f64 * per_instant / EQUITY_DOLLARS as f64
+    };
+    (expected(PLANTED), expected(NAMES))
 }
 
 /// A field fitted to the net move through the solver on a panel planting a residual edge recovers that edge's net per
@@ -354,12 +383,18 @@ fn test_a_field_fitted_through_the_solver_recovers_a_planted_residual_edge() {
     let read = |seed: u64, planting: Planting| {
         let fit = panel(seed, FIT_SESSIONS, planting);
         let read = panel(seed + 1, READ_SESSIONS, planting);
-        net_per_session(&covariance, &fitted(&covariance, &fit, Label::Net), &read)
+        let ridge = fitted(&covariance, &fit, Label::Net);
+        net_per_session(&covariance, |instant| forecasts(&ridge, instant), &read)
     };
     let planted = read(7, Planting::Residual { edge: EDGE });
     let null = read(7, Planting::Residual { edge: 0.0 });
+    let ((stated, error), (planted_only, every_name)) = (stated(&covariance), traces(&covariance));
+    assert!(
+        planted_only - 3.0 * error <= stated && stated <= every_name + 3.0 * error,
+        "{stated} ± {error} against {planted_only} to {every_name}"
+    );
     let recovery = Recovery::new(
-        BasisPoints::new(stated(&covariance)).unwrap(),
+        BasisPoints::new(stated).unwrap(),
         Direction::Rises,
         Attempt::new(NonZeroU32::MIN),
         (PLANTED * INSTANTS * READ_SESSIONS) as u64,
@@ -370,40 +405,19 @@ fn test_a_field_fitted_through_the_solver_recovers_a_planted_residual_edge() {
     assert_eq!(recovery.admits(), Ok(()), "{recovery:?}");
 }
 
-/// A feature that foretells the index's move earns a book fitted to the raw move, which then bets on the market, but
-/// not one fitted to the net move, which reads only what the index does not explain.
+/// A feature that foretells the index's move is learned by a fit to the raw move, at one index deviation per unit, and
+/// not by a fit to the net move, whose coefficient is the noise of a fit with nothing to read; a book's earnings cannot
+/// show this, since even a noise coefficient on a perfect foresight of the index bets on it profitably.
 #[test]
 fn test_a_field_fitted_to_the_net_move_does_not_read_the_index() {
     let covariance = covariance();
-    let read = |planting: Planting, label: Label| {
-        let fit = panel(13, FIT_SESSIONS, planting);
-        let read = panel(14, READ_SESSIONS, planting);
-        net_per_session(&covariance, &fitted(&covariance, &fit, label), &read)
-    };
-    let null = read(Planting::Residual { edge: 0.0 }, Label::Net);
-    let recovered = |label| {
-        let recovery = Recovery::new(
-            BasisPoints::new(stated(&covariance)).unwrap(),
-            Direction::Rises,
-            Attempt::new(NonZeroU32::MIN),
-            (NAMES * INSTANTS * READ_SESSIONS) as u64,
-            Treatment(&read(Planting::Index, label)),
-            Control(&null),
-        )
-        .unwrap();
-        (recovery.admits(), recovery)
-    };
-    let (raw, recovery) = recovered(Label::Raw);
+    let fit = panel(13, FIT_SESSIONS, Planting::Index);
+    let coefficient = |label| fitted(&covariance, &fit, label).coefficients()[0];
+    let (raw, net) = (coefficient(Label::Raw), coefficient(Label::Net));
     assert!(
-        matches!(raw, Ok(()) | Err(Shortfall::Inaccurate { .. })),
-        "{recovery:?}"
+        (raw - INDEX_DEVIATION).abs() < 0.1 * INDEX_DEVIATION,
+        "{raw}"
     );
-    let (net, recovery) = recovered(Label::Net);
-    assert!(
-        matches!(
-            net,
-            Err(Shortfall::WrongDirection { .. } | Shortfall::BelowBar { .. })
-        ),
-        "{recovery:?}"
-    );
+    // The net fit reads 0.05 deviations of noise on this panel, so 0.15 leaves room and stays far below the raw read.
+    assert!(net.abs() < 0.15 * INDEX_DEVIATION, "{net}");
 }

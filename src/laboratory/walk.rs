@@ -4303,6 +4303,110 @@ mod tests {
         );
     }
 
+    /// A Parquet file's batches rewritten by `edit`, under the schema the edit leaves.
+    fn rewritten(
+        bytes: &[u8],
+        edit: impl Fn(arrow_array::RecordBatch) -> Vec<arrow_array::RecordBatch>,
+    ) -> Vec<u8> {
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let batches: Vec<arrow_array::RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+                .unwrap()
+                .build()
+                .unwrap()
+                .flat_map(|batch| edit(batch.unwrap()))
+                .collect();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batches[0].schema(), None).unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
+    /// The reader refuses what the walk never writes: shards reading different features, a read labeled twice at one
+    /// horizon, and a touch that is missing or crossed, a locked one reading.
+    #[test]
+    fn test_the_panel_reader_refuses_what_the_walk_never_writes() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, Int64Array, RecordBatch};
+
+        use crate::common::fold::timing::Horizon;
+        use crate::common::laboratory::sample_table::{SessionTables, ShardPanel, ShardTables};
+        use crate::laboratory::panel::{PanelReadRefusal, panel_instants};
+
+        let tables = panel_tables(every(30), halts());
+        let shard = &tables.shards()[0];
+        let ShardPanel::Written { rows, horizons } = shard.panel() else {
+            panic!("the design writes a panel");
+        };
+        let session = |panels: Vec<(Vec<u8>, Vec<u8>)>| {
+            SessionTables::new(
+                tables.digest().clone(),
+                tables.session(),
+                panels
+                    .into_iter()
+                    .map(|(rows, horizons)| {
+                        ShardTables::new(
+                            shard.sample().to_vec(),
+                            shard.horizons().to_vec(),
+                            ShardPanel::Written { rows, horizons },
+                            shard.tallies().clone(),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let read = |panels| panel_instants(&session(panels), thirty);
+        let unfeatured = rewritten(rows, |batch| {
+            let mut batch = batch;
+            batch.remove_column(batch.num_columns() - 1);
+            vec![batch]
+        });
+        assert!(matches!(
+            read(vec![
+                (rows.clone(), horizons.clone()),
+                (unfeatured, horizons.clone())
+            ]),
+            Err(PanelReadRefusal::Features { shard: 1, .. })
+        ));
+        let twice = rewritten(horizons, |batch| vec![batch.clone(), batch]);
+        assert!(matches!(
+            read(vec![(rows.clone(), twice)]),
+            Err(PanelReadRefusal::Relabeled { shard: 0, .. })
+        ));
+        let touched = |bid: &dyn Fn(i64) -> Option<i64>| {
+            rewritten(rows, |batch| {
+                let schema = batch.schema();
+                let place = schema.index_of("screen_bid_ticks").unwrap();
+                let asks = batch
+                    .column_by_name("screen_ask_ticks")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .clone();
+                let bids: Int64Array = (0..asks.len()).map(|row| bid(asks.value(row))).collect();
+                let mut columns = batch.columns().to_vec();
+                columns[place] = Arc::new(bids);
+                vec![RecordBatch::try_new(schema, columns).unwrap()]
+            })
+        };
+        assert!(read(vec![(touched(&Some), horizons.clone())]).is_ok());
+        for bid in [
+            &(|ask: i64| Some(ask + 1)) as &dyn Fn(i64) -> Option<i64>,
+            &|_| None,
+        ] {
+            assert!(matches!(
+                read(vec![(touched(bid), horizons.clone())]),
+                Err(PanelReadRefusal::Untouched { shard: 0, .. })
+            ));
+        }
+    }
+
     /// The panel reads back as the cross-section at each instant: every written row is either a labeled name at its
     /// instant, carrying its touch, features and the 30-second label's moves exactly as written, or counted by why it
     /// has none: every row at a horizon never written, and at two minutes the last rows exiting past the last read; a

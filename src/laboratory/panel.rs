@@ -145,9 +145,11 @@ pub fn panel_instants(
                     Some((Some(raw), net)) => (*raw, net.ok_or(IndexUnquoted)),
                 };
                 let touch = match (bids.is_null(row), asks.is_null(row)) {
+                    // A locked touch reads, a crossed one does not, as a standing quote is uncrossed.
                     (false, false) => Price::from_ticks(bids.value(row))
                         .ok()
-                        .zip(Price::from_ticks(asks.value(row)).ok()),
+                        .zip(Price::from_ticks(asks.value(row)).ok())
+                        .filter(|(bid, ask)| bid <= ask),
                     (true, _) | (_, true) => None,
                 };
                 let touch = touch.ok_or_else(|| PanelReadRefusal::Untouched {
