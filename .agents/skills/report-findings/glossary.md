@@ -173,6 +173,13 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
 - **Energy** — one number scoring a candidate book given the market: minus its expected edge, plus its risk, plus the
   cost of trading to it; the allocator picks the lowest. **Good:** below the current book's, so the trades improve
   the risk-adjusted score after their cost; a book can score lower while giving up expected net dollars to shed risk.
+- **Solver** — the method that finds the book the energy scores lowest, kept apart from the energy: the energy scores
+  any book and the solver chooses one, either each name at its own lowest (clipping) or sweeps moving one book until
+  it stops (quadratic), then cuts it to the net and gross limits; no solver lists every candidate book.
+- **Assembled and learned energy** — one energy, its fields set by forecasting models graded two ways: assembled, as
+  `energy.rs` builds it today, takes forecasts graded each on its own return error; learned, planned and not built,
+  would grade them by the net of the book the solver builds from them. Either way the models forecast, the energy
+  scores and the solver chooses.
 - **Field** — the pull on one name's holding on its own, from its forecast (or a holding fixed in place), before any
   other name is considered; the cost of reaching it is the transition penalty's, not the field's.
 - **Coupling (spring)** — how holding one name changes the value of holding another: the risk price times their
@@ -221,8 +228,12 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   between names, and the risk term raises it.
 - **Mixing and burn-in** — how quickly a sampler forgets its starting book, and the early draws discarded before it
   has. **Good:** successive draws close to uncorrelated well within the decision's latency budget.
-- **Annealing** — lowering the temperature during sampling so the draws settle into the deepest basin; it helps only
-  an energy with several basins and adds nothing to a quadratic one.
+- **Annealing (cooling)** — sampling first at a high temperature, where draws can climb out of one basin into another,
+  then lowering the temperature step by step so they settle in the deepest; it ends near zero, at one book rather than
+  a spread. It helps only an energy with several basins, as a cap on how many names are held makes (up to one basin
+  per set of names that fits), and adds nothing to a convex one.
+- **Seeded draw** — a pseudo-random draw from a recorded starting number, so the same seed, generator and inputs
+  repeat the same draws; recording it lets a sampler's replay reproduce its live run.
 - **Boltzmann distribution (cloud)** — the probability of each book in proportion to exp(-energy / temperature); seen
   as samples, a cloud around the basin's bottom.
 - **Posterior spread** — how far the chosen book would move as the fields and couplings vary over their own
@@ -235,6 +246,13 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
 - **Clamped and hidden units** — clamped units are observed and fixed during a solve (quotes, fills, the book); hidden
   units are inferred (a regime, a factor loading).
 - **Phase, regime** — a distinct state of the market: the session phase is clamped, a regime would be a hidden unit.
+- **Regime model** — a model of hidden market states: the states, the odds of switching between them, and how the
+  market typically looks in each (in the textbook, a hidden Markov model's transitions and emissions). Fitted to data
+  in which no state is labelled.
+- **Generating from a model (imagined data)** — running a probability model forward to draw examples it finds likely;
+  for a regime model, draw a state, draw conditions typical of it, draw the next state from the switching odds, and
+  repeat. What it generates shows what the model believes; an energy whose negative phase is sampled sets such draws
+  against the data, while a regime model's probabilities sum to one by construction and its fit needs none.
 - **Negative phase** — the training term from the model's own probabilities summing to one: it raises the energy of
   what the model favours but the data does not, balancing the positive phase that lowers the energy of what happened.
   Every likelihood fit of an energy needs it, hidden units or not; a small model computes it exactly, a large one
