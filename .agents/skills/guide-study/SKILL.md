@@ -25,6 +25,9 @@ promoted into the archive.
 - Before believing a result, try to produce it from nothing — permute the labels, shuffle the target, feed the
   pipeline noise, or run it on an input that cannot contain the effect — and confirm the effect disappears;
   whatever it still reports is the machinery's own bias, and every real reading has to clear it
+- Beside declaring a mechanism's primary test through `Study::declare`, name at least one independent side effect
+  that mechanism predicts on another held series or slice before reading the primary result, and read it before
+  journaling a live verdict — a miss kills or narrows the hypothesis just as a failed null does
 - A control must differ from the treatment in exactly one respect, and it must be able to vary — a control
   that cannot fail is not a control
 - When a null is floored or clipped until it reads exactly zero, it can no longer measure an arm's bias, so run the
