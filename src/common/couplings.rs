@@ -652,7 +652,8 @@ impl CouplingsPriced {
 }
 
 /// A decision's couplings as journaled: the names priced and the inputs their risk price, horizon and band derive
-/// from, so a replay rebuilds the energy from them and the run's fit, or why the decision fell back to declared.
+/// from, so a replay at the record's commit rebuilds the energy from them and the run's fit, or why the decision fell
+/// back to declared.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "couplings")]
 pub enum CouplingsReading {

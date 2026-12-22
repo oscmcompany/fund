@@ -12,7 +12,8 @@ use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE, VarianceError}
 use crate::common::decision::clears_reduction;
 use crate::common::fold::timing::Horizon;
 use crate::common::laboratory::sharpe::{
-    DAILY_RETURN_TARGET_HUNDREDTHS, Passive, SESSIONS_PER_YEAR, SHARPE_MARGIN_OVER_INDEX, Sharpe,
+    DAILY_RETURN_TARGET_HUNDREDTHS, Passive, SESSIONS_PER_YEAR,
+    SHARPE_MARGIN_OVER_INDEX_HUNDREDTHS, Sharpe, SharpeUnit,
 };
 use crate::common::market::{MAXIMUM_PRICE_TICKS, Symbol};
 use crate::common::risk::{DollarLimit, DollarLimitRefusal};
@@ -80,9 +81,15 @@ pub enum RiskPriceRefusal {
 }
 
 /// An annualized Sharpe in whole hundredths, as the index's is read and a risk price takes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub struct SharpeHundredths(i64);
+
+impl SharpeUnit for SharpeHundredths {
+    const CASH: Self = Self(0);
+}
 
 impl SharpeHundredths {
     pub fn new(hundredths: i64) -> Self {
@@ -100,15 +107,9 @@ impl RiskPrice {
     /// `k` times the target's has energy `-k m + p k^2 v` at risk price `p`, least at `k = 1` when `p = m / (2 v)`, `m`
     /// and `v` read over one horizon.
     pub fn derived(index_sharpe: SharpeHundredths, equity: Cash) -> Result<Self, RiskPriceRefusal> {
-        let SharpeHundredths(index_sharpe_hundredths) = index_sharpe;
-        let passive = match Passive::beside(index_sharpe_hundredths.cmp(&0)) {
-            Passive::Index => index_sharpe_hundredths,
-            Passive::Cash => 0,
-        };
-        // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
-        let margin = (SHARPE_MARGIN_OVER_INDEX * 100.0).round() as i64;
+        let SharpeHundredths(passive) = Passive::of(index_sharpe).sharpe(index_sharpe);
         let target = passive
-            .checked_add(margin)
+            .checked_add(SHARPE_MARGIN_OVER_INDEX_HUNDREDTHS)
             .ok_or(RiskPriceRefusal::TargetBeyondRange {
                 hundredths: passive,
             })?;
@@ -119,8 +120,7 @@ impl RiskPrice {
             .filter(|millionths| *millionths > 0)
             .ok_or(RiskPriceRefusal::EquityNotPositive { equity })?;
         let sessions = SESSIONS_PER_YEAR as u128;
-        let daily = u128::try_from(DAILY_RETURN_TARGET_HUNDREDTHS)
-            .expect("the daily return target is positive");
+        let daily = u128::from(DAILY_RETURN_TARGET_HUNDREDTHS.unsigned_abs());
         // S^2 is hundredths^2 / 1e4 and m_daily is hundredths of a basis point, 1e-6; together a factor of 100.
         // Both terms fit `i128`, so a solve reads them without saturating.
         let numerator = hundredths
@@ -695,6 +695,7 @@ mod tests {
         // An index below cash prices risk as cash's would, at 2.0, never sizing the book larger because the index fell.
         let cash = RiskPrice::derived(SharpeHundredths(0), equity).unwrap();
         assert_eq!((cash.numerator(), cash.denominator()), (1, 2_016_000_000));
+        assert_eq!(SharpeHundredths::CASH, SharpeHundredths(0));
         for below in [-1, -200, -5_000] {
             assert_eq!(
                 RiskPrice::derived(SharpeHundredths(below), equity),
