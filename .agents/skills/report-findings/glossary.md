@@ -171,12 +171,16 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
 ## Thermodynamic structure
 
 - **Energy** — one number scoring a candidate book given the market: minus its expected edge, plus its risk, plus the
-  cost of trading to it; the allocator picks the lowest. **Good:** below the current book's, so the trades pay for
-  themselves.
+  cost of trading to it; the allocator picks the lowest. **Good:** below the current book's, so the trades improve
+  the risk-adjusted score after their cost; a book can score lower while giving up expected net dollars to shed risk.
 - **Field** — the pull on one name's holding on its own, from its forecast (or a holding fixed in place), before any
   other name is considered; the cost of reaching it is the transition penalty's, not the field's.
 - **Coupling (spring)** — how holding one name changes the value of holding another: the risk price times their
   covariance, so two names that move together cost extra risk held side by side.
+- **Couplings fallback** — a decision whose energy was meant to price risk between names through the fitted covariance
+  but could not, so it was solved with the playbook's declared couplings instead; the journal records the cause (a
+  name the covariance cannot price, the index's Sharpe unread or stale, no temperature or net band derived).
+  **Good:** zero fallbacks in a session; one is a finding, not noise.
 - **Precision (inverse couplings)** — the inverse of the covariance, read as hedge ratios once every other name is
   accounted for; not part of the energy, it maps the fields to the lowest book when no limit or transition binds. In
   the textbook models whose variables are returns the couplings are the precision; ours are holdings, which makes
@@ -189,45 +193,52 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
 - **Temperature** — how widely a sampler spreads around the lowest energy: at zero it returns only the minimum, above
   zero it draws books in proportion to exp(-energy / temperature). Not the risk price.
 - **Quadratic energy** — an energy built only from each holding times a number and pairs of holdings multiplied
-  together, a bowl with one bottom that the quadratic solver reaches to integer rounding unless capped; the transition
-  penalty's V shape keeps the one bottom and counts as within the set. A cardinality cap, whole lots, a hidden unit or
-  impact growing faster than linearly leave it.
+  together; with a positive risk price it is a bowl with one bottom, which the quadratic solver reaches to integer
+  rounding unless capped. The transition penalty's V shape is not quadratic but keeps the bowl convex, so the solver
+  takes it too, and a squared impact cost stays quadratic. Impact growing faster than linearly but not as a square
+  stays convex yet leaves the solver's closed-form step; a cardinality cap, whole lots or impact concave in shares
+  break the convexity and can make several bottoms.
 - **Ground state** — the lowest-energy book within each name's room, before the net and gross limits cut it to the
   target; the trades are the target's difference from the current book.
-- **Energy basin** — a valley of the energy that every start inside it settles into; a quadratic energy has one, and
-  several basins are what make a solve depend on where it starts.
+- **Energy basin** — a valley of the energy that every start inside it settles into; a convex energy, as ours is
+  today, has one, and several basins are what make a solve depend on where it starts.
 - **Eigenmodes** — the independent directions the energy's bowl curves along, each with its own steepness; for the
   risk term these are the covariance's principal components, the market usually the steepest.
 - **Curvature** — how steeply the energy rises moving a holding away from the bottom, set by its variance times the
   risk price; the quadratic solver moves a name to its pull divided by its own curvature.
-- **Relaxation (energy descent)** — the solve at each decision: the fields and couplings have changed, and the solver
-  moves the book downhill until it stops, journaled as skipped (nothing coupled), converged or capped. **Good:**
-  converged; a capped solve stopped before the bottom.
+- **Relaxation (energy descent)** — the solve at each decision: the fields and couplings have changed, and the
+  quadratic solver's sweeps move each coupled name against the others until the book stops moving, journaled as
+  skipped (a clipping solver, or no priced coupling binding a name), converged or capped (the sweep limit reached
+  first). **Good:** no solve capped; a capped solve stopped before the bottom.
 - **Coordinate sweep** — the quadratic solver's step: each name in turn moved to its own lowest energy with every
   other name held, repeated until a full sweep changes nothing or the sweeps reach their cap; Gibbs sampling at zero
   temperature.
 - **Gibbs sampling** — drawing one variable at a time from its distribution given all the others, repeated until the
   draws stop depending on the start; the result is samples from the whole Boltzmann distribution.
 - **Block Gibbs and graph colouring** — names that share no coupling are drawn together, after colouring the coupling
-  graph so no two coupled names share a colour; a dense covariance needs a colour per name, and writing factor
-  exposures as their own units makes it two (names, then factors).
+  graph so no two coupled names share a colour; a dense covariance needs a colour per name. Real-valued factor units
+  cannot cut that to two while keeping the same distribution over holdings: integrating them out lowers the coupling
+  between names, and the risk term raises it.
 - **Mixing and burn-in** — how quickly a sampler forgets its starting book, and the early draws discarded before it
   has. **Good:** successive draws close to uncorrelated well within the decision's latency budget.
 - **Annealing** — lowering the temperature during sampling so the draws settle into the deepest basin; it helps only
   an energy with several basins and adds nothing to a quadratic one.
 - **Boltzmann distribution (cloud)** — the probability of each book in proportion to exp(-energy / temperature); seen
   as samples, a cloud around the basin's bottom.
-- **Posterior spread** — how far the chosen book would move if the fields and couplings were off by their measured
-  errors, the solution's own error; unmeasured, never zero, until a sampler produces it. It is not the chance the book
-  makes money. **Good:** narrow beside the trades it licenses; a wide spread argues for trading smaller.
+- **Posterior spread** — how far the chosen book would move as the fields and couplings vary over their own
+  measured errors, propagated through the solve, the solution's own error; unmeasured, never zero, until that is done.
+  Sampling books from one fixed energy does not produce it, since that spread comes from the temperature even when
+  the inputs are exact. It is not the chance the book makes money. **Good:** narrow beside the trades it licenses; a
+  wide spread argues for trading smaller.
 - **Ising model, Boltzmann machine** — the textbook energy of per-unit fields plus pairwise couplings, the shape the
   allocator's energy takes and the one thermodynamic hardware samples natively.
 - **Clamped and hidden units** — clamped units are observed and fixed during a solve (quotes, fills, the book); hidden
   units are inferred (a regime, a factor loading).
 - **Phase, regime** — a distinct state of the market: the session phase is clamped, a regime would be a hidden unit.
-- **Negative phase** — the training step that samples from the model itself and raises the energy of what it favours
-  but the data does not, balancing the positive phase that lowers the energy of what happened; needed only once a
-  hidden unit exists.
+- **Negative phase** — the training term from the model's own probabilities summing to one: it raises the energy of
+  what the model favours but the data does not, balancing the positive phase that lowers the energy of what happened.
+  Every likelihood fit of an energy needs it, hidden units or not; a small model computes it exactly, a large one
+  samples it.
 - **Contrastive training** — fitting an energy by lowering it on real examples and raising it on generated negatives,
   the family the negative phase belongs to.
 - **Probabilistic bit (p-bit)** — a hardware bit that flips at random with a bias set by its input, so a network of
