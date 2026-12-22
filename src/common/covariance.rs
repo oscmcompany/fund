@@ -88,6 +88,7 @@ pub enum Unmeasured {
     TooFewObservations { observations: usize },
     #[error("the market did not vary over the name's {observations} observations")]
     FlatMarket { observations: usize },
+    /// Journaled before a name without an industry was fitted against the market alone; no fit refuses one so now.
     #[error("no industry was supplied for the name")]
     NoIndustry,
     #[error("the factors explained {explained} of the name's variance, below {LEAST_EXPLAINED}")]
@@ -124,6 +125,8 @@ impl std::fmt::Display for ExplainedShare {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum NoIndustryLoading {
+    #[error("the name files no industry, so it is fitted against the market alone")]
+    Unfiled,
     #[error("no other measured name shares the industry")]
     Alone,
     #[error(
@@ -138,7 +141,8 @@ pub enum NoIndustryLoading {
 /// with the standard errors they were shrunk by.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Loading {
-    industry: Industry,
+    #[serde(default)]
+    industry: Option<Industry>,
     market: f64,
     market_error: f64,
     industry_loading: Result<IndustryLoading, NoIndustryLoading>,
@@ -226,11 +230,14 @@ impl From<CovarianceModel> for CovarianceModelFields {
     }
 }
 
-/// A journaled model read over fewer periods than a fit reads, or whose market variance error is not its factors'.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// A journaled model read over fewer periods than a fit reads, whose market variance error is not its factors', or with a
+/// loading that files no industry yet is not refused one for that cause, or the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CovarianceModelShape {
     #[error("{periods} periods, fewer than {LEAST_OBSERVATIONS}")]
     TooFewPeriods { periods: usize },
+    #[error("{symbol}'s industry and its industry loading disagree on whether it files one")]
+    UnfiledDisagrees { symbol: Symbol },
     #[error(
         "a market variance error of {journaled} squared millionths where the factors derive {derived}"
     )]
@@ -245,6 +252,34 @@ impl TryFrom<CovarianceModelFields> for CovarianceModel {
             return Err(CovarianceModelShape::TooFewPeriods {
                 periods: fields.periods,
             });
+        }
+        for (symbol, loading) in &fields.loadings {
+            match (loading.industry, loading.industry_loading) {
+                (None, Err(NoIndustryLoading::Unfiled))
+                | (
+                    Some(_),
+                    Ok(_)
+                    | Err(
+                        NoIndustryLoading::Alone
+                        | NoIndustryLoading::TooFewShared { .. }
+                        | NoIndustryLoading::FlatPeers { .. },
+                    ),
+                ) => {}
+                (
+                    None,
+                    Ok(_)
+                    | Err(
+                        NoIndustryLoading::Alone
+                        | NoIndustryLoading::TooFewShared { .. }
+                        | NoIndustryLoading::FlatPeers { .. },
+                    ),
+                )
+                | (Some(_), Err(NoIndustryLoading::Unfiled)) => {
+                    return Err(CovarianceModelShape::UnfiledDisagrees {
+                        symbol: symbol.clone(),
+                    });
+                }
+            }
         }
         let model = Self {
             known_at: fields.known_at,
@@ -326,17 +361,22 @@ fn varies(mut values: impl Iterator<Item = f64>) -> bool {
 /// Each estimate pulled toward the cross-sectional mean by the share of the spread its own sampling variance does not
 /// explain, the spread net of noise read by the method of moments, so no prior strength is set.
 fn shrink(estimates: &[(f64, f64)]) -> Vec<f64> {
-    match estimates {
+    shrink_toward(estimates, estimates)
+}
+
+/// Each estimate shrunk as `shrink` does, with the mean, spread and noise read from `cross_section` alone.
+fn shrink_toward(estimates: &[(f64, f64)], cross_section: &[(f64, f64)]) -> Vec<f64> {
+    match cross_section {
         // One estimate has no cross-section to be pulled toward.
         [] | [_] => estimates.iter().map(|(value, _)| *value).collect(),
         [_, _, ..] => {
-            let center = mean(estimates.iter().map(|(value, _)| *value));
-            let spread = estimates
+            let center = mean(cross_section.iter().map(|(value, _)| *value));
+            let spread = cross_section
                 .iter()
                 .map(|(value, _)| (value - center) * (value - center))
                 .sum::<f64>()
-                / (estimates.len() - 1) as f64;
-            let noise = mean(estimates.iter().map(|(_, sampling)| *sampling));
+                / (cross_section.len() - 1) as f64;
+            let noise = mean(cross_section.iter().map(|(_, sampling)| *sampling));
             let signal = (spread - noise).max(0.0);
             estimates
                 .iter()
@@ -351,14 +391,15 @@ fn shrink(estimates: &[(f64, f64)]) -> Vec<f64> {
 
 /// One name's observations against the market, demeaned over the periods it traded.
 struct Series {
-    industry: Industry,
+    industry: Option<Industry>,
     /// `(period, return, market)`, each demeaned.
     points: Vec<(usize, f64, f64)>,
 }
 
 impl CovarianceModel {
     /// The covariance as known at `as_of`: only periods known by then are read, and each name is placed in the
-    /// industry `industries` gives it as of `as_of`. A name the factors explain less than `LEAST_EXPLAINED` of is
+    /// industry `industries` gives it as of `as_of`, or fitted against the market alone, shrunk toward the filed names
+    /// and never moving them, when it gives none. A name the factors explain less than `LEAST_EXPLAINED` of is
     /// refused and the rest refitted, the worst first, since a broken name can drag its industry's peers down with it.
     pub fn fit(
         periods: &[Period],
@@ -420,10 +461,7 @@ impl CovarianceModel {
                 unmeasured.insert(symbol.clone(), *cause);
                 continue;
             }
-            let Some(industry) = industries(symbol, as_of) else {
-                unmeasured.insert(symbol.clone(), Unmeasured::NoIndustry);
-                continue;
-            };
+            let industry = industries(symbol, as_of);
             let observations = points.len();
             if observations < LEAST_OBSERVATIONS {
                 unmeasured.insert(
@@ -483,7 +521,15 @@ impl CovarianceModel {
                 (beta, squared_error / spread)
             })
             .collect();
-        let shrunk_betas = shrink(&betas);
+        let filed = |estimates: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            series
+                .values()
+                .zip(estimates)
+                .filter(|(name, _)| name.industry.is_some())
+                .map(|(_, estimate)| *estimate)
+                .collect()
+        };
+        let shrunk_betas = shrink_toward(&betas, &filed(&betas));
         // Each name's residual after the market, and each industry's factor as its names' mean residual.
         let residuals: Vec<Vec<(usize, f64)>> = series
             .values()
@@ -498,9 +544,12 @@ impl CovarianceModel {
         let mut sums: BTreeMap<(Industry, usize), (f64, usize)> = BTreeMap::new();
         let mut members: BTreeMap<Industry, usize> = BTreeMap::new();
         for (name, residual) in series.values().zip(&residuals) {
-            *members.entry(name.industry).or_default() += 1;
+            let Some(industry) = name.industry else {
+                continue;
+            };
+            *members.entry(industry).or_default() += 1;
             for (index, value) in residual {
-                let entry = sums.entry((name.industry, *index)).or_default();
+                let entry = sums.entry((industry, *index)).or_default();
                 entry.0 += value;
                 entry.1 += 1;
             }
@@ -522,13 +571,16 @@ impl CovarianceModel {
             .values()
             .zip(&residuals)
             .map(|(name, residual)| {
-                if members.get(&name.industry).is_none_or(|count| *count < 2) {
+                let Some(industry) = name.industry else {
+                    return Err(NoIndustryLoading::Unfiled);
+                };
+                if members.get(&industry).is_none_or(|count| *count < 2) {
                     return Err(NoIndustryLoading::Alone);
                 }
                 let shared: Vec<(f64, f64)> = residual
                     .iter()
                     .filter_map(|(index, value)| {
-                        others(name.industry, *index, *value).map(|peer| (*value, peer))
+                        others(industry, *index, *value).map(|peer| (*value, peer))
                     })
                     .collect();
                 let observations = shared.len();
@@ -570,23 +622,26 @@ impl CovarianceModel {
             .values()
             .zip(&residuals)
             .zip(&industry_loadings)
-            .map(|((name, residual), loading)| match loading {
-                Ok(industry) => (
-                    residual
-                        .iter()
-                        .map(|(index, value)| {
-                            let full = factor(name.industry, *index)
-                                .expect("a name's industry is measured in every period it traded");
-                            (value - industry.loading * full).powi(2)
-                        })
-                        .sum::<f64>(),
-                    residual.len() - 3,
-                ),
-                Err(_) => (
-                    residual.iter().map(|(_, value)| value.powi(2)).sum::<f64>(),
-                    residual.len() - 2,
-                ),
-            })
+            .map(
+                |((name, residual), loading)| match (name.industry, loading) {
+                    (Some(filed), Ok(industry)) => (
+                        residual
+                            .iter()
+                            .map(|(index, value)| {
+                                let full = factor(filed, *index).expect(
+                                    "a name's industry is measured in every period it traded",
+                                );
+                                (value - industry.loading * full).powi(2)
+                            })
+                            .sum::<f64>(),
+                        residual.len() - 3,
+                    ),
+                    (None, Ok(_)) | (Some(_) | None, Err(_)) => (
+                        residual.iter().map(|(_, value)| value.powi(2)).sum::<f64>(),
+                        residual.len() - 2,
+                    ),
+                },
+            )
             .collect();
         let variances: Vec<(f64, f64)> = residual_sums
             .iter()
@@ -596,7 +651,7 @@ impl CovarianceModel {
                 (variance, 2.0 * variance * variance / freedom)
             })
             .collect();
-        let shrunk_variances = shrink(&variances);
+        let shrunk_variances = shrink_toward(&variances, &filed(&variances));
         let factor_rows: Vec<[Option<f64>; FACTORS]> = known
             .iter()
             .enumerate()
@@ -717,9 +772,15 @@ impl CovarianceModel {
         }
     }
 
-    /// The mean share of each measured name's variance the market and industry factors carry.
+    /// The mean share of each measured name's variance the market and industry factors carry, over the names that file
+    /// an industry, so a name read against the market alone never moves the null the couplings clear.
     pub fn explained(&self) -> f64 {
-        mean(self.loadings.values().map(|loading| loading.explained))
+        mean(
+            self.loadings
+                .values()
+                .filter(|loading| loading.industry.is_some())
+                .map(|loading| loading.explained),
+        )
     }
 
     /// The covariance of two priced names' returns.
@@ -730,8 +791,10 @@ impl CovarianceModel {
                 Exposure::Market => row[0] = MARKET_SELF_LOADING,
                 Exposure::Name(loading) => {
                     row[0] = loading.market;
-                    if let Ok(industry) = loading.industry_loading {
-                        row[factor_index(loading.industry)] = industry.loading;
+                    if let (Some(industry), Ok(industry_loading)) =
+                        (loading.industry, loading.industry_loading)
+                    {
+                        row[factor_index(industry)] = industry_loading.loading;
                     }
                 }
             }
@@ -1322,6 +1385,174 @@ mod tests {
         assert!(shared.error().industry.is_some());
     }
 
+    /// Four filed names spread in beta from 0.6 to 1.5, two sharing an energy factor, and, when `index`, an index fund
+    /// that files no industry at a beta of 1.3 with its own noise.
+    fn dispersed(periods: i64, index: bool) -> (Vec<Period>, BTreeMap<Symbol, Industry>) {
+        let rows = (0..periods)
+            .map(|position| {
+                let step = u64::try_from(position).unwrap();
+                let market = 0.01 * wobble(1, step);
+                let energy = 0.02 * wobble(2, step);
+                let mut returns = vec![
+                    ("AAA", 0.6 * market + energy + 0.002 * wobble(3, step)),
+                    ("BBB", 0.9 * market + energy + 0.002 * wobble(4, step)),
+                    ("CCC", 1.2 * market + 0.01 * wobble(5, step)),
+                    ("DDD", 1.5 * market + 0.01 * wobble(6, step)),
+                ];
+                if index {
+                    returns.push(("IWM", 1.3 * market + 0.002 * wobble(7, step)));
+                }
+                period(position, market, &returns)
+            })
+            .collect();
+        let industries = BTreeMap::from([
+            (symbol("AAA"), Industry::Energy),
+            (symbol("BBB"), Industry::Energy),
+            (symbol("CCC"), Industry::Finance),
+            (symbol("DDD"), Industry::Finance),
+        ]);
+        (rows, industries)
+    }
+
+    /// A name that files no industry is measured on the market alone: its beta near the one generating it, no industry
+    /// loading for the cause it files none, and priced beside filed names with only the market column and its residual.
+    #[test]
+    fn test_a_name_without_an_industry_is_priced_on_the_market_alone() {
+        let (periods, industries) = dispersed(120, true);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(1_000))
+            .unwrap()
+            .with_market(symbol("SPY"));
+        let index = *model.loading(&symbol("IWM")).unwrap();
+        assert!((1.25..1.35).contains(&index.market()), "{}", index.market());
+        assert_eq!(
+            (
+                index.industry,
+                index.industry_loading(),
+                index.error().industry
+            ),
+            (None, Err(NoIndustryLoading::Unfiled), None)
+        );
+        let journaled = serde_json::to_value(&model).unwrap();
+        assert_eq!(
+            (
+                &journaled["loadings"]["IWM"]["industry"],
+                &journaled["loadings"]["IWM"]["industry_loading"]
+            ),
+            (
+                &serde_json::Value::Null,
+                &serde_json::json!({"Err": "unfiled"})
+            )
+        );
+        assert_eq!(
+            serde_json::from_value::<CovarianceModel>(journaled.clone()).unwrap(),
+            model
+        );
+        let mut disagreeing = journaled;
+        disagreeing["loadings"]["IWM"]["industry"] = serde_json::json!("energy");
+        let refusal = serde_json::from_value::<CovarianceModel>(disagreeing).unwrap_err();
+        assert!(refusal.to_string().contains("IWM's industry"), "{refusal}");
+        let names = [symbol("AAA"), symbol("CCC"), symbol("IWM"), symbol("SPY")];
+        let covariance = model.priced(&names).unwrap();
+        assert_eq!(covariance.symbols(), names);
+        let scale = RETURN_SCALE * RETURN_SCALE;
+        let market = model.factors[0][0];
+        let energy = factor_index(Industry::Energy);
+        let filed = *model.loading(&symbol("AAA")).unwrap();
+        let filed_industry = filed.industry_loading().unwrap();
+        let expected = [
+            (
+                0,
+                index.market()
+                    * (filed.market() * market + filed_industry * model.factors[0][energy]),
+            ),
+            (
+                2,
+                index.market() * index.market() * market + index.residual(),
+            ),
+            (3, index.market() * market),
+        ];
+        // The diagonal carries the rounding margin of half the four names plus one.
+        for (column, value) in expected {
+            let margin = i64::from(column == 2) * 3;
+            assert_eq!(
+                covariance.entry(2, column),
+                (value * scale).round() as i64 + margin,
+                "{column}"
+            );
+        }
+    }
+
+    /// A name that files no industry moves neither its filed peers' loadings nor the factors they are priced through.
+    #[test]
+    fn test_a_name_without_an_industry_leaves_its_peers_unmoved() {
+        let (periods, industries) = dispersed(120, true);
+        let (without, _) = dispersed(120, false);
+        let with = CovarianceModel::fit(&periods, placed(&industries), at(1_000)).unwrap();
+        let alone = CovarianceModel::fit(&without, placed(&industries), at(1_000)).unwrap();
+        assert_eq!(
+            with.measured().map(Symbol::as_str).collect::<Vec<_>>(),
+            ["AAA", "BBB", "CCC", "DDD", "IWM"]
+        );
+        for raw in ["AAA", "BBB", "CCC", "DDD"] {
+            assert_eq!(
+                with.loading(&symbol(raw)),
+                alone.loading(&symbol(raw)),
+                "{raw}"
+            );
+        }
+        assert_eq!(with.factors, alone.factors);
+        assert_eq!(with.explained(), alone.explained());
+    }
+
+    /// A model journaled before names without an industry were fitted, in the shape the trader wrote then, reads back
+    /// and writes the same record, its unfiled names still refused for that cause.
+    #[test]
+    fn test_a_model_journaled_with_unfiled_names_refused_reads_back_unchanged() {
+        let mut factors = [[0.0; FACTORS]; FACTORS];
+        factors[0][0] = 0.0001;
+        let journaled = serde_json::json!({
+            "known_at": "2026-12-18T21:00:01Z",
+            "periods": 120,
+            "market_variance_error": 12_964_075,
+            "factors": factors,
+            "loadings": {
+                "AAA": {
+                    "explained": 0.3102618601232169,
+                    "industry": "business_equipment",
+                    "industry_loading": {"Ok": {"error": 0.07933008344792684, "loading": -0.48942976737128174}},
+                    "market": 0.44111462096372966,
+                    "market_error": 0.12722442490205668,
+                    "residual": 0.00018280749272263407,
+                    "residual_error": 0.000023885477592535885
+                },
+                "BBB": {
+                    "explained": 0.25,
+                    "industry": "energy",
+                    "industry_loading": {"Err": "alone"},
+                    "market": 1.1,
+                    "market_error": 0.1,
+                    "residual": 0.0002,
+                    "residual_error": 0.00002
+                }
+            },
+            "unmeasured": {"DIA": "no_industry", "IWM": "no_industry"},
+            "market": "SPY"
+        });
+        let model = serde_json::from_value::<CovarianceModel>(journaled.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&model).unwrap(), journaled);
+        assert_eq!(
+            model.loading(&symbol("AAA")).unwrap().industry,
+            Some(Industry::BusinessEquipment)
+        );
+        assert_eq!(
+            model.priced(&[symbol("DIA")]),
+            Err(CovarianceAbsence::Unmeasured {
+                symbol: symbol("DIA"),
+                cause: Unmeasured::NoIndustry
+            })
+        );
+    }
+
     /// A name sharing its industry over three periods has too few to read a loading as well as a mean and a beta.
     #[test]
     fn test_a_shared_name_needs_four_observations_for_an_industry_loading() {
@@ -1382,18 +1613,14 @@ mod tests {
                 earlier.loading(&symbol("AAA")).unwrap().industry,
                 later.loading(&symbol("AAA")).unwrap().industry,
             ),
-            (Industry::Energy, Industry::Finance)
+            (Some(Industry::Energy), Some(Industry::Finance))
         );
     }
 
     #[test]
-    fn test_a_name_without_enough_observations_a_moving_market_or_an_industry_is_unmeasured_with_its_cause()
-     {
+    fn test_a_name_without_enough_observations_or_a_moving_market_is_unmeasured_with_its_cause() {
         let (mut periods, mut industries) = panel(10);
         insert(&mut periods[0], "EEE", 0.01);
-        insert(&mut periods[1], "FFF", 0.01);
-        insert(&mut periods[2], "FFF", 0.02);
-        insert(&mut periods[3], "FFF", 0.03);
         for (index, period) in periods.iter_mut().enumerate().skip(4).take(3) {
             *period = Period::new(period.known_at, simple(0.005), period.returns.clone());
             insert(period, "GGG", 0.01 * wobble(20, index as u64));
@@ -1406,13 +1633,6 @@ mod tests {
             Err(CovarianceAbsence::Unmeasured {
                 symbol: symbol("EEE"),
                 cause: Unmeasured::TooFewObservations { observations: 1 }
-            })
-        );
-        assert_eq!(
-            model.priced(&[symbol("FFF")]),
-            Err(CovarianceAbsence::Unmeasured {
-                symbol: symbol("FFF"),
-                cause: Unmeasured::NoIndustry
             })
         );
         assert_eq!(
@@ -1503,7 +1723,7 @@ mod tests {
             factors[column][row] = value;
         }
         let loading = |industry: Industry, market: f64, industry_loading: f64| Loading {
-            industry,
+            industry: Some(industry),
             market,
             market_error: 0.0,
             industry_loading: Ok(IndustryLoading {
