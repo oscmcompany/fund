@@ -13,8 +13,8 @@ use crate::common::covariance::{
     LEAST_OBSERVATIONS, NullReading, Period,
 };
 use crate::common::energy::{
-    Couplings, HorizonScale, IndexSharpe, NetBand, NetBandRefusal, NetWidth, SharpeHundredths,
-    StaleIndex, Temperature, TemperatureRefusal,
+    Couplings, HorizonScale, IndexSharpe, NetBand, NetBandRefusal, NetWidth, RiskPrice,
+    RiskPriceRefusal, SharpeHundredths, StaleIndex,
 };
 use crate::common::laboratory::residual::SimpleReturn;
 use crate::common::laboratory::sharpe::{IndexReadRefusal, adjacent, close_to_close};
@@ -431,7 +431,7 @@ impl CouplingsSource {
     }
 
     /// The couplings among `names` at a book worth `equity` under a `daily_loss` limit, forecast over `horizon`:
-    /// declared when the run prices none, else the fit's covariance over them at the temperature the index's Sharpe
+    /// declared when the run prices none, else the fit's covariance over them at the risk price the index's Sharpe
     /// derives and the band its error derives, or why that decision falls back to declared.
     pub fn price(
         &self,
@@ -456,8 +456,8 @@ impl CouplingsSource {
                 .ok_or(PricingRefusal::IndexUnread)?
                 .no_older_than(model.known_at())
                 .map_err(|cause| PricingRefusal::StaleIndex { cause })?;
-            let temperature = Temperature::derived(index_sharpe, equity)
-                .map_err(|cause| PricingRefusal::Temperature { cause })?;
+            let risk_price = RiskPrice::derived(index_sharpe, equity)
+                .map_err(|cause| PricingRefusal::RiskPrice { cause })?;
             let net = NetBand::derived(daily_loss, model.market_variance_error())
                 .map_err(|cause| PricingRefusal::NetBand { cause })?;
             let reading = CouplingsReading::Priced {
@@ -469,7 +469,7 @@ impl CouplingsSource {
             };
             let couplings = Couplings::Priced {
                 covariance,
-                temperature,
+                risk_price,
                 horizon,
                 net,
             };
@@ -651,7 +651,7 @@ impl CouplingsPriced {
     }
 }
 
-/// A decision's couplings as journaled: the names priced and the inputs their temperature, horizon and band derive
+/// A decision's couplings as journaled: the names priced and the inputs their risk price, horizon and band derive
 /// from, so a replay rebuilds the energy from them and the run's fit, or why the decision fell back to declared.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "couplings")]
@@ -680,8 +680,9 @@ pub enum PricingRefusal {
     IndexUnread,
     #[error("{cause}")]
     StaleIndex { cause: StaleIndex },
-    #[error("no temperature was derived: {cause}")]
-    Temperature { cause: TemperatureRefusal },
+    #[error("no risk price was derived: {cause}")]
+    #[serde(rename = "temperature")]
+    RiskPrice { cause: RiskPriceRefusal },
     #[error("no net band was derived: {cause}")]
     NetBand { cause: NetBandRefusal },
 }
@@ -1145,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_decision_prices_its_names_at_the_index_s_temperature_and_the_fit_s_band() {
+    fn test_a_decision_prices_its_names_at_the_index_s_risk_price_and_the_fit_s_band() {
         let source = priced_source(&LETTERED, 150);
         let names = BTreeSet::from([symbol("NA"), symbol("NC")]);
         let two_minutes = HorizonScale::try_from(120).unwrap();
@@ -1155,7 +1156,7 @@ mod tests {
         };
         let Couplings::Priced {
             covariance,
-            temperature,
+            risk_price,
             horizon,
             ..
         } = couplings
@@ -1165,7 +1166,7 @@ mod tests {
         assert_eq!(covariance.symbols(), &[symbol("NA"), symbol("NC")]);
         // Target 350 hundredths: 350^2 x 100 over 2 x 252 x 800 x 20,000 dollars' millionths, reduced, on the day.
         assert_eq!(
-            (temperature.numerator(), temperature.denominator()),
+            (risk_price.numerator(), risk_price.denominator()),
             (7, 4_608_000_000)
         );
         assert_eq!(*horizon, two_minutes);
@@ -1280,12 +1281,29 @@ mod tests {
         assert!(matches!(
             source.price(&names, dollars(-1), limit(400), day).reading(),
             CouplingsReading::Fallback {
-                cause: PricingRefusal::Temperature { .. }
+                cause: PricingRefusal::RiskPrice { .. }
             }
         ));
         assert_eq!(
             CouplingsSource::declared().price(&names, dollars(20_000), limit(400), day),
             CouplingsPriced::Declared
+        );
+    }
+
+    /// A fallback for want of a risk price journals under the stored tag `temperature`, and a reading journaled
+    /// under it reads back.
+    #[test]
+    fn test_a_risk_price_refusal_keeps_its_journaled_tag() {
+        let journaled = r#"{"couplings":"fallback","cause":{"refusal":"temperature","cause":{"target_not_positive":{"hundredths":0}}}}"#;
+        let reading = CouplingsReading::Fallback {
+            cause: PricingRefusal::RiskPrice {
+                cause: RiskPriceRefusal::TargetNotPositive { hundredths: 0 },
+            },
+        };
+        assert_eq!(serde_json::to_string(&reading).unwrap(), journaled);
+        assert_eq!(
+            serde_json::from_str::<CouplingsReading>(journaled).unwrap(),
+            reading
         );
     }
 
@@ -1386,11 +1404,11 @@ mod tests {
             );
         }
 
-        /// A covariance scaled up by the day's share of a horizon dividing it, priced at the temperature over that
-        /// horizon, solves exactly as the day's covariance at the day's temperature at any pull, so scaling the
-        /// temperature to a horizon is scaling the covariance to it.
+        /// A covariance scaled up by the day's share of a horizon dividing it, priced at the risk price over that
+        /// horizon, solves exactly as the day's covariance at the day's risk price at any pull, so scaling the
+        /// risk price to a horizon is scaling the covariance to it.
         #[test]
-        fn property_a_temperature_over_a_horizon_is_the_covariance_over_it(
+        fn property_a_risk_price_over_a_horizon_is_the_covariance_over_it(
             index in 0_usize..15,
             pull in 1_000_i64..5_000_000,
         ) {
@@ -1399,7 +1417,7 @@ mod tests {
             let source = priced_source(&LETTERED, 150);
             let names = BTreeSet::from([symbol("NA"), symbol("NB")]);
             let day = source.price(&names, dollars(20_000), limit(400), HorizonScale::day()).couplings();
-            let Couplings::Priced { covariance, temperature, net, .. } = day.clone() else {
+            let Couplings::Priced { covariance, risk_price, net, .. } = day.clone() else {
                 panic!("{day:?}");
             };
             let entries = (0..2)
@@ -1409,7 +1427,7 @@ mod tests {
             let scaled = Couplings::Priced {
                 covariance: crate::common::covariance::Covariance::new(covariance.symbols().to_vec(), entries)
                     .unwrap(),
-                temperature,
+                risk_price,
                 horizon: HorizonScale::try_from(seconds).unwrap(),
                 net,
             };

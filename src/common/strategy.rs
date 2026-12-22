@@ -2015,7 +2015,7 @@ mod tests {
         use crate::common::decision::assessed;
         use crate::common::decision::fixtures::{cost, model, read};
         use crate::common::energy::{
-            Couplings, Energy, HorizonScale, NetBand, SharpeHundredths, Temperature,
+            Couplings, Energy, HorizonScale, NetBand, RiskPrice, SharpeHundredths,
         };
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{DollarLimit, Limits, NameLosses};
@@ -2065,7 +2065,7 @@ mod tests {
                 vec![400_000_000, -396_000_000, -396_000_000, 400_000_000],
             )
             .unwrap(),
-            temperature: Temperature::derived(SharpeHundredths::new(100), dollars(1_000)).unwrap(),
+            risk_price: RiskPrice::derived(SharpeHundredths::new(100), dollars(1_000)).unwrap(),
             horizon: HorizonScale::day(),
             net: NetBand::derived(
                 DollarLimit::new(dollars(100)).unwrap(),
@@ -2108,7 +2108,7 @@ mod tests {
         );
         let Couplings::Priced {
             covariance,
-            temperature,
+            risk_price,
             net,
             ..
         } = priced
@@ -2117,7 +2117,7 @@ mod tests {
         };
         let two_minutes = solved(Couplings::Priced {
             covariance,
-            temperature,
+            risk_price,
             horizon: HorizonScale::try_from(120).unwrap(),
             net,
         });

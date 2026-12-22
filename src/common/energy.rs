@@ -57,28 +57,28 @@ pub enum Placement {
 /// return target and the equity, so a book at the target's mean and variance is the one the energy prefers; held as
 /// an exact ratio of `numerator` to `denominator` per millionth of a dollar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Temperature {
+pub struct RiskPrice {
     numerator: u128,
     denominator: u128,
 }
 
-/// Why no temperature was derived, with the value that refused it.
+/// Why no risk price was derived, with the value that refused it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum TemperatureRefusal {
+pub enum RiskPriceRefusal {
     #[error("a target Sharpe of {hundredths} hundredths is not positive")]
     TargetNotPositive { hundredths: i64 },
     #[error("a target Sharpe of {hundredths} hundredths squares past the integer range")]
     TargetBeyondRange { hundredths: i64 },
     #[error("an equity of {} units is under a millionth of a dollar", .equity.units())]
     EquityNotPositive { equity: Cash },
-    #[error("a temperature scaled to {seconds} seconds passes the integer range")]
+    #[error("a risk price scaled to {seconds} seconds passes the integer range")]
     ScaledBeyondRange { seconds: u32 },
 }
 
-/// An annualized Sharpe in whole hundredths, as the index's is read and a temperature takes it.
+/// An annualized Sharpe in whole hundredths, as the index's is read and a risk price takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct SharpeHundredths(i64);
@@ -93,30 +93,27 @@ impl SharpeHundredths {
     }
 }
 
-impl Temperature {
-    /// The temperature at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean `m` and
+impl RiskPrice {
+    /// The risk price at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean `m` and
     /// variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k` times the
     /// target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`, `m` and `v` read over one horizon.
-    pub fn derived(
-        index_sharpe: SharpeHundredths,
-        equity: Cash,
-    ) -> Result<Self, TemperatureRefusal> {
+    pub fn derived(index_sharpe: SharpeHundredths, equity: Cash) -> Result<Self, RiskPriceRefusal> {
         let SharpeHundredths(index_sharpe_hundredths) = index_sharpe;
         // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
         let margin = (SHARPE_MARGIN_OVER_INDEX * 100.0).round() as i64;
         let target = index_sharpe_hundredths.checked_add(margin).ok_or(
-            TemperatureRefusal::TargetBeyondRange {
+            RiskPriceRefusal::TargetBeyondRange {
                 hundredths: index_sharpe_hundredths,
             },
         )?;
         let hundredths = u128::try_from(target)
             .ok()
             .filter(|target| *target > 0)
-            .ok_or(TemperatureRefusal::TargetNotPositive { hundredths: target })?;
+            .ok_or(RiskPriceRefusal::TargetNotPositive { hundredths: target })?;
         let millionths = u128::try_from(equity.units() / 1_000_000)
             .ok()
             .filter(|millionths| *millionths > 0)
-            .ok_or(TemperatureRefusal::EquityNotPositive { equity })?;
+            .ok_or(RiskPriceRefusal::EquityNotPositive { equity })?;
         let sessions = SESSIONS_PER_YEAR as u128;
         let daily = u128::try_from(DAILY_RETURN_TARGET_HUNDREDTHS)
             .expect("the daily return target is positive");
@@ -126,11 +123,11 @@ impl Temperature {
             .checked_mul(hundredths)
             .and_then(|squared| squared.checked_mul(100))
             .filter(|numerator| i128::try_from(*numerator).is_ok())
-            .ok_or(TemperatureRefusal::TargetBeyondRange { hundredths: target })?;
+            .ok_or(RiskPriceRefusal::TargetBeyondRange { hundredths: target })?;
         Ok(Self::reduced(numerator, 2 * sessions * daily * millionths))
     }
 
-    /// The ratio `numerator / denominator` in its lowest terms, so a scaled temperature carries no common factor into
+    /// The ratio `numerator / denominator` in its lowest terms, so a scaled risk price carries no common factor into
     /// the solve's products.
     fn reduced(numerator: u128, denominator: u128) -> Self {
         let common = greatest_common_divisor(numerator, denominator).max(1);
@@ -140,9 +137,9 @@ impl Temperature {
         }
     }
 
-    /// This temperature over `horizon`'s share of the day in its lowest terms, which prices a one-day covariance's
+    /// This risk price over `horizon`'s share of the day in its lowest terms, which prices a one-day covariance's
     /// variance as the horizon's: `T x h x v` is `(T x h) x v`, so the covariance's integers are left as they are.
-    pub fn over(self, horizon: HorizonScale) -> Result<Self, TemperatureRefusal> {
+    pub fn over(self, horizon: HorizonScale) -> Result<Self, RiskPriceRefusal> {
         let (seconds, day) = (
             u128::from(horizon.seconds()),
             u128::from(HorizonScale::day().seconds()),
@@ -156,7 +153,7 @@ impl Temperature {
             greatest_common_divisor(self.numerator, day).max(1),
             greatest_common_divisor(self.denominator, seconds).max(1),
         );
-        let refused = TemperatureRefusal::ScaledBeyondRange {
+        let refused = RiskPriceRefusal::ScaledBeyondRange {
             seconds: horizon.seconds(),
         };
         let fits = |value: &u128| i128::try_from(*value).is_ok();
@@ -181,7 +178,7 @@ impl Temperature {
 }
 
 /// The index's annualized Sharpe in hundredths, read over every session traded through the close of `through`, the
-/// input `Temperature::derived` adds the margin to.
+/// input `RiskPrice::derived` adds the margin to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexSharpe {
     hundredths: SharpeHundredths,
@@ -222,7 +219,7 @@ impl IndexSharpe {
     }
 
     /// The hundredths to price couplings at beside a covariance known at `covariance`, refused when the read is through
-    /// an earlier close than the covariance, so the temperature never reads an index older than the risk it prices.
+    /// an earlier close than the covariance, so the risk price never reads an index older than the risk it prices.
     pub fn no_older_than(self, covariance: DateTime<Utc>) -> Result<SharpeHundredths, StaleIndex> {
         match self.through < covariance {
             true => Err(StaleIndex {
@@ -372,7 +369,7 @@ impl NetBand {
 }
 
 /// How holdings couple: declared none by a strategy whose names it holds independent, or priced by a one-day covariance
-/// at a temperature over the decision's horizon, with a band on the net worth as the backstop to the covariance's
+/// at a risk price over the decision's horizon, with a band on the net worth as the backstop to the covariance's
 /// error, which stays on the day since the daily loss limit derives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Couplings {
@@ -380,7 +377,7 @@ pub enum Couplings {
     Declared,
     Priced {
         covariance: Covariance,
-        temperature: Temperature,
+        risk_price: RiskPrice,
         horizon: HorizonScale,
         net: NetBand,
     },
@@ -683,26 +680,26 @@ mod tests {
     /// An S of 2.5 (an index at 0.5 plus the margin of 2), 8 basis points a day and $20,000: 6.25 / (2 x 252 x 0.0008
     /// x 20,000) is about 0.000775 per dollar, 7.75e-10 per millionth.
     #[test]
-    fn test_the_temperature_is_derived_from_the_targets_and_the_equity() {
+    fn test_the_risk_price_is_derived_from_the_targets_and_the_equity() {
         let equity = Cash::from_units(20_000 * 1_000_000_000_000);
-        let temperature = Temperature::derived(SharpeHundredths(50), equity).unwrap();
+        let risk_price = RiskPrice::derived(SharpeHundredths(50), equity).unwrap();
         assert_eq!(
-            (temperature.numerator(), temperature.denominator()),
+            (risk_price.numerator(), risk_price.denominator()),
             (1, 1_290_240_000)
         );
         assert_eq!(
-            Temperature::derived(SharpeHundredths(-200), equity),
-            Err(TemperatureRefusal::TargetNotPositive { hundredths: 0 })
+            RiskPrice::derived(SharpeHundredths(-200), equity),
+            Err(RiskPriceRefusal::TargetNotPositive { hundredths: 0 })
         );
         assert_eq!(
-            Temperature::derived(SharpeHundredths(i64::MAX - 200), equity),
-            Err(TemperatureRefusal::TargetBeyondRange {
+            RiskPrice::derived(SharpeHundredths(i64::MAX - 200), equity),
+            Err(RiskPriceRefusal::TargetBeyondRange {
                 hundredths: i64::MAX
             })
         );
         assert_eq!(
-            Temperature::derived(SharpeHundredths(50), Cash::from_units(999_999)),
-            Err(TemperatureRefusal::EquityNotPositive {
+            RiskPrice::derived(SharpeHundredths(50), Cash::from_units(999_999)),
+            Err(RiskPriceRefusal::EquityNotPositive {
                 equity: Cash::from_units(999_999)
             })
         );
@@ -805,9 +802,8 @@ mod tests {
     #[test]
     fn test_priced_couplings_must_cover_every_field() {
         let covariance = Covariance::new(vec![symbol("BBB")], vec![1]).unwrap();
-        let temperature =
-            Temperature::derived(SharpeHundredths(50), Cash::from_units(1_000_000_000_000))
-                .unwrap();
+        let risk_price =
+            RiskPrice::derived(SharpeHundredths(50), Cash::from_units(1_000_000_000_000)).unwrap();
         let net = super::fixtures::band(1);
         assert_eq!(
             Energy::assemble([
@@ -817,7 +813,7 @@ mod tests {
                 },
                 Term::Couplings(Couplings::Priced {
                     covariance,
-                    temperature,
+                    risk_price,
                     horizon: HorizonScale::day(),
                     net
                 }),
@@ -981,23 +977,23 @@ mod tests {
         assert_eq!(serde_json::from_str::<HorizonScale>("120").unwrap(), scale);
     }
 
-    /// A temperature over 120 of 23,400 seconds is one 195th of the day's, in lowest terms, over the whole day it is
+    /// A risk price over 120 of 23,400 seconds is one 195th of the day's, in lowest terms, over the whole day it is
     /// itself, over seven seconds the seven cancels its own, over 1,367 seconds, coprime to the day, it grows only by
     /// the day's 23,400, and one scaled past the integer range is refused with its seconds.
     #[test]
-    fn test_a_temperature_over_a_horizon_is_its_share_of_the_day_s() {
+    fn test_a_risk_price_over_a_horizon_is_its_share_of_the_day_s() {
         let equity = Cash::from_units(20_000 * 1_000_000_000_000);
-        let temperature = Temperature::derived(SharpeHundredths(50), equity).unwrap();
-        let scaled = temperature
+        let risk_price = RiskPrice::derived(SharpeHundredths(50), equity).unwrap();
+        let scaled = risk_price
             .over(HorizonScale::try_from(120).unwrap())
             .unwrap();
         assert_eq!(
             (scaled.numerator(), scaled.denominator()),
             (1, 251_596_800_000)
         );
-        assert_eq!(temperature.over(HorizonScale::day()), Ok(temperature));
+        assert_eq!(risk_price.over(HorizonScale::day()), Ok(risk_price));
         let terms = |seconds: u32| {
-            let scaled = temperature
+            let scaled = risk_price
                 .over(HorizonScale::try_from(seconds).unwrap())
                 .unwrap();
             (scaled.numerator(), scaled.denominator())
@@ -1006,13 +1002,13 @@ mod tests {
             [terms(7), terms(1_367)],
             [(1, 4_313_088_000_000), (1_367, 30_191_616_000_000)]
         );
-        let hottest = Temperature {
+        let steepest = RiskPrice {
             numerator: i128::MAX as u128,
             denominator: 1,
         };
         assert_eq!(
-            hottest.over(HorizonScale::try_from(7).unwrap()),
-            Err(TemperatureRefusal::ScaledBeyondRange { seconds: 7 })
+            steepest.over(HorizonScale::try_from(7).unwrap()),
+            Err(RiskPriceRefusal::ScaledBeyondRange { seconds: 7 })
         );
     }
 

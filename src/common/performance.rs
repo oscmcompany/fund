@@ -298,7 +298,7 @@ impl LiveRecordRead {
     }
 }
 
-/// The index's Sharpe the trader read at boot over the sessions it traded, journaled for a temperature to be derived
+/// The index's Sharpe the trader read at boot over the sessions it traded, journaled for a risk price to be derived
 /// from, stamped with the instant its inputs were read and the digest of the yields response kept beside the journal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSharpeRead {

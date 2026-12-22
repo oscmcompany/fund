@@ -606,7 +606,7 @@ impl Gate {
 }
 
 /// A result against both targets; a target is a gate a result passes, never a quantity to search toward. The target
-/// is the Sharpe level `Temperature::derived` sizes the whole book toward, while the residual measures what the book
+/// is the Sharpe level `RiskPrice::derived` sizes the whole book toward, while the residual measures what the book
 /// earned independent of the index, so the two diverge either way: alpha above the aim, or a raw margin cleared on
 /// beta alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
