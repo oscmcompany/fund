@@ -1,6 +1,7 @@
 //! A result's Sharpe on excess returns, the index's over exactly the same sessions beside it, and the targets a result
 //! is gated on, so no Sharpe is read without the market's over the same days.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -387,19 +388,20 @@ pub enum Passive {
 }
 
 impl Passive {
-    /// The better passive alternative beside an index of annualized Sharpe `index`: the index where it is at or above
-    /// cash's zero, else cash, so a falling index never lowers a bar below holding cash.
-    pub fn beside(index: f64) -> Self {
-        match index >= 0.0 {
-            true => Self::Index,
-            false => Self::Cash,
+    /// The better passive alternative beside an index whose Sharpe orders as `index` against cash's zero: the index at
+    /// or above it, else cash, so a falling index never lowers a bar below holding cash. The caller orders its own
+    /// reading, in whatever unit it holds, so no unit is converted here.
+    pub fn beside(index: Ordering) -> Self {
+        match index {
+            Ordering::Less => Self::Cash,
+            Ordering::Equal | Ordering::Greater => Self::Index,
         }
     }
 
-    /// This alternative's annualized Sharpe beside an index of `index`.
-    pub fn sharpe(self, index: f64) -> f64 {
+    /// This alternative's annualized Sharpe beside `index`.
+    pub fn sharpe(self, index: Sharpe) -> f64 {
         match self {
-            Self::Index => index,
+            Self::Index => index.annualized,
             Self::Cash => 0.0,
         }
     }
@@ -434,12 +436,17 @@ impl BesideIndex {
 
     /// The better passive alternative over the same sessions.
     pub fn passive_alternative(self) -> Passive {
-        Passive::beside(self.index.annualized)
+        Passive::beside(
+            self.index
+                .annualized
+                .partial_cmp(&0.0)
+                .expect("a Sharpe is finite"),
+        )
     }
 
     /// The Sharpe of the better passive alternative over the same sessions.
     pub fn passive(self) -> f64 {
-        self.passive_alternative().sharpe(self.index.annualized)
+        self.passive_alternative().sharpe(self.index)
     }
 
     /// The residual's Sharpe less the better of the index's and cash's, the margin the target reads, refused when the
@@ -863,6 +870,26 @@ mod tests {
                 },
             })),
         }
+    }
+
+    /// An index at cash's zero, signed either way, is the passive alternative and reads its own Sharpe; one the least
+    /// amount below is cash, read as zero.
+    #[test]
+    fn test_an_index_at_zero_is_the_passive_alternative() {
+        let at = |annualized: f64| {
+            let sharpe = Sharpe {
+                annualized,
+                mean_return: 0.0,
+                sessions: 60,
+                undefined: 0,
+            };
+            let beside = orthogonal(sharpe, sharpe);
+            (beside.passive_alternative(), beside.passive())
+        };
+        assert_eq!(at(0.0), (Passive::Index, 0.0));
+        assert_eq!(at(-0.0), (Passive::Index, 0.0));
+        assert_eq!(at(0.25), (Passive::Index, 0.25));
+        assert_eq!(at(-f64::MIN_POSITIVE), (Passive::Cash, 0.0));
     }
 
     #[test]

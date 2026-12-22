@@ -101,8 +101,7 @@ impl RiskPrice {
     /// and `v` read over one horizon.
     pub fn derived(index_sharpe: SharpeHundredths, equity: Cash) -> Result<Self, RiskPriceRefusal> {
         let SharpeHundredths(index_sharpe_hundredths) = index_sharpe;
-        // Only the sign decides, and hundredths carry the annualized Sharpe's sign.
-        let passive = match Passive::beside(index_sharpe_hundredths as f64) {
+        let passive = match Passive::beside(index_sharpe_hundredths.cmp(&0)) {
             Passive::Index => index_sharpe_hundredths,
             Passive::Cash => 0,
         };
