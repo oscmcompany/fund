@@ -386,6 +386,25 @@ pub enum Passive {
     Cash,
 }
 
+impl Passive {
+    /// The better passive alternative beside an index of annualized Sharpe `index`: the index where it is at or above
+    /// cash's zero, else cash, so a falling index never lowers a bar below holding cash.
+    pub fn beside(index: f64) -> Self {
+        match index >= 0.0 {
+            true => Self::Index,
+            false => Self::Cash,
+        }
+    }
+
+    /// This alternative's annualized Sharpe beside an index of `index`.
+    pub fn sharpe(self, index: f64) -> f64 {
+        match self {
+            Self::Index => index,
+            Self::Cash => 0.0,
+        }
+    }
+}
+
 /// Why a result could not be set beside the index.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -413,21 +432,14 @@ impl BesideIndex {
         self.residual
     }
 
-    /// The better passive alternative over the same sessions: the index where its Sharpe is at or above cash's, whose
-    /// excess Sharpe is zero by definition, so a falling index never lowers the bar below holding cash.
+    /// The better passive alternative over the same sessions.
     pub fn passive_alternative(self) -> Passive {
-        match self.index.annualized >= 0.0 {
-            true => Passive::Index,
-            false => Passive::Cash,
-        }
+        Passive::beside(self.index.annualized)
     }
 
     /// The Sharpe of the better passive alternative over the same sessions.
     pub fn passive(self) -> f64 {
-        match self.passive_alternative() {
-            Passive::Index => self.index.annualized,
-            Passive::Cash => 0.0,
-        }
+        self.passive_alternative().sharpe(self.index.annualized)
     }
 
     /// The residual's Sharpe less the better of the index's and cash's, the margin the target reads, refused when the
@@ -607,8 +619,8 @@ impl Gate {
 
 /// A result against both targets; a target is a gate a result passes, never a quantity to search toward. The target
 /// is the Sharpe level `RiskPrice::derived` sizes the whole book toward, while the residual measures what the book
-/// earned independent of the index, so the two diverge three ways: alpha above the aim, a raw margin cleared on beta
-/// alone, or an index below cash, which lowers the sizing target but never the gate's bar.
+/// earned independent of the index, so the two diverge either way: alpha above the aim, or a raw margin cleared on
+/// beta alone. Both read the better of the index and cash, through `Passive::beside`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Targets {
     sharpe_margin: Result<Gate, ResidualUnread>,
