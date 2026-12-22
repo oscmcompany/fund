@@ -619,73 +619,109 @@ WHERE event_type = 'ledger_folded';
 CREATE OR REPLACE VIEW bar_seam AS
 SELECT * FROM bar_seam_over('year=*/month=*/day=*');
 
--- Each session's built sample tables in the profile bucket's scratch, one row per design sidecar, with shard tallies
--- summed, `panel_clock_seconds` null when no panel was written, and `design` kept as JSON for `json_extract`; filter
--- on `digest` or a `session` range, which prunes files, never on `year(session)`, which reads all.
-CREATE OR REPLACE VIEW samples AS
+-- Each built sample table in the profile bucket's scratch, one row per `(digest, session)` sidecar, with walk tallies
+-- summed, panel columns null unless a panel was written, and `tallies` and `design` kept as JSON; filter on `digest`
+-- or a `session` range, which prunes files, never on `year(session)`, which reads all.
+CREATE OR REPLACE VIEW sample_tables AS
 WITH sidecars AS (
     SELECT
         design AS digest,
         session,
         json,
-        CAST(json -> '$.tallies' AS JSON[]) AS tallies
+        CAST(json -> '$.tallies' AS JSON[]) AS shard_tallies,
+        json_type(json -> '$.design.panel') IS NOT DISTINCT FROM 'OBJECT' AS has_panel
     FROM read_json_objects(
         's3://' || getvariable('profile_bucket') || '/scratch/samples/design=*/session=*/sidecar.json',
         hive_partitioning = true,
         hive_types = {'design': VARCHAR, 'session': DATE}
     )
 ),
-refused AS (
+flattened AS (
     SELECT
         *,
-        flatten(
+        has_panel AND list_bool_and(
             list_transform(
-                tallies,
-                lambda tally: coalesce(CAST(tally -> '$.panel_refused' AS JSON[]), CAST([] AS JSON[]))
+                shard_tallies,
+                lambda tally: json_type(tally -> '$.panel_rows') IS NOT DISTINCT FROM 'UBIGINT'
             )
-        ) AS panel_refused
+        ) AS has_panel_rows,
+        has_panel AND list_bool_and(
+            list_transform(
+                shard_tallies,
+                lambda tally: json_type(tally -> '$.panel_refused') IS NOT DISTINCT FROM 'ARRAY'
+            )
+        ) AS has_panel_refused,
+        CASE WHEN has_panel_refused THEN flatten(
+            list_transform(
+                shard_tallies,
+                lambda tally: CAST(tally -> '$.panel_refused' AS JSON[])
+            )
+        ) ELSE CAST([] AS JSON[]) END AS refusal_entries
     FROM sidecars
+),
+expanded AS (
+    SELECT
+        digest,
+        session,
+        json,
+        shard_tallies,
+        has_panel_rows,
+        has_panel_refused,
+        unnest(
+            CASE
+                WHEN has_panel_refused AND len(refusal_entries) > 0 THEN refusal_entries
+                ELSE [CAST(NULL AS JSON)]
+            END
+        ) AS refusal_entry
+    FROM flattened
+),
+by_cause AS (
+    SELECT
+        digest,
+        session,
+        any_value(json) AS json,
+        any_value(shard_tallies) AS shard_tallies,
+        any_value(has_panel_rows) AS has_panel_rows,
+        any_value(has_panel_refused) AS has_panel_refused,
+        refusal_entry ->> '$[0]' AS cause,
+        CAST(sum(CAST(refusal_entry ->> '$[1]' AS UBIGINT)) AS UBIGINT) AS cause_count
+    FROM expanded
+    GROUP BY digest, session, cause
 )
 SELECT
     digest,
     session,
-    json ->> '$.build' AS build,
-    CAST(len(tallies) AS UINTEGER) AS shards,
-    CAST(list_sum(list_transform(tallies, lambda tally: CAST(tally ->> '$.reads' AS UBIGINT))) AS UBIGINT) AS reads,
+    any_value(json) ->> '$.build' AS build,
+    CAST(len(any_value(shard_tallies)) AS UINTEGER) AS shards,
     CAST(
-        list_sum(list_transform(tallies, lambda tally: CAST(tally ->> '$.sample_rows' AS UBIGINT))) AS UBIGINT
+        list_sum(list_transform(any_value(shard_tallies), lambda tally: CAST(tally ->> '$.reads' AS UBIGINT)))
+        AS UBIGINT
+    ) AS reads,
+    CAST(
+        list_sum(
+            list_transform(any_value(shard_tallies), lambda tally: CAST(tally ->> '$.sample_rows' AS UBIGINT))
+        ) AS UBIGINT
     ) AS sample_rows,
     CAST(
-        list_sum(list_transform(tallies, lambda tally: CAST(tally ->> '$.spanning' AS UBIGINT))) AS UBIGINT
-    ) AS spanning,
-    CAST(json ->> '$.design.panel.every.seconds' AS UINTEGER) AS panel_clock_seconds,
-    CAST(
-        list_sum(list_transform(tallies, lambda tally: coalesce(CAST(tally ->> '$.panel_rows' AS UBIGINT), 0)))
+        list_sum(list_transform(any_value(shard_tallies), lambda tally: CAST(tally ->> '$.spanning' AS UBIGINT)))
         AS UBIGINT
-    ) AS panel_rows,
-    CASE WHEN len(tallies) > 0 THEN CAST(coalesce(list_sum(list_transform(
-        panel_refused,
-        lambda entry: CASE WHEN (entry ->> '$[0]') = 'unquoted' THEN CAST(entry ->> '$[1]' AS UBIGINT) END
-    )), 0) AS UBIGINT) END AS panel_refused_unquoted,
-    CASE WHEN len(tallies) > 0 THEN CAST(coalesce(list_sum(list_transform(
-        panel_refused,
-        lambda entry: CASE WHEN (entry ->> '$[0]') = 'halted' THEN CAST(entry ->> '$[1]' AS UBIGINT) END
-    )), 0) AS UBIGINT) END AS panel_refused_halted,
-    CASE WHEN len(tallies) > 0 THEN CAST(coalesce(list_sum(list_transform(
-        panel_refused,
-        lambda entry: CASE WHEN (entry ->> '$[0]') = 'silent' THEN CAST(entry ->> '$[1]' AS UBIGINT) END
-    )), 0) AS UBIGINT) END AS panel_refused_silent,
-    CASE WHEN len(tallies) > 0 THEN CAST(coalesce(list_sum(list_transform(
-        panel_refused,
-        lambda entry: CASE
-            WHEN (entry ->> '$[0]') = 'outside_entry_window' THEN CAST(entry ->> '$[1]' AS UBIGINT)
-        END
-    )), 0) AS UBIGINT) END AS panel_refused_outside_entry_window,
-    CASE WHEN len(tallies) > 0 THEN CAST(coalesce(list_sum(list_transform(
-        panel_refused,
-        lambda entry: CASE WHEN (entry ->> '$[0]') = 'after_last_read' THEN CAST(entry ->> '$[1]' AS UBIGINT) END
-    )), 0) AS UBIGINT) END AS panel_refused_after_last_read,
-    CAST(json ->> '$.design.walk' AS USMALLINT) AS walk_version,
-    CAST(json -> '$.design.horizons' AS UINTEGER[]) AS horizons,
-    json -> '$.design' AS design
-FROM refused;
+    ) AS spanning,
+    CAST(any_value(json) ->> '$.design.panel.every.seconds' AS UINTEGER) AS panel_clock_seconds,
+    CASE WHEN any_value(has_panel_rows) THEN CAST(
+        list_sum(
+            list_transform(any_value(shard_tallies), lambda tally: CAST(tally ->> '$.panel_rows' AS UBIGINT))
+        ) AS UBIGINT
+    ) END AS panel_rows,
+    CASE WHEN any_value(has_panel_refused) THEN CAST(
+        coalesce(sum(cause_count) FILTER (WHERE cause IS NOT NULL), 0) AS UBIGINT
+    ) END AS panel_refused_total,
+    CASE WHEN any_value(has_panel_refused) THEN coalesce(
+        map_from_entries(list({'key': cause, 'value': cause_count} ORDER BY cause) FILTER (WHERE cause IS NOT NULL)),
+        CAST(MAP {} AS MAP(VARCHAR, UBIGINT))
+    ) END AS panel_refused,
+    CAST(any_value(json) ->> '$.design.walk' AS USMALLINT) AS walk_version,
+    CAST(any_value(json) -> '$.design.horizons' AS UINTEGER[]) AS horizons,
+    any_value(json) -> '$.tallies' AS tallies,
+    any_value(json) -> '$.design' AS design
+FROM by_cause
+GROUP BY digest, session;

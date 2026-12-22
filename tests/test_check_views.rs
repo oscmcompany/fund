@@ -6,10 +6,11 @@ use std::process::Command;
 
 use chrono::NaiveDate;
 use fund::common::heal::Leg;
+use fund::common::laboratory::sample_table::{DesignDigest, TableFile, TableKey};
 use fund::common::market::record::BarInterval;
 use fund::common::storage::{
-    Host, JournalKey, Key, LogsKey, Provider, QuotesKey, ReferenceKey, ReferenceTable, Service,
-    TradesKey,
+    Host, JournalKey, Key, LogsKey, ObjectKey, Provider, QuotesKey, ReferenceKey, ReferenceTable,
+    Service, TradesKey,
 };
 use fund::common::time::SessionDate;
 use strum::IntoEnumIterator;
@@ -136,7 +137,7 @@ fn test_every_view_in_views_sql_is_checked() {
         ("capital_flows", Answer::Rows(0)),
         ("ledger", Answer::Rows(0)),
         ("bar_seam", Answer::Rows(0)),
-        ("samples", Answer::Rows(0)),
+        ("sample_tables", Answer::Rows(0)),
     ]);
     let (status, output) = real(&answers, "");
     assert_eq!(
@@ -181,7 +182,7 @@ fn test_every_view_in_views_sql_is_checked() {
             "capital_flows",
             "ledger",
             "bar_seam",
-            "samples"
+            "sample_tables"
         ]
     );
     assert!(
@@ -539,4 +540,37 @@ fn test_every_archive_series_the_nightly_writes_has_a_view() {
             assert!(archive.contains(&key), "{leg} writes {}", key.series());
         }
     }
+}
+
+/// The `sample_tables` view reads the profile bucket under the same path shape `TableObject::path` writes sidecars to.
+#[test]
+fn test_sample_tables_view_reads_the_sidecar_object_path() {
+    let views = std::fs::read_to_string(root().join("views.sql")).unwrap();
+    let start = views
+        .find("CREATE OR REPLACE VIEW sample_tables AS\n")
+        .expect("views.sql defines sample_tables");
+    let body = &views[start..];
+    let body = &body[..body.find(";\n").map_or(body.len(), |end| end + 1)];
+    let call_start = body
+        .find("read_json_objects(")
+        .expect("sample_tables calls read_json_objects");
+    let call = &body[call_start..];
+    let quoted: Vec<&str> = call.split('\'').skip(1).step_by(2).collect();
+    assert_eq!(quoted[0], "s3://", "expected S3 prefix in {call}");
+    assert_eq!(
+        quoted[1], "profile_bucket",
+        "expected profile_bucket in {call}"
+    );
+    let pattern = quoted[2]
+        .strip_prefix('/')
+        .expect("path pattern starts with /");
+    let digest: DesignDigest = serde_json::from_str(&format!("\"{}\"", "ab".repeat(32))).unwrap();
+    let session = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 8).unwrap());
+    let written = TableKey::new(digest, session)
+        .object(TableFile::Sidecar)
+        .path();
+    assert!(
+        names(pattern, &written),
+        "sample_tables pattern {pattern} does not match TableObject::path {written}"
+    );
 }

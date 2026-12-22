@@ -22,13 +22,15 @@ if [[ ${#views[@]} -eq 0 || ${#views[@]} -ne ${declarations} ]]; then
 fi
 
 case "${FUND_PROFILE:-}" in
-  # A developer's studies may ship researcher journals and a developer's paper trader its journal and logs.
+  # A developer's studies may ship researcher journals and scratch sample tables (which expire), and a paper trader its
+  # journal and logs.
   development | development/*)
-    optional=" journal logs experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger samples "
+    optional=" journal logs experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger sample_tables "
     ;;
-  # The archiver ships production's journal and logs nightly; the researcher and trader records may be absent.
+  # The archiver ships production's journal and logs nightly; researcher records, trader records and scratch sample
+  # tables may be absent.
   *)
-    optional=" experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger samples "
+    optional=" experiments verdicts drift relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger sample_tables "
     ;;
 esac
 
