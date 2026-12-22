@@ -12,12 +12,13 @@ use fund::common::fold::halt::HaltSpan;
 use fund::common::fold::read::{Feature, Unmeasured};
 use fund::common::fold::timing::{EntryWindow, Horizon, KnownAtSource, PointInTime, ReadDelay};
 use fund::common::laboratory::forward::{ForwardHorizons, HaltRule};
+use fund::common::laboratory::panel::{PanelClock, PanelRefusal, PanelTallies};
 use fund::common::laboratory::sample::{
     InclusionRate, SampleDesign, SampleSeed, SpikeFloor, Stratum,
 };
 use fund::common::laboratory::sample_table::{
-    BuildId, SessionTables, ShardPartition, ShardTables, Sidecar, TableDesign, TableFile, TableKey,
-    WalkTallies,
+    BuildId, SessionTables, ShardPanel, ShardPartition, ShardTables, Sidecar, TableDesign,
+    TableFile, TableKey, WalkTallies,
 };
 use fund::common::storage::ObjectKey;
 use fund::common::time::SessionDate;
@@ -78,7 +79,7 @@ fn session(day: u32) -> SessionDate {
     SessionDate::from_date(NaiveDate::from_ymd_opt(2025, 12, day).unwrap())
 }
 
-fn design(seed: u32, horizons_seconds: &[u32], shards: usize) -> TableDesign {
+fn design(seed: u32, horizons_seconds: &[u32], panel: PanelClock, shards: usize) -> TableDesign {
     let horizons = ForwardHorizons::from_seconds(
         horizons_seconds
             .iter()
@@ -99,6 +100,7 @@ fn design(seed: u32, horizons_seconds: &[u32], shards: usize) -> TableDesign {
             SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
             InclusionRate::ALL,
         ),
+        panel,
         vec![Feature::QuoteImbalance],
         HaltRule::Conditions {
             unresumed_pause: HaltSpan::new(TimeDelta::seconds(60)).unwrap(),
@@ -121,7 +123,7 @@ fn make_sidecar(
 ) -> Sidecar {
     let shards = shard_tallies
         .into_iter()
-        .map(|tallies| ShardTables::new(vec![1], vec![2], tallies))
+        .map(|tallies| ShardTables::new(vec![1], vec![2], ShardPanel::Unwritten, tallies))
         .collect();
     let tables = SessionTables::new(table_design.digest(), session_date, shards);
     Sidecar::new(table_design, build_id, &tables).unwrap()
@@ -163,8 +165,8 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
     let directory = ScratchDirectory::new("sample-tables");
     let bucket = directory.path().join("profile");
 
-    // 1. Real pre-panel sidecar serialized directly from `Sidecar::new` (2 shards).
-    let pre_panel_design = design(1, &[30, 300], 2);
+    // 1. A sidecar written before the panel existed: `Sidecar::new`'s output with the walk at 1 and no panel keys.
+    let pre_panel_design = design(1, &[30, 300], PanelClock::Unwritten, 2);
     let pre_panel_sidecar = make_sidecar(
         &pre_panel_design,
         build(1),
@@ -180,26 +182,33 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
             WalkTallies::new(20, 6, 2, [(Stratum::Spike, 6)], []),
         ],
     );
+    let mut pre_panel_value = serde_json::to_value(pre_panel_sidecar).unwrap();
+    pre_panel_value["design"]["walk"] = serde_json::json!(1);
+    pre_panel_value["design"]
+        .as_object_mut()
+        .unwrap()
+        .remove("panel");
+    for tallies in pre_panel_value["tallies"].as_array_mut().unwrap() {
+        tallies.as_object_mut().unwrap().remove("panel");
+    }
     write_sidecar(
         &bucket,
         &pre_panel_design,
         session(15),
-        &serde_json::to_vec(&pre_panel_sidecar).unwrap(),
+        &serde_json::to_vec(&pre_panel_value).unwrap(),
     );
 
-    // 2. Sidecar with `"unwritten"` panel shape and default-zero shard tallies.
-    let unwritten_design = design(2, &[30], 1);
-    let mut unwritten_value = serde_json::to_value(make_sidecar(
+    // 2. A sidecar under an unwritten panel clock, its shard's panel tallies unwritten.
+    let unwritten_design = design(2, &[30], PanelClock::Unwritten, 1);
+    let unwritten_value = serde_json::to_value(make_sidecar(
         &unwritten_design,
         build(2),
         session(16),
         vec![WalkTallies::new(15, 5, 0, [], [])],
     ))
     .unwrap();
-    unwritten_value["design"]["walk"] = serde_json::json!(2);
-    unwritten_value["design"]["panel"] = serde_json::json!("unwritten");
-    unwritten_value["tallies"][0]["panel_rows"] = serde_json::json!(0);
-    unwritten_value["tallies"][0]["panel_refused"] = serde_json::json!([]);
+    assert_eq!(unwritten_value["design"]["panel"], "unwritten");
+    assert_eq!(unwritten_value["tallies"][0]["panel"], "unwritten");
     write_sidecar(
         &bucket,
         &unwritten_design,
@@ -208,18 +217,26 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
     );
 
     // 3. Paneled build with genuine zero panel rows and zero refusals.
-    let zero_panel_design = design(3, &[60], 1);
-    let mut zero_panel_value = serde_json::to_value(make_sidecar(
+    let zero_panel_design = design(
+        3,
+        &[60],
+        PanelClock::Every {
+            seconds: NonZeroU32::new(30).unwrap(),
+        },
+        1,
+    );
+    let zero_panel_value = serde_json::to_value(make_sidecar(
         &zero_panel_design,
         build(3),
         session(17),
-        vec![WalkTallies::new(50, 20, 0, [], [])],
+        vec![
+            WalkTallies::new(50, 20, 0, [], []).with_panel(PanelTallies::Written {
+                rows: 0,
+                refused: Vec::new(),
+            }),
+        ],
     ))
     .unwrap();
-    zero_panel_value["design"]["walk"] = serde_json::json!(2);
-    zero_panel_value["design"]["panel"] = serde_json::json!({"every": {"seconds": 30}});
-    zero_panel_value["tallies"][0]["panel_rows"] = serde_json::json!(0);
-    zero_panel_value["tallies"][0]["panel_refused"] = serde_json::json!([]);
     write_sidecar(
         &bucket,
         &zero_panel_design,
@@ -228,29 +245,39 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
     );
 
     // 4. Multi-shard paneled build summing `panel_rows` and aggregating overlapping causes dynamically.
-    let paneled_design = design(4, &[60, 300], 2);
-    let mut paneled_value = serde_json::to_value(make_sidecar(
+    let paneled_design = design(
+        4,
+        &[60, 300],
+        PanelClock::Every {
+            seconds: NonZeroU32::new(30).unwrap(),
+        },
+        2,
+    );
+    let paneled_value = serde_json::to_value(make_sidecar(
         &paneled_design,
         build(4),
         session(18),
         vec![
-            WalkTallies::new(100, 40, 3, [], []),
-            WalkTallies::new(200, 60, 4, [], []),
+            WalkTallies::new(100, 40, 3, [], []).with_panel(PanelTallies::Written {
+                rows: 100,
+                refused: vec![
+                    (PanelRefusal::Unquoted, 4),
+                    (PanelRefusal::Halted, 2),
+                    (PanelRefusal::OutsideEntryWindow, 1),
+                ],
+            }),
+            WalkTallies::new(200, 60, 4, [], []).with_panel(PanelTallies::Written {
+                rows: 250,
+                refused: vec![
+                    (PanelRefusal::Unquoted, 6),
+                    (PanelRefusal::InvalidQuote, 7),
+                    (PanelRefusal::Silent, 3),
+                    (PanelRefusal::AfterLastRead, 5),
+                ],
+            }),
         ],
     ))
     .unwrap();
-    paneled_value["design"]["walk"] = serde_json::json!(2);
-    paneled_value["design"]["panel"] = serde_json::json!({"every": {"seconds": 30}});
-    paneled_value["tallies"][0]["panel_rows"] = serde_json::json!(100);
-    paneled_value["tallies"][0]["panel_refused"] =
-        serde_json::json!([["unquoted", 4], ["halted", 2], ["outside_entry_window", 1]]);
-    paneled_value["tallies"][1]["panel_rows"] = serde_json::json!(250);
-    paneled_value["tallies"][1]["panel_refused"] = serde_json::json!([
-        ["unquoted", 6],
-        ["silent", 3],
-        ["after_last_read", 5],
-        ["crossed_quote", 7]
-    ]);
     write_sidecar(
         &bucket,
         &paneled_design,
@@ -258,22 +285,28 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
         &serde_json::to_vec(&paneled_value).unwrap(),
     );
 
-    // 5. Multi-shard paneled build where only shard 0 carries panel tallies must read NULL, never a partial sum.
-    let partial_tallies_design = design(5, &[60], 2);
-    let mut partial_tallies_value = serde_json::to_value(make_sidecar(
+    // 5. A paneled build whose second shard's tallies are unwritten reads NULL, never a partial sum.
+    let partial_tallies_design = design(
+        5,
+        &[60],
+        PanelClock::Every {
+            seconds: NonZeroU32::new(60).unwrap(),
+        },
+        2,
+    );
+    let partial_tallies_value = serde_json::to_value(make_sidecar(
         &partial_tallies_design,
         build(5),
         session(19),
         vec![
-            WalkTallies::new(12, 3, 0, [], []),
+            WalkTallies::new(12, 3, 0, [], []).with_panel(PanelTallies::Written {
+                rows: 40,
+                refused: vec![(PanelRefusal::Unquoted, 4)],
+            }),
             WalkTallies::new(8, 2, 0, [], []),
         ],
     ))
     .unwrap();
-    partial_tallies_value["design"]["walk"] = serde_json::json!(2);
-    partial_tallies_value["design"]["panel"] = serde_json::json!({"every": {"seconds": 60}});
-    partial_tallies_value["tallies"][0]["panel_rows"] = serde_json::json!(40);
-    partial_tallies_value["tallies"][0]["panel_refused"] = serde_json::json!([["unquoted", 4]]);
     write_sidecar(
         &bucket,
         &partial_tallies_design,
@@ -282,7 +315,14 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
     );
 
     // 6. Paneled build with non-conforming panel tally types must read NULL rather than raise a conversion error.
-    let non_conforming_design = design(6, &[60], 1);
+    let non_conforming_design = design(
+        6,
+        &[60],
+        PanelClock::Every {
+            seconds: NonZeroU32::new(60).unwrap(),
+        },
+        1,
+    );
     let mut non_conforming_value = serde_json::to_value(make_sidecar(
         &non_conforming_design,
         build(6),
@@ -290,10 +330,8 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
         vec![WalkTallies::new(9, 1, 0, [], [])],
     ))
     .unwrap();
-    non_conforming_value["design"]["walk"] = serde_json::json!(2);
-    non_conforming_value["design"]["panel"] = serde_json::json!({"every": {"seconds": 60}});
-    non_conforming_value["tallies"][0]["panel_rows"] = serde_json::json!("unwritten");
-    non_conforming_value["tallies"][0]["panel_refused"] = serde_json::json!({});
+    non_conforming_value["tallies"][0]["panel"] =
+        serde_json::json!({"written": {"rows": "many", "refused": {}}});
     write_sidecar(
         &bucket,
         &non_conforming_design,
@@ -332,7 +370,7 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
             "2025-12-15,1,2,30,10,3,none,none,none,none,1,\"[30, 300]\",quiet,alphabetical_ranges",
             "2025-12-16,2,1,15,5,0,none,none,none,none,2,[30],none,alphabetical_ranges",
             "2025-12-17,3,1,50,20,0,30,0,0,{},2,[60],none,alphabetical_ranges",
-            "2025-12-18,4,2,300,100,7,30,350,28,\"{after_last_read=5, crossed_quote=7, halted=2, outside_entry_window=1, silent=3, unquoted=10}\",2,\"[60, 300]\",none,alphabetical_ranges",
+            "2025-12-18,4,2,300,100,7,30,350,28,\"{after_last_read=5, halted=2, invalid_quote=7, outside_entry_window=1, silent=3, unquoted=10}\",2,\"[60, 300]\",none,alphabetical_ranges",
             "2025-12-19,5,2,20,5,0,60,none,none,none,2,[60],none,alphabetical_ranges",
             "2025-12-20,6,1,9,1,0,60,none,none,none,2,[60],none,alphabetical_ranges",
         ]
@@ -365,8 +403,8 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
 fn test_sample_tables_prunes_files_on_digest_and_session() {
     let directory = ScratchDirectory::new("sample-tables-prune");
     let bucket = directory.path().join("profile");
-    let first = design(10, &[30], 1);
-    let second = design(11, &[60], 1);
+    let first = design(10, &[30], PanelClock::Unwritten, 1);
+    let second = design(11, &[60], PanelClock::Unwritten, 1);
     write_sidecar(
         &bucket,
         &first,

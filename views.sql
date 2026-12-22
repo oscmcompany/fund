@@ -642,19 +642,19 @@ flattened AS (
         has_panel AND list_bool_and(
             list_transform(
                 shard_tallies,
-                lambda tally: json_type(tally -> '$.panel_rows') IS NOT DISTINCT FROM 'UBIGINT'
+                lambda tally: json_type(tally -> '$.panel.written.rows') IS NOT DISTINCT FROM 'UBIGINT'
             )
         ) AS has_panel_rows,
         has_panel AND list_bool_and(
             list_transform(
                 shard_tallies,
-                lambda tally: json_type(tally -> '$.panel_refused') IS NOT DISTINCT FROM 'ARRAY'
+                lambda tally: json_type(tally -> '$.panel.written.refused') IS NOT DISTINCT FROM 'ARRAY'
             )
         ) AS has_panel_refused,
         CASE WHEN has_panel_refused THEN flatten(
             list_transform(
                 shard_tallies,
-                lambda tally: CAST(tally -> '$.panel_refused' AS JSON[])
+                lambda tally: CAST(tally -> '$.panel.written.refused' AS JSON[])
             )
         ) ELSE CAST([] AS JSON[]) END AS refusal_entries
     FROM sidecars
@@ -709,7 +709,7 @@ SELECT
     CAST(any_value(json) ->> '$.design.panel.every.seconds' AS UINTEGER) AS panel_clock_seconds,
     CASE WHEN any_value(has_panel_rows) THEN CAST(
         list_sum(
-            list_transform(any_value(shard_tallies), lambda tally: CAST(tally ->> '$.panel_rows' AS UBIGINT))
+            list_transform(any_value(shard_tallies), lambda tally: CAST(tally ->> '$.panel.written.rows' AS UBIGINT))
         ) AS UBIGINT
     ) END AS panel_rows,
     CASE WHEN any_value(has_panel_refused) THEN CAST(
