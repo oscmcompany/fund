@@ -8,25 +8,28 @@ use crate::common::book::Position;
 use crate::common::cost::PerShare;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE};
 use crate::common::energy::{HorizonScale, RiskPrice};
+use crate::common::journal::SinceSchema;
 use crate::common::learning::matrix::{Cholesky, Unfactored, Weight, WeightRefusal};
 use crate::common::learning::ridge::{CoupledInstant, CoupledShape};
 use crate::common::market::{Price, Symbol};
 use crate::common::problem::{Objective, Problem};
 use crate::common::risk::Cut;
-use crate::common::solver::Solution;
+use crate::common::solver::{Relaxation, Solution};
 use crate::common::strategy::{Holding, Target};
 
 /// Millionths of a dollar per dollar, and of a share per share.
 const MILLIONTHS: f64 = 1_000_000.0;
 
 /// What a solve left each name free to do: the names the couplings last moved strictly inside their rooms and off the
-/// book's holding, the names a cut or a coupled move to an edge held, and the cuts that scaled or stopped the whole book.
+/// book's holding, the names a cut or a coupled move to an edge held, the cuts that scaled or stopped the whole book, and
+/// how the relaxation ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSet {
     free: BTreeSet<Symbol>,
     pinned: BTreeMap<Symbol, Cut>,
     scaled: Vec<Cut>,
     stopped: Option<Cut>,
+    relaxation: SinceSchema<Relaxation>,
 }
 
 impl ActiveSet {
@@ -43,13 +46,19 @@ impl ActiveSet {
                 .clone(),
             Objective::Nearest(_) => BTreeMap::new(),
         };
-        Self::of_cuts(solution.cuts(), rooms, |symbol| problem.held(symbol))
+        Self::of_cuts(
+            solution.cuts(),
+            rooms,
+            |symbol| problem.held(symbol),
+            solution.relaxation(),
+        )
     }
 
     fn of_cuts(
         cuts: &[Cut],
         mut rooms: BTreeMap<Symbol, Holding>,
         held: impl Fn(&Symbol) -> Position,
+        relaxation: SinceSchema<Relaxation>,
     ) -> Self {
         let mut free = BTreeSet::new();
         let mut pinned = BTreeMap::new();
@@ -103,6 +112,22 @@ impl ActiveSet {
             pinned,
             scaled,
             stopped,
+            relaxation,
+        }
+    }
+
+    /// Refused unless the solve's relaxation reached its fixed point and no limit scaled the book, the ground state the
+    /// gradient and the coupled fit both assume; a relaxation that never ran left no name free.
+    fn ground_state(&self) -> Result<(), BookNetRefusal> {
+        if let Some(cut) = self.scaled.first() {
+            return Err(BookNetRefusal::Scaled { cut: cut.clone() });
+        }
+        match self.relaxation {
+            SinceSchema::Recorded(Relaxation::Converged { .. } | Relaxation::Skipped) => Ok(()),
+            SinceSchema::Recorded(Relaxation::Capped { sweeps }) => {
+                Err(BookNetRefusal::Unconverged { sweeps })
+            }
+            SinceSchema::Predated => Err(BookNetRefusal::RelaxationUnrecorded),
         }
     }
 
@@ -146,6 +171,10 @@ pub enum BookNetRefusal {
     Uncovered { symbol: Symbol },
     #[error("the book was scaled, so its gradient is not the ground state's: {cut:?}")]
     Scaled { cut: Cut },
+    #[error("the relaxation stopped at its cap of {sweeps} sweeps short of the ground state")]
+    Unconverged { sweeps: u32 },
+    #[error("the solution predates recording how its relaxation ended")]
+    RelaxationUnrecorded,
     #[error("the free names' couplings have no inverse: {cause}")]
     Singular { cause: Unfactored },
     #[error("the instant's weight is out of range: {cause}")]
@@ -207,7 +236,8 @@ impl<'a> PricedRisk<'a> {
     }
 
     /// One instant's free names as `Ridge::fit_coupled` reads them: `features` holds each free name's inputs in symbol
-    /// order, weighted by one over four times the risk price, so the fit's loss is the realized energy less a constant.
+    /// order, weighted by one over four times the risk price, so the fit's loss is the realized energy less a constant;
+    /// refused for a book a limit scaled or a relaxation stopped at its cap, whose energy that loss is not.
     pub fn instant(
         &self,
         active: &ActiveSet,
@@ -215,6 +245,7 @@ impl<'a> PricedRisk<'a> {
         width: NonZeroUsize,
         realized: &BTreeMap<Symbol, f64>,
     ) -> Result<CoupledInstant, BookNetRefusal> {
+        active.ground_state()?;
         let symbols: Vec<&Symbol> = active.free.iter().collect();
         let returns = symbols
             .iter()
@@ -336,17 +367,15 @@ impl BookNet {
 /// The loss's gradient in each free name's field, as a return over the horizon: inside the rooms the ground state is
 /// `worth = couplings^-1 (field - transition) / (2 x risk price)` on the free set, so the realized energy moves by
 /// `couplings^-1 (field - realized) / (2 x risk price)`, the transition cancelling at the ground state; zero on a
-/// pinned name, whose field moves nothing; refused for a book the gross or net limit scaled, which is not that ground
-/// state.
+/// pinned name, whose field moves nothing; refused for a book a limit scaled or a relaxation stopped at its cap, neither
+/// of which is that ground state.
 pub fn field_gradient(
     active: &ActiveSet,
     risk: PricedRisk<'_>,
     forecasts: &BTreeMap<Symbol, f64>,
     realized: &BTreeMap<Symbol, f64>,
 ) -> Result<BTreeMap<Symbol, f64>, BookNetRefusal> {
-    if let Some(cut) = active.scaled.first() {
-        return Err(BookNetRefusal::Scaled { cut: cut.clone() });
-    }
+    active.ground_state()?;
     let errors = active
         .free
         .iter()
@@ -400,6 +429,10 @@ mod tests {
 
     fn whole(count: u64) -> Holding {
         Holding::from(Shares::whole(count).unwrap())
+    }
+
+    fn converged() -> SinceSchema<Relaxation> {
+        SinceSchema::Recorded(Relaxation::Converged { sweeps: 1 })
     }
 
     fn flat(_: &Symbol) -> Position {
@@ -594,6 +627,7 @@ mod tests {
             ],
             BTreeMap::new(),
             flat,
+            converged(),
         );
         let risk = PricedRisk::of(&covariance, risk_price(), quarter());
         let realized = returns([0.002, -0.001, 0.003]);
@@ -618,7 +652,12 @@ mod tests {
         let gross = Cut::Gross {
             wanted: Cash::from_units(DOLLAR),
         };
-        let scaled = ActiveSet::of_cuts(std::slice::from_ref(&gross), BTreeMap::new(), flat);
+        let scaled = ActiveSet::of_cuts(
+            std::slice::from_ref(&gross),
+            BTreeMap::new(),
+            flat,
+            converged(),
+        );
         assert_eq!(
             field_gradient(&scaled, risk, &realized, &realized),
             Err(BookNetRefusal::Scaled { cut: gross })
@@ -649,6 +688,7 @@ mod tests {
             ],
             BTreeMap::new(),
             flat,
+            converged(),
         );
         assert!(matches!(
             field_gradient(
@@ -659,6 +699,52 @@ mod tests {
             ),
             Err(BookNetRefusal::Singular { .. })
         ));
+    }
+
+    /// Neither the gradient nor a coupled instant is read off a book a limit scaled or a relaxation stopped at its cap,
+    /// whose energy is not the ground state's, nor off a solution predating the relaxation's record.
+    #[test]
+    fn test_a_scaled_or_unconverged_book_gives_no_gradient_and_no_instant() {
+        let covariance = covariance(50);
+        let risk = PricedRisk::of(&covariance, risk_price(), quarter());
+        let realized = returns([0.002, -0.001, 0.003]);
+        let coupled = Cut::Coupled {
+            symbol: symbol("AAA"),
+            wanted: whole(10),
+            kept: whole(3),
+        };
+        let gross = Cut::Gross {
+            wanted: Cash::from_units(DOLLAR),
+        };
+        let cases = [
+            (
+                vec![coupled.clone(), gross.clone()],
+                converged(),
+                BookNetRefusal::Scaled { cut: gross },
+            ),
+            (
+                vec![coupled.clone()],
+                SinceSchema::Recorded(Relaxation::Capped { sweeps: 256 }),
+                BookNetRefusal::Unconverged { sweeps: 256 },
+            ),
+            (
+                vec![coupled],
+                SinceSchema::Predated,
+                BookNetRefusal::RelaxationUnrecorded,
+            ),
+        ];
+        for (cuts, relaxation, refused) in cases {
+            let active = ActiveSet::of_cuts(&cuts, BTreeMap::new(), flat, relaxation);
+            assert_eq!(active.free().len(), 1);
+            assert_eq!(
+                field_gradient(&active, risk, &realized, &realized),
+                Err(refused.clone())
+            );
+            assert_eq!(
+                risk.instant(&active, vec![0.0], NonZeroUsize::MIN, &realized),
+                Err(refused)
+            );
+        }
     }
 
     /// An instant built from a solve's free names reads each one's inputs and realized return in symbol order beside the
@@ -784,7 +870,7 @@ mod tests {
             "KNK" => Position::from_units(4_000_000),
             _ => Position::from_units(0),
         };
-        let active = ActiveSet::of_cuts(&cuts, rooms, held);
+        let active = ActiveSet::of_cuts(&cuts, rooms, held, converged());
         assert_eq!(
             active.free().iter().collect::<Vec<_>>(),
             [&symbol("AAA"), &symbol("WHO")]
@@ -815,6 +901,7 @@ mod tests {
                 &[coupled("AAA", whole(3)), stop.clone()],
                 BTreeMap::new(),
                 flat,
+                converged(),
             );
             assert!(active.free().is_empty());
             assert_eq!(active.stopped(), Some(&stop));

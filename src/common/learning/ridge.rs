@@ -109,9 +109,25 @@ pub enum CoupledShape {
     Couplings { entries: usize, rows: usize },
     #[error("the realized return of name {row} is {value}")]
     Realized { row: usize, value: f64 },
+    #[error("the coupling at row {row}, column {column} is {value}")]
+    Coupling {
+        row: usize,
+        column: usize,
+        value: f64,
+    },
+    #[error("the couplings at row {row}, column {column} and its mirror differ")]
+    Asymmetric { row: usize, column: usize },
 }
 
 impl CoupledInstant {
+    /// Input `input`'s values, one per name.
+    fn column(&self, input: usize) -> Vec<f64> {
+        let width = self.width.get();
+        (0..self.realized.len())
+            .map(|row| self.features[row * width + input])
+            .collect()
+    }
+
     pub fn new(
         features: Vec<f64>,
         width: NonZeroUsize,
@@ -138,6 +154,17 @@ impl CoupledInstant {
                 row,
                 value: realized[row],
             });
+        }
+        for row in 0..rows {
+            for column in 0..rows {
+                let value = couplings[row * rows + column];
+                if !value.is_finite() {
+                    return Err(CoupledShape::Coupling { row, column, value });
+                }
+                if value != couplings[column * rows + row] {
+                    return Err(CoupledShape::Asymmetric { row, column });
+                }
+            }
         }
         Ok(Self {
             features,
@@ -216,21 +243,28 @@ impl Ridge {
         })
     }
 
-    /// Minimizes each instant's errors weighted by the inverse of its couplings, `(X w - r)' C^-1 (X w - r)` summed at
-    /// the instants' weights, plus `penalty` times the squared coefficients; the intercept goes unpenalized. Every
-    /// instant must read `width` inputs, and a row's place in a refusal counts across the instants in order.
+    /// Minimizes each instant's errors weighted by the inverse of its couplings, `(X w + b - r)' C^-1 (X w + b - r)`
+    /// summed at the instants' weights, plus `penalty` times the squared coefficients; the intercept `b` goes unpenalized,
+    /// eliminated by centering on the precision-weighted means as `fit` centers, so inputs far from zero keep their
+    /// precision. Every instant must read `width` inputs, and a row's place in a refusal counts across the instants.
     pub fn fit_coupled(
         instants: &[CoupledInstant],
         width: NonZeroUsize,
         penalty: Penalty,
     ) -> Result<Self, RidgeRefusal> {
-        // The intercept is the last column, so every input keeps its own index.
-        let size = width.get() + 1;
-        let mut system = vec![0.0; size * size];
-        let mut right = vec![0.0; size];
+        let width = width.get();
+        let dot = |left: &[f64], right: &[f64]| -> f64 {
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| left * right)
+                .sum()
+        };
+        // Each instant's factored couplings, kept for the second pass, and the precision-weighted sums the means divide.
+        let mut factored = Vec::with_capacity(instants.len());
+        let (mut total, mut input_sums, mut label_sum) = (0.0, vec![0.0; width], 0.0);
         let mut first = 0;
         for (index, instant) in instants.iter().enumerate() {
-            if instant.width != width {
+            if instant.width.get() != width {
                 return Err(RidgeRefusal::Width {
                     instant: index,
                     width: instant.width.get(),
@@ -238,7 +272,7 @@ impl Ridge {
             }
             let rows = instant.realized.len();
             for (place, &value) in instant.features.iter().enumerate() {
-                let (row, input) = (first + place / width.get(), place % width.get());
+                let (row, input) = (first + place / width, place % width);
                 match (value.is_nan(), value.is_infinite()) {
                     (true, _) => return Err(RidgeRefusal::Missing { row, input }),
                     (false, true) => return Err(RidgeRefusal::Infinite { row, input, value }),
@@ -251,49 +285,61 @@ impl Ridge {
                     cause,
                 }
             })?;
-            let column = |input: usize| -> Vec<f64> {
-                (0..rows)
-                    .map(|row| match input == width.get() {
-                        true => 1.0,
-                        false => instant.features[row * width.get() + input],
-                    })
-                    .collect()
-            };
-            let weighted: Vec<Vec<f64>> = (0..size)
-                .map(|input| couplings.solve(column(input)))
-                .collect();
-            let weighted_realized = couplings.solve(instant.realized.clone());
-            let dot = |left: &[f64], right: &[f64]| -> f64 {
-                left.iter()
-                    .zip(right)
-                    .map(|(left, right)| left * right)
-                    .sum()
-            };
-            for left in 0..size {
-                let values = column(left);
-                right[left] += instant.weight.get() * dot(&values, &weighted_realized);
-                for (other, weighted) in weighted.iter().enumerate() {
-                    system[left * size + other] += instant.weight.get() * dot(&values, weighted);
-                }
+            let ones = couplings.solve(vec![1.0; rows]);
+            let weight = instant.weight.get();
+            total += weight * ones.iter().sum::<f64>();
+            for (input, sum) in input_sums.iter_mut().enumerate() {
+                *sum += weight * dot(&ones, &instant.column(input));
             }
+            label_sum += weight * dot(&ones, &instant.realized);
+            factored.push(couplings);
             first += rows;
         }
         if first == 0 {
             return Err(RidgeRefusal::NoRows);
         }
-        for input in 0..width.get() {
-            system[input * size + input] += penalty.get();
-        }
-        let mut solved = match solve_positive_definite(system, right, size) {
-            Err(RidgeRefusal::Coefficient { input, value }) if input == width.get() => {
-                return Err(RidgeRefusal::Intercept { value });
+        let means: Vec<f64> = input_sums.iter().map(|sum| sum / total).collect();
+        let label_mean = label_sum / total;
+        let mut gram = vec![0.0; width * width];
+        let mut moments = vec![0.0; width];
+        for (instant, couplings) in instants.iter().zip(&factored) {
+            let centered: Vec<Vec<f64>> = (0..width)
+                .map(|input| {
+                    instant
+                        .column(input)
+                        .iter()
+                        .map(|value| value - means[input])
+                        .collect()
+                })
+                .collect();
+            let weighted: Vec<Vec<f64>> = centered
+                .iter()
+                .map(|column| couplings.solve(column.clone()))
+                .collect();
+            let labels: Vec<f64> = instant
+                .realized
+                .iter()
+                .map(|label| label - label_mean)
+                .collect();
+            let weight = instant.weight.get();
+            for left in 0..width {
+                moments[left] += weight * dot(&weighted[left], &labels);
+                for right in 0..width {
+                    gram[left * width + right] += weight * dot(&weighted[left], &centered[right]);
+                }
             }
-            solved => solved?,
-        };
-        let intercept = solved.pop().expect("the system holds the intercept");
+        }
+        for input in 0..width {
+            gram[input * width + input] += penalty.get();
+        }
+        let coefficients = solve_positive_definite(gram, moments, width)?;
+        let intercept = label_mean - dot(&coefficients, &means);
+        if !intercept.is_finite() {
+            return Err(RidgeRefusal::Intercept { value: intercept });
+        }
         Ok(Self {
             intercept,
-            coefficients: solved,
+            coefficients,
         })
     }
 
@@ -579,6 +625,72 @@ mod tests {
         assert!((fitted(&unit) - 1.0).abs() > 1.0, "{}", fitted(&unit));
     }
 
+    /// Inputs far from zero fit as the same inputs shifted to zero do, only the intercept moving, as the ordinary fit's
+    /// centering guarantees; uncentered sums round the penalty and the slope away at this offset.
+    #[test]
+    fn test_a_coupled_fit_reads_inputs_far_from_zero_as_their_offset_from_the_mean() {
+        let unit = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let labels = [0.0, 1.0, 4.0];
+        let penalty = Penalty::new(2.0).unwrap();
+        let fitted = |offset: f64| {
+            let features = [offset + 1.0, offset + 2.0, offset + 3.0];
+            Ridge::fit_coupled(
+                &[coupled(&features, &labels, &unit)],
+                NonZeroUsize::MIN,
+                penalty,
+            )
+            .unwrap()
+        };
+        let (near, far) = (fitted(0.0), fitted(100_000_000.0));
+        assert_eq!(near.coefficients(), [1.0]);
+        assert!((far.coefficients()[0] - 1.0).abs() < 1e-6, "{far:?}");
+        assert!(
+            (far.intercept() - (near.intercept() - 100_000_000.0)).abs() < 1e-3,
+            "{far:?}"
+        );
+    }
+
+    /// Under couplings whose rows weigh unequally, the fit sits where the penalized loss is flat in the intercept and in
+    /// every coefficient, which an intercept centered on unweighted means misses.
+    #[test]
+    fn test_a_coupled_fit_is_stationary_in_its_intercept_and_coefficients() {
+        let couplings = [1.0, 0.6, 0.6, 3.0];
+        let instants = [
+            coupled(&[1.0, 4.0, 2.0, -1.0], &[3.0, 0.5], &couplings),
+            coupled(&[5.0, 0.0, -2.0, 3.0], &[-1.0, 2.5], &couplings),
+            coupled(&[0.5, 2.0, 7.0, 1.0], &[4.0, -2.0], &couplings),
+        ];
+        let width = NonZeroUsize::new(2).unwrap();
+        let penalty = Penalty::new(0.75).unwrap();
+        let fitted = Ridge::fit_coupled(&instants, width, penalty).unwrap();
+        let mut gradient = [0.0; 3];
+        for instant in &instants {
+            let residuals: Vec<f64> = (0..2)
+                .map(|row| {
+                    fitted.intercept()
+                        + fitted.coefficients()[0] * instant.features[row * 2]
+                        + fitted.coefficients()[1] * instant.features[row * 2 + 1]
+                        - instant.realized[row]
+                })
+                .collect();
+            let weighted = Cholesky::of(couplings.to_vec(), 2)
+                .unwrap()
+                .solve(residuals);
+            for (row, weighted) in weighted.iter().enumerate() {
+                gradient[0] += weighted * instant.features[row * 2];
+                gradient[1] += weighted * instant.features[row * 2 + 1];
+                gradient[2] += weighted;
+            }
+        }
+        gradient[0] += penalty.get() * fitted.coefficients()[0];
+        gradient[1] += penalty.get() * fitted.coefficients()[1];
+        assert!(
+            gradient.iter().all(|value| value.abs() < 1e-9),
+            "{gradient:?}"
+        );
+        assert!(fitted.intercept().abs() > 0.1, "{fitted:?}");
+    }
+
     #[test]
     fn test_a_coupled_fit_refuses_what_it_cannot_read() {
         let width = NonZeroUsize::MIN;
@@ -618,6 +730,23 @@ mod tests {
                     pivot: 0.0
                 }
             })
+        );
+        let shape = |couplings: [f64; 4]| {
+            CoupledInstant::new(
+                vec![1.0, 2.0],
+                width,
+                vec![0.5, 0.5],
+                couplings.to_vec(),
+                Weight::ONE,
+            )
+        };
+        assert!(matches!(
+            shape([1.0, f64::NAN, 0.0, 1.0]),
+            Err(CoupledShape::Coupling { row: 0, column: 1, value }) if value.is_nan()
+        ));
+        assert_eq!(
+            shape([1.0, 0.5, 0.25, 1.0]),
+            Err(CoupledShape::Asymmetric { row: 0, column: 1 })
         );
         assert_eq!(
             CoupledInstant::new(vec![1.0], width, vec![0.5], vec![1.0, 0.0], Weight::ONE),
