@@ -9,16 +9,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common::fold::Members;
 use crate::common::laboratory::forward::RestingWindow;
+use crate::common::laboratory::panel::{PanelClock, PanelTallies};
 use crate::common::laboratory::sample_table::{
-    BuildId, DesignDigest, Fetched, Judged, PartitionRefusal, Plan, SessionTables, ShardTables,
-    Sidecar, TableDesign, TableFile, TableKey, TableRead, WalkTallies, assemble, judge, plan,
+    BuildId, DesignDigest, Fetched, FetchedShard, Judged, PartitionRefusal, Plan, SessionTables,
+    ShardPanel, ShardTables, Sidecar, TableDesign, TableFile, TableKey, TableRead, WalkTallies,
+    assemble, judge, plan,
 };
 use crate::common::market::Symbol;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingSession;
 use crate::laboratory::tape::SessionTape;
-use crate::laboratory::walk::write::{LabelWriter, SampleWriter, WriteRefusal};
-use crate::laboratory::walk::{WalkRefusal, Walked, walk};
+use crate::laboratory::walk::write::{LabelWriter, PanelWriter, SampleWriter, WriteRefusal};
+use crate::laboratory::walk::{Walk, WalkRefusal, Walked, walk};
 use crate::storage::{Bucket, BucketError};
 
 /// Why a session's tables were not walked.
@@ -95,30 +97,81 @@ fn walk_shard(
     members: Members,
 ) -> Result<ShardTables, TableBuildRefusal> {
     let write = |refusal| TableBuildRefusal::Write { shard, refusal };
-    let spill = spill_file().map_err(|error| TableBuildRefusal::Spill { shard, error })?;
+    let walk_refused = |refusal| TableBuildRefusal::Walk { shard, refusal };
+    let spilled = || spill_file().map_err(|error| TableBuildRefusal::Spill { shard, error });
     let mut sample = SampleWriter::new(design.features(), Vec::new()).map_err(write)?;
-    // Resting labels are discarded, since a table holds only the sampled reads and their horizon labels.
-    let mut labels = LabelWriter::new(Vec::new(), std::io::sink(), spill).map_err(write)?;
-    let walked = walk(
-        session,
-        tape,
-        design.point_in_time(),
-        members,
-        design.horizons(),
-        RestingWindow::default(),
-        &[],
-        design.sample(),
-        &mut sample,
-        &mut labels,
-        design.halts(),
-    )
-    .map_err(|refusal| TableBuildRefusal::Walk { shard, refusal })?;
+    // Resting labels are discarded, since a table holds only the reads and their horizon labels.
+    let mut labels = LabelWriter::new(Vec::new(), std::io::sink(), spilled()?).map_err(write)?;
+    let walked = match design.panel() {
+        PanelClock::Unwritten => {
+            let walked = walk(
+                session,
+                tape,
+                design.point_in_time(),
+                members,
+                design.horizons(),
+                RestingWindow::default(),
+                &[],
+                design.sample(),
+                &mut sample,
+                &mut labels,
+                design.halts(),
+            )
+            .map_err(walk_refused)?;
+            (walked, ShardPanel::Unwritten, PanelTallies::Unwritten)
+        }
+        clock @ PanelClock::Every { .. } => {
+            let mut walk = Walk::of_tape(
+                session,
+                tape,
+                design.point_in_time(),
+                members,
+                design.horizons(),
+                RestingWindow::default(),
+                &[],
+                design.sample(),
+                design.halts(),
+            )
+            .map_err(walk_refused)?
+            .paneled(
+                clock,
+                PanelWriter::new(design.features(), Vec::new()).map_err(write)?,
+                LabelWriter::new(Vec::new(), std::io::sink(), spilled()?).map_err(write)?,
+            );
+            walk.step(tape.events(), &mut sample, &mut labels)
+                .map_err(walk_refused)?;
+            let (walked, panel) = walk
+                .finish_paneled(&mut sample, &mut labels)
+                .map_err(walk_refused)?;
+            let refused = panel
+                .refused
+                .counts()
+                .iter()
+                .map(|(cause, count)| (*cause, count.get()))
+                .collect();
+            let written = ShardPanel::Written {
+                rows: panel.rows.0,
+                horizons: panel.labels.horizons.0,
+            };
+            (
+                walked,
+                written,
+                PanelTallies::Written {
+                    rows: panel.rows.1,
+                    refused,
+                },
+            )
+        }
+    };
+    let (walked, panel, panel_tallies) = walked;
     let (sample, rows) = sample.finish().map_err(write)?;
     let labelled = labels.finish().map_err(write)?;
+    let tallies = tallies(&walked, rows).with_panel(panel_tallies);
     Ok(ShardTables::new(
         sample,
         labelled.horizons.0,
-        tallies(&walked, rows),
+        panel,
+        tallies,
     ))
 }
 
@@ -173,15 +226,22 @@ pub async fn fetch(
     let build = sidecar.build();
     let mut shards = Vec::with_capacity(sidecar.shards());
     for shard in 0..sidecar.shards() {
-        let sample = bucket
-            .get(&key.object(TableFile::Sample { build, shard }))
-            .await?;
-        let horizons = bucket
-            .get(&key.object(TableFile::Horizons { build, shard }))
-            .await?;
-        shards.push((sample, horizons));
+        let get = async |file| bucket.get(&key.object(file)).await;
+        let mut fetched = FetchedShard {
+            sample: get(TableFile::Sample { build, shard }).await?,
+            horizons: get(TableFile::Horizons { build, shard }).await?,
+            ..FetchedShard::default()
+        };
+        match design.panel() {
+            PanelClock::Unwritten => {}
+            PanelClock::Every { .. } => {
+                fetched.panel = get(TableFile::Panel { build, shard }).await?;
+                fetched.panel_horizons = get(TableFile::PanelHorizons { build, shard }).await?;
+            }
+        }
+        shards.push(fetched);
     }
-    Ok(match assemble(sidecar, shards) {
+    Ok(match assemble(sidecar, design.panel(), shards) {
         Ok(tables) => Fetched::Vouched(tables),
         Err(cause) => Fetched::Unvouched(cause),
     })
@@ -212,6 +272,20 @@ pub async fn store(
                 tables.horizons().to_vec(),
             )
             .await?;
+        match tables.panel() {
+            ShardPanel::Unwritten => {}
+            ShardPanel::Written { rows, horizons } => {
+                bucket
+                    .put(&key.object(TableFile::Panel { build, shard }), rows.clone())
+                    .await?;
+                bucket
+                    .put(
+                        &key.object(TableFile::PanelHorizons { build, shard }),
+                        horizons.clone(),
+                    )
+                    .await?;
+            }
+        }
     }
     let encoded = serde_json::to_vec(&sidecar).expect("a sidecar always serializes");
     bucket.put(&key.object(TableFile::Sidecar), encoded).await
@@ -236,34 +310,65 @@ pub enum ObtainRefusal<E> {
         asked: SessionDate,
         built: SessionDate,
     },
+    #[error(
+        "shard {shard}'s panel or its tallies are not what the design's clock {clock:?} writes"
+    )]
+    WrongPanel { clock: PanelClock, shard: usize },
 }
 
-/// `tables` when they were walked under `design`, in its shard count, from the session `asked` for, or the first that
-/// was not.
+/// `tables` when they were walked under `design`, in its shard count, from the session `asked` for, each shard holding
+/// the panel and panel tallies the design's clock writes, or the first that did not.
 fn checked<E>(
     tables: SessionTables,
     design: &TableDesign,
     asked: SessionDate,
 ) -> Result<SessionTables, ObtainRefusal<E>> {
     let digest = design.digest();
+    let clock = design.panel();
+    let unpaneled = tables.shards().iter().position(|shard| {
+        match (clock, shard.panel(), shard.tallies().panel()) {
+            (PanelClock::Unwritten, ShardPanel::Unwritten, PanelTallies::Unwritten)
+            | (
+                PanelClock::Every { .. },
+                ShardPanel::Written { .. },
+                PanelTallies::Written { .. },
+            ) => false,
+            (
+                PanelClock::Unwritten,
+                ShardPanel::Written { .. },
+                PanelTallies::Unwritten | PanelTallies::Written { .. },
+            )
+            | (PanelClock::Unwritten, ShardPanel::Unwritten, PanelTallies::Written { .. })
+            | (
+                PanelClock::Every { .. },
+                ShardPanel::Unwritten,
+                PanelTallies::Unwritten | PanelTallies::Written { .. },
+            )
+            | (PanelClock::Every { .. }, ShardPanel::Written { .. }, PanelTallies::Unwritten) => {
+                true
+            }
+        }
+    });
     match (
         *tables.digest() == digest,
         tables.shards().len() == design.shards().get(),
         tables.session() == asked,
+        unpaneled,
     ) {
-        (true, true, true) => Ok(tables),
-        (false, _, _) => Err(ObtainRefusal::WrongDesign {
+        (true, true, true, None) => Ok(tables),
+        (false, _, _, _) => Err(ObtainRefusal::WrongDesign {
             asked: digest,
             built: tables.digest().clone(),
         }),
-        (true, false, _) => Err(ObtainRefusal::WrongShards {
+        (true, false, _, _) => Err(ObtainRefusal::WrongShards {
             asked: design.shards(),
             built: tables.shards().len(),
         }),
-        (true, true, false) => Err(ObtainRefusal::WrongSession {
+        (true, true, false, _) => Err(ObtainRefusal::WrongSession {
             asked,
             built: tables.session(),
         }),
+        (true, true, true, Some(shard)) => Err(ObtainRefusal::WrongPanel { clock, shard }),
     }
 }
 
@@ -296,6 +401,7 @@ where
         obtained = ?read,
         shards = tables.shards().len(),
         sample_rows = tables.sample_rows(),
+        panel_rows = tables.panel_rows(),
         "Sample tables obtained"
     );
     Ok((tables, read))
@@ -312,7 +418,12 @@ mod tests {
     }
 
     fn shard(marker: u8) -> ShardTables {
-        ShardTables::new(vec![marker], vec![marker], WalkTallies::default())
+        ShardTables::new(
+            vec![marker],
+            vec![marker],
+            ShardPanel::Unwritten,
+            WalkTallies::default(),
+        )
     }
 
     /// Shards come back in index order whatever order the workers finished in, and a refusal is not skipped.
@@ -339,7 +450,7 @@ mod tests {
         ));
     }
 
-    fn design(seed: u32, shards: usize) -> TableDesign {
+    fn design(seed: u32, shards: usize, panel: PanelClock) -> TableDesign {
         use std::num::NonZeroU32;
 
         use crate::common::fold::halt::HaltSpan;
@@ -367,6 +478,7 @@ mod tests {
                 SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
                 InclusionRate::ALL,
             ),
+            panel,
             vec![Feature::QuoteImbalance],
             HaltRule::Conditions {
                 unresumed_pause: HaltSpan::new(chrono::TimeDelta::seconds(60)).unwrap(),
@@ -377,11 +489,13 @@ mod tests {
         )
     }
 
-    /// Built tables are kept only when walked under the design, in its shard count and from the session asked; each
-    /// other build is refused naming both sides, the design checked first.
+    /// Built tables are kept only when walked under the design, in its shard count, from the session asked and holding
+    /// the panel its clock writes; each other build is refused naming both sides, the design checked first.
     #[test]
     fn test_tables_built_for_another_design_shard_count_or_session_are_refused() {
-        let asked = design(3, 1);
+        use std::num::NonZeroU32;
+
+        let asked = design(3, 1, PanelClock::Unwritten);
         let tables = SessionTables::new(asked.digest(), session(16), vec![shard(0)]);
         assert!(matches!(
             checked::<std::convert::Infallible>(tables.clone(), &asked, session(16)),
@@ -392,12 +506,82 @@ mod tests {
             Err(ObtainRefusal::WrongSession { asked, built })
                 if asked == session(15) && built == session(16)
         ));
-        let other = design(4, 1);
+        let other = design(4, 1, PanelClock::Unwritten);
         assert!(matches!(
             checked::<std::convert::Infallible>(tables.clone(), &other, session(15)),
             Err(ObtainRefusal::WrongDesign { asked, built })
-                if asked == other.digest() && built == design(3, 1).digest()
+                if asked == other.digest() && built == design(3, 1, PanelClock::Unwritten).digest()
         ));
+        let paneled = SessionTables::new(
+            asked.digest(),
+            session(16),
+            vec![ShardTables::new(
+                vec![0],
+                vec![0],
+                ShardPanel::Written {
+                    rows: vec![0],
+                    horizons: vec![0],
+                },
+                WalkTallies::default(),
+            )],
+        );
+        assert!(matches!(
+            checked::<std::convert::Infallible>(paneled, &asked, session(16)),
+            Err(ObtainRefusal::WrongPanel {
+                clock: PanelClock::Unwritten,
+                shard: 0
+            })
+        ));
+        let every = design(
+            3,
+            2,
+            PanelClock::Every {
+                seconds: NonZeroU32::new(30).unwrap(),
+            },
+        );
+        let written = || {
+            ShardTables::new(
+                vec![0],
+                vec![0],
+                ShardPanel::Written {
+                    rows: vec![0],
+                    horizons: vec![0],
+                },
+                WalkTallies::default().with_panel(PanelTallies::Written {
+                    rows: 1,
+                    refused: Vec::new(),
+                }),
+            )
+        };
+        let second_unwritten =
+            SessionTables::new(every.digest(), session(16), vec![written(), shard(1)]);
+        assert!(matches!(
+            checked::<std::convert::Infallible>(second_unwritten, &every, session(16)),
+            Err(ObtainRefusal::WrongPanel {
+                clock: PanelClock::Every { .. },
+                shard: 1
+            })
+        ));
+        let untallied = ShardTables::new(
+            vec![0],
+            vec![0],
+            ShardPanel::Written {
+                rows: vec![0],
+                horizons: vec![0],
+            },
+            WalkTallies::default(),
+        );
+        let tallies_disagree =
+            SessionTables::new(every.digest(), session(16), vec![written(), untallied]);
+        assert!(matches!(
+            checked::<std::convert::Infallible>(tallies_disagree, &every, session(16)),
+            Err(ObtainRefusal::WrongPanel {
+                clock: PanelClock::Every { .. },
+                shard: 1
+            })
+        ));
+        let both = SessionTables::new(every.digest(), session(16), vec![written(), written()]);
+        assert!(checked::<std::convert::Infallible>(both, &every, session(16)).is_ok());
         let empty = SessionTables::new(asked.digest(), session(16), Vec::new());
         assert!(matches!(
             checked::<std::convert::Infallible>(empty, &asked, session(15)),
@@ -405,8 +589,9 @@ mod tests {
         ));
     }
 
-    /// Tables stored under a design are read back whole without building; a sidecar left under the key by another
-    /// design is not trusted, so the tables are rebuilt as a new generation with the mismatch as the cause.
+    /// Tables stored under a paneled design are read back whole, panel included, without building; a sidecar left under
+    /// the key by another design is not trusted, so the tables are rebuilt as a new generation with the mismatch as the
+    /// cause; an unpaneled design's tables store no panel object.
     #[tokio::test]
     #[ignore = "writes scratch objects to the bucket AWS_S3_PROFILE_BUCKET_NAME names, which must be a development \
                 bucket"]
@@ -427,6 +612,21 @@ mod tests {
         };
         use crate::common::laboratory::sample_table::{Mismatch, ShardPartition, Unvouched};
 
+        let paneled = |marker: u8| {
+            ShardTables::new(
+                vec![marker],
+                vec![marker],
+                ShardPanel::Written {
+                    rows: vec![marker, 3],
+                    horizons: vec![marker, 4],
+                },
+                WalkTallies::default().with_panel(PanelTallies::Written {
+                    rows: 1,
+                    refused: Vec::new(),
+                }),
+            )
+        };
+
         let name = std::env::var("AWS_S3_PROFILE_BUCKET_NAME").unwrap();
         assert!(
             name.contains("development"),
@@ -434,7 +634,7 @@ mod tests {
         );
         let bucket = Bucket::profile(&aws_config::load_from_env().await).unwrap();
         let run = uuid::Uuid::new_v4().to_string();
-        let design = |run: String| {
+        let design = |run: String, panel: PanelClock| {
             TableDesign::new(
                 None,
                 PointInTime::new(
@@ -449,6 +649,7 @@ mod tests {
                     SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
                     InclusionRate::ALL,
                 ),
+                panel,
                 vec![Feature::QuoteImbalance],
                 HaltRule::Conditions {
                     unresumed_pause: HaltSpan::new(chrono::TimeDelta::seconds(60)).unwrap(),
@@ -458,14 +659,23 @@ mod tests {
                 [("live_test_run", run)],
             )
         };
-        let (asked, other) = (design(run.clone()), design(format!("{run}-other")));
+        let every = PanelClock::Every {
+            seconds: NonZeroU32::new(30).unwrap(),
+        };
+        let (asked, other) = (
+            design(run.clone(), every),
+            design(format!("{run}-other"), every),
+        );
+        let unpaneled = design(run.clone(), PanelClock::Unwritten);
         let tables = |marker: u8| {
             SessionTables::new(
                 asked.digest(),
                 session(15),
-                vec![shard(marker), shard(marker + 1)],
+                vec![paneled(marker), paneled(marker + 1)],
             )
         };
+        let unpaneled_key = TableKey::new(unpaneled.digest(), session(15));
+        let unpaneled_build = BuildId::new(uuid::Uuid::new_v4());
         let key = TableKey::new(asked.digest(), session(15));
         let foreign = BuildId::new(uuid::Uuid::new_v4());
         let builds = std::sync::Mutex::new(Vec::new());
@@ -529,6 +739,24 @@ mod tests {
             let builds = builds.lock().unwrap().clone();
             assert_eq!(builds.len(), 2);
             assert_ne!(builds[0], builds[1]);
+            let bare =
+                SessionTables::new(unpaneled.digest(), session(15), vec![shard(7), shard(8)]);
+            store(&bucket, &unpaneled, unpaneled_build, &bare)
+                .await
+                .unwrap();
+            for shard in 0..2 {
+                let build = unpaneled_build;
+                for file in [
+                    TableFile::Panel { build, shard },
+                    TableFile::PanelHorizons { build, shard },
+                ] {
+                    assert_eq!(bucket.get(&unpaneled_key.object(file)).await.unwrap(), None);
+                }
+            }
+            assert!(matches!(
+                fetch(&bucket, &unpaneled, session(15)).await.unwrap(),
+                Fetched::Vouched(read) if read == bare
+            ));
         })
         .catch_unwind()
         .await;
@@ -536,16 +764,26 @@ mod tests {
             .delete(&key.object(TableFile::Sidecar))
             .await
             .unwrap();
-        for build in builds.into_inner().unwrap() {
+        bucket
+            .delete(&unpaneled_key.object(TableFile::Sidecar))
+            .await
+            .unwrap();
+        let generations = builds
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|build| (&key, build))
+            .chain([(&unpaneled_key, unpaneled_build)]);
+        for (key, build) in generations {
             for shard in 0..2 {
-                bucket
-                    .delete(&key.object(TableFile::Sample { build, shard }))
-                    .await
-                    .unwrap();
-                bucket
-                    .delete(&key.object(TableFile::Horizons { build, shard }))
-                    .await
-                    .unwrap();
+                for file in [
+                    TableFile::Sample { build, shard },
+                    TableFile::Horizons { build, shard },
+                    TableFile::Panel { build, shard },
+                    TableFile::PanelHorizons { build, shard },
+                ] {
+                    bucket.delete(&key.object(file)).await.unwrap();
+                }
             }
         }
         if let Err(panic) = exercised {

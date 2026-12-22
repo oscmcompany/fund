@@ -589,6 +589,34 @@ impl Labeler {
         }
     }
 
+    /// A labeler of the same session, horizons, resting window and halt rule that has observed and tracked nothing.
+    pub fn unobserved(&self) -> Self {
+        Self {
+            open: self.open,
+            pause_window_start: self.pause_window_start,
+            resting: self.resting,
+            last_read: self.last_read,
+            index: self.index.clone(),
+            probes: self.probes.iter().map(|(probe, _)| (*probe, 0)).collect(),
+            quotes: BTreeMap::new(),
+            pending: VecDeque::new(),
+            dropped: 0,
+            closing: BTreeSet::new(),
+            closed: false,
+            resting_open: BTreeMap::new(),
+            extremes: BTreeMap::new(),
+            longest: self.longest,
+            before_halt: BTreeMap::new(),
+            through: None,
+            halts: BTreeMap::new(),
+            spans: BTreeMap::new(),
+            spanning: 0,
+            undecided: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            rule: self.rule,
+        }
+    }
+
     /// Whether this labeler emits labels at `horizon`.
     pub fn tracks(&self, horizon: Horizon) -> bool {
         match horizon {
@@ -1473,6 +1501,37 @@ mod tests {
             instant(milliseconds),
             halt,
         ))
+    }
+
+    /// A labeler that has observed, tracked, halted and closed yields an unobserved one equal to a new labeler of the
+    /// same inputs, so the panel's labeler starts from nothing the walk's has seen.
+    #[test]
+    fn test_an_unobserved_labeler_is_a_new_one_of_the_same_inputs() {
+        let fresh = labeler(&[5, 30], 60);
+        let mut labeler = fresh.clone();
+        let mut labels = Vec::new();
+        for event in [
+            quote("SPY", 0, two_sided(50_000, 50_002)),
+            quote("AAA", 0, two_sided(1000, 1002)),
+            print("AAA", 100, 1001),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        track(
+            &mut labeler,
+            &read("AAA", 2, 500, 0, 1000, 1002),
+            &mut labels,
+        );
+        for event in [
+            halt("AAA", 1_000, Halt::Paused),
+            halt("AAA", 300_000, Halt::Resumed),
+            quote("AAA", 301_000, two_sided(950, 960)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        labeler.close(|labeled| labels.push(labeled));
+        assert_ne!(labeler, fresh);
+        assert_eq!(labeler.unobserved(), fresh);
     }
 
     /// A probe inside a pause waits through its resumption for the first firm quote after it and exits there at that

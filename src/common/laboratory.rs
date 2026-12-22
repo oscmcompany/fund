@@ -13,6 +13,7 @@ pub mod folds;
 pub mod forward;
 pub mod haircut;
 pub mod ledger;
+pub mod panel;
 pub mod permutation;
 pub mod recovery;
 pub mod residual;
