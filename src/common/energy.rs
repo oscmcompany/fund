@@ -96,7 +96,8 @@ impl SharpeHundredths {
 impl RiskPrice {
     /// The risk price at the target Sharpe, `index_sharpe` plus the margin over it, and `equity`: a mean `m` and
     /// variance `v` per dollar of equity at the target satisfy `m / v = S^2 / (252 m_daily)`, and a book `k` times the
-    /// target's has energy `-k m + T k^2 v`, least at `k = 1` when `T = m / (2 v)`, `m` and `v` read over one horizon.
+    /// target's has energy `-k m + p k^2 v` at risk price `p`, least at `k = 1` when `p = m / (2 v)`, `m` and `v` read
+    /// over one horizon.
     pub fn derived(index_sharpe: SharpeHundredths, equity: Cash) -> Result<Self, RiskPriceRefusal> {
         let SharpeHundredths(index_sharpe_hundredths) = index_sharpe;
         // The thesis constants are whole hundredths and whole sessions, so the conversion is exact.
@@ -138,7 +139,8 @@ impl RiskPrice {
     }
 
     /// This risk price over `horizon`'s share of the day in its lowest terms, which prices a one-day covariance's
-    /// variance as the horizon's: `T x h x v` is `(T x h) x v`, so the covariance's integers are left as they are.
+    /// variance as the horizon's: at risk price `p`, `p x h x v` is `(p x h) x v`, so the covariance's integers are
+    /// left as they are.
     pub fn over(self, horizon: HorizonScale) -> Result<Self, RiskPriceRefusal> {
         let (seconds, day) = (
             u128::from(horizon.seconds()),

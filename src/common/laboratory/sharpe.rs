@@ -607,8 +607,8 @@ impl Gate {
 
 /// A result against both targets; a target is a gate a result passes, never a quantity to search toward. The target
 /// is the Sharpe level `RiskPrice::derived` sizes the whole book toward, while the residual measures what the book
-/// earned independent of the index, so the two diverge either way: alpha above the aim, or a raw margin cleared on
-/// beta alone.
+/// earned independent of the index, so the two diverge three ways: alpha above the aim, a raw margin cleared on beta
+/// alone, or an index below cash, which lowers the sizing target but never the gate's bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Targets {
     sharpe_margin: Result<Gate, ResidualUnread>,
