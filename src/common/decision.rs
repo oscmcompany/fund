@@ -1,7 +1,10 @@
 //! The one per-read decision both interpreters run: a fitted model scores a fold read, the forecast is priced under the
 //! cost model at the read's touch, and only a candidate past its cost's floor is admitted.
 
+use std::cmp::Ordering;
 use std::num::NonZeroUsize;
+
+use serde::{Deserialize, Serialize};
 
 use crate::common::book::Side;
 use crate::common::cost::admission::{Admitted, ExpectRefusal, Expected, expect};
@@ -74,7 +77,8 @@ pub enum ModelRefusal {
 }
 
 /// The factor a raw score is multiplied by to forecast basis points: finite and non-negative.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
 pub struct CalibrationSlope(f64);
 
 /// A calibration slope refused for being non-finite or negative, with the slope offered.
@@ -90,13 +94,41 @@ impl CalibrationSlope {
 
     pub fn new(slope: f64) -> Result<Self, InvalidSlope> {
         match slope.is_finite() && slope >= 0.0 {
-            true => Ok(Self(slope)),
+            true => Ok(Self(if slope == 0.0 { 0.0 } else { slope })),
             false => Err(InvalidSlope { slope }),
         }
     }
 
     pub fn get(self) -> f64 {
         self.0
+    }
+}
+
+impl Eq for CalibrationSlope {}
+
+impl PartialOrd for CalibrationSlope {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CalibrationSlope {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl TryFrom<f64> for CalibrationSlope {
+    type Error = InvalidSlope;
+
+    fn try_from(slope: f64) -> Result<Self, Self::Error> {
+        Self::new(slope)
+    }
+}
+
+impl From<CalibrationSlope> for f64 {
+    fn from(slope: CalibrationSlope) -> Self {
+        slope.0
     }
 }
 
@@ -810,5 +842,28 @@ mod tests {
                 .clears_exit()
         );
         assert!(HeldField::new(per_share(-1), rebate).unwrap().clears_exit());
+    }
+
+    /// `CalibrationSlope` normalizes `-0.0` to `+0.0`, orders consistently with equality, and refuses negative or
+    /// non-finite slopes on construction and deserialization.
+    #[test]
+    fn test_calibration_slope_normalizes_zero_orders_and_refuses_invalid_values() {
+        let negative_zero = CalibrationSlope::new(-0.0).unwrap();
+        let positive_zero = CalibrationSlope::new(0.0).unwrap();
+        assert!(!negative_zero.get().is_sign_negative());
+        assert_eq!(negative_zero, positive_zero);
+        assert_eq!(negative_zero.cmp(&positive_zero), Ordering::Equal);
+        assert!(positive_zero < CalibrationSlope::UNIT);
+        let deserialized_zero = serde_json::from_str::<CalibrationSlope>("-0.0").unwrap();
+        assert!(!deserialized_zero.get().is_sign_negative());
+        assert_eq!(deserialized_zero, positive_zero);
+        assert_eq!(
+            serde_json::from_str::<CalibrationSlope>("0.5").unwrap(),
+            CalibrationSlope::new(0.5).unwrap()
+        );
+        for refused in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(CalibrationSlope::new(refused).is_err(), "{refused}");
+        }
+        assert!(serde_json::from_str::<CalibrationSlope>("-0.5").is_err());
     }
 }

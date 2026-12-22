@@ -278,17 +278,20 @@ SELECT * FROM snapshots('data/equity/stage=parsed/reference/provider=alpaca/tabl
 CREATE OR REPLACE VIEW journal AS
 SELECT * FROM sessions('profile_bucket', 'records/journal/producer=*/');
 
--- Each trading session's last drift read: its forecast model key, its entries' edge and priced exit against their
--- markouts, its delta-method standard error and two-sigma verdict against one derived from the tally's squared sums,
--- its unmarked fills by cause, and its net per admitted decision in dollars, none when no reading valued it or a
--- resumed run's tally left the count unread; edge decay is read down the sessions and gates nothing.
+-- Each trading session's last drift read: its forecast specification, its entries' edge and priced exit against their
+-- markouts, its realized-over-forecast ratio when edge is positive, its unmarked fills by cause, and its net per
+-- admitted decision in dollars, none when no reading valued it or a resumed run's tally left the count unread;
+-- cross-session block errors and verdicts live in `drift_followed`.
 CREATE OR REPLACE VIEW drift AS
 WITH latest AS (
     SELECT
-        session,
+        CAST(payload ->> '$.session' AS DATE) AS session,
         payload ->> '$.model.kind' AS model_kind,
-        payload ->> '$.model.key.name' AS model_name,
-        CAST(payload ->> '$.model.key.version' AS UINTEGER) AS model_version,
+        payload ->> '$.model.key.model.name' AS model_name,
+        CAST(payload ->> '$.model.key.model.version' AS UINTEGER) AS model_version,
+        CAST(payload ->> '$.model.key.horizon_seconds' AS UINTEGER) AS horizon_seconds,
+        CAST(payload ->> '$.model.key.calibration_slope' AS DOUBLE) AS calibration_slope,
+        payload ->> '$.model.unkeyed.reason' AS unkeyed_reason,
         CAST(payload ->> '$.tally.marked' AS UBIGINT) AS marked,
         CAST(payload ->> '$.tally.unmarked.missed' AS UBIGINT) AS missed,
         CAST(payload ->> '$.tally.unmarked.ended' AS UBIGINT) AS ended,
@@ -298,64 +301,25 @@ WITH latest AS (
         trillionths(payload ->> '$.tally.edge') AS edge,
         trillionths(payload ->> '$.tally.priced') AS priced,
         trillionths(payload ->> '$.tally.markout') AS markout,
-        CAST(payload ->> '$.tally.edge' AS DOUBLE) AS edge_units,
-        CAST(payload ->> '$.tally.markout' AS DOUBLE) AS markout_units,
-        payload ->> '$.tally.moments.state' AS moments_state,
-        CAST(payload ->> '$.tally.moments.markout_squared' AS DOUBLE) AS markout_squared,
-        CAST(payload ->> '$.tally.moments.edge_squared' AS DOUBLE) AS edge_squared,
-        CAST(payload ->> '$.tally.moments.markout_edge' AS DOUBLE) AS markout_edge,
         trillionths(payload ->> '$.valued.net') AS net,
         CAST(payload ->> '$.valued.admitted.session' AS UBIGINT) AS admitted,
         CAST(payload ->> '$.valued.admitted.resumed_at' AS TIMESTAMPTZ) AS resumed_at,
         CAST(payload ->> '$.unread' AS UBIGINT) AS unread
     FROM sessions('profile_bucket', 'records/journal/producer=trader/')
     WHERE event_type = 'drift_read'
-    QUALIFY row_number() OVER (PARTITION BY session ORDER BY timestamp DESC) = 1
-),
-ratios AS (
-    SELECT
-        *,
-        markout / nullif(edge, 0) AS realized,
-        CASE
-            WHEN moments_state = 'exact' AND marked >= 2 AND edge_units != 0 THEN
-                markout_units / edge_units
-        END AS ratio_units
-    FROM latest
-),
-derived AS (
-    SELECT
-        *,
-        markout_squared + (ratio_units * ratio_units) * edge_squared AS residual_scale,
-        (markout_squared + (ratio_units * ratio_units) * edge_squared)
-            - 2.0 * ratio_units * markout_edge AS residual_sum
-    FROM ratios
-),
-errors AS (
-    SELECT
-        *,
-        CASE
-            WHEN isfinite(ratio_units)
-                AND isfinite(residual_sum)
-                AND isfinite(residual_scale)
-                AND residual_sum > 0.0
-                AND residual_sum > 16.0 * 2.220446049250313e-16 * residual_scale
-            THEN (marked / (marked - 1.0)) * residual_sum / (edge_units * edge_units)
-        END AS variance
-    FROM derived
-),
-measured AS (
-    SELECT
-        *,
-        CASE
-            WHEN isfinite(variance) AND sqrt(variance) > 0.0 THEN sqrt(variance)
-        END AS standard_error
-    FROM errors
+    QUALIFY row_number() OVER (
+        PARTITION BY CAST(payload ->> '$.session' AS DATE)
+        ORDER BY timestamp DESC, sequence DESC, run_id DESC
+    ) = 1
 )
 SELECT
     session,
     model_kind,
     model_name,
     model_version,
+    horizon_seconds,
+    calibration_slope,
+    unkeyed_reason,
     marked,
     missed,
     ended,
@@ -365,54 +329,49 @@ SELECT
     edge,
     priced,
     markout,
-    realized,
-    standard_error,
-    CASE
-        WHEN standard_error IS NULL THEN 'unread'
-        WHEN ratio_units - 2.0 * standard_error > 1.0 THEN 'over'
-        WHEN ratio_units + 2.0 * standard_error < 1.0 THEN 'under'
-        ELSE 'inside'
-    END AS verdict,
-    CASE
-        WHEN moments_state IS NULL THEN 'predated'
-        WHEN moments_state = 'overflowed' THEN 'overflowed'
-        WHEN marked < 2 THEN 'too_few_fills'
-        WHEN edge_units = 0 THEN 'zero_edge'
-        WHEN NOT isfinite(ratio_units) OR NOT isfinite(residual_sum) OR NOT isfinite(residual_scale) THEN 'overflowed'
-        WHEN residual_sum <= 0.0 OR residual_sum <= 16.0 * 2.220446049250313e-16 * residual_scale THEN 'no_variance'
-        WHEN NOT isfinite(variance) THEN 'overflowed'
-        WHEN standard_error IS NULL THEN 'no_variance'
-    END AS verdict_cause,
+    CASE WHEN edge > 0 THEN markout / edge END AS realized,
     net,
     admitted,
     resumed_at,
     net / nullif(admitted, 0) AS net_per_decision,
     unread
-FROM measured;
+FROM latest;
 
--- Each trader run's boot drift reading over prior sessions of its playbook's forecast model: the sessions combined,
--- the marked fills, the derived ratio and its standard error, the interval width, the verdict against one (or why none
--- was read or followed), the skipped sessions by cause, and any unreadable journal lines.
+-- Each trader run's boot drift reading over prior sessions of its playbook's forecast specification: the matched,
+-- active, and unscanned session counts, exact dollar tallies, block-clustered realized ratio, standard error, and
+-- Student-t half-width, verdict against one (or why none was read or followed), skipped sessions by cause, and
+-- unreadable journal lines.
 CREATE OR REPLACE VIEW drift_followed AS
 SELECT
-    session,
+    CAST(payload ->> '$.session' AS DATE) AS session,
     run_id,
     timestamp,
     payload ->> '$.reading.reading' AS reading,
-    payload ->> '$.reading.model.name' AS model_name,
-    CAST(payload ->> '$.reading.model.version' AS UINTEGER) AS model_version,
-    CAST(len(CAST(payload -> '$.reading.sessions' AS JSON[])) AS UBIGINT) AS sessions,
-    CAST(payload ->> '$.reading.ratio.marked' AS UBIGINT) AS marked,
-    CAST(payload ->> '$.reading.ratio.ratio' AS DOUBLE) AS ratio,
-    CAST(payload ->> '$.reading.ratio.standard_error' AS DOUBLE) AS standard_error,
-    CAST(payload ->> '$.reading.width' AS DOUBLE) AS width,
-    payload ->> '$.reading.ratio.verdict' AS verdict,
-    coalesce(
-        payload ->> '$.reading.ratio.cause',
-        payload ->> '$.reading.cause.kind',
-        payload ->> '$.reading.cause'
-    ) AS cause,
-    CAST(payload ->> '$.reading.session' AS DATE) AS unread_session,
+    payload ->> '$.reading.key.model.name' AS model_name,
+    CAST(payload ->> '$.reading.key.model.version' AS UINTEGER) AS model_version,
+    CAST(payload ->> '$.reading.key.horizon_seconds' AS UINTEGER) AS horizon_seconds,
+    CAST(payload ->> '$.reading.key.calibration_slope' AS DOUBLE) AS calibration_slope,
+    CAST(len(json_keys(payload -> '$.reading.sessions')) AS UBIGINT) AS sessions,
+    CAST(payload ->> '$.reading.active_sessions' AS UBIGINT) AS active_sessions,
+    CAST(payload ->> '$.reading.unscanned_sessions' AS UBIGINT) AS unscanned_sessions,
+    CAST(payload ->> '$.reading.tally.marked' AS UBIGINT) AS marked,
+    trillionths(payload ->> '$.reading.tally.edge') AS edge,
+    trillionths(payload ->> '$.reading.tally.priced') AS priced,
+    trillionths(payload ->> '$.reading.tally.markout') AS markout,
+    CAST(payload ->> '$.reading.realized' AS DOUBLE) AS realized,
+    CAST(payload ->> '$.reading.standard_error' AS DOUBLE) AS standard_error,
+    CAST(payload ->> '$.reading.half_width' AS DOUBLE) AS half_width,
+    payload ->> '$.reading.grouping' AS grouping,
+    CAST(payload ->> '$.reading.blocks' AS UBIGINT) AS blocks,
+    CAST(payload ->> '$.reading.degrees_of_freedom' AS DOUBLE) AS degrees_of_freedom,
+    payload ->> '$.reading.verdict' AS verdict,
+    payload ->> '$.reading.verdict_cause' AS verdict_cause,
+    payload ->> '$.reading.unkeyed.reason' AS unkeyed_reason,
+    payload ->> '$.reading.reason' AS refusal_reason,
+    CAST(payload ->> '$.reading.unread_session' AS DATE) AS unread_session,
+    CAST(payload ->> '$.reading.read_sessions' AS UBIGINT) AS read_sessions,
+    CAST(payload ->> '$.reading.candidate_sessions' AS UBIGINT) AS candidate_sessions,
+    CAST(payload ->> '$.reading.budget_milliseconds' AS UBIGINT) AS budget_milliseconds,
     payload -> '$.reading.skipped' AS skipped,
     CAST(payload ->> '$.reading.unread' AS UBIGINT) AS unread
 FROM sessions('profile_bucket', 'records/journal/producer=trader/')

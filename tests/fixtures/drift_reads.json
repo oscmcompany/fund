@@ -1,132 +1,123 @@
 [
   {
-    "model": {
-      "key": {
-        "name": "short_ridge",
-        "version": 1
-      },
-      "kind": "keyed"
-    },
     "session": "2026-11-02",
-    "tally": {
-      "edge": "2000000000000",
-      "marked": 1,
-      "markout": "1500000000000",
-      "moments": {
-        "edge_squared": "4000000000000000000000000",
-        "markout_edge": "3000000000000000000000000",
-        "markout_squared": "2250000000000000000000000",
-        "state": "exact"
-      },
-      "priced": "500000000000",
-      "unmarked": {
-        "ended": 0,
-        "missed": 0,
-        "unjournaled": 1,
-        "unquoted": 0,
-        "unrealized": 0
+    "model": {
+      "kind": "keyed",
+      "key": {
+        "model": {
+          "name": "short_ridge",
+          "version": 1
+        },
+        "horizon_seconds": 900,
+        "calibration_slope": 0.5
       }
     },
-    "unread": 0,
-    "valued": null
+    "tally": {
+      "marked": 1,
+      "unmarked": {
+        "missed": 1,
+        "ended": 1,
+        "unquoted": 1,
+        "unrealized": 0,
+        "unjournaled": 1
+      },
+      "edge": "2000000000000",
+      "priced": "500000000000",
+      "markout": "1500000000000"
+    },
+    "valued": null,
+    "unread": 0
   },
   {
-    "model": {
-      "key": {
-        "name": "short_ridge",
-        "version": 1
-      },
-      "kind": "keyed"
-    },
     "session": "2026-11-02",
-    "tally": {
-      "edge": "2000000000000",
-      "marked": 1,
-      "markout": "1500000000000",
-      "moments": {
-        "edge_squared": "4000000000000000000000000",
-        "markout_edge": "3000000000000000000000000",
-        "markout_squared": "2250000000000000000000000",
-        "state": "exact"
-      },
-      "priced": "500000000000",
-      "unmarked": {
-        "ended": 0,
-        "missed": 0,
-        "unjournaled": 1,
-        "unquoted": 0,
-        "unrealized": 0
+    "model": {
+      "kind": "keyed",
+      "key": {
+        "model": {
+          "name": "short_ridge",
+          "version": 1
+        },
+        "horizon_seconds": 900,
+        "calibration_slope": 0.5
       }
     },
-    "unread": 1,
+    "tally": {
+      "marked": 1,
+      "unmarked": {
+        "missed": 1,
+        "ended": 1,
+        "unquoted": 1,
+        "unrealized": 0,
+        "unjournaled": 1
+      },
+      "edge": "2000000000000",
+      "priced": "500000000000",
+      "markout": "1500000000000"
+    },
     "valued": {
+      "net": "3000000000000",
       "admitted": {
         "session": 4
-      },
-      "net": "3000000000000"
-    }
-  },
-  {
-    "model": {
-      "kind": "unforecast"
-    },
-    "session": "2026-11-03",
-    "tally": {
-      "edge": "0",
-      "marked": 0,
-      "markout": "0",
-      "moments": {
-        "edge_squared": "0",
-        "markout_edge": "0",
-        "markout_squared": "0",
-        "state": "exact"
-      },
-      "priced": "0",
-      "unmarked": {
-        "ended": 0,
-        "missed": 0,
-        "unjournaled": 0,
-        "unquoted": 0,
-        "unrealized": 0
       }
     },
-    "unread": 0,
+    "unread": 1
+  },
+  {
+    "session": "2026-11-03",
+    "model": {
+      "kind": "unkeyed",
+      "unkeyed": {
+        "reason": "unforecast"
+      }
+    },
+    "tally": {
+      "marked": 0,
+      "unmarked": {
+        "missed": 0,
+        "ended": 0,
+        "unquoted": 0,
+        "unrealized": 0,
+        "unjournaled": 0
+      },
+      "edge": "0",
+      "priced": "0",
+      "markout": "0"
+    },
     "valued": {
+      "net": "-1000000000000",
       "admitted": {
         "resumed_at": "2026-10-06T15:00:00Z"
-      },
-      "net": "-1000000000000"
-    }
-  },
-  {
-    "model": {
-      "key": {
-        "name": "short_ridge",
-        "version": 1
-      },
-      "kind": "keyed"
-    },
-    "session": "2026-11-04",
-    "tally": {
-      "edge": "1000000000000",
-      "marked": 3,
-      "markout": "600000000000",
-      "moments": {
-        "edge_squared": "380000000000000000000000",
-        "markout_edge": "250000000000000000000000",
-        "markout_squared": "180000000000000000000000",
-        "state": "exact"
-      },
-      "priced": "200000000000",
-      "unmarked": {
-        "ended": 0,
-        "missed": 0,
-        "unjournaled": 0,
-        "unquoted": 0,
-        "unrealized": 0
       }
     },
-    "unread": 0,
-    "valued": null
+    "unread": 0
+  },
+  {
+    "session": "2026-11-04",
+    "model": {
+      "kind": "keyed",
+      "key": {
+        "model": {
+          "name": "short_ridge",
+          "version": 1
+        },
+        "horizon_seconds": 900,
+        "calibration_slope": 0.5
+      }
+    },
+    "tally": {
+      "marked": 3,
+      "unmarked": {
+        "missed": 0,
+        "ended": 0,
+        "unquoted": 0,
+        "unrealized": 0,
+        "unjournaled": 0
+      },
+      "edge": "1000000000000",
+      "priced": "200000000000",
+      "markout": "600000000000"
+    },
+    "valued": null,
+    "unread": 0
   }
 ]

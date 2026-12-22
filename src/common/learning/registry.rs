@@ -968,7 +968,18 @@ mod tests {
             serde_json::json!({"name": "tick_fill", "version": 3})
         );
         assert_eq!(serde_json::from_value::<ModelKey>(written).unwrap(), key);
+        let earlier = ModelKey::new(
+            ModelName::new("alpha_ridge").unwrap(),
+            NonZeroU32::new(9).unwrap(),
+        );
+        let lower_version = ModelKey::new(
+            ModelName::new("tick_fill").unwrap(),
+            NonZeroU32::new(2).unwrap(),
+        );
+        assert!(earlier < lower_version);
+        assert!(lower_version < key);
         assert!(serde_json::from_str::<ModelKey>(r#"{"name":"tick_fill","version":0}"#).is_err());
+        assert!(serde_json::from_str::<ModelKey>(r#"{"name":"Invalid","version":1}"#).is_err());
         assert!(
             serde_json::from_str::<ModelKey>(r#"{"name":"tick_fill","version":1,"extra":true}"#)
                 .is_err()

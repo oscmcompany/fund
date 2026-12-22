@@ -22,10 +22,7 @@ use fund::common::cost::lineage::{Chain, CostRule};
 use fund::common::cost::model::CostOpenRefusal;
 use fund::common::cost::refit::RefitRefusal;
 use fund::common::couplings::{CouplingsFit, CouplingsRule, CouplingsSource};
-use fund::common::drift::{
-    DriftFollowReading, DriftFollowed, DriftFollower, DriftModel, DriftUnkeyed, IntervalWidth,
-    drift,
-};
+use fund::common::drift::{DriftFollowReading, DriftFollowed, DriftFollower, DriftModel, drift};
 use fund::common::energy::IndexSharpe;
 use fund::common::fold::arrival::{
     ArrivalBounds, ArrivalLag, fold_prior_arrival_lag, prior_sessions, session_arrival_lag,
@@ -109,6 +106,10 @@ const SERVICE: &str = "trader";
 const CALENDAR_DAYS_BACK: i64 = 120;
 /// Most recent prior sessions whose journaled arrival lag derives today's reorder window and stale bound.
 const ARRIVAL_LAG_LOOKBACK_SESSIONS: usize = 20;
+/// Most recent prior sessions scanned at boot for cross-session drift; covers 24 five-session weeks past `QUOTED_BLOCKS`.
+const DRIFT_LOOKBACK_SESSIONS: usize = 120;
+/// Monotonic startup time budget for boot drift journal reads so historical I/O never stalls opening the quote stream.
+const DRIFT_BOOT_BUDGET: Duration = Duration::from_secs(10);
 /// How long past the close a run waits for the last minutes to be built before it reads the book regardless.
 const CLOSE_GRACE: TimeDelta = TimeDelta::minutes(5);
 const TICK: Duration = Duration::from_secs(1);
@@ -725,7 +726,7 @@ async fn trade(
     // A run after another run's opening or decision resumes the session from the records the earlier runs journaled,
     // read beside any copy a replaced host shipped.
     let shipped = shipped_sessions(profile, Host::Trader).await;
-    let (carried, coverage) = carry(
+    let (carried, coverage, today_lines) = carry(
         journal,
         shipped.clone(),
         today,
@@ -752,8 +753,10 @@ async fn trade(
     .await;
     journal_drift_followed(
         today,
-        DriftModel::of_models(playbook.forecast_models()),
+        Utc::now,
+        DriftModel::of_playbook(&playbook),
         &shipped,
+        today_lines.as_deref(),
         journal,
         async |journal, shipped, session| {
             session_journal(profile, Host::Trader, journal, shipped, session).await
@@ -920,7 +923,7 @@ async fn trade(
     journal_markouts(session.end_markouts(Utc::now(), ending(&ran)), journal);
     journal_drift(
         today,
-        DriftModel::of_models(playbook.forecast_models()),
+        Utc::now,
         journal,
         shipped_sessions(profile, Host::Trader).await,
         async |journal, shipped, session| {
@@ -1028,9 +1031,9 @@ async fn journal_viability<D: Decide>(
 }
 
 /// What this run, started at `started`, carries into `today`, closing at `close`, from its earlier runs' records, as
-/// `read` merges this host's journal with the copies `shipped` lists, and where its coverage was read; a listing that
-/// failed reads this host's journal alone, and only a journal that did not read carries nothing and reads the coverage
-/// from `fills`.
+/// `read` merges this host's journal with the copies `shipped` lists, and where its coverage was read, together with
+/// `today`'s merged lines when they read cleanly; a listing that failed reads this host's journal alone, and only a
+/// journal that did not read carries nothing and reads the coverage from `fills`.
 async fn carry(
     journal: &Journal,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
@@ -1043,7 +1046,7 @@ async fn carry(
         &BTreeSet<SessionDate>,
         SessionDate,
     ) -> Result<SessionLines, SessionJournalRefusal>,
-) -> (Carried, CoverageRead) {
+) -> (Carried, CoverageRead, Option<Vec<ReadLine>>) {
     let (lines, source) = match shipped {
         Ok(shipped) => (
             read(journal, &shipped, today).await,
@@ -1059,9 +1062,10 @@ async fn carry(
     };
     match lines.map_err(|refusal| refusal.to_string()) {
         Ok(lines) => {
-            let carried = carried(&lines.lines(), journal.run_id(), started, close);
+            let today_lines = lines.lines();
+            let carried = carried(&today_lines, journal.run_id(), started, close);
             let coverage = CoverageRead::new(carried.coverage(), source);
-            (carried, coverage)
+            (carried, coverage, Some(today_lines))
         }
         Err(journal_unread) => {
             tracing::warn!(%journal_unread, "Journal unread, nothing carried and coverage read from the fills");
@@ -1069,18 +1073,21 @@ async fn carry(
             (
                 Carried::unread(coverage),
                 CoverageRead::new(coverage, CoverageSource::Fills { journal_unread }),
+                None,
             )
         }
     }
 }
 
-/// Folds prior sessions' `drift_read` records for the playbook's forecast model at boot and journals the result as
-/// `drift_followed`; an unkeyed playbook, failed listing, unread prior journal, or refused write is logged and never
-/// fails the run, since drift gates nothing yet.
+/// Folds up to `DRIFT_LOOKBACK_SESSIONS` prior sessions' `drift_read` records for the playbook's forecast
+/// specification at boot within `DRIFT_BOOT_BUDGET` and journals the result as `drift_followed`; an unkeyed playbook,
+/// failed listing, unread prior journal, budget expiry, or refused write is logged and never fails the run.
 async fn journal_drift_followed(
     today: SessionDate,
+    now: impl FnOnce() -> DateTime<Utc>,
     model: DriftModel,
     shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    today_lines: Option<&[ReadLine]>,
     journal: &mut Journal,
     read: impl AsyncFn(
         &Journal,
@@ -1088,59 +1095,105 @@ async fn journal_drift_followed(
         SessionDate,
     ) -> Result<SessionLines, SessionJournalRefusal>,
 ) {
-    let followed = read_drift_followed(today, model, shipped, journal, read).await;
+    let followed = read_drift_followed(
+        today,
+        model,
+        shipped,
+        today_lines,
+        DRIFT_BOOT_BUDGET,
+        DRIFT_LOOKBACK_SESSIONS,
+        journal,
+        read,
+    )
+    .await;
     match followed.reading() {
         DriftFollowReading::Followed {
-            model,
+            key,
             sessions,
-            ratio,
+            unscanned_sessions,
             ..
-        } => tracing::info!(
-            model = %model.name(),
-            version = model.version().get(),
-            sessions = sessions.len(),
-            ?ratio,
-            "Drift followed"
-        ),
-        DriftFollowReading::Unkeyed { cause } => {
+        } => {
+            let ratio = followed.reading().ratio();
             tracing::info!(
-                ?cause,
-                "Drift not followed: playbook has no single forecast model"
+                model = %key.model().name(),
+                version = key.model().version().get(),
+                horizon_seconds = key.horizon_seconds().get(),
+                calibration_slope = key.calibration_slope().get(),
+                sessions = sessions.len(),
+                unscanned_sessions,
+                ?ratio,
+                "Drift followed"
             );
         }
-        DriftFollowReading::SessionsUnlisted { model, cause } => {
+        DriftFollowReading::Unkeyed { unkeyed } => {
+            tracing::info!(
+                ?unkeyed,
+                "Drift not followed: playbook has no single forecast specification"
+            );
+        }
+        DriftFollowReading::ShippedJournalsUnlisted { key, reason } => {
             tracing::warn!(
-                model = %model.name(),
-                version = model.version().get(),
-                %cause,
-                "Drift not followed: prior journals were not listed"
+                model = %key.model().name(),
+                version = key.model().version().get(),
+                %reason,
+                "Drift not followed: shipped journals were not listed"
+            );
+        }
+        DriftFollowReading::LocalJournalsUnlisted { key, reason } => {
+            tracing::warn!(
+                model = %key.model().name(),
+                version = key.model().version().get(),
+                %reason,
+                "Drift not followed: local journals were not listed"
             );
         }
         DriftFollowReading::JournalUnread {
-            model,
-            session,
-            cause,
+            key,
+            unread_session,
+            reason,
         } => {
             tracing::warn!(
-                model = %model.name(),
-                version = model.version().get(),
-                %session,
-                %cause,
+                model = %key.model().name(),
+                version = key.model().version().get(),
+                %unread_session,
+                %reason,
                 "Drift not followed: a prior session journal did not read"
             );
         }
+        DriftFollowReading::BudgetExhausted {
+            key,
+            read_sessions,
+            candidate_sessions,
+            budget_milliseconds,
+        } => {
+            tracing::warn!(
+                model = %key.model().name(),
+                version = key.model().version().get(),
+                read_sessions,
+                candidate_sessions,
+                budget_milliseconds,
+                "Drift not followed: boot startup budget expired"
+            );
+        }
     }
-    if let Err(error) = journal.append(Utc::now(), Observation::DriftFollowed(Box::new(followed))) {
+    if let Err(error) = journal.append(now(), Observation::DriftFollowed(Box::new(followed))) {
         tracing::error!(%error, "Followed drift was not journaled");
     }
 }
 
-/// Reads every prior session journal (and today's, in case a prior session's close was kept past Eastern midnight)
-/// and folds `drift_read` tallies for `model` into a boot `DriftFollowed` record.
+/// Reads up to `lookback` newest prior session journals (reusing `today_lines` from `carry` for any post-midnight
+/// close written under `today`) within monotonic `budget` and folds `drift_read` tallies for `model`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "budget and lookback are passed explicitly so tests exercise both bounds deterministically"
+)]
 async fn read_drift_followed(
     today: SessionDate,
     model: DriftModel,
     shipped: &Result<BTreeSet<SessionDate>, BucketError>,
+    today_lines: Option<&[ReadLine]>,
+    budget: Duration,
+    lookback: usize,
     journal: &Journal,
     read: impl AsyncFn(
         &Journal,
@@ -1150,33 +1203,67 @@ async fn read_drift_followed(
 ) -> DriftFollowed {
     let key = match model {
         DriftModel::Keyed { key } => key,
-        DriftModel::Unforecast => {
-            return DriftFollowed::unkeyed(today, DriftUnkeyed::Unforecast);
-        }
-        DriftModel::Multiple { models } => {
-            return DriftFollowed::unkeyed(today, DriftUnkeyed::Multiple { models });
+        DriftModel::Unkeyed { unkeyed } => {
+            return DriftFollowed::unkeyed(today, unkeyed);
         }
     };
     let shipped = match shipped {
         Ok(shipped) => shipped,
         Err(error) => {
-            return DriftFollowed::sessions_unlisted(today, key, error.to_string());
+            return DriftFollowed::shipped_journals_unlisted(today, key, error.to_string());
         }
     };
     let local = match journal.sessions() {
         Ok(local) => local,
         Err(error) => {
-            return DriftFollowed::sessions_unlisted(today, key, error.to_string());
+            return DriftFollowed::local_journals_unlisted(today, key, error.to_string());
         }
     };
-    let candidate_sessions: BTreeSet<SessionDate> = local
-        .into_iter()
-        .chain(shipped.iter().copied())
-        .filter(|session| *session <= today)
+    let all_sessions: BTreeSet<SessionDate> =
+        local.into_iter().chain(shipped.iter().copied()).collect();
+    let prior_candidates: Vec<SessionDate> = all_sessions
+        .iter()
+        .copied()
+        .filter(|session| *session < today)
         .collect();
+    let unscanned_sessions = prior_candidates.len().saturating_sub(lookback) as u64;
+    let mut to_scan = Vec::with_capacity(lookback.min(prior_candidates.len()) + 1);
     let mut follower = DriftFollower::new(today, key.clone());
-    for session in candidate_sessions {
-        let lines = match read(journal, shipped, session).await {
+    match today_lines {
+        Some(lines) => follower.read_lines(lines),
+        // Retry `today` first when `carry` could not read it, keeping newest-first order and failing fast on outage.
+        None if all_sessions.contains(&today) => to_scan.push(today),
+        None => {}
+    }
+    to_scan.extend(prior_candidates.into_iter().rev().take(lookback));
+    let deadline = tokio::time::Instant::now() + budget;
+    let budget_milliseconds = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    let candidate_sessions = to_scan.len() as u64;
+    for (read_sessions, session) in to_scan.into_iter().enumerate() {
+        let read_sessions = read_sessions as u64;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return DriftFollowed::budget_exhausted(
+                today,
+                key,
+                read_sessions,
+                candidate_sessions,
+                budget_milliseconds,
+            );
+        }
+        let result = match tokio::time::timeout(remaining, read(journal, shipped, session)).await {
+            Ok(result) => result,
+            Err(_) => {
+                return DriftFollowed::budget_exhausted(
+                    today,
+                    key,
+                    read_sessions,
+                    candidate_sessions,
+                    budget_milliseconds,
+                );
+            }
+        };
+        let lines = match result {
             Ok(lines) => lines,
             Err(error) => {
                 return DriftFollowed::journal_unread(today, key, session, error.to_string());
@@ -1184,7 +1271,7 @@ async fn read_drift_followed(
         };
         follower.read_lines(&lines.lines());
     }
-    follower.finish(IntervalWidth::DEFAULT)
+    follower.finish(unscanned_sessions)
 }
 
 /// Journals the session's drift read once every markout is in, from its journal as `read` merges this host's with the
@@ -1192,7 +1279,7 @@ async fn read_drift_followed(
 /// journal or a refused write is logged, and the next run's end reads the session again.
 async fn journal_drift(
     today: SessionDate,
-    model: DriftModel,
+    now: impl FnOnce() -> DateTime<Utc>,
     journal: &mut Journal,
     shipped: Result<BTreeSet<SessionDate>, BucketError>,
     read: impl AsyncFn(
@@ -1215,8 +1302,8 @@ async fn journal_drift(
             return;
         }
     };
-    let read = drift(today, model, &lines);
-    if let Err(error) = journal.append(Utc::now(), Observation::DriftRead(read)) {
+    let read = drift(today, &lines);
+    if let Err(error) = journal.append(now(), Observation::DriftRead(read)) {
         tracing::error!(%error, "Drift read was not journaled");
     }
 }
@@ -2865,7 +2952,7 @@ mod tests {
         );
         let carry_with = async |listed: Result<BTreeSet<SessionDate>, BucketError>,
                                 shipped: Vec<ReadLine>| {
-            let (carried, coverage) = carry(
+            let (carried, coverage, _) = carry(
                 &journal,
                 listed,
                 today,
@@ -2910,7 +2997,7 @@ mod tests {
                 }
             )
         );
-        let (_, unread) = carry(
+        let (_, unread, today_lines) = carry(
             &journal,
             unlisted(),
             today,
@@ -2924,6 +3011,7 @@ mod tests {
             },
         )
         .await;
+        assert!(today_lines.is_none());
         assert_eq!(
             unread,
             CoverageRead::new(
@@ -2972,7 +3060,7 @@ mod tests {
             series: fund::common::storage::SeriesPrefix::journals(Host::Trader),
             reason: "throttled".to_string(),
         });
-        let (carried, coverage) = carry(
+        let (carried, coverage, today_lines) = carry(
             &journal,
             unlisted,
             today,
@@ -2982,6 +3070,7 @@ mod tests {
             async |journal, listed, today| merged(journal, listed, today, &[]).await,
         )
         .await;
+        assert!(today_lines.is_some());
         std::fs::remove_dir_all(&directory).ok();
         assert_eq!(carried.into_parts().0, tally);
         assert_eq!(
@@ -3013,18 +3102,16 @@ mod tests {
         );
         journal_drift(
             today,
-            DriftModel::Unforecast,
+            || "2026-10-06T20:05:00Z".parse().unwrap(),
             &mut journal,
             Ok(BTreeSet::from([today])),
             async |journal, listed, today| merged(journal, listed, today, &shipped).await,
         )
         .await;
-        // The read is journaled at the wall clock, so it is filed under whichever session that is.
         let drifted: Vec<serde_json::Value> = journal
-            .sessions()
+            .session_lines(today)
             .unwrap()
             .into_iter()
-            .flat_map(|session| journal.session_lines(session).unwrap())
             .filter_map(|line| match line {
                 ReadLine::Read(line) => Some(line.payload().clone()),
                 ReadLine::Unreadable { .. } => None,
@@ -3035,16 +3122,81 @@ mod tests {
         assert_eq!(drifted[0]["unread"], serde_json::json!(1));
         assert_eq!(
             drifted[0]["model"],
-            serde_json::json!({"kind": "unforecast"})
+            serde_json::json!({"kind": "unkeyed", "unkeyed": {"reason": "playbook_absent"}})
         );
     }
 
-    /// Boot drift follow folds shipped prior sessions under the playbook's model key and journals `drift_followed`,
-    /// skips reading any session when the playbook is unkeyed, and journals its cause when listing or reading fails.
+    /// Boot drift follow folds both shipped and local-only prior sessions, reuses `today_lines` from `carry` for
+    /// post-midnight closes without re-reading `today`, skips reading for unkeyed playbooks, and surfaces shipped
+    /// listing, local listing, mid-fold read, lookback cap, and monotonic startup budget outcomes deterministically.
     #[tokio::test]
-    async fn test_boot_drift_follow_journals_folded_unkeyed_and_refused_outcomes() {
-        use fund::common::learning::registry::{ModelKey, ModelName};
+    async fn test_boot_drift_follow_covers_local_shipped_reuse_lookback_budget_and_refusals() {
         use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use fund::common::decision::CalibrationSlope;
+        use fund::common::drift::{DriftKey, DriftUnkeyed, MultipleModels};
+        use fund::common::learning::registry::{ModelKey, ModelName};
+
+        let digest = "a".repeat(64);
+        let forecast_playbook_toml = |name: &str, version: u32, horizon: u32, slope: f64| {
+            format!(
+                r#"roll_off_minutes = 5
+
+[[entries]]
+from = "09:30"
+until = "16:00"
+strategy = {{ kind = "forecast", model = "{name}", scorer = "ridge", calibration_slope = {slope}, horizon_seconds = {horizon}, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }}
+note = "test"
+
+[cost]
+name = "spread_deciles"
+version = 1
+sha256 = "{digest}"
+
+[[models]]
+name = "{name}"
+version = {version}
+manifest_sha256 = "{digest}"
+"#
+            )
+        };
+        let flat_playbook_toml = format!(
+            r#"roll_off_minutes = 5
+
+[[entries]]
+from = "09:30"
+until = "16:00"
+strategy = {{ kind = "flat" }}
+note = "flat"
+
+[cost]
+name = "spread_deciles"
+version = 1
+sha256 = "{digest}"
+"#
+        );
+        let drift_key = |name: &str, version: u32| {
+            DriftKey::new(
+                ModelKey::new(
+                    ModelName::new(name).unwrap(),
+                    NonZeroU32::new(version).unwrap(),
+                ),
+                NonZeroU32::new(900).unwrap(),
+                CalibrationSlope::new(0.5).unwrap(),
+            )
+        };
+        let key = drift_key("short_ridge", 1);
+        let other = drift_key("short_ridge", 2);
+        let make_session_read = |day: SessionDate, toml: &str| {
+            let line = run_line(
+                1,
+                1,
+                "2026-10-05T13:30:00Z",
+                Observation::PlaybookRead(PlaybookRead::new(toml.to_string())),
+            );
+            drift(day, &[line])
+        };
 
         let directory =
             std::env::temp_dir().join(format!("fund-trader-follow-{}", uuid::Uuid::new_v4()));
@@ -3054,58 +3206,62 @@ mod tests {
         )
         .unwrap();
         let today = session(8);
-        let key = ModelKey::new(ModelName::new("short_ridge").unwrap(), NonZeroU32::MIN);
-        let other = ModelKey::new(
-            ModelName::new("short_ridge").unwrap(),
-            NonZeroU32::new(2).unwrap(),
-        );
-        let session_four_past_midnight = run_line(
-            4,
-            1,
-            "2026-10-08T04:05:00Z",
-            Observation::DriftRead(drift(
-                session(4),
-                DriftModel::Keyed { key: key.clone() },
-                &[],
-            )),
-        );
-        let session_eight_today = run_line(
-            5,
-            1,
-            "2026-10-08T15:00:00Z",
-            Observation::DriftRead(drift(today, DriftModel::Keyed { key: key.clone() }, &[])),
-        );
-        let session_five = run_line(
-            1,
-            1,
-            "2026-10-05T20:05:00Z",
-            Observation::DriftRead(drift(
+        let at: DateTime<Utc> = "2026-10-08T13:30:00Z".parse().unwrap();
+
+        // Session 3 exists ONLY locally in `journal` (not in `shipped`), proving local-only sessions are folded.
+        let version_one_toml = forecast_playbook_toml("short_ridge", 1, 900, 0.5);
+        let version_two_toml = forecast_playbook_toml("short_ridge", 2, 900, 0.5);
+        journal
+            .append(
+                "2026-10-03T20:05:00Z".parse().unwrap(),
+                Observation::DriftRead(make_session_read(session(3), &version_one_toml)),
+            )
+            .unwrap();
+
+        // Post-midnight close for session 4 lives inside `today_lines` (from `carry`), so `read` must NOT be called
+        // for `today`.
+        let today_lines = vec![
+            run_line(
+                4,
+                1,
+                "2026-10-08T04:05:00Z",
+                Observation::DriftRead(make_session_read(session(4), &version_one_toml)),
+            ),
+            run_line(
+                5,
+                1,
+                "2026-10-08T15:00:00Z",
+                Observation::DriftRead(make_session_read(today, &version_one_toml)),
+            ),
+        ];
+        let prior_shipped = BTreeMap::from([
+            (
                 session(5),
-                DriftModel::Keyed { key: key.clone() },
-                &[],
-            )),
-        );
-        let session_six = run_line(
-            2,
-            1,
-            "2026-10-06T20:05:00Z",
-            Observation::DriftRead(drift(
+                vec![run_line(
+                    1,
+                    1,
+                    "2026-10-05T20:05:00Z",
+                    Observation::DriftRead(make_session_read(session(5), &version_one_toml)),
+                )],
+            ),
+            (
                 session(6),
-                DriftModel::Keyed { key: other.clone() },
-                &[],
-            )),
-        );
-        let session_seven = run_line(
-            3,
-            1,
-            "2026-10-07T20:05:00Z",
-            Observation::DriftRead(drift(session(7), DriftModel::Unforecast, &[])),
-        );
-        let prior = BTreeMap::from([
-            (session(5), vec![session_five]),
-            (session(6), vec![session_six]),
-            (session(7), vec![session_seven]),
-            (today, vec![session_four_past_midnight, session_eight_today]),
+                vec![run_line(
+                    2,
+                    1,
+                    "2026-10-06T20:05:00Z",
+                    Observation::DriftRead(make_session_read(session(6), &version_two_toml)),
+                )],
+            ),
+            (
+                session(7),
+                vec![run_line(
+                    3,
+                    1,
+                    "2026-10-07T20:05:00Z",
+                    Observation::DriftRead(make_session_read(session(7), &flat_playbook_toml)),
+                )],
+            ),
         ]);
         let shipped = Ok(BTreeSet::from([
             session(5),
@@ -3114,61 +3270,98 @@ mod tests {
             today,
             session(9),
         ]));
+
+        // 1. Fold shipped + local-only + reused `today_lines`, never calling `read` for `today` or future sessions.
         journal_drift_followed(
             today,
+            || at,
             DriftModel::Keyed { key: key.clone() },
             &shipped,
+            Some(&today_lines),
             &mut journal,
-            async |_, _, day| {
-                assert!(day <= today, "future session {day} should not be read");
-                Ok(SessionLines::of(Vec::new(), prior.get(&day).cloned()))
+            async |journal, _, day| {
+                assert!(
+                    day < today,
+                    "today or future session {day} must not be read"
+                );
+                let local = journal.session_lines(day).unwrap_or_default();
+                Ok(SessionLines::of(local, prior_shipped.get(&day).cloned()))
             },
         )
         .await;
+
+        // 2. Unkeyed (Unforecast and MultipleModels) skip all reads.
         journal_drift_followed(
             today,
-            DriftModel::Unforecast,
+            || at,
+            DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::Unforecast,
+            },
             &shipped,
+            Some(&today_lines),
             &mut journal,
             async |_, _, day| panic!("unkeyed playbook should not read session {day}"),
         )
         .await;
         journal_drift_followed(
             today,
-            DriftModel::Multiple {
-                models: BTreeSet::from([key.clone(), other]),
+            || at,
+            DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::MultipleModels {
+                    models: MultipleModels::new(BTreeSet::from([key.clone(), other.clone()]))
+                        .unwrap(),
+                },
             },
             &shipped,
+            Some(&today_lines),
             &mut journal,
             async |_, _, day| panic!("multi-model playbook should not read session {day}"),
         )
         .await;
+
+        // 3. Shipped listing failure -> ShippedJournalsUnlisted.
         let unlisted = Err(BucketError::List {
             series: SeriesPrefix::journals(Host::Trader),
             reason: "throttled".to_string(),
         });
         journal_drift_followed(
             today,
+            || at,
             DriftModel::Keyed { key: key.clone() },
             &unlisted,
+            Some(&today_lines),
             &mut journal,
             async |_, _, _| panic!("failed listing should not read any session"),
         )
         .await;
+
+        // 4. Mid-fold read failure after reading the newest session succeeds -> JournalUnread for failing session.
+        let calls = AtomicUsize::new(0);
         journal_drift_followed(
             today,
+            || at,
             DriftModel::Keyed { key: key.clone() },
             &shipped,
+            Some(&today_lines),
             &mut journal,
-            async |_, _, day| Err(SessionJournalRefusal::ListedButGone { session: day }),
+            async |_, _, day| {
+                let seen = calls.fetch_add(1, Ordering::Relaxed);
+                if seen == 0 {
+                    Ok(SessionLines::of(
+                        Vec::new(),
+                        prior_shipped.get(&day).cloned(),
+                    ))
+                } else {
+                    Err(SessionJournalRefusal::ListedButGone { session: day })
+                }
+            },
         )
         .await;
 
         let records: Vec<serde_json::Value> = journal
-            .sessions()
+            .session_lines(today)
             .unwrap()
             .into_iter()
-            .flat_map(|session| journal.session_lines(session).unwrap())
             .filter_map(|line| match line {
                 ReadLine::Read(line) if line.event_type() == "drift_followed" => {
                     Some(line.payload().clone())
@@ -3176,23 +3369,344 @@ mod tests {
                 ReadLine::Read(_) | ReadLine::Unreadable { .. } => None,
             })
             .collect();
-        std::fs::remove_dir_all(&directory).ok();
         assert_eq!(records.len(), 5);
         assert_eq!(records[0]["reading"]["reading"], "followed");
         assert_eq!(
-            records[0]["reading"]["sessions"],
-            serde_json::json!(["2026-10-04", "2026-10-05"])
+            records[0]["reading"]["sessions"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["2026-10-03", "2026-10-04", "2026-10-05"]
         );
         assert_eq!(
             records[0]["reading"]["skipped"],
             serde_json::json!({"other_model": 1, "unforecast": 1})
         );
+        assert_eq!(records[0]["reading"]["unscanned_sessions"], 0);
         assert_eq!(records[1]["reading"]["reading"], "unkeyed");
-        assert_eq!(records[1]["reading"]["cause"]["kind"], "unforecast");
+        assert_eq!(records[1]["reading"]["unkeyed"]["reason"], "unforecast");
         assert_eq!(records[2]["reading"]["reading"], "unkeyed");
-        assert_eq!(records[2]["reading"]["cause"]["kind"], "multiple");
-        assert_eq!(records[3]["reading"]["reading"], "sessions_unlisted");
+        assert_eq!(
+            records[2]["reading"]["unkeyed"]["reason"],
+            "multiple_models"
+        );
+        assert_eq!(
+            records[3]["reading"]["reading"],
+            "shipped_journals_unlisted"
+        );
         assert_eq!(records[4]["reading"]["reading"], "journal_unread");
-        assert_eq!(records[4]["reading"]["session"], "2026-10-05");
+        assert_eq!(records[4]["reading"]["unread_session"], "2026-10-06");
+
+        // 5. Lookback cap: with lookback = 2 over 4 prior sessions (3, 5, 6, 7), only 2 newest are read and
+        // `unscanned_sessions == 2`.
+        let scanned = std::sync::Mutex::new(Vec::new());
+        let capped = read_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            Some(&[]),
+            Duration::from_secs(10),
+            2,
+            &journal,
+            async |_, _, day| {
+                scanned.lock().unwrap().push(day);
+                Ok(SessionLines::of(
+                    Vec::new(),
+                    prior_shipped.get(&day).cloned(),
+                ))
+            },
+        )
+        .await;
+        assert_eq!(*scanned.lock().unwrap(), vec![session(7), session(6)]);
+        match capped.reading() {
+            DriftFollowReading::Followed {
+                sessions,
+                skipped,
+                unscanned_sessions,
+                ..
+            } => {
+                assert!(sessions.is_empty());
+                assert_eq!(
+                    serde_json::to_value(skipped).unwrap(),
+                    serde_json::json!({"other_model": 1, "unforecast": 1})
+                );
+                assert_eq!(*unscanned_sessions, 2);
+            }
+            other @ (DriftFollowReading::Unkeyed { .. }
+            | DriftFollowReading::ShippedJournalsUnlisted { .. }
+            | DriftFollowReading::LocalJournalsUnlisted { .. }
+            | DriftFollowReading::JournalUnread { .. }
+            | DriftFollowReading::BudgetExhausted { .. }) => {
+                panic!("expected Followed with unscanned_sessions=2, got {other:?}")
+            }
+        }
+
+        // 6. When `today_lines` is `None` (carry failed), `today` is read first (picking up post-midnight closes) and
+        // fails fast before scanning older sessions if `today` is still unreadable.
+        let fallback_order = std::sync::Mutex::new(Vec::new());
+        let fallback = read_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            None,
+            Duration::from_secs(10),
+            DRIFT_LOOKBACK_SESSIONS,
+            &journal,
+            async |journal, _, day| {
+                fallback_order.lock().unwrap().push(day);
+                if day == today {
+                    return Ok(SessionLines::of(today_lines.clone(), None));
+                }
+                let local = journal.session_lines(day).unwrap_or_default();
+                Ok(SessionLines::of(local, prior_shipped.get(&day).cloned()))
+            },
+        )
+        .await;
+        assert_eq!(fallback_order.lock().unwrap().first(), Some(&today));
+        match fallback.reading() {
+            DriftFollowReading::Followed { sessions, .. } => {
+                assert_eq!(
+                    sessions.keys().copied().collect::<Vec<_>>(),
+                    vec![session(3), session(4), session(5)]
+                );
+            }
+            other @ (DriftFollowReading::Unkeyed { .. }
+            | DriftFollowReading::ShippedJournalsUnlisted { .. }
+            | DriftFollowReading::LocalJournalsUnlisted { .. }
+            | DriftFollowReading::JournalUnread { .. }
+            | DriftFollowReading::BudgetExhausted { .. }) => {
+                panic!("expected Followed from None fallback, got {other:?}")
+            }
+        }
+        let fail_fast_order = std::sync::Mutex::new(Vec::new());
+        let fail_fast = read_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            None,
+            Duration::from_secs(10),
+            DRIFT_LOOKBACK_SESSIONS,
+            &journal,
+            async |_, _, day| {
+                fail_fast_order.lock().unwrap().push(day);
+                Err(SessionJournalRefusal::ListedButGone { session: day })
+            },
+        )
+        .await;
+        assert_eq!(*fail_fast_order.lock().unwrap(), vec![today]);
+        assert!(matches!(
+            fail_fast.reading(),
+            DriftFollowReading::JournalUnread { unread_session, .. } if *unread_session == today
+        ));
+
+        // 7. Local `journal.sessions()` failure -> LocalJournalsUnlisted.
+        std::fs::remove_dir_all(&directory).unwrap();
+        let local_unlisted = read_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            Some(&[]),
+            Duration::from_secs(10),
+            DRIFT_LOOKBACK_SESSIONS,
+            &journal,
+            async |_, _, _| panic!("failed local listing should not read any session"),
+        )
+        .await;
+        assert!(matches!(
+            local_unlisted.reading(),
+            DriftFollowReading::LocalJournalsUnlisted { .. }
+        ));
+    }
+
+    /// Monotonic startup budget stops reading prior sessions when elapsed time reaches the budget and records
+    /// `BudgetExhausted` with the read and candidate session counts.
+    #[tokio::test(start_paused = true)]
+    async fn test_boot_drift_follow_stops_when_monotonic_budget_expires() {
+        use std::num::NonZeroU32;
+
+        use fund::common::decision::CalibrationSlope;
+        use fund::common::drift::DriftKey;
+        use fund::common::learning::registry::{ModelKey, ModelName};
+
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-budget-{}", uuid::Uuid::new_v4()));
+        let journal = Journal::open(
+            &directory,
+            fund::common::journal::RunId::new(uuid::Uuid::from_u128(11)),
+        )
+        .unwrap();
+        let today = session(8);
+        let key = DriftKey::new(
+            ModelKey::new(ModelName::new("short_ridge").unwrap(), NonZeroU32::MIN),
+            NonZeroU32::new(900).unwrap(),
+            CalibrationSlope::new(0.5).unwrap(),
+        );
+        let shipped = Ok(BTreeSet::from([session(5), session(6), session(7)]));
+        let followed = read_drift_followed(
+            today,
+            DriftModel::Keyed { key: key.clone() },
+            &shipped,
+            Some(&[]),
+            Duration::from_millis(50),
+            DRIFT_LOOKBACK_SESSIONS,
+            &journal,
+            async |_, _, _| {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(SessionLines::of(Vec::new(), None))
+            },
+        )
+        .await;
+        std::fs::remove_dir_all(&directory).ok();
+        assert_eq!(
+            followed,
+            DriftFollowed::budget_exhausted(today, key, 1, 3, 50)
+        );
+    }
+
+    /// End-to-end seam from `journal_drift` (closing a session with a real `PlaybookRead`, admitted order, fill, and
+    /// markout) into `read_drift_followed` at the next session's boot.
+    #[tokio::test]
+    async fn test_journal_drift_to_read_drift_followed_seam_with_real_fills() {
+        use std::num::NonZeroU32;
+
+        use fund::common::decision::CalibrationSlope;
+        use fund::common::drift::{DriftKey, Priced};
+        use fund::common::learning::registry::{ModelKey, ModelName};
+        use fund::common::market::quote_bars::{Spread, StandingQuote};
+        use fund::common::market::state::LastQuote;
+        use fund::common::market::{Price, Shares, Symbol};
+        use fund::common::order::{
+            AdmittedEntry, ClientOrderId, DecisionQuote, EntrySpread, FillId, Marked,
+            MarkoutHorizon, MarkoutRead, OrderFilled, OrderRequest, OrderSubmitted, Pricing,
+        };
+        use fund::common::strategy::{Holding, Target, orders};
+
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-seam-{}", uuid::Uuid::new_v4()));
+        let run_one = fund::common::journal::RunId::new(uuid::Uuid::from_u128(1));
+        let mut journal = Journal::open(&directory, run_one).unwrap();
+        let day_one = session(5);
+        let day_two = session(6);
+        let digest = "a".repeat(64);
+        let toml = format!(
+            r#"roll_off_minutes = 5
+
+[[entries]]
+from = "09:30"
+until = "16:00"
+strategy = {{ kind = "forecast", model = "short_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }}
+note = "seam"
+
+[cost]
+name = "spread_deciles"
+version = 1
+sha256 = "{digest}"
+
+[[models]]
+name = "short_ridge"
+version = 1
+manifest_sha256 = "{digest}"
+"#
+        );
+        let at_open: DateTime<Utc> = "2026-10-05T13:30:00Z".parse().unwrap();
+        let quote_at = |bid: i64, ask: i64| {
+            let size = Shares::whole(100).unwrap();
+            let standing = StandingQuote::new(
+                at_open,
+                Price::from_ticks(bid).unwrap(),
+                Price::from_ticks(ask).unwrap(),
+                size,
+                size,
+            )
+            .unwrap();
+            DecisionQuote::Quoted(LastQuote::of_standing(&standing))
+        };
+        let decision_quote = quote_at(50_000_000, 50_020_000);
+        let target = Target::new(BTreeMap::from([(
+            Symbol::new("AAA").unwrap(),
+            Holding::Long(Shares::whole(10).unwrap()),
+        )]));
+        let order = orders(&Book::default(), &target).remove(0);
+        let pricing = Pricing::of(&order, decision_quote).unwrap();
+        let request = OrderRequest::priced(order, ClientOrderId::new(run_one, 0), pricing);
+        let priced: Priced = serde_json::from_value(
+            serde_json::json!({"edge": 20_000, "point": 5_000, "floor": 2_000}),
+        )
+        .unwrap();
+        let entry_spread =
+            EntrySpread::Admitted(AdmittedEntry::new(Spread::from_ticks(20_000), priced));
+        let fill = OrderFilled::new(
+            ClientOrderId::new(run_one, 0),
+            FillId::new("seam-fill-1".to_string()),
+            "2026-10-05T14:00:01Z".parse().unwrap(),
+            Shares::whole(10).unwrap(),
+            Price::from_ticks(50_010_000).unwrap(),
+        );
+        let markout = MarkoutRead::new(
+            &fill,
+            MarkoutHorizon::from_seconds(900),
+            Marked::Read {
+                quote: quote_at(50_020_000, 50_030_000),
+            },
+        );
+
+        journal
+            .append(at_open, Observation::PlaybookRead(PlaybookRead::new(toml)))
+            .unwrap();
+        journal
+            .append(
+                "2026-10-05T14:00:00Z".parse().unwrap(),
+                Observation::OrderSubmitted(OrderSubmitted::of(
+                    &request,
+                    decision_quote,
+                    entry_spread,
+                )),
+            )
+            .unwrap();
+        journal
+            .append(
+                "2026-10-05T14:00:01Z".parse().unwrap(),
+                Observation::OrderFilled(fill),
+            )
+            .unwrap();
+        journal
+            .append(
+                "2026-10-05T14:15:01Z".parse().unwrap(),
+                Observation::MarkoutRead(markout),
+            )
+            .unwrap();
+
+        journal_drift(
+            day_one,
+            || "2026-10-05T20:05:00Z".parse().unwrap(),
+            &mut journal,
+            Ok(BTreeSet::new()),
+            async |journal, _, day| Ok(SessionLines::of(journal.session_lines(day).unwrap(), None)),
+        )
+        .await;
+
+        let key = DriftKey::new(
+            ModelKey::new(ModelName::new("short_ridge").unwrap(), NonZeroU32::MIN),
+            NonZeroU32::new(900).unwrap(),
+            CalibrationSlope::new(0.5).unwrap(),
+        );
+        let followed = read_drift_followed(
+            day_two,
+            DriftModel::Keyed { key },
+            &Ok(BTreeSet::new()),
+            Some(&[]),
+            Duration::from_secs(10),
+            DRIFT_LOOKBACK_SESSIONS,
+            &journal,
+            async |journal, _, day| Ok(SessionLines::of(journal.session_lines(day).unwrap(), None)),
+        )
+        .await;
+        std::fs::remove_dir_all(&directory).ok();
+        let tally = followed.reading().tally().unwrap();
+        assert_eq!(tally.marked(), 1);
+        assert_eq!(tally.edge().units(), 200_000_000_000);
+        assert_eq!(tally.markout().units(), 150_000_000_000);
     }
 }
