@@ -263,11 +263,12 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   **Good:** a false-pass rate at or under the ceiling; whether the bar costs power is judged separately, by how often
   it finds a planted difference of known size.
 - **Explained share** — the fraction of each name's daily return variance the covariance model's factors (market and
-  industry) account for, averaged over the names the model fitted; the rest is the name's own residual. **Good:** a
-  third of variance explained is typical for US equities, and near zero means the factors carry nothing. A slightly
-  negative value can come from clean data, because each loading is pulled toward the cross-section's and can then fit
-  worse than no factors at all; check both the fit and the data. A name's share far below zero (under -1, which the
-  model refuses and leaves out of the average) points to broken data, such as an unadjusted split or a stale close.
+  industry) account for, averaged over the fitted names that file an industry; the rest is the name's own residual.
+  **Good:** a third of variance explained is typical for US equities, and near zero means the factors carry nothing. A
+  slightly negative value can come from clean data, because each loading is pulled toward the cross-section's and can
+  then fit worse than no factors at all; check both the fit and the data. A name's share far below zero (under -1,
+  which the model refuses and leaves out of the average) points to broken data, such as an unadjusted split or a stale
+  close.
 - **Rotation null** — the same returns with each name's series shifted in time by its own offset, so every name keeps
   its own returns but its days no longer line up with the market, which stays in place, or with other names' (names
   given the same offset stay aligned with each other); the model's explained share on these shifted panels is what

@@ -67,7 +67,7 @@ fn noise(seed: u64, index: u64) -> f64 {
 }
 
 /// The record of a fit over eight synthetic names moving on the market across forty daily periods, and ZZZ placed in
-/// no industry, finished at 13:00 on 2026-11-02 after 2.4 seconds.
+/// no industry and read against the market alone, finished at 13:00 on 2026-11-02 after 2.4 seconds.
 fn priced() -> String {
     let closed: DateTime<Utc> = "2026-10-30T20:00:00Z".parse().unwrap();
     let names = ["NA", "NB", "NC", "ND", "NE", "NF", "NG", "NH", "ZZZ"];
@@ -222,7 +222,7 @@ fn test_each_session_reads_its_fit_and_its_decisions_couplings() {
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            "2026-11-02,priced,2400,8,40,0.351556,27.06,6473623,none,4,1,0,1,2,index_unread",
+            "2026-11-02,priced,2400,9,40,0.351556,27.06,6473623,none,4,1,0,1,2,index_unread",
             "2026-11-03,refused,900,none,none,none,-0.5,none,uncleared,1,0,1,0,0,none",
         ]
     );
