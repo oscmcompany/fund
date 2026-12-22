@@ -800,11 +800,11 @@ mod tests {
 
     /// A name the couplings pull from its room's end back to the book's holding stops there when selling below the book
     /// costs a reduction, and is pinned, its field moving nothing; with no reduction cost it passes the book to its own
-    /// least and is free.
+    /// least and is free; read under a transition cost alone, the stop at the book is an edge again.
     #[test]
     fn test_a_coupled_move_to_the_book_is_pinned_only_where_a_cost_kinks() {
         let covariance = covariance(50);
-        let solve = |reduction: i64| {
+        let solve = |reduction: i64, transition: i64| {
             let mut terms = vec![Term::Couplings(Couplings::Priced {
                 covariance: covariance.clone(),
                 risk_price: risk_price(),
@@ -822,7 +822,7 @@ mod tests {
                 });
                 terms.push(Term::Transition {
                     symbol: symbol(raw),
-                    cost: PerShare::ZERO,
+                    cost: PerShare::from_millionths(transition).unwrap(),
                 });
             }
             let book = Book::reported(
@@ -853,13 +853,13 @@ mod tests {
             let solution = Solver::Quadratic.solve(&problem);
             (ActiveSet::of(&problem, &solution), solution, problem)
         };
-        let (kinked, stopped, _) = solve(1_000_000);
+        let (kinked, stopped, _) = solve(1_000_000, 0);
         assert_eq!(
             stopped.target().holdings().get(&symbol("AAA")),
             Some(&whole(100))
         );
         assert!(kinked.pinned().contains_key(&symbol("AAA")), "{kinked:?}");
-        let (smooth, passed, costless) = solve(0);
+        let (smooth, passed, costless) = solve(0, 0);
         assert_ne!(
             passed.target().holdings().get(&symbol("AAA")),
             Some(&whole(100))
@@ -870,6 +870,12 @@ mod tests {
             ActiveSet::of(&costless, &stopped)
                 .free()
                 .contains(&symbol("AAA"))
+        );
+        let (_, _, transitioning) = solve(0, 1_000);
+        assert!(
+            ActiveSet::of(&transitioning, &stopped)
+                .pinned()
+                .contains_key(&symbol("AAA"))
         );
     }
 
