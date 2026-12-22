@@ -17,6 +17,9 @@ use crate::common::risk::Cut;
 use crate::common::solver::{Relaxation, Solution};
 use crate::common::strategy::{Holding, Target};
 
+#[cfg(test)]
+mod oracle;
+
 /// What a solve left each name free to do: the names the couplings last moved strictly inside their rooms and off any
 /// book's holding a cost kinks, the names a cut or a coupled move to an edge held, the cuts that scaled or stopped the
 /// whole book, and how the relaxation ended.

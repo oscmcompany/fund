@@ -4,6 +4,7 @@
 pub mod compare;
 pub mod dataset;
 pub mod depth;
+pub mod panel;
 pub mod recovery;
 pub mod registry;
 pub mod replay;

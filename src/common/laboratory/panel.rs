@@ -1,10 +1,14 @@
 //! The panel a walk writes beside its sample: the clock it reads every traded member at, why a member had no row at
-//! an instant, and what a shard's panel tallied.
+//! an instant, what a shard's panel tallied, and the cross-section a fit reads back at each instant.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::common::laboratory::forward::IndexUnquoted;
+use crate::common::market::{Price, Symbol};
 
 /// Whether a design writes the panel beside its sample, every traded member read at each instant of a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -66,4 +70,169 @@ pub enum PanelTallies {
         rows: u64,
         refused: Vec<(PanelRefusal, u64)>,
     },
+}
+
+/// One traded name read at a panel instant: the screen touch it was read at, its inputs in the design's feature order
+/// with `None` where a feature had no value, and its moves to the declared horizon in basis points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelName {
+    symbol: Symbol,
+    bid: Price,
+    ask: Price,
+    features: Box<[Option<f64>]>,
+    raw: f64,
+    net: Result<f64, IndexUnquoted>,
+}
+
+impl PanelName {
+    pub fn new(
+        symbol: Symbol,
+        (bid, ask): (Price, Price),
+        features: Box<[Option<f64>]>,
+        raw: f64,
+        net: Result<f64, IndexUnquoted>,
+    ) -> Self {
+        Self {
+            symbol,
+            bid,
+            ask,
+            features,
+            raw,
+            net,
+        }
+    }
+
+    pub fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    /// The screen touch's bid and ask.
+    pub fn touch(&self) -> (Price, Price) {
+        (self.bid, self.ask)
+    }
+
+    pub fn features(&self) -> &[Option<f64>] {
+        &self.features
+    }
+
+    /// The mid's move from the read to the horizon (`raw`).
+    pub fn raw(&self) -> f64 {
+        self.raw
+    }
+
+    /// The move net of the index's over the same span (`net`), refused where the index had no quote.
+    pub fn net(&self) -> Result<f64, IndexUnquoted> {
+        self.net
+    }
+}
+
+/// Every labeled traded name read at one panel instant, in symbol order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelInstant {
+    at: DateTime<Utc>,
+    names: Vec<PanelName>,
+}
+
+/// A name read twice at one instant, which no partition of names into shards writes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{symbol} was read twice at {at}")]
+pub struct RepeatedName {
+    pub symbol: Symbol,
+    pub at: DateTime<Utc>,
+}
+
+impl PanelInstant {
+    /// `reads` gathered by instant, in time order and each instant's names in symbol order.
+    pub fn gathered(
+        reads: impl IntoIterator<Item = (DateTime<Utc>, PanelName)>,
+    ) -> Result<Vec<Self>, RepeatedName> {
+        let mut instants: BTreeMap<DateTime<Utc>, BTreeMap<Symbol, PanelName>> = BTreeMap::new();
+        for (at, name) in reads {
+            let symbol = name.symbol.clone();
+            if instants
+                .entry(at)
+                .or_default()
+                .insert(symbol.clone(), name)
+                .is_some()
+            {
+                return Err(RepeatedName { symbol, at });
+            }
+        }
+        Ok(instants
+            .into_iter()
+            .map(|(at, names)| Self {
+                at,
+                names: names.into_values().collect(),
+            })
+            .collect())
+    }
+
+    pub fn at(&self) -> DateTime<Utc> {
+        self.at
+    }
+
+    pub fn names(&self) -> &[PanelName] {
+        &self.names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(symbol: &str, raw: f64) -> PanelName {
+        PanelName::new(
+            Symbol::new(symbol).unwrap(),
+            (
+                Price::from_ticks(1_000).unwrap(),
+                Price::from_ticks(1_002).unwrap(),
+            ),
+            Box::new([Some(raw), None]),
+            raw,
+            Err(IndexUnquoted),
+        )
+    }
+
+    /// Reads arriving out of order gather by instant in time order with each instant's names in symbol order, and a
+    /// name read twice at one instant is refused naming it, though the same name at two instants is not.
+    #[test]
+    fn test_reads_gather_by_instant_in_symbol_order_refusing_a_repeated_name() {
+        let first = DateTime::from_timestamp(1_000, 0).unwrap();
+        let second = DateTime::from_timestamp(2_000, 0).unwrap();
+        let gathered = PanelInstant::gathered([
+            (second, name("BBB", 4.0)),
+            (first, name("CCC", 3.0)),
+            (second, name("AAA", 2.0)),
+            (first, name("BBB", 1.0)),
+        ])
+        .unwrap();
+        type Read<'a> = (DateTime<Utc>, Vec<(&'a str, f64)>);
+        let read: Vec<Read<'_>> = gathered
+            .iter()
+            .map(|instant| {
+                (
+                    instant.at(),
+                    instant
+                        .names()
+                        .iter()
+                        .map(|name| (name.symbol().as_str(), name.raw()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (first, vec![("BBB", 1.0), ("CCC", 3.0)]),
+                (second, vec![("AAA", 2.0), ("BBB", 4.0)]),
+            ]
+        );
+        assert_eq!(
+            PanelInstant::gathered([(first, name("AAA", 1.0)), (first, name("AAA", 2.0))]),
+            Err(RepeatedName {
+                symbol: Symbol::new("AAA").unwrap(),
+                at: first,
+            })
+        );
+    }
 }

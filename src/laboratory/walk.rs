@@ -3985,6 +3985,15 @@ mod tests {
         clock: crate::common::laboratory::panel::PanelClock,
         halts: HaltRule,
     ) -> crate::common::laboratory::sample_table::SessionTables {
+        panel_tables_at(clock, halts, &[30])
+    }
+
+    /// One shard's tables over `panel_events` under a design on `clock`, labeled at each of `seconds`.
+    fn panel_tables_at(
+        clock: crate::common::laboratory::panel::PanelClock,
+        halts: HaltRule,
+        seconds: &[u32],
+    ) -> crate::common::laboratory::sample_table::SessionTables {
         use std::num::NonZeroUsize;
 
         use crate::common::laboratory::sample_table::{ShardPartition, TableDesign};
@@ -3998,7 +4007,12 @@ mod tests {
                 Horizon::After(NonZeroU32::new(30).unwrap()),
                 KnownAtSource::SipStamp,
             ),
-            ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()])),
+            ForwardHorizons::from_seconds(
+                seconds
+                    .iter()
+                    .map(|seconds| NonZeroU32::new(*seconds).unwrap())
+                    .collect(),
+            ),
             SampleDesign::new(
                 SampleSeed::new(3),
                 SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
@@ -4286,6 +4300,136 @@ mod tests {
         assert_eq!(
             panel_rows + panel_refused.iter().map(|(_, count)| count).sum::<u64>(),
             2 * 779
+        );
+    }
+
+    /// The panel reads back as the cross-section at each instant: every written row is either a labeled name at its
+    /// instant, carrying its touch, features and the 30-second label's moves exactly as written, or counted by why it
+    /// has none: every row at a horizon never written, and at two minutes the last rows exiting past the last read; a
+    /// design with no panel is refused.
+    #[test]
+    fn test_the_panel_reads_back_as_instants_joined_to_their_labels() {
+        use crate::common::fold::timing::Horizon;
+        use crate::common::laboratory::panel::PanelClock;
+        use crate::common::laboratory::sample_table::ShardPanel;
+        use crate::laboratory::panel::{PanelReadRefusal, panel_instants};
+
+        let tables = panel_tables(every(30), halts());
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let read = panel_instants(&tables, thirty).unwrap();
+        assert_eq!(
+            read.features(),
+            [
+                Feature::QuoteImbalance.column(),
+                Feature::MicropriceOffset.column()
+            ]
+        );
+        let ShardPanel::Written { rows, horizons } = tables.shards()[0].panel() else {
+            panic!("the design writes a panel");
+        };
+        let written = parquet_rows(rows);
+        let labels: BTreeMap<(String, i64), Vec<String>> = parquet_rows(horizons)
+            .into_iter()
+            .filter(|(_, values)| values.contains(&"horizon=seconds_30".to_string()))
+            .collect();
+        let value = |values: &[String], name: &str| -> String {
+            values
+                .iter()
+                .find_map(|value| value.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .to_string()
+        };
+        let bits = |value: f64| format!("{:016x}", value.to_bits());
+        let mut read_keys = BTreeSet::new();
+        for instant in read.instants() {
+            let symbols: Vec<&Symbol> = instant.names().iter().map(|name| name.symbol()).collect();
+            assert!(
+                symbols.windows(2).all(|pair| pair[0] < pair[1]),
+                "{symbols:?}"
+            );
+            for name in instant.names() {
+                let key = (
+                    name.symbol().as_str().to_string(),
+                    instant.at().timestamp_nanos_opt().unwrap(),
+                );
+                let row = &written
+                    .iter()
+                    .find(|(written, _)| *written == key)
+                    .unwrap()
+                    .1;
+                let label = &labels[&key];
+                assert_eq!(
+                    value(row, "screen_bid_ticks"),
+                    name.touch().0.ticks().to_string()
+                );
+                assert_eq!(
+                    value(row, "screen_ask_ticks"),
+                    name.touch().1.ticks().to_string()
+                );
+                let features: Vec<String> = name
+                    .features()
+                    .iter()
+                    .map(|feature| feature.map_or("null".to_string(), bits))
+                    .collect();
+                assert_eq!(
+                    features,
+                    read.features()
+                        .iter()
+                        .map(|column| value(row, column))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(value(label, "raw"), bits(name.raw()));
+                assert_eq!(
+                    value(label, "net"),
+                    name.net().map_or("null".to_string(), bits)
+                );
+                assert!(read_keys.insert(key), "a read repeats");
+            }
+        }
+        let unlabeled_or_past = written.len() - read_keys.len();
+        assert_eq!(
+            read.unlabeled() + read.past_last_read(),
+            unlabeled_or_past as u64
+        );
+        // Every panel row is labeled at 30 seconds, as the reads test pins; a horizon the design never wrote labels none.
+        assert_eq!(
+            (read_keys.len(), read.unlabeled(), read.past_last_read()),
+            (1_548, 0, 0)
+        );
+        let minute = panel_instants(&tables, Horizon::After(NonZeroU32::new(60).unwrap())).unwrap();
+        assert!(minute.instants().is_empty());
+        assert_eq!((minute.unlabeled(), minute.past_last_read()), (1_548, 0));
+        // At two minutes the rows read at 23,281 s, 23,311 s and 23,341 s exit past the last read at 23,399 s.
+        let long = panel_tables_at(every(30), halts(), &[30, 120]);
+        let ShardPanel::Written { horizons, .. } = long.shards()[0].panel() else {
+            panic!("the design writes a panel");
+        };
+        let unexited = parquet_rows(horizons)
+            .into_iter()
+            .filter(|(_, values)| {
+                values.contains(&"horizon=2".to_string())
+                    && values.contains(&"raw=null".to_string())
+            })
+            .count();
+        let two_minutes =
+            panel_instants(&long, Horizon::After(NonZeroU32::new(120).unwrap())).unwrap();
+        let labeled: usize = two_minutes
+            .instants()
+            .iter()
+            .map(|instant| instant.names().len())
+            .sum();
+        assert_eq!(
+            (
+                labeled,
+                two_minutes.unlabeled(),
+                two_minutes.past_last_read()
+            ),
+            (1_542, 0, 6)
+        );
+        assert_eq!(unexited, 6);
+        assert_eq!(
+            panel_instants(&panel_tables(PanelClock::Unwritten, halts()), thirty),
+            Err(PanelReadRefusal::Unwritten { shard: 0 })
         );
     }
 
