@@ -127,7 +127,9 @@ mod tests {
 
     use super::*;
     use crate::common::journal::{Commit, RunId};
-    use crate::common::learning::registry::{ModelKey, ModelName, TrainedUnder, WeightsRefusal};
+    use crate::common::learning::registry::{
+        FittedTo, ModelKey, ModelName, TrainedUnder, WeightsRefusal,
+    };
     use crate::common::learning::ridge::Ridge;
     use crate::common::time::{SessionDate, SessionRange};
 
@@ -160,6 +162,7 @@ mod tests {
             SessionRange::single(session),
             Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
             trained_under(),
+            FittedTo::ReturnError,
             &weights,
         )
         .unwrap();
@@ -185,6 +188,7 @@ mod tests {
             SessionRange::single(session),
             Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
             trained_under(),
+            FittedTo::ReturnError,
             &weights,
         )
         .unwrap();

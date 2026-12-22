@@ -198,6 +198,71 @@ impl<'a> Sample<'a> {
     }
 }
 
+/// Why a symmetric system had no Cholesky factor: rounding or a singular system left the pivot at `input` not
+/// positive and finite.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("the pivot at input {input} is {pivot}")]
+pub struct Unfactored {
+    pub input: usize,
+    pub pivot: f64,
+}
+
+/// The lower Cholesky factor of a symmetric positive definite system, stored row-major, solved against as often as
+/// the system has right-hand sides.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Cholesky {
+    factor: Vec<f64>,
+    width: usize,
+}
+
+impl Cholesky {
+    /// Factors `system`, row-major and `width` square, reading only its lower triangle.
+    pub(crate) fn of(mut system: Vec<f64>, width: usize) -> Result<Self, Unfactored> {
+        for column in 0..width {
+            let pivot = system[column * width + column]
+                - (0..column)
+                    .map(|inner| system[column * width + inner].powi(2))
+                    .sum::<f64>();
+            if !(pivot > 0.0 && pivot.is_finite()) {
+                return Err(Unfactored {
+                    input: column,
+                    pivot,
+                });
+            }
+            let diagonal = pivot.sqrt();
+            system[column * width + column] = diagonal;
+            for row in column + 1..width {
+                let dot: f64 = (0..column)
+                    .map(|inner| system[row * width + inner] * system[column * width + inner])
+                    .sum();
+                system[row * width + column] = (system[row * width + column] - dot) / diagonal;
+            }
+        }
+        Ok(Self {
+            factor: system,
+            width,
+        })
+    }
+
+    /// The `x` with `system · x = right`, by forward then back substitution.
+    pub(crate) fn solve(&self, mut right: Vec<f64>) -> Vec<f64> {
+        let (factor, width) = (&self.factor, self.width);
+        for row in 0..width {
+            let dot: f64 = (0..row)
+                .map(|inner| factor[row * width + inner] * right[inner])
+                .sum();
+            right[row] = (right[row] - dot) / factor[row * width + row];
+        }
+        for row in (0..width).rev() {
+            let dot: f64 = (row + 1..width)
+                .map(|inner| factor[inner * width + row] * right[inner])
+                .sum();
+            right[row] = (right[row] - dot) / factor[row * width + row];
+        }
+        right
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

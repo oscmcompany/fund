@@ -1,9 +1,11 @@
 //! Ridge regression: least squares with an L2 penalty on every coefficient but the intercept, solved in closed form.
 
+use std::num::NonZeroUsize;
+
 use crate::common::learning::boosting::Penalty;
 use crate::common::learning::boosting::ensemble::WidthError;
 use crate::common::learning::loss::{Loss, Prediction, Score};
-use crate::common::learning::matrix::{Matrix, Sample, Weight};
+use crate::common::learning::matrix::{Cholesky, Matrix, Sample, Unfactored, Weight};
 use crate::common::learning::registry::stored::{Sealed, Stored};
 
 /// A fitted ridge regression: the intercept and one coefficient per input, read under squared error.
@@ -76,6 +78,75 @@ pub enum RidgeRefusal {
     /// Finite coefficients whose intercept is not, as a large slope times inputs far from zero gives.
     #[error("the intercept is {value}, not a finite number")]
     Intercept { value: f64 },
+    #[error("instant {instant} reads {width} inputs, not the fit's")]
+    Width { instant: usize, width: usize },
+    /// An instant's couplings have no inverse to weight its errors by.
+    #[error("instant {instant}'s couplings have no inverse: {cause}")]
+    Couplings { instant: usize, cause: Unfactored },
+}
+
+/// One instant's names as a coupled fit reads them: their inputs row by row, their realized returns, the one-day
+/// couplings among them, whose inverse weights the instant's errors, and the instant's weight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoupledInstant {
+    features: Vec<f64>,
+    width: NonZeroUsize,
+    realized: Vec<f64>,
+    couplings: Vec<f64>,
+    weight: Weight,
+}
+
+/// Why an instant's parts do not describe one set of names, with the counts that disagree.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum CoupledShape {
+    #[error("{values} values do not fill one row of {width} per each of {rows} names")]
+    Features {
+        values: usize,
+        width: usize,
+        rows: usize,
+    },
+    #[error("{entries} couplings for {rows} names")]
+    Couplings { entries: usize, rows: usize },
+    #[error("the realized return of name {row} is {value}")]
+    Realized { row: usize, value: f64 },
+}
+
+impl CoupledInstant {
+    pub fn new(
+        features: Vec<f64>,
+        width: NonZeroUsize,
+        realized: Vec<f64>,
+        couplings: Vec<f64>,
+        weight: Weight,
+    ) -> Result<Self, CoupledShape> {
+        let rows = realized.len();
+        if features.len() != rows * width.get() {
+            return Err(CoupledShape::Features {
+                values: features.len(),
+                width: width.get(),
+                rows,
+            });
+        }
+        if couplings.len() != rows * rows {
+            return Err(CoupledShape::Couplings {
+                entries: couplings.len(),
+                rows,
+            });
+        }
+        if let Some(row) = realized.iter().position(|value| !value.is_finite()) {
+            return Err(CoupledShape::Realized {
+                row,
+                value: realized[row],
+            });
+        }
+        Ok(Self {
+            features,
+            width,
+            realized,
+            couplings,
+            weight,
+        })
+    }
 }
 
 impl Ridge {
@@ -145,6 +216,87 @@ impl Ridge {
         })
     }
 
+    /// Minimizes each instant's errors weighted by the inverse of its couplings, `(X w - r)' C^-1 (X w - r)` summed at
+    /// the instants' weights, plus `penalty` times the squared coefficients; the intercept goes unpenalized. Every
+    /// instant must read `width` inputs, and a row's place in a refusal counts across the instants in order.
+    pub fn fit_coupled(
+        instants: &[CoupledInstant],
+        width: NonZeroUsize,
+        penalty: Penalty,
+    ) -> Result<Self, RidgeRefusal> {
+        // The intercept is the last column, so every input keeps its own index.
+        let size = width.get() + 1;
+        let mut system = vec![0.0; size * size];
+        let mut right = vec![0.0; size];
+        let mut first = 0;
+        for (index, instant) in instants.iter().enumerate() {
+            if instant.width != width {
+                return Err(RidgeRefusal::Width {
+                    instant: index,
+                    width: instant.width.get(),
+                });
+            }
+            let rows = instant.realized.len();
+            for (place, &value) in instant.features.iter().enumerate() {
+                let (row, input) = (first + place / width.get(), place % width.get());
+                match (value.is_nan(), value.is_infinite()) {
+                    (true, _) => return Err(RidgeRefusal::Missing { row, input }),
+                    (false, true) => return Err(RidgeRefusal::Infinite { row, input, value }),
+                    (false, false) => {}
+                }
+            }
+            let couplings = Cholesky::of(instant.couplings.clone(), rows).map_err(|cause| {
+                RidgeRefusal::Couplings {
+                    instant: index,
+                    cause,
+                }
+            })?;
+            let column = |input: usize| -> Vec<f64> {
+                (0..rows)
+                    .map(|row| match input == width.get() {
+                        true => 1.0,
+                        false => instant.features[row * width.get() + input],
+                    })
+                    .collect()
+            };
+            let weighted: Vec<Vec<f64>> = (0..size)
+                .map(|input| couplings.solve(column(input)))
+                .collect();
+            let weighted_realized = couplings.solve(instant.realized.clone());
+            let dot = |left: &[f64], right: &[f64]| -> f64 {
+                left.iter()
+                    .zip(right)
+                    .map(|(left, right)| left * right)
+                    .sum()
+            };
+            for left in 0..size {
+                let values = column(left);
+                right[left] += instant.weight.get() * dot(&values, &weighted_realized);
+                for (other, weighted) in weighted.iter().enumerate() {
+                    system[left * size + other] += instant.weight.get() * dot(&values, weighted);
+                }
+            }
+            first += rows;
+        }
+        if first == 0 {
+            return Err(RidgeRefusal::NoRows);
+        }
+        for input in 0..width.get() {
+            system[input * size + input] += penalty.get();
+        }
+        let mut solved = match solve_positive_definite(system, right, size) {
+            Err(RidgeRefusal::Coefficient { input, value }) if input == width.get() => {
+                return Err(RidgeRefusal::Intercept { value });
+            }
+            solved => solved?,
+        };
+        let intercept = solved.pop().expect("the system holds the intercept");
+        Ok(Self {
+            intercept,
+            coefficients: solved,
+        })
+    }
+
     pub fn intercept(&self) -> f64 {
         self.intercept
     }
@@ -179,48 +331,19 @@ impl Ridge {
 /// Solves `system · x = right` by Cholesky for a symmetric `system` stored row-major, refusing when a pivot is not
 /// positive and finite, since rounding can break the definiteness a penalty promises, or the solution overflows.
 fn solve_positive_definite(
-    mut system: Vec<f64>,
-    mut right: Vec<f64>,
+    system: Vec<f64>,
+    right: Vec<f64>,
     width: usize,
 ) -> Result<Vec<f64>, RidgeRefusal> {
-    for column in 0..width {
-        let pivot = system[column * width + column]
-            - (0..column)
-                .map(|inner| system[column * width + inner].powi(2))
-                .sum::<f64>();
-        if !(pivot > 0.0 && pivot.is_finite()) {
-            return Err(RidgeRefusal::Unsolvable {
-                input: column,
-                pivot,
-            });
-        }
-        let diagonal = pivot.sqrt();
-        system[column * width + column] = diagonal;
-        for row in column + 1..width {
-            let dot: f64 = (0..column)
-                .map(|inner| system[row * width + inner] * system[column * width + inner])
-                .sum();
-            system[row * width + column] = (system[row * width + column] - dot) / diagonal;
-        }
-    }
-    for row in 0..width {
-        let dot: f64 = (0..row)
-            .map(|inner| system[row * width + inner] * right[inner])
-            .sum();
-        right[row] = (right[row] - dot) / system[row * width + row];
-    }
-    for row in (0..width).rev() {
-        let dot: f64 = (row + 1..width)
-            .map(|inner| system[inner * width + row] * right[inner])
-            .sum();
-        right[row] = (right[row] - dot) / system[row * width + row];
-    }
-    match right.iter().position(|value| !value.is_finite()) {
+    let solved = Cholesky::of(system, width)
+        .map_err(|Unfactored { input, pivot }| RidgeRefusal::Unsolvable { input, pivot })?
+        .solve(right);
+    match solved.iter().position(|value| !value.is_finite()) {
         Some(input) => Err(RidgeRefusal::Coefficient {
             input,
-            value: right[input],
+            value: solved[input],
         }),
-        None => Ok(right),
+        None => Ok(solved),
     }
 }
 
@@ -380,6 +503,147 @@ mod tests {
             ),
             Err(RidgeRefusal::Coefficient {
                 input: 0,
+                value: f64::INFINITY
+            })
+        );
+    }
+
+    fn coupled(features: &[f64], realized: &[f64], couplings: &[f64]) -> CoupledInstant {
+        CoupledInstant::new(
+            features.to_vec(),
+            NonZeroUsize::new(features.len() / realized.len()).unwrap(),
+            realized.to_vec(),
+            couplings.to_vec(),
+            Weight::ONE,
+        )
+        .unwrap()
+    }
+
+    /// Under unit couplings a coupled fit weights every row alike, so over two instants it is the ordinary fit of their
+    /// rows stacked.
+    #[test]
+    fn test_a_coupled_fit_under_unit_couplings_is_the_stacked_fit() {
+        let values = [
+            1.0, 0.0, 2.0, 2.0, 1.0, 0.0, 3.0, 5.0, 1.0, 4.0, 2.0, 3.0, 0.0, 3.0, 4.0, 2.0, 2.0,
+            5.0,
+        ];
+        let labels = [2.0, -1.0, 0.5, 3.0, 1.5, -2.0];
+        let unit = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let instants = [
+            coupled(&values[..9], &labels[..3], &unit),
+            coupled(&values[9..], &labels[3..], &unit),
+        ];
+        let penalty = Penalty::new(0.5).unwrap();
+        let fitted = Ridge::fit_coupled(&instants, NonZeroUsize::new(3).unwrap(), penalty).unwrap();
+        let stacked = Ridge::fit(&sample(&values, 3, &labels), penalty).unwrap();
+        assert!((fitted.intercept() - stacked.intercept()).abs() < 1e-9);
+        for (coupled, ordinary) in fitted.coefficients().iter().zip(stacked.coefficients()) {
+            assert!((coupled - ordinary).abs() < 1e-9, "{fitted:?} {stacked:?}");
+        }
+        let rounded: Vec<f64> = fitted
+            .coefficients()
+            .iter()
+            .chain([&fitted.intercept()])
+            .map(|value| (value * 1e6).round() / 1e6)
+            .collect();
+        assert_eq!(rounded, [0.165_048, -0.075_83, 0.001_837, 0.496_279]);
+    }
+
+    /// Two names moving together share most of their variance, so a coupled fit reads their difference and is not led by
+    /// a common move that tracks their mean input, which pulls the stacked fit's slope far off the names' own.
+    #[test]
+    fn test_a_coupled_fit_reads_past_a_move_its_couplings_share() {
+        let correlated = [1.0, 0.99, 0.99, 1.0];
+        let unit = [1.0, 0.0, 0.0, 1.0];
+        let rows: Vec<([f64; 2], [f64; 2])> = (0..12)
+            .map(|instant| {
+                let features = [f64::from(instant % 5) - 2.0, f64::from(instant % 3) - 1.0];
+                let common = 3.0 * (features[0] + features[1]) / 2.0;
+                (features, [features[0] + common, features[1] + common])
+            })
+            .collect();
+        let fitted = |couplings: &[f64]| {
+            let instants: Vec<CoupledInstant> = rows
+                .iter()
+                .map(|(features, realized)| coupled(features, realized, couplings))
+                .collect();
+            Ridge::fit_coupled(&instants, NonZeroUsize::MIN, Penalty::new(1e-9).unwrap())
+                .unwrap()
+                .coefficients()[0]
+        };
+        assert!(
+            (fitted(&correlated) - 1.0).abs() < 0.05,
+            "{}",
+            fitted(&correlated)
+        );
+        assert!((fitted(&unit) - 1.0).abs() > 1.0, "{}", fitted(&unit));
+    }
+
+    #[test]
+    fn test_a_coupled_fit_refuses_what_it_cannot_read() {
+        let width = NonZeroUsize::MIN;
+        let penalty = Penalty::new(1.0).unwrap();
+        assert_eq!(
+            Ridge::fit_coupled(&[], width, penalty),
+            Err(RidgeRefusal::NoRows)
+        );
+        assert_eq!(
+            Ridge::fit_coupled(&[coupled(&[1.0, 2.0], &[0.5], &[1.0])], width, penalty),
+            Err(RidgeRefusal::Width {
+                instant: 0,
+                width: 2
+            })
+        );
+        assert_eq!(
+            Ridge::fit_coupled(
+                &[
+                    coupled(&[1.0], &[0.5], &[1.0]),
+                    coupled(&[1.0, f64::NAN], &[0.5, 0.5], &[1.0, 0.0, 0.0, 1.0]),
+                ],
+                width,
+                penalty
+            ),
+            Err(RidgeRefusal::Missing { row: 2, input: 0 })
+        );
+        assert_eq!(
+            Ridge::fit_coupled(
+                &[coupled(&[1.0, 2.0], &[0.5, 0.5], &[1.0, 1.0, 1.0, 1.0])],
+                width,
+                penalty
+            ),
+            Err(RidgeRefusal::Couplings {
+                instant: 0,
+                cause: Unfactored {
+                    input: 1,
+                    pivot: 0.0
+                }
+            })
+        );
+        assert_eq!(
+            CoupledInstant::new(vec![1.0], width, vec![0.5], vec![1.0, 0.0], Weight::ONE),
+            Err(CoupledShape::Couplings {
+                entries: 2,
+                rows: 1
+            })
+        );
+        assert_eq!(
+            CoupledInstant::new(vec![1.0, 2.0], width, vec![0.5], vec![1.0], Weight::ONE),
+            Err(CoupledShape::Features {
+                values: 2,
+                width: 1,
+                rows: 1
+            })
+        );
+        assert_eq!(
+            CoupledInstant::new(
+                vec![1.0],
+                width,
+                vec![f64::INFINITY],
+                vec![1.0],
+                Weight::ONE
+            ),
+            Err(CoupledShape::Realized {
+                row: 0,
                 value: f64::INFINITY
             })
         );
