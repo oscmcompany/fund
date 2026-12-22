@@ -4,10 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
-use crate::common::book::Position;
 use crate::common::cost::PerShare;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE};
-use crate::common::energy::{HorizonScale, RiskPrice};
+use crate::common::energy::{Field, HorizonScale, RiskPrice};
 use crate::common::journal::SinceSchema;
 use crate::common::learning::matrix::{Cholesky, Unfactored, Weight, WeightRefusal};
 use crate::common::learning::ridge::{CoupledInstant, CoupledShape};
@@ -20,8 +19,8 @@ use crate::common::strategy::{Holding, Target};
 /// Millionths of a dollar per dollar, and of a share per share.
 const MILLIONTHS: f64 = 1_000_000.0;
 
-/// What a solve left each name free to do: the names the couplings last moved strictly inside their rooms and off the
-/// book's holding, the names a cut or a coupled move to an edge held, the cuts that scaled or stopped the whole book, and
+/// What a solve left each name free to do: the names the couplings last moved strictly inside their rooms and off any
+/// book's holding a cost kinks, the names a cut or a coupled move to an edge held, the cuts that scaled or stopped the whole book, and
 /// how the relaxation ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSet {
@@ -35,29 +34,37 @@ pub struct ActiveSet {
 impl ActiveSet {
     /// Read in the order the solver pushed `solution`'s cuts, a later cut on a name overriding an earlier: a coupled
     /// move frees its name unless it stopped at flat, at the end of the room `problem`'s fields and the per-name cuts
-    /// left, or at the book's holding, where the transition kinks; a per-name cut pins it, rounding to whole shares
-    /// leaves it as it was, the gross and net limits scale the book, and the trading window, the loss limit and unpriced couplings stop it, freeing no name. A name
-    /// with no cut rests at one of those edges, so its field does not move the ground state either.
+    /// left, or at the book's holding where a transition or reduction cost kinks the energy; a per-name cut pins it,
+    /// rounding to whole shares leaves it as it was, the gross and net limits scale the book, and the trading window,
+    /// the loss limit and unpriced couplings stop it, freeing no name.
     pub fn of(problem: &Problem, solution: &Solution) -> Self {
-        let rooms = match problem.objective() {
-            Objective::Joint(energy) => energy
-                .wanted_for(|symbol| problem.held(symbol))
-                .holdings()
-                .clone(),
-            Objective::Nearest(_) => BTreeMap::new(),
+        let Objective::Joint(energy) = problem.objective() else {
+            return Self::of_cuts(
+                solution.cuts(),
+                BTreeMap::new(),
+                |_, _| false,
+                solution.relaxation(),
+            );
         };
-        Self::of_cuts(
-            solution.cuts(),
-            rooms,
-            |symbol| problem.held(symbol),
-            solution.relaxation(),
-        )
+        let rooms = energy
+            .wanted_for(|symbol| problem.held(symbol))
+            .holdings()
+            .clone();
+        let kinked = |symbol: &Symbol, kept: Holding| {
+            let reduction = match energy.fields().get(symbol) {
+                Some(Field::Priced { reduction, .. } | Field::Kept { reduction, .. }) => *reduction,
+                Some(Field::Held { .. }) | None => PerShare::ZERO,
+            };
+            kept.position() == problem.held(symbol)
+                && (energy.transition(symbol) > PerShare::ZERO || reduction > PerShare::ZERO)
+        };
+        Self::of_cuts(solution.cuts(), rooms, kinked, solution.relaxation())
     }
 
     fn of_cuts(
         cuts: &[Cut],
         mut rooms: BTreeMap<Symbol, Holding>,
-        held: impl Fn(&Symbol) -> Position,
+        kinked: impl Fn(&Symbol, Holding) -> bool,
         relaxation: SinceSchema<Relaxation>,
     ) -> Self {
         let mut free = BTreeSet::new();
@@ -69,7 +76,7 @@ impl ActiveSet {
                 Cut::Coupled { symbol, kept, .. } => {
                     let edge = kept.shares().is_zero()
                         || rooms.get(symbol) == Some(kept)
-                        || kept.position() == held(symbol);
+                        || kinked(symbol, *kept);
                     match edge {
                         true => Some(symbol),
                         false => {
@@ -409,13 +416,13 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::common::book::{Book, Cash};
+    use crate::common::book::{Book, Cash, Position};
     use crate::common::energy::fixtures::{band, field};
     use crate::common::energy::{Couplings, Energy, SharpeHundredths, Term};
     use crate::common::fold::halt::HaltSignal;
     use crate::common::guard::Shortability;
     use crate::common::market::Shares;
-    use crate::common::problem::{Untraded, Venue, formulate};
+    use crate::common::problem::{Objective, Untraded, Venue, formulate};
     use crate::common::risk::{Limits, NameLosses, Uncoupled};
     use crate::common::solver::{Solution, Solver};
     use crate::common::time::calendar::SessionPhase;
@@ -435,8 +442,9 @@ mod tests {
         SinceSchema::Recorded(Relaxation::Converged { sweeps: 1 })
     }
 
-    fn flat(_: &Symbol) -> Position {
-        Position::from_units(0)
+    /// No name is held where a cost kinks the energy.
+    fn flat(_: &Symbol, _: Holding) -> bool {
+        false
     }
 
     fn ten_dollars(_: &Symbol) -> Option<Price> {
@@ -790,8 +798,83 @@ mod tests {
         );
     }
 
+    /// A name the couplings pull from its room's end back to the book's holding stops there when selling below the book
+    /// costs a reduction, and is pinned, its field moving nothing; with no reduction cost it passes the book to its own
+    /// least and is free.
+    #[test]
+    fn test_a_coupled_move_to_the_book_is_pinned_only_where_a_cost_kinks() {
+        let covariance = covariance(50);
+        let solve = |reduction: i64| {
+            let mut terms = vec![Term::Couplings(Couplings::Priced {
+                covariance: covariance.clone(),
+                risk_price: risk_price(),
+                horizon: HorizonScale::day(),
+                net: band(1_000_000),
+            })];
+            for (raw, value, reduction) in [("AAA", 10_000, reduction), ("BBB", 10_000, 0)] {
+                terms.push(Term::Field {
+                    symbol: symbol(raw),
+                    field: Field::Priced {
+                        wanted: whole(1_000),
+                        value: PerShare::from_millionths(value).unwrap(),
+                        reduction: PerShare::from_millionths(reduction).unwrap(),
+                    },
+                });
+                terms.push(Term::Transition {
+                    symbol: symbol(raw),
+                    cost: PerShare::ZERO,
+                });
+            }
+            let book = Book::reported(
+                Cash::from_units(20_000 * DOLLAR),
+                [(symbol("AAA"), Position::from_units(100_000_000))],
+            );
+            let limits = Limits::new(
+                Cash::from_units(100_000_000 * DOLLAR),
+                Cash::from_units(50_000_000 * DOLLAR),
+                Cash::from_units(1_000_000 * DOLLAR),
+                Cash::from_units(1_000_000 * DOLLAR),
+                TimeDelta::minutes(15),
+            )
+            .unwrap();
+            let problem = formulate(
+                &limits,
+                SessionPhase::Open {
+                    until_close: TimeDelta::hours(2),
+                },
+                book.value(ten_dollars).unwrap(),
+                &book,
+                Ok(&NameLosses::default()),
+                ten_dollars,
+                Objective::Joint(Energy::assemble(terms).unwrap()),
+                &Venue::Unrestricted,
+            )
+            .unwrap();
+            let solution = Solver::Quadratic.solve(&problem);
+            (ActiveSet::of(&problem, &solution), solution, problem)
+        };
+        let (kinked, stopped, _) = solve(1_000_000);
+        assert_eq!(
+            stopped.target().holdings().get(&symbol("AAA")),
+            Some(&whole(100))
+        );
+        assert!(kinked.pinned().contains_key(&symbol("AAA")), "{kinked:?}");
+        let (smooth, passed, costless) = solve(0);
+        assert_ne!(
+            passed.target().holdings().get(&symbol("AAA")),
+            Some(&whole(100))
+        );
+        assert!(smooth.free().contains(&symbol("AAA")), "{smooth:?}");
+        // The reducing solve's stop at the book, read under the costless energy, is an interior point rather than an edge.
+        assert!(
+            ActiveSet::of(&costless, &stopped)
+                .free()
+                .contains(&symbol("AAA"))
+        );
+    }
+
     /// Every cut read into the active set: a coupled move inside its room frees its name, one to flat, to the room's end
-    /// or to the book's holding pins it, as each per-name cut does, a later cut on a name overriding an earlier and a
+    /// or to a book's holding a cost kinks pins it, as each per-name cut does, a later cut on a name overriding an earlier and a
     /// per-name cut narrowing the room; rounding to whole shares changes nothing, the limits scale the book and a stop
     /// frees nothing.
     #[test]
@@ -866,11 +949,8 @@ mod tests {
         cuts.extend(pins.iter().cloned());
         cuts.extend(scales.iter().cloned());
         let rooms = BTreeMap::from([(symbol("END"), whole(8)), (symbol("NAR"), whole(10))]);
-        let held = |name: &Symbol| match name.as_str() {
-            "KNK" => Position::from_units(4_000_000),
-            _ => Position::from_units(0),
-        };
-        let active = ActiveSet::of_cuts(&cuts, rooms, held, converged());
+        let kinked = |name: &Symbol, kept: Holding| name.as_str() == "KNK" && kept == whole(4);
+        let active = ActiveSet::of_cuts(&cuts, rooms, kinked, converged());
         assert_eq!(
             active.free().iter().collect::<Vec<_>>(),
             [&symbol("AAA"), &symbol("WHO")]
