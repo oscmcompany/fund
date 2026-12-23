@@ -330,6 +330,27 @@ mod tests {
         assert_eq!(sample.weights(), [Weight::ONE, Weight::ONE]);
     }
 
+    /// `[[4, 2, -2], [2, 10, 5], [-2, 5, 21]]` is `L L'` for `L = [[2, 0, 0], [1, 3, 0], [-1, 2, 4]]`, every step
+    /// exact in binary, so the factor's lower triangle and a solve are pinned exactly; the upper triangle is unread.
+    #[test]
+    fn test_a_cholesky_factor_of_a_three_by_three_is_its_lower_triangle_and_solves_it() {
+        let system = vec![4.0, 2.0, -2.0, 2.0, 10.0, 5.0, -2.0, 5.0, 21.0];
+        let factored = Cholesky::of(system, 3).unwrap();
+        let lower: Vec<f64> = (0..3)
+            .flat_map(|row| (0..=row).map(move |column| (row, column)))
+            .map(|(row, column)| factored.factor[row * 3 + column])
+            .collect();
+        assert_eq!(lower, [2.0, 1.0, 3.0, -1.0, 2.0, 4.0]);
+        assert_eq!(factored.solve(vec![-2.0, 2.0, 35.0]), [1.0, -1.0, 2.0]);
+        assert_eq!(
+            Cholesky::of(vec![1.0, 2.0, 2.0, 1.0], 2),
+            Err(Unfactored {
+                input: 1,
+                pivot: -3.0
+            })
+        );
+    }
+
     #[test]
     fn test_a_weight_is_positive_and_bounded_and_a_sample_holds_one_per_row() {
         for value in [

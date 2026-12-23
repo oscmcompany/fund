@@ -78,8 +78,12 @@ pub enum RidgeRefusal {
     /// Finite coefficients whose intercept is not, as a large slope times inputs far from zero gives.
     #[error("the intercept is {value}, not a finite number")]
     Intercept { value: f64 },
-    #[error("instant {instant} reads {width} inputs, not the fit's")]
-    Width { instant: usize, width: usize },
+    #[error("instant {instant} reads {width} inputs where the first reads {expected}")]
+    Width {
+        instant: usize,
+        width: usize,
+        expected: usize,
+    },
     /// An instant's couplings have no inverse to weight its errors by.
     #[error("instant {instant}'s couplings have no inverse: {cause}")]
     Couplings { instant: usize, cause: Unfactored },
@@ -244,22 +248,23 @@ impl Ridge {
     }
 
     /// Minimizes each instant's errors weighted by the inverse of its couplings, `(X w + b - r)' C^-1 (X w + b - r)`
-    /// summed at the instants' weights, plus `penalty` times the squared coefficients; the intercept `b` goes unpenalized,
-    /// eliminated by centering on the precision-weighted means as `fit` centers, so inputs far from zero keep their
-    /// precision. Every instant must read `width` inputs, and a row's place in a refusal counts across the instants.
+    /// summed at the instants' weights, plus `penalty` times the squared coefficients; the intercept `b` goes
+    /// unpenalized, eliminated by centering on the precision-weighted means as `fit` centers, so inputs far from zero
+    /// keep their precision. Every instant reads the first's inputs, and a row's place in a refusal counts across them.
     pub fn fit_coupled(
         instants: &[CoupledInstant],
-        width: NonZeroUsize,
         penalty: Penalty,
     ) -> Result<Self, RidgeRefusal> {
-        let width = width.get();
+        let Some(width) = instants.first().map(|instant| instant.width.get()) else {
+            return Err(RidgeRefusal::NoRows);
+        };
         let dot = |left: &[f64], right: &[f64]| -> f64 {
             left.iter()
                 .zip(right)
                 .map(|(left, right)| left * right)
                 .sum()
         };
-        // Each instant's factored couplings, kept for the second pass, and the precision-weighted sums the means divide.
+        // Each instant's factored couplings, kept for the second pass, and the precision-weighted sums for the means.
         let mut factored = Vec::with_capacity(instants.len());
         let (mut total, mut input_sums, mut label_sum) = (0.0, vec![0.0; width], 0.0);
         let mut first = 0;
@@ -268,6 +273,7 @@ impl Ridge {
                 return Err(RidgeRefusal::Width {
                     instant: index,
                     width: instant.width.get(),
+                    expected: width,
                 });
             }
             let rows = instant.realized.len();
@@ -580,7 +586,7 @@ mod tests {
             coupled(&values[9..], &labels[3..], &unit),
         ];
         let penalty = Penalty::new(0.5).unwrap();
-        let fitted = Ridge::fit_coupled(&instants, NonZeroUsize::new(3).unwrap(), penalty).unwrap();
+        let fitted = Ridge::fit_coupled(&instants, penalty).unwrap();
         let stacked = Ridge::fit(&sample(&values, 3, &labels), penalty).unwrap();
         assert!((fitted.intercept() - stacked.intercept()).abs() < 1e-9);
         for (coupled, ordinary) in fitted.coefficients().iter().zip(stacked.coefficients()) {
@@ -595,8 +601,8 @@ mod tests {
         assert_eq!(rounded, [0.165_048, -0.075_83, 0.001_837, 0.496_279]);
     }
 
-    /// Two names moving together share most of their variance, so a coupled fit reads their difference and is not led by
-    /// a common move that tracks their mean input, which pulls the stacked fit's slope far off the names' own.
+    /// Two names moving together share most of their variance, so a coupled fit reads their difference and is not led
+    /// by a common move that tracks their mean input, which pulls the stacked fit's slope far off the names' own.
     #[test]
     fn test_a_coupled_fit_reads_past_a_move_its_couplings_share() {
         let correlated = [1.0, 0.99, 0.99, 1.0];
@@ -613,7 +619,7 @@ mod tests {
                 .iter()
                 .map(|(features, realized)| coupled(features, realized, couplings))
                 .collect();
-            Ridge::fit_coupled(&instants, NonZeroUsize::MIN, Penalty::new(1e-9).unwrap())
+            Ridge::fit_coupled(&instants, Penalty::new(1e-9).unwrap())
                 .unwrap()
                 .coefficients()[0]
         };
@@ -634,12 +640,7 @@ mod tests {
         let penalty = Penalty::new(2.0).unwrap();
         let fitted = |offset: f64| {
             let features = [offset + 1.0, offset + 2.0, offset + 3.0];
-            Ridge::fit_coupled(
-                &[coupled(&features, &labels, &unit)],
-                NonZeroUsize::MIN,
-                penalty,
-            )
-            .unwrap()
+            Ridge::fit_coupled(&[coupled(&features, &labels, &unit)], penalty).unwrap()
         };
         let (near, far) = (fitted(0.0), fitted(100_000_000.0));
         assert_eq!(near.coefficients(), [1.0]);
@@ -650,8 +651,8 @@ mod tests {
         );
     }
 
-    /// Under couplings whose rows weigh unequally, the fit sits where the penalized loss is flat in the intercept and in
-    /// every coefficient, which an intercept centered on unweighted means misses.
+    /// Under couplings whose rows weigh unequally, the fit sits where the penalized loss is flat in the intercept and
+    /// in every coefficient, which an intercept centered on unweighted means misses.
     #[test]
     fn test_a_coupled_fit_is_stationary_in_its_intercept_and_coefficients() {
         let couplings = [1.0, 0.6, 0.6, 3.0];
@@ -660,9 +661,8 @@ mod tests {
             coupled(&[5.0, 0.0, -2.0, 3.0], &[-1.0, 2.5], &couplings),
             coupled(&[0.5, 2.0, 7.0, 1.0], &[4.0, -2.0], &couplings),
         ];
-        let width = NonZeroUsize::new(2).unwrap();
         let penalty = Penalty::new(0.75).unwrap();
-        let fitted = Ridge::fit_coupled(&instants, width, penalty).unwrap();
+        let fitted = Ridge::fit_coupled(&instants, penalty).unwrap();
         let mut gradient = [0.0; 3];
         for instant in &instants {
             let residuals: Vec<f64> = (0..2)
@@ -695,15 +695,32 @@ mod tests {
     fn test_a_coupled_fit_refuses_what_it_cannot_read() {
         let width = NonZeroUsize::MIN;
         let penalty = Penalty::new(1.0).unwrap();
-        assert_eq!(
-            Ridge::fit_coupled(&[], width, penalty),
-            Err(RidgeRefusal::NoRows)
+        assert_eq!(Ridge::fit_coupled(&[], penalty), Err(RidgeRefusal::NoRows));
+        let mismatched = Ridge::fit_coupled(
+            &[
+                coupled(&[1.0], &[0.5], &[1.0]),
+                coupled(&[1.0, 2.0], &[0.5], &[1.0]),
+            ],
+            penalty,
         );
         assert_eq!(
-            Ridge::fit_coupled(&[coupled(&[1.0, 2.0], &[0.5], &[1.0])], width, penalty),
+            mismatched,
             Err(RidgeRefusal::Width {
-                instant: 0,
-                width: 2
+                instant: 1,
+                width: 2,
+                expected: 1
+            })
+        );
+        assert_eq!(
+            mismatched.unwrap_err().to_string(),
+            "instant 1 reads 2 inputs where the first reads 1"
+        );
+        assert_eq!(
+            Ridge::fit_coupled(&[coupled(&[f64::INFINITY], &[0.5], &[1.0])], penalty),
+            Err(RidgeRefusal::Infinite {
+                row: 0,
+                input: 0,
+                value: f64::INFINITY
             })
         );
         assert_eq!(
@@ -712,7 +729,6 @@ mod tests {
                     coupled(&[1.0], &[0.5], &[1.0]),
                     coupled(&[1.0, f64::NAN], &[0.5, 0.5], &[1.0, 0.0, 0.0, 1.0]),
                 ],
-                width,
                 penalty
             ),
             Err(RidgeRefusal::Missing { row: 2, input: 0 })
@@ -720,7 +736,6 @@ mod tests {
         assert_eq!(
             Ridge::fit_coupled(
                 &[coupled(&[1.0, 2.0], &[0.5, 0.5], &[1.0, 1.0, 1.0, 1.0])],
-                width,
                 penalty
             ),
             Err(RidgeRefusal::Couplings {
