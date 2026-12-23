@@ -18,7 +18,6 @@ pub use crate::common::decision::{
     ZeroNotional,
 };
 use crate::common::decision::{Declined, assess, read_trailing_spread};
-use crate::common::fold::event::EventNumber;
 use crate::common::fold::halt::{HaltSignal, HaltState};
 use crate::common::fold::read::{Feature, FeatureSet, Read, Unmeasured};
 use crate::common::fold::timing::{Horizon, LongestHorizon, PointInTime};
@@ -34,7 +33,7 @@ use crate::common::laboratory::forward::{
     AtHorizon, CloseMismatch, CloseQuote, EventRowRefusal, Forward, ForwardHorizons, HaltRule,
     IndexAtRead, Labeled, Labeler, RestingWindow, TrackRefusal, close_label, event_row_from_parts,
 };
-use crate::common::laboratory::panel::{PanelClock, PanelRefusal};
+use crate::common::laboratory::panel::{PanelClock, PanelRefusal, ReadKey};
 use crate::common::laboratory::sample::{SampleDesign, Stratum, included};
 use crate::common::laboratory::trades::{Trade, TradeShape};
 use crate::common::learning::boosting::ensemble::Booster;
@@ -541,8 +540,6 @@ impl Walked {
         })
     }
 }
-
-type ReadKey = (Symbol, EventNumber, DateTime<Utc>);
 
 struct PendingDecision {
     arm_index: usize,
@@ -1524,7 +1521,7 @@ mod tests {
     use crate::common::fold::context::{SessionContext, weekdays_before};
     use crate::common::fold::depth::DepthFeature;
     use crate::common::fold::event::{
-        DepthUpdate, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate,
+        DepthUpdate, EventNumber, PrintUpdate, PrintVenue, QuoteSides, QuoteUpdate,
     };
     use crate::common::fold::lookback::{PrintWindow, QuoteWindow, SecondsBack, UpdatesBack};
     use crate::common::fold::market::{MarketSet, market_set};
@@ -3985,12 +3982,46 @@ mod tests {
         clock: crate::common::laboratory::panel::PanelClock,
         halts: HaltRule,
     ) -> crate::common::laboratory::sample_table::SessionTables {
+        panel_tables_at(clock, halts, &[30])
+    }
+
+    /// One shard's tables over `panel_events` under `panel_design`.
+    fn panel_tables_at(
+        clock: crate::common::laboratory::panel::PanelClock,
+        halts: HaltRule,
+        seconds: &[u32],
+    ) -> crate::common::laboratory::sample_table::SessionTables {
+        use crate::laboratory::sample_table::walk_tables;
+
+        let trading = session();
+        let shard = |names: &[Symbol]| {
+            let traded: Vec<&str> = names.iter().map(Symbol::as_str).collect();
+            (
+                SessionTape::from_events(panel_events()).unwrap(),
+                members_of(&trading, &traded, market_set(&["AAA", "BBB"])),
+            )
+        };
+        walk_tables(
+            &panel_design(clock, halts, seconds),
+            &trading,
+            ["AAA", "BBB"].map(symbol).to_vec(),
+            1,
+            shard,
+        )
+        .unwrap()
+    }
+
+    /// A one-shard design on `clock` reading two features, labeled at each of `seconds` and the close.
+    fn panel_design(
+        clock: crate::common::laboratory::panel::PanelClock,
+        halts: HaltRule,
+        seconds: &[u32],
+    ) -> crate::common::laboratory::sample_table::TableDesign {
         use std::num::NonZeroUsize;
 
         use crate::common::laboratory::sample_table::{ShardPartition, TableDesign};
-        use crate::laboratory::sample_table::walk_tables;
-        let trading = session();
-        let design = TableDesign::new(
+
+        TableDesign::new(
             None,
             PointInTime::new(
                 ReadDelay::from_milliseconds(1_000),
@@ -3998,7 +4029,12 @@ mod tests {
                 Horizon::After(NonZeroU32::new(30).unwrap()),
                 KnownAtSource::SipStamp,
             ),
-            ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()])),
+            ForwardHorizons::from_seconds(
+                seconds
+                    .iter()
+                    .map(|seconds| NonZeroU32::new(*seconds).unwrap())
+                    .collect(),
+            ),
             SampleDesign::new(
                 SampleSeed::new(3),
                 SpikeFloor::from_hundredths(NonZeroU32::new(200).unwrap()),
@@ -4010,22 +4046,7 @@ mod tests {
             NonZeroUsize::MIN,
             ShardPartition::AlphabeticalRanges,
             [("test", "panel".to_string())],
-        );
-        let shard = |names: &[Symbol]| {
-            let traded: Vec<&str> = names.iter().map(Symbol::as_str).collect();
-            (
-                SessionTape::from_events(panel_events()).unwrap(),
-                members_of(&trading, &traded, market_set(&["AAA", "BBB"])),
-            )
-        };
-        walk_tables(
-            &design,
-            &trading,
-            ["AAA", "BBB"].map(symbol).to_vec(),
-            1,
-            shard,
         )
-        .unwrap()
     }
 
     /// A shard's panel rows and refusals, which a written panel must have tallied.
@@ -4286,6 +4307,474 @@ mod tests {
         assert_eq!(
             panel_rows + panel_refused.iter().map(|(_, count)| count).sum::<u64>(),
             2 * 779
+        );
+    }
+
+    /// A Parquet file's batches rewritten by `edit`, under the schema the edit leaves.
+    fn rewritten(
+        bytes: &[u8],
+        edit: impl Fn(arrow_array::RecordBatch) -> Vec<arrow_array::RecordBatch>,
+    ) -> Vec<u8> {
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let batches: Vec<arrow_array::RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+                .unwrap()
+                .build()
+                .unwrap()
+                .flat_map(|batch| edit(batch.unwrap()))
+                .collect();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batches[0].schema(), None).unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
+    /// A Parquet file with its column `name` replaced by `replace`'s array, typed as the array is; `replace` reads
+    /// each batch's column and the file row its first row is.
+    fn recolumned(
+        bytes: &[u8],
+        name: &str,
+        replace: impl Fn(&dyn arrow_array::Array, usize) -> arrow_array::ArrayRef,
+    ) -> Vec<u8> {
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        use arrow_schema::{Field, Schema};
+
+        let offset = Cell::new(0);
+        rewritten(bytes, |batch| {
+            let schema = batch.schema();
+            let place = schema.index_of(name).unwrap();
+            let mut columns = batch.columns().to_vec();
+            columns[place] = replace(columns[place].as_ref(), offset.get());
+            offset.set(offset.get() + batch.num_rows());
+            let mut fields: Vec<Field> = schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect();
+            fields[place] = Field::new(name, columns[place].data_type().clone(), true);
+            vec![arrow_array::RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()]
+        })
+    }
+
+    /// A Parquet file whose rows `keep` refuses are dropped.
+    fn filtered(bytes: &[u8], keep: impl Fn(&arrow_array::RecordBatch, usize) -> bool) -> Vec<u8> {
+        rewritten(bytes, |batch| {
+            let mask: arrow_array::BooleanArray = (0..batch.num_rows())
+                .map(|row| Some(keep(&batch, row)))
+                .collect();
+            vec![arrow_select::filter::filter_record_batch(&batch, &mask).unwrap()]
+        })
+    }
+
+    /// The reader refuses what the walk never writes, each refusal naming the shard, column or read: another design, a
+    /// horizon the design never labels, no shards, an untallied or truncated panel, an unreadable file, a missing or
+    /// mistyped column, a ticker that is no symbol, a quote numbered zero, a read labeled twice or not at all at a
+    /// written horizon, a touch that is one-sided or crossed, a locked one reading, and a name read by two shards.
+    #[test]
+    fn test_the_panel_reader_refuses_what_the_walk_never_writes() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, Float64Array, Int64Array, StringArray, UInt64Array};
+        use arrow_schema::DataType;
+
+        use crate::common::fold::timing::Horizon;
+        use crate::common::laboratory::entry::TouchCrossed;
+        use crate::common::laboratory::panel::{PanelTallies, RepeatedName};
+        use crate::common::laboratory::sample_table::{
+            SessionTables, ShardPanel, ShardTables, WalkTallies,
+        };
+        use crate::common::market::Price;
+        use crate::laboratory::column::ColumnRefusal;
+        use crate::laboratory::panel::{PanelReadRefusal, TouchUnread, panel_instants};
+
+        let design = panel_design(every(30), halts(), &[30]);
+        let tables = panel_tables(every(30), halts());
+        let shard = &tables.shards()[0];
+        let ShardPanel::Written { rows, horizons } = shard.panel() else {
+            panic!("the design writes a panel");
+        };
+        let shards = |panels: Vec<(Vec<u8>, Vec<u8>)>, tallies: &WalkTallies| {
+            SessionTables::new(
+                tables.digest().clone(),
+                tables.session(),
+                panels
+                    .into_iter()
+                    .map(|(rows, horizons)| {
+                        ShardTables::new(
+                            shard.sample().to_vec(),
+                            shard.horizons().to_vec(),
+                            ShardPanel::Written { rows, horizons },
+                            tallies.clone(),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let read = |panels| panel_instants(&shards(panels, shard.tallies()), &design, thirty);
+        let at = |seconds: i64| DateTime::from_timestamp(seconds, 0).unwrap();
+        let other = panel_design(every(30), halts(), &[60]);
+        assert_eq!(
+            panel_instants(&tables, &other, thirty),
+            Err(PanelReadRefusal::Undesigned {
+                expected: other.digest(),
+                found: tables.digest().clone(),
+            })
+        );
+        let minute = Horizon::After(NonZeroU32::new(60).unwrap());
+        assert_eq!(
+            panel_instants(&tables, &design, minute),
+            Err(PanelReadRefusal::HorizonUnwritten {
+                horizon: minute,
+                written: vec![thirty, Horizon::Close],
+            })
+        );
+        assert_eq!(
+            panel_instants(&shards(vec![], shard.tallies()), &design, thirty),
+            Err(PanelReadRefusal::NoShards)
+        );
+        let untallied = shard.tallies().clone().with_panel(PanelTallies::Unwritten);
+        assert_eq!(
+            panel_instants(
+                &shards(vec![(rows.clone(), horizons.clone())], &untallied),
+                &design,
+                thirty
+            ),
+            Err(PanelReadRefusal::Untallied { shard: 0 })
+        );
+        assert_eq!(panel_tallies(shard).0, 1_548);
+        let kept = std::sync::atomic::AtomicBool::new(false);
+        let truncated = filtered(rows, |_, _| {
+            kept.swap(true, std::sync::atomic::Ordering::Relaxed)
+        });
+        assert_eq!(
+            read(vec![(truncated, horizons.clone())]),
+            Err(PanelReadRefusal::Truncated {
+                shard: 0,
+                rows: 1_547,
+                tallied: 1_548,
+            })
+        );
+        assert_eq!(
+            read(vec![(b"PAR1 not a file".to_vec(), horizons.clone())]),
+            Err(PanelReadRefusal::Parquet {
+                shard: 0,
+                reason: "Parquet error: Invalid Parquet file. Corrupt footer".to_string(),
+            })
+        );
+        let unfeatured = rewritten(rows, |batch| {
+            let mut batch = batch;
+            batch.remove_column(batch.num_columns() - 1);
+            vec![batch]
+        });
+        assert_eq!(
+            read(vec![(unfeatured, horizons.clone())]),
+            Err(PanelReadRefusal::Column {
+                shard: 0,
+                cause: ColumnRefusal::Missing {
+                    name: "microprice_offset".to_string()
+                },
+            })
+        );
+        let floated = recolumned(rows, "screen_bid_ticks", |column, _| {
+            let ticks = column.as_any().downcast_ref::<Int64Array>().unwrap();
+            Arc::new(Float64Array::from_iter(
+                ticks.iter().map(|tick| tick.map(|tick| tick as f64)),
+            ))
+        });
+        assert_eq!(
+            read(vec![(floated, horizons.clone())]),
+            Err(PanelReadRefusal::Column {
+                shard: 0,
+                cause: ColumnRefusal::Mistyped {
+                    name: "screen_bid_ticks".to_string(),
+                    expected: "integer ticks",
+                    found: DataType::Float64,
+                },
+            })
+        );
+        let lowercase = recolumned(rows, "ticker", |column, _| {
+            let tickers = column.as_any().downcast_ref::<StringArray>().unwrap();
+            Arc::new(StringArray::from_iter(
+                tickers.iter().map(|ticker| ticker.map(str::to_lowercase)),
+            ))
+        });
+        assert_eq!(
+            read(vec![(lowercase, horizons.clone())]),
+            Err(PanelReadRefusal::Symbol {
+                shard: 0,
+                ticker: "aaa".to_string(),
+            })
+        );
+        let unnumbered = recolumned(rows, "quote_number", |column, _| {
+            Arc::new(UInt64Array::from(vec![0; column.len()]))
+        });
+        assert_eq!(
+            read(vec![(unnumbered, horizons.clone())]),
+            Err(PanelReadRefusal::Unnumbered {
+                shard: 0,
+                symbol: symbol("AAA"),
+            })
+        );
+        let twice = rewritten(horizons, |batch| vec![batch.clone(), batch]);
+        assert_eq!(
+            read(vec![(rows.clone(), twice)]),
+            Err(PanelReadRefusal::Relabeled {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+            })
+        );
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let dropped = filtered(horizons, |batch, row| {
+            let horizon = batch
+                .column_by_name("horizon")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(row);
+            !(horizon == "seconds_30" && first.swap(false, std::sync::atomic::Ordering::Relaxed))
+        });
+        assert_eq!(
+            read(vec![(rows.clone(), dropped)]),
+            Err(PanelReadRefusal::Unlabeled {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+            })
+        );
+        let asks = rows_column::<Int64Array>(rows, "screen_ask_ticks");
+        let touched = |bid: &dyn Fn(i64) -> Option<i64>| {
+            recolumned(rows, "screen_bid_ticks", |column, offset| {
+                let bids = (0..column.len()).map(|row| bid(asks.value(offset + row)));
+                Arc::new(bids.collect::<Int64Array>())
+            })
+        };
+        assert!(read(vec![(touched(&Some), horizons.clone())]).is_ok());
+        assert_eq!(
+            read(vec![(touched(&|ask| Some(ask + 1)), horizons.clone())]),
+            Err(PanelReadRefusal::Untouched {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+                cause: TouchUnread::Crossed {
+                    cause: TouchCrossed {
+                        bid: Price::from_ticks(10_120_001).unwrap(),
+                        ask: Price::from_ticks(10_120_000).unwrap(),
+                    },
+                },
+            })
+        );
+        assert_eq!(
+            read(vec![(touched(&|_| None), horizons.clone())]),
+            Err(PanelReadRefusal::Untouched {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+                cause: TouchUnread::OneSided,
+            })
+        );
+        assert_eq!(
+            read(vec![
+                (rows.clone(), horizons.clone()),
+                (rows.clone(), horizons.clone())
+            ]),
+            Err(PanelReadRefusal::Repeated(RepeatedName {
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+            }))
+        );
+    }
+
+    /// The column `name` of a Parquet file, its batches concatenated.
+    fn rows_column<A: arrow_array::Array + Clone + 'static>(bytes: &[u8], name: &str) -> A {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let batches: Vec<arrow_array::RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+                .unwrap()
+                .build()
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+        arrow_select::concat::concat_batches(&batches[0].schema(), &batches)
+            .unwrap()
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<A>()
+            .unwrap()
+            .clone()
+    }
+
+    /// The panel reads back as the cross-section at each instant: every written row is a labeled name at its instant,
+    /// carrying its touch, features and the 30-second label's moves exactly as written, nulls included, or counted as
+    /// exiting past the last read, as the last rows do at two minutes; a design with no panel is refused.
+    #[test]
+    fn test_the_panel_reads_back_as_instants_joined_to_their_labels() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, Float64Array, StringArray};
+
+        use crate::common::fold::timing::Horizon;
+        use crate::common::laboratory::forward::IndexUnquoted;
+        use crate::common::laboratory::panel::PanelClock;
+        use crate::common::laboratory::sample_table::{SessionTables, ShardPanel, ShardTables};
+        use crate::laboratory::panel::{PanelReadRefusal, panel_instants};
+
+        let design = panel_design(every(30), halts(), &[30]);
+        let tables = panel_tables(every(30), halts());
+        let thirty = Horizon::After(NonZeroU32::new(30).unwrap());
+        let shard = &tables.shards()[0];
+        let ShardPanel::Written { rows, horizons } = shard.panel() else {
+            panic!("the design writes a panel");
+        };
+        // The first row's first feature and the first 30-second label's net rewritten null, so the read must see both.
+        let rows = recolumned(rows, "quote_imbalance", |column, offset| {
+            let values = column.as_any().downcast_ref::<Float64Array>().unwrap();
+            Arc::new(Float64Array::from_iter(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(row, value)| value.filter(|_| offset + row != 0)),
+            ))
+        });
+        let thirties = rows_column::<StringArray>(horizons, "horizon");
+        let first_thirty = (0..thirties.len())
+            .find(|row| thirties.value(*row) == "seconds_30")
+            .unwrap();
+        let horizons = recolumned(horizons, "net", |column, offset| {
+            let values = column.as_any().downcast_ref::<Float64Array>().unwrap();
+            Arc::new(Float64Array::from_iter(values.iter().enumerate().map(
+                |(row, value)| value.filter(|_| offset + row != first_thirty),
+            )))
+        });
+        let tables = SessionTables::new(
+            tables.digest().clone(),
+            tables.session(),
+            vec![ShardTables::new(
+                shard.sample().to_vec(),
+                shard.horizons().to_vec(),
+                ShardPanel::Written {
+                    rows: rows.clone(),
+                    horizons: horizons.clone(),
+                },
+                shard.tallies().clone(),
+            )],
+        );
+        let read = panel_instants(&tables, &design, thirty).unwrap();
+        assert_eq!(read.horizon(), thirty);
+        assert_eq!(
+            read.features(),
+            [Feature::QuoteImbalance, Feature::MicropriceOffset]
+        );
+        let written = parquet_rows(&rows);
+        let labels: BTreeMap<(String, i64), Vec<String>> = parquet_rows(&horizons)
+            .into_iter()
+            .filter(|(_, values)| values.contains(&"horizon=seconds_30".to_string()))
+            .collect();
+        let value = |values: &[String], name: &str| -> String {
+            values
+                .iter()
+                .find_map(|value| value.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .to_string()
+        };
+        let bits = |value: f64| format!("{:016x}", value.to_bits());
+        let mut read_keys = BTreeSet::new();
+        let (mut unquoted, mut unfeatured) = (0, 0);
+        for instant in read.instants() {
+            let symbols: Vec<&Symbol> = instant.names().iter().map(|name| name.symbol()).collect();
+            assert!(
+                symbols.windows(2).all(|pair| pair[0] < pair[1]),
+                "{symbols:?}"
+            );
+            for name in instant.names() {
+                let key = (
+                    name.symbol().as_str().to_string(),
+                    instant.at().timestamp_nanos_opt().unwrap(),
+                );
+                let row = &written
+                    .iter()
+                    .find(|(written, _)| *written == key)
+                    .unwrap()
+                    .1;
+                let label = &labels[&key];
+                assert_eq!(
+                    value(row, "screen_bid_ticks"),
+                    name.touch().bid().ticks().to_string()
+                );
+                assert_eq!(
+                    value(row, "screen_ask_ticks"),
+                    name.touch().ask().ticks().to_string()
+                );
+                let features: Vec<String> = name
+                    .features()
+                    .iter()
+                    .map(|feature| feature.map_or("null".to_string(), bits))
+                    .collect();
+                assert_eq!(
+                    features,
+                    read.features()
+                        .iter()
+                        .map(|feature| value(row, &feature.column()))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(value(label, "raw"), bits(name.raw()));
+                assert_eq!(
+                    value(label, "net"),
+                    name.net().map_or("null".to_string(), bits)
+                );
+                unquoted += u64::from(name.net() == Err(IndexUnquoted));
+                unfeatured += u64::from(name.features()[0].is_none());
+                assert!(read_keys.insert(key), "a read repeats");
+            }
+        }
+        // Every panel row is labeled at 30 seconds, as the reads test pins, and the two rewritten nulls read back.
+        assert_eq!(
+            (read_keys.len(), read.past_last_read(), unquoted, unfeatured),
+            (1_548, 0, 1, 1)
+        );
+        assert_eq!(written.len(), 1_548);
+        // At two minutes the rows read at 23,281 s, 23,311 s and 23,341 s exit past the last read at 23,399 s.
+        let long = panel_tables_at(every(30), halts(), &[30, 120]);
+        let ShardPanel::Written { horizons, .. } = long.shards()[0].panel() else {
+            panic!("the design writes a panel");
+        };
+        let unexited = parquet_rows(horizons)
+            .into_iter()
+            .filter(|(_, values)| {
+                values.contains(&"horizon=2".to_string())
+                    && values.contains(&"raw=null".to_string())
+            })
+            .count();
+        let two_minutes = panel_instants(
+            &long,
+            &panel_design(every(30), halts(), &[30, 120]),
+            Horizon::After(NonZeroU32::new(120).unwrap()),
+        )
+        .unwrap();
+        let labeled: usize = two_minutes
+            .instants()
+            .iter()
+            .map(|instant| instant.names().len())
+            .sum();
+        assert_eq!((labeled, two_minutes.past_last_read()), (1_542, 6));
+        assert_eq!(unexited, 6);
+        let unwritten = panel_design(PanelClock::Unwritten, halts(), &[30]);
+        assert_eq!(
+            panel_instants(
+                &panel_tables(PanelClock::Unwritten, halts()),
+                &unwritten,
+                thirty
+            ),
+            Err(PanelReadRefusal::Unwritten { shard: 0 })
         );
     }
 

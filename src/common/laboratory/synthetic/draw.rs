@@ -115,7 +115,7 @@ fn open_unit(generator: &mut impl Rng) -> f64 {
 }
 
 /// A standard normal draw by Box-Muller, keeping one of the pair.
-pub(super) fn standard_normal(generator: &mut impl Rng) -> f64 {
+pub(crate) fn standard_normal(generator: &mut impl Rng) -> f64 {
     let radius = (-2.0 * open_unit(generator).ln()).sqrt();
     radius * (std::f64::consts::TAU * generator.random::<f64>()).cos()
 }

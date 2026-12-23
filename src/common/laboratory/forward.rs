@@ -18,7 +18,7 @@ pub use crate::common::fold::timing::Horizon;
 use crate::common::fold::timing::last_read;
 use crate::common::fold::{FoldEvent, refused_before_open};
 use crate::common::laboratory::entry::{
-    EventRow, ExitQuote, ExitUnread, RestingLabels, TouchAfterArrival, UnknownCause, bound_index,
+    EventRow, ExitUnread, RestingLabels, Touch, TouchAfterArrival, UnknownCause, bound_index,
     side_index, trailing_spread,
 };
 use crate::common::market::quote_bars::{Spread, StandingQuote};
@@ -101,7 +101,7 @@ fn basis_points(from: i64, to: i64) -> f64 {
 /// A read's label at one horizon: the quote in force there and the moves to it, in basis points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HorizonLabel {
-    exit: ExitQuote,
+    exit: Touch,
     /// The exit quote's displayed sizes, bid then ask.
     displayed: [Shares; 2],
     raw: f64,
@@ -111,7 +111,7 @@ pub struct HorizonLabel {
 impl HorizonLabel {
     fn new(touch: &StandingQuote, exit: &StandingQuote, index: Option<(i64, i64)>) -> Self {
         Self {
-            exit: ExitQuote::new(exit.bid(), exit.ask()).expect("a standing quote is uncrossed"),
+            exit: Touch::new(exit.bid(), exit.ask()).expect("a standing quote is uncrossed"),
             displayed: [exit.bid_size(), exit.ask_size()],
             raw: basis_points(doubled_mid(touch), doubled_mid(exit)),
             index: index
@@ -120,7 +120,7 @@ impl HorizonLabel {
         }
     }
 
-    pub fn exit(&self) -> ExitQuote {
+    pub fn exit(&self) -> Touch {
         self.exit
     }
 
@@ -1572,10 +1572,7 @@ mod tests {
             }
         );
         let label = five.label().unwrap();
-        assert_eq!(
-            label.exit(),
-            ExitQuote::new(cents(950), cents(960)).unwrap()
-        );
+        assert_eq!(label.exit(), Touch::new(cents(950), cents(960)).unwrap());
         assert_eq!(
             label.exit_displayed(Side::Sell),
             Shares::whole(100).unwrap()
@@ -1830,7 +1827,7 @@ mod tests {
         assert_eq!(five("AAA").exit_at(), instant(5_500));
         assert_eq!(
             five("AAA").label().unwrap().exit(),
-            ExitQuote::new(cents(1000), cents(1002)).unwrap()
+            Touch::new(cents(1000), cents(1002)).unwrap()
         );
         assert_eq!(five("BBB").exit_at(), instant(90_000));
         assert_eq!(
@@ -1842,7 +1839,7 @@ mod tests {
         );
         assert_eq!(
             five("BBB").label().unwrap().exit(),
-            ExitQuote::new(cents(2100), cents(2102)).unwrap()
+            Touch::new(cents(2100), cents(2102)).unwrap()
         );
         // CCC's silence runs through the last read, so it is labeled there at its last firm quote before the silence,
         // with the worst quotes seen since its read, its one quote in the read's own second.
@@ -1859,7 +1856,7 @@ mod tests {
         );
         assert_eq!(
             five("CCC").label().unwrap().exit(),
-            ExitQuote::new(cents(3000), cents(3002)).unwrap()
+            Touch::new(cents(3000), cents(3002)).unwrap()
         );
         // DDD never quotes or prints again, so only a silence still open at the last read holds its label.
         assert_eq!(
@@ -1967,7 +1964,7 @@ mod tests {
         );
         assert_eq!(
             five.label().unwrap().exit(),
-            ExitQuote::new(cents(1000), cents(1002)).unwrap()
+            Touch::new(cents(1000), cents(1002)).unwrap()
         );
     }
 
@@ -2188,19 +2185,13 @@ mod tests {
         };
         assert_eq!(after(1).touch(), &standing(0, 1000, 1002));
         let one = after(1).label().label().unwrap();
-        assert_eq!(
-            one.exit(),
-            ExitQuote::new(cents(1001), cents(1003)).unwrap()
-        );
+        assert_eq!(one.exit(), Touch::new(cents(1001), cents(1003)).unwrap());
         assert_near(one.raw(), 10_000.0 * (2004.0 / 2002.0 - 1.0));
         assert_near(one.spread(), 10_000.0 * 0.02 / 10.02);
         assert_eq!(one.index(), Ok(0.0));
         assert_near(one.net().unwrap(), one.raw());
         let five = after(5).label().label().unwrap();
-        assert_eq!(
-            five.exit(),
-            ExitQuote::new(cents(1004), cents(1004)).unwrap()
-        );
+        assert_eq!(five.exit(), Touch::new(cents(1004), cents(1004)).unwrap());
         assert_near(five.raw(), 10_000.0 * (2008.0 / 2002.0 - 1.0));
         assert_eq!(five.spread(), 0.0);
         assert_near(
@@ -2214,12 +2205,12 @@ mod tests {
         // 14:30:00.5 plus 23,398 seconds is 20:59:58.5, the last horizon inside the session; the close reads the last
         // quote, at 20:59:59.
         let last = after(23_398).label().label().unwrap();
-        assert_eq!(last.exit(), ExitQuote::new(cents(990), cents(992)).unwrap());
+        assert_eq!(last.exit(), Touch::new(cents(990), cents(992)).unwrap());
         let close = at_horizon(&labels, "AAA", 500, Horizon::Close);
         assert_eq!(close.touch(), &standing(0, 1000, 1002));
         assert_eq!(
             close.label().label().unwrap().exit(),
-            ExitQuote::new(cents(990), cents(992)).unwrap()
+            Touch::new(cents(990), cents(992)).unwrap()
         );
     }
 
@@ -2426,7 +2417,7 @@ mod tests {
                 .label()
                 .unwrap()
                 .exit(),
-            ExitQuote::new(cents(1001), cents(1003)).unwrap()
+            Touch::new(cents(1001), cents(1003)).unwrap()
         );
         // A read at the last read itself, after its close quotes, would have no close quote.
         assert_eq!(
@@ -2560,7 +2551,7 @@ mod tests {
         let row = event_row(&first, &exit, &resting).unwrap();
         assert_eq!(
             row.exit(),
-            Ok(ExitQuote::new(cents(1001), cents(1003)).unwrap())
+            Ok(Touch::new(cents(1001), cents(1003)).unwrap())
         );
         // Twenty basis points of a $10.01 mid is 20,020 millionths.
         assert_eq!(row.trailing_spread(), Spread::from_ticks(20_020));
