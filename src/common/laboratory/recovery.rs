@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU32;
 
-use crate::common::cost::BasisPoints;
+use crate::common::cost::{BasisPoints, SignedBasisPoints};
 use crate::common::laboratory::estimate::{
     Control, Estimate, EstimateRefusal, Treatment, paired, summarize,
 };
@@ -50,36 +50,6 @@ impl Direction {
             Self::Rises => 1.0,
             Self::Falls => -1.0,
         }
-    }
-}
-
-/// A finite reading in basis points that, unlike `BasisPoints`, may be negative, since an arm's reading has a direction.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct SignedBasisPoints(f64);
-
-/// A signed basis-point reading refused for not being finite, with the value read.
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("{value} is not a finite basis-point reading")]
-pub struct SignedBasisPointsRefusal {
-    pub value: f64,
-}
-
-impl SignedBasisPoints {
-    pub fn new(value: f64) -> Result<Self, SignedBasisPointsRefusal> {
-        match value.is_finite() {
-            true => Ok(Self(value + 0.0)),
-            false => Err(SignedBasisPointsRefusal { value }),
-        }
-    }
-
-    pub fn value(self) -> f64 {
-        self.0
-    }
-}
-
-impl std::fmt::Display for SignedBasisPoints {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}bp", self.0)
     }
 }
 

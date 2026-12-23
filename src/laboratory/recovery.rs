@@ -311,9 +311,9 @@ mod tests {
 
     use super::*;
     use crate::common::cost::BasisPoints;
+    use crate::common::cost::SignedBasisPoints;
     use crate::common::journal::{Observation, ReadLine, read};
     use crate::common::laboratory::experiment::{ExperimentRan, Label};
-    use crate::common::laboratory::recovery::SignedBasisPoints;
     use crate::common::laboratory::synthetic::draw::{LogNormal, Seed};
     use crate::common::laboratory::synthetic::{
         Flow, Prevalence, Shapes, Span, Volatility, Window,

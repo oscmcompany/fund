@@ -368,11 +368,11 @@ fn test_sample_tables_distinguishes_panel_absence_from_zero_and_aggregates_shard
         rows.lines().collect::<Vec<_>>(),
         [
             "2025-12-15,1,2,30,10,3,none,none,none,none,1,\"[30, 300]\",quiet,alphabetical_ranges",
-            "2025-12-16,2,1,15,5,0,none,none,none,none,2,[30],none,alphabetical_ranges",
-            "2025-12-17,3,1,50,20,0,30,0,0,{},2,[60],none,alphabetical_ranges",
-            "2025-12-18,4,2,300,100,7,30,350,28,\"{after_last_read=5, halted=2, invalid_quote=7, outside_entry_window=1, silent=3, unquoted=10}\",2,\"[60, 300]\",none,alphabetical_ranges",
-            "2025-12-19,5,2,20,5,0,60,none,none,none,2,[60],none,alphabetical_ranges",
-            "2025-12-20,6,1,9,1,0,60,none,none,none,2,[60],none,alphabetical_ranges",
+            "2025-12-16,2,1,15,5,0,none,none,none,none,3,[30],none,alphabetical_ranges",
+            "2025-12-17,3,1,50,20,0,30,0,0,{},3,[60],none,alphabetical_ranges",
+            "2025-12-18,4,2,300,100,7,30,350,28,\"{after_last_read=5, halted=2, invalid_quote=7, outside_entry_window=1, silent=3, unquoted=10}\",3,\"[60, 300]\",none,alphabetical_ranges",
+            "2025-12-19,5,2,20,5,0,60,none,none,none,3,[60],none,alphabetical_ranges",
+            "2025-12-20,6,1,9,1,0,60,none,none,none,3,[60],none,alphabetical_ranges",
         ]
     );
     assert_eq!(
