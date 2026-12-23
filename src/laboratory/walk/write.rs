@@ -25,7 +25,8 @@ use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, Read};
 use crate::common::laboratory::entry::{ExitUnread, Resting, RestingLabels, UnknownCause};
 use crate::common::laboratory::forward::{
-    AtHorizon, CloseMismatch, CloseQuote, Forward, IndexAtRead, Labeled, close_label,
+    AtHorizon, CloseMismatch, CloseQuote, ExitCauseKind, Forward, IndexAtRead, Labeled,
+    SignedBasisPoints, close_label,
 };
 use crate::common::laboratory::sample::Inclusion;
 use crate::common::market::quote_bars::StandingQuote;
@@ -405,6 +406,7 @@ struct HorizonRow {
     forward_index: Option<f64>,
     net: Option<f64>,
     forward_spread: Option<f64>,
+    cause: Option<&'static str>,
 }
 
 fn horizon_columns(rows: &[HorizonRow]) -> Vec<ArrayRef> {
@@ -438,6 +440,7 @@ fn horizon_columns(rows: &[HorizonRow]) -> Vec<ArrayRef> {
         Arc::new(Float64Array::from_iter(
             rows.iter().map(|row| row.forward_spread),
         )),
+        Arc::new(StringArray::from_iter(rows.iter().map(|row| row.cause))),
     ]
 }
 
@@ -495,17 +498,18 @@ impl<W: Write + Send> Batched<HorizonRow, W> {
         forward: &Forward<AtHorizon>,
     ) -> Result<(), WriteRefusal> {
         let at_horizon = forward.label();
-        let (exit_bid_ticks, exit_ask_ticks, raw, forward_index, net, forward_spread) =
+        let (exit_bid_ticks, exit_ask_ticks, raw, forward_index, net, forward_spread, cause) =
             match at_horizon.label() {
                 Ok(label) => (
                     Some(label.exit().bid().ticks()),
                     Some(label.exit().ask().ticks()),
-                    Some(label.raw()),
-                    label.index().ok(),
-                    label.net().ok(),
+                    Some(label.raw().value()),
+                    label.index().ok().map(SignedBasisPoints::value),
+                    label.net().ok().map(SignedBasisPoints::value),
                     Some(label.spread()),
+                    Some(ExitCauseKind::from(at_horizon.cause()).into()),
                 ),
-                Err(ExitUnread::PastLastRead) => (None, None, None, None, None, None),
+                Err(ExitUnread::PastLastRead) => (None, None, None, None, None, None, None),
             };
         self.push(HorizonRow {
             symbol: forward.symbol().as_str().to_string(),
@@ -519,6 +523,7 @@ impl<W: Write + Send> Batched<HorizonRow, W> {
             forward_index,
             net,
             forward_spread,
+            cause,
         })
     }
 }
@@ -661,7 +666,7 @@ impl<W: Write + Send, R: Write + Send> LabelWriter<W, R> {
         spill: File,
         batch_rows: NonZeroUsize,
     ) -> Result<Self, WriteRefusal> {
-        let mut horizon_fields = Vec::with_capacity(11);
+        let mut horizon_fields = Vec::with_capacity(12);
         horizon_fields.extend(key_fields());
         horizon_fields.extend([
             Field::new("horizon", DataType::Utf8, false),
@@ -671,6 +676,7 @@ impl<W: Write + Send, R: Write + Send> LabelWriter<W, R> {
             Field::new("forward_index", DataType::Float64, true),
             Field::new("net", DataType::Float64, true),
             Field::new("forward_spread", DataType::Float64, true),
+            Field::new("cause", DataType::Utf8, true),
         ]);
         let horizons = Batched::new(
             Arc::new(Schema::new(horizon_fields)),
@@ -1344,6 +1350,7 @@ pub(crate) mod tests {
         let horizon_batches = read_batches(written.horizons.0);
         let mut names = Vec::new();
         let mut bids = Vec::new();
+        let mut causes = Vec::new();
         for batch in &horizon_batches {
             let horizons_column = batch
                 .column_by_name("horizon")
@@ -1357,9 +1364,20 @@ pub(crate) mod tests {
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .unwrap();
+            let cause_column = batch
+                .column_by_name("cause")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
             for row in 0..batch.num_rows() {
                 names.push(horizons_column.value(row).to_string());
                 bids.push(exit_bids.is_valid(row).then(|| exit_bids.value(row)));
+                causes.push(
+                    cause_column
+                        .is_valid(row)
+                        .then(|| cause_column.value(row).to_string()),
+                );
             }
         }
         assert_eq!(names, ["seconds_30", "seconds_30", "close", "close"]);
@@ -1367,6 +1385,9 @@ pub(crate) mod tests {
             bids,
             [Some(10_040_000), None, Some(10_060_000), Some(10_060_000)]
         );
+        // The unexited row names no cause, since nothing priced its exit.
+        let horizon = Some("horizon".to_string());
+        assert_eq!(causes, [horizon.clone(), None, horizon.clone(), horizon]);
 
         let resting_batches = read_batches(written.resting.0);
         let first_resting = &resting_batches[0];

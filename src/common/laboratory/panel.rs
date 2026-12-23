@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::fold::event::EventNumber;
 use crate::common::laboratory::entry::Touch;
-use crate::common::laboratory::forward::IndexUnquoted;
+use crate::common::laboratory::forward::{ExitCauseKind, IndexUnquoted, SignedBasisPoints};
 use crate::common::market::Symbol;
 
 /// Whether a design writes the panel beside its sample, every traded member read at each instant of a clock.
@@ -78,14 +78,15 @@ pub enum PanelTallies {
 pub type ReadKey = (Symbol, EventNumber, DateTime<Utc>);
 
 /// One traded name read at a panel instant: the screen touch it was read at, its inputs in the design's feature order
-/// with `None` where a feature had no value, and its moves to the declared horizon in basis points.
+/// with `None` where a feature had no value, its moves to the declared horizon, and how that horizon's exit was priced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelName {
     symbol: Symbol,
     touch: Touch,
     features: Box<[Option<f64>]>,
-    raw: f64,
-    net: Result<f64, IndexUnquoted>,
+    raw: SignedBasisPoints,
+    net: Result<SignedBasisPoints, IndexUnquoted>,
+    cause: ExitCauseKind,
 }
 
 impl PanelName {
@@ -93,8 +94,9 @@ impl PanelName {
         symbol: Symbol,
         touch: Touch,
         features: Box<[Option<f64>]>,
-        raw: f64,
-        net: Result<f64, IndexUnquoted>,
+        raw: SignedBasisPoints,
+        net: Result<SignedBasisPoints, IndexUnquoted>,
+        cause: ExitCauseKind,
     ) -> Self {
         Self {
             symbol,
@@ -102,6 +104,7 @@ impl PanelName {
             features,
             raw,
             net,
+            cause,
         }
     }
 
@@ -118,13 +121,18 @@ impl PanelName {
     }
 
     /// The mid's move from the read to the horizon (`raw`).
-    pub fn raw(&self) -> f64 {
+    pub fn raw(&self) -> SignedBasisPoints {
         self.raw
     }
 
     /// The move net of the index's over the same span (`net`), refused where the index had no quote.
-    pub fn net(&self) -> Result<f64, IndexUnquoted> {
+    pub fn net(&self) -> Result<SignedBasisPoints, IndexUnquoted> {
         self.net
+    }
+
+    /// How the exit was priced (`cause`), so a fit can weight or drop a name halted through the close.
+    pub fn cause(&self) -> ExitCauseKind {
+        self.cause
     }
 }
 
@@ -192,8 +200,9 @@ mod tests {
             )
             .unwrap(),
             Box::new([Some(raw), None]),
-            raw,
+            SignedBasisPoints::new(raw).unwrap(),
             Err(IndexUnquoted),
+            ExitCauseKind::Horizon,
         )
     }
 
@@ -219,7 +228,7 @@ mod tests {
                     instant
                         .names()
                         .iter()
-                        .map(|name| (name.symbol().as_str(), name.raw()))
+                        .map(|name| (name.symbol().as_str(), name.raw().value()))
                         .collect(),
                 )
             })

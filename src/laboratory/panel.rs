@@ -15,7 +15,9 @@ use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::Feature;
 use crate::common::fold::timing::Horizon;
 use crate::common::laboratory::entry::{Touch, TouchCrossed};
-use crate::common::laboratory::forward::IndexUnquoted;
+use crate::common::laboratory::forward::{
+    ExitCauseKind, IndexUnquoted, SignedBasisPoints, SignedBasisPointsRefusal,
+};
 use crate::common::laboratory::panel::{
     PanelInstant, PanelName, PanelTallies, ReadKey, RepeatedName,
 };
@@ -118,20 +120,46 @@ pub enum PanelReadRefusal {
         symbol: Symbol,
         at: DateTime<Utc>,
     },
+    #[error("shard {shard} labels {symbol}'s read at {at}, which its panel never read")]
+    Stray {
+        shard: usize,
+        symbol: Symbol,
+        at: DateTime<Utc>,
+    },
+    #[error("shard {shard} labels {symbol}'s read at {at} with a move that is not finite: {cause}")]
+    Unmoved {
+        shard: usize,
+        symbol: Symbol,
+        at: DateTime<Utc>,
+        cause: SignedBasisPointsRefusal,
+    },
+    #[error(
+        "shard {shard} labels {symbol}'s read at {at} with an exit but no cause it names: {written:?}"
+    )]
+    Uncaused {
+        shard: usize,
+        symbol: Symbol,
+        at: DateTime<Utc>,
+        written: Option<String>,
+    },
     #[error(transparent)]
     Repeated(#[from] RepeatedName),
 }
 
-/// A read's raw and net move at one horizon, each null where the walk wrote none.
+/// A read's label at one horizon: none where its exit fell past the last read, else its moves and how it exited.
 #[derive(Debug, Clone, Copy)]
-struct Moves {
-    raw: Option<f64>,
-    net: Option<f64>,
+enum Label {
+    PastLastRead,
+    Exited {
+        raw: SignedBasisPoints,
+        net: Result<SignedBasisPoints, IndexUnquoted>,
+        cause: ExitCauseKind,
+    },
 }
 
 /// `tables`' panel at `horizon`, every shard's reads joined to their labels on symbol, quote number and instant and
 /// read at `design`'s features; refused for tables walked under another design, a horizon it never labels, or a shard
-/// whose files are not the shape, or the row count, its walk wrote.
+/// whose files are not the shape, or the row count, its walk wrote, or that label a read its panel lacks.
 pub fn panel_instants(
     tables: &SessionTables,
     design: &TableDesign,
@@ -164,7 +192,7 @@ pub fn panel_instants(
             PanelTallies::Written { rows, .. } => *rows,
             PanelTallies::Unwritten => return Err(PanelReadRefusal::Untallied { shard }),
         };
-        let labels = labels(shard, horizons, &suffix)?;
+        let mut labels = labels(shard, horizons, &suffix)?;
         let batches = batches(shard, rows)?;
         let read = batches.iter().map(|batch| batch.num_rows() as u64).sum();
         if read != tallied {
@@ -182,19 +210,19 @@ pub fn panel_instants(
                 .map(|name| column::<Float64Array>(shard, batch, name, "a float"))
                 .collect::<Result<Vec<_>, _>>()?;
             for (row, key) in keys(shard, batch)?.into_iter().enumerate() {
-                let moves = labels
-                    .get(&key)
+                let label = labels
+                    .remove(&key)
                     .ok_or_else(|| PanelReadRefusal::Unlabeled {
                         shard,
                         symbol: key.0.clone(),
                         at: key.2,
                     })?;
-                let (raw, net) = match moves.raw {
-                    None => {
+                let (raw, net, cause) = match label {
+                    Label::PastLastRead => {
                         past_last_read += 1;
                         continue;
                     }
-                    Some(raw) => (raw, moves.net.ok_or(IndexUnquoted)),
+                    Label::Exited { raw, net, cause } => (raw, net, cause),
                 };
                 let (symbol, _, at) = key;
                 let touch =
@@ -208,8 +236,11 @@ pub fn panel_instants(
                     .iter()
                     .map(|values| (!values.is_null(row)).then(|| values.value(row)))
                     .collect();
-                reads.push((at, PanelName::new(symbol, touch, inputs, raw, net)));
+                reads.push((at, PanelName::new(symbol, touch, inputs, raw, net, cause)));
             }
+        }
+        if let Some(((symbol, _, at), _)) = labels.pop_first() {
+            return Err(PanelReadRefusal::Stray { shard, symbol, at });
         }
     }
     Ok(PanelRead {
@@ -259,28 +290,54 @@ fn keys(shard: usize, batch: &RecordBatch) -> Result<Vec<ReadKey>, PanelReadRefu
         .collect()
 }
 
-/// Each read's raw and net move at the horizon whose column suffix is `suffix`, keyed by the read.
+/// Each read's label at the horizon whose column suffix is `suffix`, keyed by the read; a row with a raw move must
+/// name its cause, and a null net reads as the index unquoted.
 fn labels(
     shard: usize,
     horizons: &[u8],
     suffix: &str,
-) -> Result<BTreeMap<ReadKey, Moves>, PanelReadRefusal> {
+) -> Result<BTreeMap<ReadKey, Label>, PanelReadRefusal> {
     let mut labels = BTreeMap::new();
     for batch in batches(shard, horizons)? {
         let horizons = column::<StringArray>(shard, &batch, "horizon", "a string")?;
         let raws = column::<Float64Array>(shard, &batch, "raw", "a float")?;
         let nets = column::<Float64Array>(shard, &batch, "net", "a float")?;
-        let read = |values: &Float64Array, row| (!values.is_null(row)).then(|| values.value(row));
+        let causes = column::<StringArray>(shard, &batch, "cause", "a string")?;
         for (row, key) in keys(shard, &batch)?.into_iter().enumerate() {
             if horizons.value(row) != suffix {
                 continue;
             }
-            let moves = Moves {
-                raw: read(raws, row),
-                net: read(nets, row),
-            };
             let (symbol, at) = (key.0.clone(), key.2);
-            if labels.insert(key, moves).is_some() {
+            let moved = |values: &Float64Array| {
+                SignedBasisPoints::new(values.value(row)).map_err(|cause| {
+                    PanelReadRefusal::Unmoved {
+                        shard,
+                        symbol: symbol.clone(),
+                        at,
+                        cause,
+                    }
+                })
+            };
+            let written = (!causes.is_null(row)).then(|| causes.value(row));
+            let label = match raws.is_null(row) {
+                true => Label::PastLastRead,
+                false => Label::Exited {
+                    raw: moved(raws)?,
+                    net: match nets.is_null(row) {
+                        true => Err(IndexUnquoted),
+                        false => Ok(moved(nets)?),
+                    },
+                    cause: written
+                        .and_then(|written| written.parse().ok())
+                        .ok_or_else(|| PanelReadRefusal::Uncaused {
+                            shard,
+                            symbol: symbol.clone(),
+                            at,
+                            written: written.map(str::to_string),
+                        })?,
+                },
+            };
+            if labels.insert(key, label).is_some() {
                 return Err(PanelReadRefusal::Relabeled { shard, symbol, at });
             }
         }

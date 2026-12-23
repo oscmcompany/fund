@@ -22,7 +22,7 @@ use crate::common::time::SessionDate;
 /// The version of the rows a walk writes for a design, raised by hand whenever a change to the fold, its features, the
 /// labeler or the writers changes them, so every table written before it is keyed apart and rebuilt.
 pub const WALK_OUTPUT_VERSION: WalkOutputVersion =
-    WalkOutputVersion(NonZeroU16::new(2).expect("non-zero"));
+    WalkOutputVersion(NonZeroU16::new(3).expect("non-zero"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -749,7 +749,7 @@ mod tests {
     fn test_the_digest_is_pinned_to_its_literal() {
         assert_eq!(
             design().digest().to_string(),
-            "2062abee26e6899ef6ffecc55752dbae5d21ef653a11d41bebd760c93a93ca94"
+            "9b6822e15ce1f20625883af25bbe56f605e2d398809a03440b4abe8c105377ee"
         );
     }
 
@@ -760,7 +760,7 @@ mod tests {
         let base = design().digest();
         let varied = [
             TableDesign {
-                walk: WalkOutputVersion(NonZeroU16::new(3).unwrap()),
+                walk: WalkOutputVersion(NonZeroU16::new(4).unwrap()),
                 ..design()
             },
             TableDesign {

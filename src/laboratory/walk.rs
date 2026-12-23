@@ -4374,7 +4374,8 @@ mod tests {
     /// The reader refuses what the walk never writes, each refusal naming the shard, column or read: another design, a
     /// horizon the design never labels, no shards, an untallied or truncated panel, an unreadable file, a missing or
     /// mistyped column, a ticker that is no symbol, a quote numbered zero, a read labeled twice or not at all at a
-    /// written horizon, a touch that is one-sided or crossed, a locked one reading, and a name read by two shards.
+    /// written horizon, a label for a read the panel lacks, a move not finite, an exit with no cause it names, a touch
+    /// that is one-sided or crossed, a locked one reading, and a name read by two shards.
     #[test]
     fn test_the_panel_reader_refuses_what_the_walk_never_writes() {
         use std::sync::Arc;
@@ -4384,6 +4385,7 @@ mod tests {
 
         use crate::common::fold::timing::Horizon;
         use crate::common::laboratory::entry::TouchCrossed;
+        use crate::common::laboratory::forward::SignedBasisPointsRefusal;
         use crate::common::laboratory::panel::{PanelTallies, RepeatedName};
         use crate::common::laboratory::sample_table::{
             SessionTables, ShardPanel, ShardTables, WalkTallies,
@@ -4549,6 +4551,85 @@ mod tests {
                 at: at(1_772_461_831),
             })
         );
+        let strayed = std::sync::atomic::AtomicBool::new(false);
+        let stray = rewritten(horizons, |batch| {
+            if strayed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return vec![batch];
+            }
+            let horizon = batch
+                .column_by_name("horizon")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .position(|horizon| horizon == Some("seconds_30"))
+                .unwrap();
+            let instants = batch.schema().index_of("at").unwrap();
+            let mut columns = batch.slice(horizon, 1).columns().to_vec();
+            let first = columns[instants]
+                .as_any()
+                .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+                .unwrap();
+            columns[instants] = Arc::new(
+                arrow_array::TimestampNanosecondArray::from_iter_values([
+                    first.value(0) + 1_000_000_000
+                ])
+                .with_data_type(first.data_type().clone()),
+            );
+            let moved = arrow_array::RecordBatch::try_new(batch.schema(), columns).unwrap();
+            vec![batch, moved]
+        });
+        assert_eq!(
+            read(vec![(rows.clone(), stray)]),
+            Err(PanelReadRefusal::Stray {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_832),
+            })
+        );
+        for (name, unbounded) in [("raw", f64::INFINITY), ("net", f64::NEG_INFINITY)] {
+            let rewritten = recolumned(horizons, name, |column, _| {
+                let values = column.as_any().downcast_ref::<Float64Array>().unwrap();
+                Arc::new(Float64Array::from_iter(
+                    values.iter().map(|value| value.map(|_| unbounded)),
+                ))
+            });
+            assert_eq!(
+                read(vec![(rows.clone(), rewritten)]),
+                Err(PanelReadRefusal::Unmoved {
+                    shard: 0,
+                    symbol: symbol("AAA"),
+                    at: at(1_772_461_831),
+                    cause: SignedBasisPointsRefusal { value: unbounded },
+                }),
+                "{name}"
+            );
+        }
+        let caused = |cause: Option<&str>| {
+            recolumned(horizons, "cause", |column, _| {
+                Arc::new(StringArray::from_iter((0..column.len()).map(|_| cause)))
+            })
+        };
+        assert_eq!(
+            read(vec![(rows.clone(), caused(Some("halted")))]),
+            Err(PanelReadRefusal::Uncaused {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+                written: Some("halted".to_string()),
+            })
+        );
+        assert_eq!(
+            read(vec![(rows.clone(), caused(None))]),
+            Err(PanelReadRefusal::Uncaused {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+                written: None,
+            })
+        );
+        assert!(read(vec![(rows.clone(), caused(Some("halted_through_close")))]).is_ok());
         let asks = rows_column::<Int64Array>(rows, "screen_ask_ticks");
         let touched = |bid: &dyn Fn(i64) -> Option<i64>| {
             recolumned(rows, "screen_bid_ticks", |column, offset| {
@@ -4689,6 +4770,7 @@ mod tests {
         let bits = |value: f64| format!("{:016x}", value.to_bits());
         let mut read_keys = BTreeSet::new();
         let (mut unquoted, mut unfeatured) = (0, 0);
+        let mut causes: BTreeMap<String, u64> = BTreeMap::new();
         for instant in read.instants() {
             let symbols: Vec<&Symbol> = instant.names().iter().map(|name| name.symbol()).collect();
             assert!(
@@ -4726,13 +4808,16 @@ mod tests {
                         .map(|feature| value(row, &feature.column()))
                         .collect::<Vec<_>>()
                 );
-                assert_eq!(value(label, "raw"), bits(name.raw()));
+                assert_eq!(value(label, "raw"), bits(name.raw().value()));
                 assert_eq!(
                     value(label, "net"),
-                    name.net().map_or("null".to_string(), bits)
+                    name.net()
+                        .map_or("null".to_string(), |net| bits(net.value()))
                 );
+                assert_eq!(value(label, "cause"), name.cause().to_string());
                 unquoted += u64::from(name.net() == Err(IndexUnquoted));
                 unfeatured += u64::from(name.features()[0].is_none());
+                *causes.entry(name.cause().to_string()).or_default() += 1;
                 assert!(read_keys.insert(key), "a read repeats");
             }
         }
@@ -4742,6 +4827,14 @@ mod tests {
             (1_548, 0, 1, 1)
         );
         assert_eq!(written.len(), 1_548);
+        // The one read whose 30 s probe falls in the pause from 200 s to 260 s exits after it.
+        assert_eq!(
+            causes,
+            BTreeMap::from([
+                ("after_halt".to_string(), 1),
+                ("horizon".to_string(), 1_547)
+            ])
+        );
         // At two minutes the rows read at 23,281 s, 23,311 s and 23,341 s exit past the last read at 23,399 s.
         let long = panel_tables_at(every(30), halts(), &[30, 120]);
         let ShardPanel::Written { horizons, .. } = long.shards()[0].panel() else {
@@ -4843,7 +4936,7 @@ mod tests {
     fn test_the_walk_output_is_pinned_to_its_version() {
         use crate::common::laboratory::sample_table::{ShardPanel, WALK_OUTPUT_VERSION};
 
-        assert_eq!(serde_json::to_string(&WALK_OUTPUT_VERSION).unwrap(), "2");
+        assert_eq!(serde_json::to_string(&WALK_OUTPUT_VERSION).unwrap(), "3");
         let tables = panel_tables(every(30), halts());
         let [shard] = tables.shards() else {
             panic!("one shard")
@@ -4860,9 +4953,9 @@ mod tests {
             ],
             [
                 "c941e8d129cbaecc45841d3ecf86852bae8542a110ec0d79c4d92f457d1a83dd",
-                "7950ad9a83eeb4db488f699559aee8f2314e2c149d44fc6d8c79b94b95cdf468",
+                "a59aff00bdf6ebce06fedf479951730184d09b55f2379e93b66e1e78d3092e4a",
                 "1544941ee8296609d000b3844635cfd08da7af1ecfe7a6273bc23ee3d97e16cc",
-                "6a5edcc8de6bdfbfcbc24bfa677aaf7b4207875306769cdedf6bbb4894573efa",
+                "2e0258d123c97ab41363e1c0d807ca6492534564d0ebca02e9a8f4d33260dfb6",
             ]
         );
     }

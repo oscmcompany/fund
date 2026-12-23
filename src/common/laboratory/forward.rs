@@ -93,9 +93,34 @@ fn doubled_mid(quote: &StandingQuote) -> i64 {
     quote.bid().ticks() + quote.ask().ticks()
 }
 
+/// A finite move in basis points, of either sign.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct SignedBasisPoints(f64);
+
+/// A move refused for not being finite, with the value read.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("{value} is not a finite basis-point move")]
+pub struct SignedBasisPointsRefusal {
+    pub value: f64,
+}
+
+impl SignedBasisPoints {
+    pub fn new(value: f64) -> Result<Self, SignedBasisPointsRefusal> {
+        match value.is_finite() {
+            true => Ok(Self(value)),
+            false => Err(SignedBasisPointsRefusal { value }),
+        }
+    }
+
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
 /// The move from one doubled mid to another, in basis points.
-fn basis_points(from: i64, to: i64) -> f64 {
-    10_000.0 * (to as f64 / from as f64 - 1.0)
+fn basis_points(from: i64, to: i64) -> SignedBasisPoints {
+    SignedBasisPoints::new(10_000.0 * (to as f64 / from as f64 - 1.0))
+        .expect("two positive mids move finitely")
 }
 
 /// A read's label at one horizon: the quote in force there and the moves to it, in basis points.
@@ -104,8 +129,8 @@ pub struct HorizonLabel {
     exit: Touch,
     /// The exit quote's displayed sizes, bid then ask.
     displayed: [Shares; 2],
-    raw: f64,
-    index: Result<f64, IndexUnquoted>,
+    raw: SignedBasisPoints,
+    index: Result<SignedBasisPoints, IndexUnquoted>,
 }
 
 impl HorizonLabel {
@@ -133,7 +158,7 @@ impl HorizonLabel {
     }
 
     /// The mid's return from the read to the horizon (`raw_`).
-    pub fn raw(&self) -> f64 {
+    pub fn raw(&self) -> SignedBasisPoints {
         self.raw
     }
 
@@ -144,18 +169,31 @@ impl HorizonLabel {
     }
 
     /// The index mid's return over the same span (`forward_spy_`).
-    pub fn index(&self) -> Result<f64, IndexUnquoted> {
+    pub fn index(&self) -> Result<SignedBasisPoints, IndexUnquoted> {
         self.index
     }
 
     /// The return net of the index's (`net_`).
-    pub fn net(&self) -> Result<f64, IndexUnquoted> {
-        self.index.map(|index| self.raw - index)
+    pub fn net(&self) -> Result<SignedBasisPoints, IndexUnquoted> {
+        self.index.map(|index| {
+            SignedBasisPoints::new(self.raw.value() - index.value())
+                .expect("two finite moves differ finitely")
+        })
     }
 }
 
-/// Why a horizon's exit was read where it was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a horizon's exit was read where it was; its kind is what a labels table's `cause` column names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumDiscriminants)]
+#[strum_discriminants(
+    name(ExitCauseKind),
+    derive(
+        strum::Display,
+        strum::EnumString,
+        strum::IntoStaticStr,
+        strum::EnumIter
+    ),
+    strum(serialize_all = "snake_case")
+)]
 pub enum ExitCause {
     /// The quote in force at the probe.
     Horizon,
@@ -1578,7 +1616,7 @@ mod tests {
             Shares::whole(100).unwrap()
         );
         assert_near(
-            label.index().unwrap(),
+            label.index().unwrap().value(),
             10_000.0 * (100_202.0 / 100_002.0 - 1.0),
         );
         assert_eq!(
@@ -2186,20 +2224,20 @@ mod tests {
         assert_eq!(after(1).touch(), &standing(0, 1000, 1002));
         let one = after(1).label().label().unwrap();
         assert_eq!(one.exit(), Touch::new(cents(1001), cents(1003)).unwrap());
-        assert_near(one.raw(), 10_000.0 * (2004.0 / 2002.0 - 1.0));
+        assert_near(one.raw().value(), 10_000.0 * (2004.0 / 2002.0 - 1.0));
         assert_near(one.spread(), 10_000.0 * 0.02 / 10.02);
-        assert_eq!(one.index(), Ok(0.0));
-        assert_near(one.net().unwrap(), one.raw());
+        assert_eq!(one.index().map(SignedBasisPoints::value), Ok(0.0));
+        assert_near(one.net().unwrap().value(), one.raw().value());
         let five = after(5).label().label().unwrap();
         assert_eq!(five.exit(), Touch::new(cents(1004), cents(1004)).unwrap());
-        assert_near(five.raw(), 10_000.0 * (2008.0 / 2002.0 - 1.0));
+        assert_near(five.raw().value(), 10_000.0 * (2008.0 / 2002.0 - 1.0));
         assert_eq!(five.spread(), 0.0);
         assert_near(
-            five.index().unwrap(),
+            five.index().unwrap().value(),
             10_000.0 * (100_202.0 / 100_002.0 - 1.0),
         );
         assert_near(
-            five.net().unwrap(),
+            five.net().unwrap().value(),
             10_000.0 * (2008.0 / 2002.0 - 1.0) - 10_000.0 * (100_202.0 / 100_002.0 - 1.0),
         );
         // 14:30:00.5 plus 23,398 seconds is 20:59:58.5, the last horizon inside the session; the close reads the last
@@ -2244,7 +2282,7 @@ mod tests {
         let close_forward = at_horizon(&labels, "AAA", 500, Horizon::Close);
         assert_eq!(close_forward.label().exit_at(), instant(23_399_000));
         let close = close_forward.label().label().unwrap();
-        assert_eq!(close.raw(), 0.0);
+        assert_eq!(close.raw().value(), 0.0);
         assert_eq!(
             (close.index(), close.net()),
             (Err(IndexUnquoted), Err(IndexUnquoted))
@@ -2732,11 +2770,11 @@ mod tests {
                     let exit = scanned(&quotes, "AAA", at + 1000 * i64::from(seconds)).unwrap();
                     let label = at_horizon(&labels, "AAA", *at, Horizon::After(NonZeroU32::new(seconds).unwrap())).label().label().unwrap();
                     prop_assert_eq!((label.exit().bid().ticks(), label.exit().ask().ticks()), exit);
-                    prop_assert!((label.raw() - mid_return((*bid, *ask), exit)).abs() < 1e-9);
+                    prop_assert!((label.raw().value() - mid_return((*bid, *ask), exit)).abs() < 1e-9);
                     let index = scanned(&quotes, "SPY", *at)
                         .zip(scanned(&quotes, "SPY", at + 1000 * i64::from(seconds)))
                         .map(|(from, to)| mid_return(from, to));
-                    prop_assert_eq!(label.index().ok(), index);
+                    prop_assert_eq!(label.index().ok().map(SignedBasisPoints::value), index);
                 }
                 // Every quote precedes the last read, so the close reads the session's last valid quotes.
                 let close = at_horizon(&labels, "AAA", *at, Horizon::Close).label().label().unwrap();
@@ -2745,7 +2783,7 @@ mod tests {
                 let index = scanned(&quotes, "SPY", *at)
                     .zip(scanned(&quotes, "SPY", i64::MAX))
                     .map(|(from, to)| mid_return(from, to));
-                prop_assert_eq!(close.index().ok(), index);
+                prop_assert_eq!(close.index().ok().map(SignedBasisPoints::value), index);
                 let end = at + 20_000;
                 let window = scanned(&quotes, "AAA", end).unwrap();
                 let first = |side: Side, bound: FillBound| {
@@ -2768,5 +2806,44 @@ mod tests {
                 prop_assert_eq!(resting_of(&labels, "AAA", *at).label(), Ok(expected));
             }
         }
+    }
+
+    #[test]
+    fn test_a_signed_move_reads_either_sign_and_refuses_what_is_not_finite() {
+        assert_eq!(
+            SignedBasisPoints::new(-12.5).map(SignedBasisPoints::value),
+            Ok(-12.5)
+        );
+        assert_eq!(
+            SignedBasisPoints::new(0.0).map(SignedBasisPoints::value),
+            Ok(0.0)
+        );
+        for value in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                SignedBasisPoints::new(value),
+                Err(SignedBasisPointsRefusal { value })
+            );
+        }
+        assert!(SignedBasisPoints::new(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn test_an_exit_cause_kind_round_trips_through_its_column_spelling() {
+        let kinds: Vec<(ExitCauseKind, &str)> = ExitCauseKind::iter()
+            .map(|kind| (kind, kind.into()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (ExitCauseKind::Horizon, "horizon"),
+                (ExitCauseKind::AfterHalt, "after_halt"),
+                (ExitCauseKind::HaltedThroughClose, "halted_through_close"),
+            ]
+        );
+        for (kind, spelling) in kinds {
+            assert_eq!(kind.to_string(), spelling);
+            assert_eq!(spelling.parse::<ExitCauseKind>(), Ok(kind));
+        }
+        assert!("halted".parse::<ExitCauseKind>().is_err());
     }
 }
