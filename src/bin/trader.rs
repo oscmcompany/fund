@@ -36,8 +36,7 @@ use fund::common::laboratory::experiment::SourceDigest;
 use fund::common::laboratory::risk_free::{AnnualYield, MAXIMUM_YIELD_AGE_DAYS, daily_rates};
 use fund::common::laboratory::series::Series;
 use fund::common::laboratory::sharpe::{
-    INDEX, INDEX_PROVIDERS, IndexReadRefusal, index_bars, index_files, index_returns,
-    index_sessions,
+    INDEX, INDEX_PROVIDERS, IndexReadRefusal, index_bars, index_files, index_sessions,
 };
 use fund::common::learning::boosting::ensemble::Booster;
 use fund::common::learning::registry::{Model, ModelRefusal};
@@ -52,9 +51,10 @@ use fund::common::market::{DollarVolume, Price, Symbol};
 use fund::common::monoid::Tally;
 use fund::common::order::MarkoutRead;
 use fund::common::performance::{
-    IndexSharpeRead, IndexSharpeReading, IndexUnread, IndexWindow, IndexWindowShort, LedgerAccount,
-    LiveRecordRead, LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, TradedListingUnread,
-    TradedSessionsCompared, index_sharpe, recorded, traded_sessions,
+    IndexSharpeRead, IndexSharpeReading, IndexUnread, LedgerAccount, LiveRecordRead,
+    LiveRecordReading, LiveRecordUnread, RiskFreeRefusal, TradedListingUnread,
+    TradedSessionsCompared, index_returns_over, index_sharpe, index_window, recorded,
+    traded_sessions,
 };
 use fund::common::playbook::{
     ForecastFold, OpenedModel, PlayRefusal, Playbook, PlaybookRead, PlaybookRefusal, Played,
@@ -739,14 +739,7 @@ async fn trade(
     )
     .await;
     let listed_sessions = traded_listing(&shipped, profile, today).await;
-    if let Err(unread) = &listed_sessions {
-        tracing::warn!(
-            ?unread,
-            "Traded sessions not listed, so the ledger goes uncompared"
-        );
-    }
-    let index_sharpe =
-        journal_index_sharpe(playbook.couplings(), &calendar, archive, today, journal).await;
+    journal_traded_listing(&listed_sessions, journal);
     let held: BTreeSet<Symbol> = book.positions().keys().cloned().collect();
     let couplings_fit = journal_couplings_fit(
         archive,
@@ -758,6 +751,7 @@ async fn trade(
         journal,
     )
     .await;
+    let index_sharpe = journal_index_sharpe(&couplings_fit, &calendar, archive, journal).await;
     journal_drift_followed(
         today,
         Utc::now,
@@ -1518,7 +1512,8 @@ async fn fold_books(
                 Observation::LedgerFolded(Box::new(LedgerFolded::of(&folded, ignored))),
             )?;
             journal_live_record(archive, folded.rows(), &calendar, broker.paper(), journal).await;
-            // The boot listing the index's Sharpe was read over, checked against the ledger the live record reads.
+            // The boot listing of sessions shipped since inception, checked against the ledger the live record reads; an
+            // unlisted boot journaled its refusal.
             if let Some(traded) = traded {
                 journal_traded_compared(traded, folded.rows(), today, journal);
             }
@@ -1558,6 +1553,27 @@ async fn journal_live_record(
     let (reading, yields) = read_live_record(archive, rows, calendar, journal.directory()).await;
     let record = LiveRecordRead::new(Utc::now(), LedgerAccount::of(paper), yields, reading);
     append_live_record(journal, record);
+}
+
+/// Journals why the traded sessions were not listed, so a reader tells a listing that failed from books never kept; a
+/// listing that read journals nothing here, since the books journal its comparison.
+fn journal_traded_listing(
+    listed: &Result<BTreeSet<SessionDate>, TradedListingUnread>,
+    journal: &mut Journal,
+) {
+    match listed {
+        Ok(_) => {}
+        Err(unread) => {
+            tracing::warn!(
+                ?unread,
+                "Traded sessions not listed, so the ledger goes uncompared"
+            );
+            let unlisted = Observation::TradedSessionsUnlisted(unread.clone());
+            if let Err(error) = journal.append(Utc::now(), unlisted) {
+                tracing::error!(%error, "Traded sessions refusal was not journaled");
+            }
+        }
+    }
 }
 
 /// The sessions the trader traded before `today`, every shipped one on or after the inception the attribution file
@@ -1636,22 +1652,20 @@ async fn journal_couplings_fit(
     journaled_fit(fit, elapsed, journal)
 }
 
-/// Reads the index's Sharpe over the window the couplings `rule`'s covariance is fitted over and journals it, so the
+/// Reads the index's Sharpe over the window `fit`'s covariance was fitted over and journals it, so the
 /// risk price it derives reads the same market as the risk it prices; an unread Sharpe is journaled and warned of but
 /// never fails the run, which then prices its couplings declared.
 async fn journal_index_sharpe(
-    rule: CouplingsRule,
+    fit: &CouplingsFit,
     calendar: &TradingCalendar,
     archive: &Bucket,
-    today: SessionDate,
     journal: &mut Journal,
 ) -> Option<IndexSharpe> {
-    let (reading, yields) =
-        read_index_sharpe(rule, calendar, archive, today, journal.directory()).await;
+    let (reading, yields) = read_index_sharpe(fit, calendar, archive, journal.directory()).await;
     let read = match &reading {
         IndexSharpeReading::Read(read) => Some(*read),
         IndexSharpeReading::CouplingsDeclared
-        | IndexSharpeReading::CalendarShort { .. }
+        | IndexSharpeReading::FitRefused { .. }
         | IndexSharpeReading::SessionsUnlisted { .. }
         | IndexSharpeReading::NoSessions
         | IndexSharpeReading::InceptionUnknown
@@ -1671,7 +1685,7 @@ async fn journal_index_sharpe(
         IndexSharpeReading::CouplingsDeclared => {
             tracing::info!("Index Sharpe not read under declared couplings");
         }
-        IndexSharpeReading::CalendarShort { .. }
+        IndexSharpeReading::FitRefused { .. }
         | IndexSharpeReading::SessionsUnlisted { .. }
         | IndexSharpeReading::NoSessions
         | IndexSharpeReading::InceptionUnknown
@@ -1691,27 +1705,17 @@ async fn journal_index_sharpe(
     read
 }
 
-/// The index's Sharpe over the `rule`'s lookback of `calendar`'s sessions before `today`, read through the last of
-/// them, with the digest of the yields response kept in `records`.
+/// The index's Sharpe over the window `fit` was fitted over, read through its last session, with the digest of the
+/// yields response kept in `records`; a fit that was declared or refused reads none.
 async fn read_index_sharpe(
-    rule: CouplingsRule,
+    fit: &CouplingsFit,
     calendar: &TradingCalendar,
     archive: &Bucket,
-    today: SessionDate,
     records: &std::path::Path,
 ) -> (IndexSharpeReading, Option<SourceDigest>) {
-    let lookback = match rule {
-        CouplingsRule::Declared => return (IndexSharpeReading::CouplingsDeclared, None),
-        CouplingsRule::Priced { lookback, .. } => lookback,
-    };
-    let window = match IndexWindow::of(calendar, today, lookback) {
+    let window = match index_window(fit) {
         Ok(window) => window,
-        Err(IndexWindowShort { sessions, lookback }) => {
-            return (
-                IndexSharpeReading::CalendarShort { sessions, lookback },
-                None,
-            );
-        }
+        Err(reading) => return (reading, None),
     };
     let index = match index_series(archive, window.sessions(), calendar).await {
         Ok(index) => index,
@@ -1814,10 +1818,7 @@ async fn index_series(
             }
         }
     }
-    let shipped = sessions.iter().copied().collect();
-    index_returns(&bars, &symbol, calendar)
-        .map(|returns| returns.over(&shipped))
-        .map_err(IndexUnread::Series)
+    index_returns_over(&bars, sessions, calendar).map_err(IndexUnread::Series)
 }
 
 /// Each of `sessions`' daily risk-free rate from the yields Massive published since the oldest a session reads, with
@@ -2854,6 +2855,43 @@ mod tests {
         }
         std::fs::remove_dir_all(&directory).unwrap();
         assert_eq!(journaled, [Observation::LiveRecordRead(Box::new(record))]);
+    }
+
+    /// A listing refused at boot journals its refusal under its stored name, and one that read journals nothing.
+    #[test]
+    fn test_a_refused_traded_listing_is_journaled_under_its_name() {
+        use fund::common::journal::RunId;
+        let directory =
+            std::env::temp_dir().join(format!("fund-trader-listing-{}", uuid::Uuid::new_v4()));
+        let mut journal = Journal::open(&directory, RunId::new(uuid::Uuid::from_u128(4))).unwrap();
+        journal_traded_listing(&Ok(BTreeSet::new()), &mut journal);
+        journal_traded_listing(&Err(TradedListingUnread::InceptionUnknown), &mut journal);
+        let mut texts = Vec::new();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            texts.push(std::fs::read_to_string(entry.unwrap().path()).unwrap());
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+        let lines: Vec<&str> = texts.iter().flat_map(|text| text.lines()).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(
+                r#""event_type":"traded_sessions_unlisted","payload":"inception_unknown""#
+            ),
+            "{}",
+            lines[0]
+        );
+        let mut journaled = Vec::new();
+        let read = fund::common::journal::read(&texts.concat());
+        let unread = fund::common::journal::observations(&read, |_, observation| {
+            journaled.push(observation)
+        });
+        assert!(unread.is_empty(), "{unread:?}");
+        assert_eq!(
+            journaled,
+            [Observation::TradedSessionsUnlisted(
+                TradedListingUnread::InceptionUnknown
+            )]
+        );
     }
 
     /// Every markout handed over is journaled, one record each.

@@ -2,14 +2,14 @@
 //! the deepest drawdown, and the Sharpe beside the index's with the residual margin's and the beta's block errors.
 //! It is descriptive and gates nothing: unlike `risk`, the pre-trade guard, it never blocks a trade.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::capital::LedgerRow;
-use crate::common::couplings::LookbackSessions;
+use crate::common::couplings::{CouplingsFit, CouplingsRefusal, FitWindow};
 use crate::common::energy::IndexSharpe;
 use crate::common::fetch::FetchError;
 use crate::common::journal::SinceSchema;
@@ -20,9 +20,12 @@ use crate::common::laboratory::experiment::SourceDigest;
 use crate::common::laboratory::haircut::Haircut;
 use crate::common::laboratory::series::{Series, SeriesRefusal};
 use crate::common::laboratory::sharpe::{
-    BesideIndex, BesideIndexRefusal, Fit, IndexReadRefusal, IndexReading, Passive, ResidualReading,
-    ResidualUnread, SESSIONS_PER_YEAR, SharpeRefusal, beside_index, sharpe,
+    BesideIndex, BesideIndexRefusal, Fit, INDEX, IndexReadRefusal, IndexReading, Passive,
+    ResidualReading, ResidualUnread, SESSIONS_PER_YEAR, SharpeRefusal, beside_index, index_returns,
+    sharpe,
 };
+use crate::common::market::record::Partition;
+use crate::common::market::trade_bars::TradeBar;
 use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
 use crate::common::time::calendar::TradingCalendar;
@@ -336,11 +339,9 @@ pub enum IndexSharpeReading {
     Read(IndexSharpe),
     /// The playbook declares its couplings, so no risk price is derived and the index goes unread.
     CouplingsDeclared,
-    /// The calendar holds fewer sessions through yesterday than the covariance's lookback, the window the index is
-    /// read over.
-    CalendarShort {
-        sessions: usize,
-        lookback: LookbackSessions,
+    /// The couplings fit was refused, so the run prices nothing and the index goes unread; the fit's own refusal.
+    FitRefused {
+        cause: CouplingsRefusal,
     },
     /// Journaled before 2026-12-23, when the index was read over the sessions the fund had traded since inception;
     /// kept so stored journals decode.
@@ -370,8 +371,10 @@ pub enum IndexSharpeReading {
     },
 }
 
-/// Why the sessions traded since inception could not be listed at boot, so the ledger goes uncompared.
-#[derive(Debug, Clone, PartialEq)]
+/// Why the sessions traded since inception could not be listed at boot, so the ledger goes uncompared; journaled as
+/// `traded_sessions_unlisted`, so a reader tells a listing that failed from books never kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TradedListingUnread {
     /// The sessions the trader journaled could not be listed; the bucket's cause is the store's own text, untyped there.
     SessionsUnlisted { cause: String },
@@ -381,60 +384,26 @@ pub enum TradedListingUnread {
     AttributionUnread { cause: String },
 }
 
-/// The sessions the index's Sharpe is read over: the covariance's lookback of trading days through yesterday, so the
-/// risk price and the risk it prices read the same market, held oldest first and never empty, with the session before
-/// the first on the calendar so the first return has its previous close.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexWindow {
-    sessions: Vec<SessionDate>,
+/// The window `fit` was fitted over, which the index's Sharpe is read over, or the reading saying why there is none.
+pub fn index_window(fit: &CouplingsFit) -> Result<&FitWindow, IndexSharpeReading> {
+    match fit {
+        CouplingsFit::Declared => Err(IndexSharpeReading::CouplingsDeclared),
+        CouplingsFit::Priced { window, .. } => Ok(window),
+        CouplingsFit::Refused { cause, .. } => Err(IndexSharpeReading::FitRefused {
+            cause: cause.clone(),
+        }),
+    }
 }
 
-/// Why the index's window could not be taken from the calendar, with the sessions it held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the calendar holds {sessions} sessions through yesterday, fewer than the lookback of {} and the session before it the index's Sharpe reads", lookback.periods())]
-pub struct IndexWindowShort {
-    pub sessions: usize,
-    pub lookback: LookbackSessions,
-}
-
-impl IndexWindow {
-    /// The `lookback` trading days of `calendar` before `today`, refused with the count held when the calendar has
-    /// fewer than them and the one before.
-    pub fn of(
-        calendar: &TradingCalendar,
-        today: SessionDate,
-        lookback: LookbackSessions,
-    ) -> Result<Self, IndexWindowShort> {
-        let Some(yesterday) = calendar.previous_trading_day(today) else {
-            return Err(IndexWindowShort {
-                sessions: 0,
-                lookback,
-            });
-        };
-        let mut sessions = calendar.trading_days_through(yesterday, lookback.periods() + 1);
-        match sessions.len() < lookback.periods() + 1 {
-            true => Err(IndexWindowShort {
-                sessions: sessions.len(),
-                lookback,
-            }),
-            false => {
-                sessions.remove(0);
-                Ok(Self { sessions })
-            }
-        }
-    }
-
-    pub fn sessions(&self) -> &[SessionDate] {
-        &self.sessions
-    }
-
-    /// The window's last session, whose close the Sharpe is read through.
-    pub fn through(&self) -> SessionDate {
-        *self
-            .sessions
-            .last()
-            .expect("a window holds its lookback of sessions, at least one")
-    }
+/// The index's return on each of `sessions` from its daily `bars`, each read from the session before's close, which
+/// `index_sessions` names for fetching.
+pub fn index_returns_over(
+    bars: &BTreeMap<SessionDate, Partition<TradeBar>>,
+    sessions: &[SessionDate],
+    calendar: &TradingCalendar,
+) -> Result<Series, SeriesRefusal> {
+    let sessions: BTreeSet<SessionDate> = sessions.iter().copied().collect();
+    index_returns(bars, &INDEX.symbol(), calendar).map(|returns| returns.over(&sessions))
 }
 
 /// Why the index's returns were not read: its archived bars, or the series they fold into.
@@ -968,6 +937,7 @@ mod tests {
     use super::*;
     use crate::common::book::Cash;
     use crate::common::capital::Units;
+    use crate::common::couplings::LookbackSessions;
     use crate::common::energy::SharpeHundredths;
     use crate::common::laboratory::sharpe::{BesideIndexRefusal, SharpeRefusal};
 
@@ -1005,59 +975,126 @@ mod tests {
     /// On Monday the 30th a lookback of three reads Tuesday, Wednesday and the half-day Friday through Friday's
     /// close, with the Monday before them on the calendar for Tuesday's return, whatever the fund traded; a lookback
     /// the calendar cannot fill with the session before it refuses with the count held rather than reading a shorter
-    /// window.
+    /// window, and the index reads the window a priced fit carries or the reason a fit carries none.
     #[test]
-    fn test_the_index_window_is_the_lookback_before_today_or_refuses_a_short_calendar() {
+    fn test_the_index_reads_the_fit_s_window_or_why_it_has_none() {
         let calendar = thanksgiving_week();
         let date = |day| SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 11, day).unwrap());
         let lookback = |periods| LookbackSessions::try_from(periods).unwrap();
-        let window = IndexWindow::of(&calendar, date(30), lookback(3)).unwrap();
+        let window = FitWindow::of(&calendar, date(30), lookback(3)).unwrap();
         assert_eq!(window.sessions(), &[date(24), date(25), date(27)]);
+        assert_eq!(window.read(), &[date(23), date(24), date(25), date(27)]);
         assert_eq!(window.through(), date(27));
+        let short = CouplingsRefusal::CalendarShort {
+            sessions: 4,
+            lookback: lookback(4),
+        };
         assert_eq!(
-            IndexWindow::of(&calendar, date(30), lookback(4)),
-            Err(IndexWindowShort {
-                sessions: 4,
-                lookback: lookback(4),
-            })
+            FitWindow::of(&calendar, date(30), lookback(4)),
+            Err(short.clone())
         );
         assert_eq!(
-            IndexWindow::of(&calendar, date(24), lookback(3)),
-            Err(IndexWindowShort {
+            FitWindow::of(&calendar, date(24), lookback(3)),
+            Err(CouplingsRefusal::CalendarShort {
                 sessions: 1,
                 lookback: lookback(3),
             })
         );
         assert_eq!(
-            IndexWindowShort {
-                sessions: 4,
+            FitWindow::of(&calendar, date(23), lookback(3)),
+            Err(CouplingsRefusal::NoPreviousSession { today: date(23) })
+        );
+        let size = crate::common::couplings::UniverseSize::try_from(10).unwrap();
+        assert_eq!(
+            index_window(&CouplingsFit::Declared),
+            Err(IndexSharpeReading::CouplingsDeclared)
+        );
+        assert_eq!(
+            index_window(&CouplingsFit::Refused {
+                size,
                 lookback: lookback(4),
-            }
-            .to_string(),
-            "the calendar holds 4 sessions through yesterday, fewer than the lookback of 4 and the session before it the index's Sharpe reads"
+                cause: short.clone(),
+            }),
+            Err(IndexSharpeReading::FitRefused { cause: short })
         );
     }
 
-    /// The two readings the boot now journals carry their stored names, and the reading journaled on 2026-12-22,
-    /// refused over the one session traded, still decodes.
+    /// The seam from the fit's window to its priced Sharpe: a lookback of 120 on 125 sessions of the index's bars
+    /// fetches the window and the session before it, measures exactly 120 returns with the window's first and last
+    /// among them, and reads a Sharpe through the window's last close that is fresh for a covariance fitted over it.
+    #[test]
+    fn test_the_index_is_priced_over_the_fit_s_window_and_fresh_for_its_covariance() {
+        use crate::common::couplings::fit_as_of;
+        use crate::common::couplings::fixtures::{calendar, daily_bar, session};
+        use crate::common::laboratory::sharpe::index_sessions;
+
+        let calendar = calendar(125);
+        let window = FitWindow::of(
+            &calendar,
+            session(124),
+            LookbackSessions::try_from(120).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (window.sessions()[0], window.through()),
+            (session(4), session(123))
+        );
+        let fetched = index_sessions(window.sessions(), &calendar);
+        assert_eq!(fetched, window.read());
+        let bars: BTreeMap<SessionDate, Partition<TradeBar>> = fetched
+            .iter()
+            .enumerate()
+            .map(|(index, on)| {
+                let close = 400.0 + index as f64 + if index % 3 == 0 { 2.0 } else { 0.0 };
+                let bar = daily_bar(&INDEX.symbol(), *on, close);
+                (*on, Partition::try_from(vec![bar]).unwrap())
+            })
+            .collect();
+        let index = index_returns_over(&bars, window.sessions(), &calendar).unwrap();
+        let measured: Vec<SessionDate> = index
+            .readings()
+            .iter()
+            .filter(|(_, reading)| reading.is_some())
+            .map(|(on, _)| *on)
+            .collect();
+        assert_eq!(measured.len(), 120);
+        assert_eq!((measured[0], measured[119]), (session(4), session(123)));
+        let rates = Series::new(window.sessions().iter().map(|on| (*on, Some(0.0001)))).unwrap();
+        let IndexSharpeReading::Read(sharpe) = index_sharpe(&index, &rates, window.through())
+        else {
+            panic!("the window prices the index")
+        };
+        let known_at = fit_as_of(window.through()) - chrono::TimeDelta::seconds(1);
+        assert!(sharpe.no_older_than(known_at).is_ok());
+        assert!(
+            sharpe
+                .no_older_than(known_at + chrono::TimeDelta::days(1))
+                .is_err()
+        );
+    }
+
+    /// The readings the boot journals carry their stored names, and every reading journaled before the window was the
+    /// fit's still decodes.
     #[test]
     fn test_the_index_sharpe_readings_keep_their_stored_names() {
-        let short = IndexSharpeReading::CalendarShort {
-            sessions: 3,
-            lookback: LookbackSessions::try_from(120).unwrap(),
+        let refused = IndexSharpeReading::FitRefused {
+            cause: CouplingsRefusal::CalendarShort {
+                sessions: 3,
+                lookback: LookbackSessions::try_from(120).unwrap(),
+            },
         };
         assert_eq!(
             serde_json::to_string(&IndexSharpeReading::CouplingsDeclared).unwrap(),
             r#""couplings_declared""#
         );
         assert_eq!(
-            serde_json::to_string(&short).unwrap(),
-            r#"{"calendar_short":{"sessions":3,"lookback":120}}"#
+            serde_json::to_string(&refused).unwrap(),
+            r#"{"fit_refused":{"cause":{"refusal":"calendar_short","sessions":3,"lookback":120}}}"#
         );
         assert_eq!(
-            serde_json::from_str::<IndexSharpeReading>(&serde_json::to_string(&short).unwrap())
+            serde_json::from_str::<IndexSharpeReading>(&serde_json::to_string(&refused).unwrap())
                 .unwrap(),
-            short
+            refused
         );
         let stored = r#"{"refused":{"cause":{"too_few_sessions":{"count":1,"minimum":60}}}}"#;
         assert_eq!(
@@ -1069,6 +1106,64 @@ mod tests {
                 }
             }
         );
+        let decoded = |stored: &str| serde_json::from_str::<IndexSharpeReading>(stored).unwrap();
+        assert_eq!(
+            [
+                decoded(r#"{"sessions_unlisted":{"cause":"x"}}"#),
+                decoded(r#""no_sessions""#),
+                decoded(r#""inception_unknown""#),
+                decoded(r#"{"attribution_unread":{"cause":"x"}}"#),
+                decoded(r#"{"calendar_unread":{"cause":{"malformed":{"reason":"x"}}}}"#),
+            ],
+            [
+                IndexSharpeReading::SessionsUnlisted {
+                    cause: "x".to_string()
+                },
+                IndexSharpeReading::NoSessions,
+                IndexSharpeReading::InceptionUnknown,
+                IndexSharpeReading::AttributionUnread {
+                    cause: "x".to_string()
+                },
+                IndexSharpeReading::CalendarUnread {
+                    cause: FetchError::Malformed {
+                        reason: "x".to_string()
+                    }
+                },
+            ]
+        );
+    }
+
+    /// A listing refused at boot is journaled under its stored names, so a reader tells a listing that failed from books
+    /// never kept.
+    #[test]
+    fn test_a_traded_listing_refusal_keeps_its_stored_names() {
+        let refusals = [
+            TradedListingUnread::SessionsUnlisted {
+                cause: "x".to_string(),
+            },
+            TradedListingUnread::InceptionUnknown,
+            TradedListingUnread::AttributionUnread {
+                cause: "x".to_string(),
+            },
+        ];
+        let stored: Vec<String> = refusals
+            .iter()
+            .map(|refusal| serde_json::to_string(refusal).unwrap())
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                r#"{"sessions_unlisted":{"cause":"x"}}"#,
+                r#""inception_unknown""#,
+                r#"{"attribution_unread":{"cause":"x"}}"#,
+            ]
+        );
+        for (refusal, stored) in refusals.iter().zip(&stored) {
+            assert_eq!(
+                &serde_json::from_str::<TradedListingUnread>(stored).unwrap(),
+                refusal
+            );
+        }
     }
 
     fn dollars(amount: i128) -> Cash {

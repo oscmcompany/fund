@@ -439,6 +439,7 @@ impl DriftFollower {
             | Observation::IndexSharpeRead(_)
             | Observation::CouplingsFitted(_)
             | Observation::TradedSessionsCompared(_)
+            | Observation::TradedSessionsUnlisted(_)
             | Observation::LiveRecordRead(_)
             | Observation::SessionClosed(_) => {}
         });

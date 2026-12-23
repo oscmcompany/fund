@@ -173,6 +173,7 @@ fn found(observation: Observation) -> Option<Found> {
         | Observation::IndexSharpeRead(_)
         | Observation::CouplingsFitted(_)
         | Observation::TradedSessionsCompared(_)
+        | Observation::TradedSessionsUnlisted(_)
         | Observation::PartitionWritten(_)
         | Observation::PartitionFailed(_)
         | Observation::ConditionsWritten(_)

@@ -2895,6 +2895,7 @@ mod tests {
                 | Observation::IndexSharpeRead(_)
                 | Observation::CouplingsFitted(_)
                 | Observation::TradedSessionsCompared(_)
+                | Observation::TradedSessionsUnlisted(_)
                 | Observation::LiveRecordRead(_) => None,
             })
             .unwrap();

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, Months, TimeDelta, Utc};
 
 use crate::common::couplings::{
-    CouplingsFit, CouplingsFitted, CouplingsRefusal, CouplingsRule, LookbackSessions, UniverseSize,
-    fit_as_of, industries, panel, periods,
+    CouplingsFit, CouplingsFitted, CouplingsRefusal, CouplingsRule, FitWindow, LookbackSessions,
+    UniverseSize, industries, panel, periods,
 };
 use crate::common::journal::Observation;
 use crate::common::laboratory::sharpe::{INDEX, INDEX_PROVIDERS, IndexReadRefusal, index_files};
@@ -79,10 +79,8 @@ async fn fitted(
     lookback: LookbackSessions,
     at: DateTime<Utc>,
 ) -> Result<CouplingsFit, CouplingsRefusal> {
-    let yesterday = calendar
-        .previous_trading_day(today)
-        .ok_or(CouplingsRefusal::NoPreviousSession { today })?;
-    let sessions = fit_sessions(calendar, today, yesterday, lookback)?;
+    let window = FitWindow::of(calendar, today, lookback)?;
+    let sessions = fit_sessions(calendar, today, &window);
     let bars = daily_partitions(archive, today, &sessions).await?;
     let details = details_before(archive, today).await?;
     let filed = filed_codes(archive).await?;
@@ -104,32 +102,17 @@ async fn fitted(
     let placed = industries(&panelled, &details, &filed, at);
     let market = INDEX.symbol();
     let read = periods(&bars, &panelled, &market, calendar, lookback);
-    Ok(CouplingsFit::of(
-        &read,
-        &placed,
-        &market,
-        fit_as_of(yesterday),
-        size,
-        lookback,
-    ))
+    Ok(CouplingsFit::of(&read, &placed, &market, &window, size))
 }
 
-/// The sessions a fit on `today` reads: the `lookback` sessions through `yesterday` and the one before them, whose
-/// close the first return reads, and the calendar month before today's, which the ranking reads; refused when the
-/// calendar holds fewer than `lookback + 1` sessions through yesterday, so a short calendar never shortens the fit.
+/// The sessions a fit on `today` reads: `window`'s and the one before them, whose close the first return reads, and
+/// the calendar month before today's, which the ranking reads.
 fn fit_sessions(
     calendar: &TradingCalendar,
     today: SessionDate,
-    yesterday: SessionDate,
-    lookback: LookbackSessions,
-) -> Result<Vec<SessionDate>, CouplingsRefusal> {
-    let returns = calendar.trading_days_through(yesterday, lookback.periods() + 1);
-    if returns.len() < lookback.periods() + 1 {
-        return Err(CouplingsRefusal::CalendarShort {
-            sessions: returns.len(),
-            lookback,
-        });
-    }
+    window: &FitWindow,
+) -> Vec<SessionDate> {
+    let yesterday = window.through();
     let month = today
         .date()
         .with_day(1)
@@ -140,8 +123,8 @@ fn fit_sessions(
     })
     .take_while(|session| session.date() >= prior_month)
     .filter(|session| session.date() < month);
-    let sessions: BTreeSet<SessionDate> = returns.into_iter().chain(ranked).collect();
-    Ok(sessions.into_iter().collect())
+    let sessions: BTreeSet<SessionDate> = window.read().iter().copied().chain(ranked).collect();
+    sessions.into_iter().collect()
 }
 
 /// Each session's whole daily bar partition from the first of its `fetched` files, in the index's provider order, that
@@ -330,7 +313,7 @@ mod tests {
     fn test_a_fit_the_journal_refuses_prices_nothing() {
         let names = ["NA", "NB", "NC", "ND", "NE", "NF", "NG", "NH"];
         let (periods, industries) = co_moving(&names, 40, 1.0);
-        let fit = fitted(&periods, &industries, session(40).regular_close());
+        let fit = fitted(&periods, &industries, session(40));
         assert!(matches!(fit, CouplingsFit::Priced { .. }), "{fit:?}");
         let (mut written, directory) = journal();
         assert_eq!(
@@ -388,9 +371,18 @@ mod tests {
         let lookback = LookbackSessions::try_from(3).unwrap();
         let held = calendar(3 + 1 + 21);
         assert_eq!(session(24).date().to_string(), "2026-02-06");
+        let window = FitWindow::of(&held, session(24), lookback).unwrap();
         assert_eq!(
-            fit_sessions(&held, session(24), session(23), lookback),
-            Ok((0..24).map(session).collect())
+            (window.read(), window.sessions(), window.through()),
+            (
+                &[session(20), session(21), session(22), session(23)][..],
+                &[session(21), session(22), session(23)][..],
+                session(23)
+            )
+        );
+        assert_eq!(
+            fit_sessions(&held, session(24), &window),
+            (0..24).map(session).collect::<Vec<_>>()
         );
         let short = calendar(4);
         let refused = CouplingsRefusal::CalendarShort {
@@ -398,8 +390,12 @@ mod tests {
             lookback,
         };
         assert_eq!(
-            fit_sessions(&short, session(3), session(2), lookback),
+            FitWindow::of(&short, session(3), lookback),
             Err(refused.clone())
+        );
+        assert_eq!(
+            FitWindow::of(&short, session(0), lookback),
+            Err(CouplingsRefusal::NoPreviousSession { today: session(0) })
         );
         assert_eq!(
             refused.to_string(),

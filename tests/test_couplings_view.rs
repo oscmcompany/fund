@@ -6,14 +6,17 @@ use std::process::Command;
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, Utc, Weekday};
 use fund::common::couplings::{
-    CouplingsFit, CouplingsFitted, CouplingsReading, LookbackSessions, UniverseSize,
+    CouplingsFit, CouplingsFitted, CouplingsReading, FitWindow, LookbackSessions, UniverseSize,
 };
 use fund::common::covariance::Period;
 use fund::common::laboratory::residual::SimpleReturn;
 use fund::common::market::Symbol;
 use fund::common::market::industry::Industry;
+use fund::common::time::SessionDate;
+use fund::common::time::SessionRange;
+use fund::common::time::calendar::{TradingCalendar, TradingSession};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -66,6 +69,41 @@ fn noise(seed: u64, index: u64) -> f64 {
     (mixed >> 11) as f64 / (1_u64 << 53) as f64 * 2.0 - 1.0
 }
 
+/// The window of 120 weekday sessions through the session `closed` closes, on a calendar of weekdays.
+fn weekdays_through(closed: DateTime<Utc>) -> FitWindow {
+    let through = SessionDate::at(closed);
+    let weekday = |date: &NaiveDate| !matches!(date.weekday(), Weekday::Sat | Weekday::Sun);
+    let mut dates: Vec<NaiveDate> =
+        std::iter::successors(Some(through.date()), NaiveDate::pred_opt)
+            .filter(weekday)
+            .take(121)
+            .collect();
+    dates.reverse();
+    let today = std::iter::successors(through.date().succ_opt(), NaiveDate::succ_opt)
+        .find(weekday)
+        .unwrap();
+    dates.push(today);
+    let sessions: Vec<SessionDate> = dates.into_iter().map(SessionDate::from_date).collect();
+    let (open, close) = (
+        NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+        NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+    );
+    let calendar = TradingCalendar::new(
+        sessions
+            .iter()
+            .map(|session| TradingSession::new(*session, open, close).unwrap())
+            .collect(),
+        SessionRange::new(sessions[0], *sessions.last().unwrap()).unwrap(),
+    )
+    .unwrap();
+    FitWindow::of(
+        &calendar,
+        *sessions.last().unwrap(),
+        LookbackSessions::try_from(120).unwrap(),
+    )
+    .unwrap()
+}
+
 /// The record of a fit over eight synthetic names moving on the market across forty daily periods, and ZZZ placed in
 /// no industry and read against the market alone, finished at 13:00 on 2026-11-02 after 2.4 seconds.
 fn priced() -> String {
@@ -101,9 +139,8 @@ fn priced() -> String {
         &periods,
         &industries,
         &Symbol::new("SPY").unwrap(),
-        closed,
+        &weekdays_through(closed),
         UniverseSize::try_from(200).unwrap(),
-        LookbackSessions::try_from(120).unwrap(),
     );
     let record = CouplingsFitted::new(
         "2026-11-02T13:00:00Z".parse().unwrap(),

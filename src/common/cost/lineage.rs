@@ -337,6 +337,7 @@ fn cost_record(observation: Observation) -> Option<CostRecord> {
         | Observation::IndexSharpeRead(_)
         | Observation::CouplingsFitted(_)
         | Observation::TradedSessionsCompared(_)
+        | Observation::TradedSessionsUnlisted(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => None,
     }

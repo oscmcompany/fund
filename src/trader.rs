@@ -2412,18 +2412,20 @@ mod tests {
         periods: &[Period],
         industries: &BTreeMap<Symbol, Industry>,
     ) -> CouplingsSource {
+        let through = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 6).unwrap());
         let fit = CouplingsFit::of(
             periods,
             industries,
             &Symbol::new("VTI").unwrap(),
-            at("13:00:00"),
+            &crate::common::couplings::fixtures::window_through(
+                through,
+                LookbackSessions::try_from(40).unwrap(),
+            ),
             UniverseSize::try_from(2).unwrap(),
-            LookbackSessions::try_from(40).unwrap(),
         );
         let CouplingsFit::Priced { model, .. } = &fit else {
             panic!("{fit:?}");
         };
-        let through = SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 10, 6).unwrap());
         assert!(through.regular_close() >= model.known_at());
         CouplingsSource::new(
             fit,
