@@ -182,8 +182,8 @@ impl RiskPrice {
     }
 }
 
-/// The index's annualized Sharpe in hundredths, read over every session traded through the close of `through`, which
-/// `RiskPrice::derived` floors at cash's before adding the margin.
+/// The index's annualized Sharpe in hundredths, read over the market's last sessions through the close of `through`,
+/// which `RiskPrice::derived` floors at cash's before adding the margin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexSharpe {
     hundredths: SharpeHundredths,
@@ -203,7 +203,7 @@ pub struct StaleIndex {
 }
 
 impl IndexSharpe {
-    /// `sharpe` rounded to the hundredth, read over every session traded through `through`'s regular close.
+    /// `sharpe` rounded to the hundredth, read over the market's last sessions through `through`'s regular close.
     pub fn read(sharpe: Sharpe, through: SessionDate) -> Self {
         Self::of(
             SharpeHundredths((sharpe.annualized() * 100.0).round() as i64),
@@ -211,7 +211,7 @@ impl IndexSharpe {
         )
     }
 
-    /// The Sharpe `hundredths` read over every session traded through `through`'s regular close.
+    /// The Sharpe `hundredths` read over the market's last sessions through `through`'s regular close.
     pub(crate) fn of(hundredths: SharpeHundredths, through: SessionDate) -> Self {
         Self {
             hundredths,

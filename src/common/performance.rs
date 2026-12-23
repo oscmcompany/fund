@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::common::capital::LedgerRow;
+use crate::common::couplings::LookbackSessions;
 use crate::common::energy::IndexSharpe;
 use crate::common::fetch::FetchError;
 use crate::common::journal::SinceSchema;
@@ -24,6 +25,7 @@ use crate::common::laboratory::sharpe::{
 };
 use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
+use crate::common::time::calendar::TradingCalendar;
 
 /// A session's return on capital, the change in the price per unit from `previous` to `row`, so a flow, which moves
 /// the count of units and not their price, is never read as a gain; `None` when either row prices no unit.
@@ -298,8 +300,9 @@ impl LiveRecordRead {
     }
 }
 
-/// The index's Sharpe the trader read at boot over the sessions it traded, journaled for a risk price to be derived
-/// from, stamped with the instant its inputs were read and the digest of the yields response kept beside the journal.
+/// The index's Sharpe the trader read at boot over the market's last sessions, as many as the covariance's lookback,
+/// journaled for a risk price to be derived from, stamped with the instant its inputs were read and the digest of the
+/// yields response kept beside the journal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSharpeRead {
     known_at: DateTime<Utc>,
@@ -331,19 +334,28 @@ impl IndexSharpeRead {
 #[serde(rename_all = "snake_case")]
 pub enum IndexSharpeReading {
     Read(IndexSharpe),
-    /// The sessions the trader journaled could not be listed; the bucket's cause is the store's own text, untyped there.
+    /// The playbook declares its couplings, so no risk price is derived and the index goes unread.
+    CouplingsDeclared,
+    /// The calendar holds fewer sessions through yesterday than the covariance's lookback, the window the index is
+    /// read over.
+    CalendarShort {
+        sessions: usize,
+        lookback: LookbackSessions,
+    },
+    /// Journaled before 2026-12-23, when the index was read over the sessions the fund had traded since inception;
+    /// kept so stored journals decode.
     SessionsUnlisted {
         cause: String,
     },
-    /// The trader has journaled no session before today.
+    /// Journaled before 2026-12-23, as `SessionsUnlisted`.
     NoSessions,
-    /// No attribution file sets the books' inception, so no session is yet the fund's own and the trader is
-    /// unrecorded; the run prices no couplings.
+    /// Journaled before 2026-12-23, as `SessionsUnlisted`.
     InceptionUnknown,
-    /// The attribution file could not be read; the store's or the parser's own text, untyped there.
+    /// Journaled before 2026-12-23, as `SessionsUnlisted`.
     AttributionUnread {
         cause: String,
     },
+    /// Journaled before 2026-12-23, when the index's read fetched its own calendar.
     CalendarUnread {
         cause: FetchError,
     },
@@ -358,32 +370,65 @@ pub enum IndexSharpeReading {
     },
 }
 
-/// Why the index's Sharpe was not read, each of `IndexSharpeReading`'s causes without its reading, so a listing or a
-/// read that refuses can never hand back a Sharpe as its refusal.
+/// Why the sessions traded since inception could not be listed at boot, so the ledger goes uncompared.
 #[derive(Debug, Clone, PartialEq)]
-pub enum IndexSharpeUnread {
+pub enum TradedListingUnread {
+    /// The sessions the trader journaled could not be listed; the bucket's cause is the store's own text, untyped there.
     SessionsUnlisted { cause: String },
-    NoSessions,
+    /// No attribution file sets the books' inception, so no session is yet the fund's own.
     InceptionUnknown,
+    /// The attribution file could not be read; the store's or the parser's own text, untyped there.
     AttributionUnread { cause: String },
-    CalendarUnread { cause: FetchError },
-    IndexUnread { cause: IndexUnread },
-    RiskFreeUnread { cause: RiskFreeRefusal },
-    Refused { cause: SharpeRefusal },
 }
 
-impl From<IndexSharpeUnread> for IndexSharpeReading {
-    fn from(unread: IndexSharpeUnread) -> Self {
-        match unread {
-            IndexSharpeUnread::SessionsUnlisted { cause } => Self::SessionsUnlisted { cause },
-            IndexSharpeUnread::NoSessions => Self::NoSessions,
-            IndexSharpeUnread::InceptionUnknown => Self::InceptionUnknown,
-            IndexSharpeUnread::AttributionUnread { cause } => Self::AttributionUnread { cause },
-            IndexSharpeUnread::CalendarUnread { cause } => Self::CalendarUnread { cause },
-            IndexSharpeUnread::IndexUnread { cause } => Self::IndexUnread { cause },
-            IndexSharpeUnread::RiskFreeUnread { cause } => Self::RiskFreeUnread { cause },
-            IndexSharpeUnread::Refused { cause } => Self::Refused { cause },
+/// The sessions the index's Sharpe is read over: the covariance's lookback of trading days through yesterday, so the
+/// risk price and the risk it prices read the same market, held oldest first and never empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexWindow {
+    sessions: Vec<SessionDate>,
+}
+
+/// Why the index's window could not be taken from the calendar, with the sessions it held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the calendar holds {sessions} sessions through yesterday, fewer than the lookback of {} the index's Sharpe reads", lookback.periods())]
+pub struct IndexWindowShort {
+    pub sessions: usize,
+    pub lookback: LookbackSessions,
+}
+
+impl IndexWindow {
+    /// The `lookback` trading days of `calendar` before `today`, refused with the count when it holds fewer.
+    pub fn of(
+        calendar: &TradingCalendar,
+        today: SessionDate,
+        lookback: LookbackSessions,
+    ) -> Result<Self, IndexWindowShort> {
+        let Some(yesterday) = calendar.previous_trading_day(today) else {
+            return Err(IndexWindowShort {
+                sessions: 0,
+                lookback,
+            });
+        };
+        let sessions = calendar.trading_days_through(yesterday, lookback.periods());
+        match sessions.len() < lookback.periods() {
+            true => Err(IndexWindowShort {
+                sessions: sessions.len(),
+                lookback,
+            }),
+            false => Ok(Self { sessions }),
         }
+    }
+
+    pub fn sessions(&self) -> &[SessionDate] {
+        &self.sessions
+    }
+
+    /// The window's last session, whose close the Sharpe is read through.
+    pub fn through(&self) -> SessionDate {
+        *self
+            .sessions
+            .last()
+            .expect("a window holds its lookback of sessions, at least one")
     }
 }
 
@@ -398,7 +443,7 @@ pub enum IndexUnread {
 }
 
 /// The sessions the trader traded before `today`: every one it shipped a journal for on or after the books'
-/// `inception`, the one listing the index's Sharpe is read over and the live record's ledger is checked against.
+/// `inception`, the listing the live record's ledger is checked against.
 pub fn traded_sessions(
     shipped: &BTreeSet<SessionDate>,
     inception: SessionDate,
@@ -411,7 +456,7 @@ pub fn traded_sessions(
         .collect()
 }
 
-/// The ledger's sessions before today against the listing the index's Sharpe was read over at boot, in both
+/// The ledger's sessions before today against the boot listing of sessions shipped since inception, in both
 /// directions; journaled even when both are empty, so a reader tells a check that found none from no check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradedSessionsCompared {
@@ -443,8 +488,8 @@ impl TradedSessionsCompared {
     }
 }
 
-/// The index's Sharpe over `risk_free` on the sessions `index` measured, read through `through`'s close: the session
-/// the listing it was read over runs through, whether or not the fund traded it.
+/// The index's Sharpe over `risk_free` on the sessions `index` measured, read through `through`'s close: the last
+/// session of the window it was read over, whether or not the fund traded it.
 pub fn index_sharpe(
     index: &Series,
     risk_free: &Series,
@@ -923,6 +968,99 @@ mod tests {
 
     fn day(of: u64) -> SessionDate {
         SessionDate::from_date(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Days::new(of))
+    }
+
+    /// Thanksgiving week 2026 as the market published it: a holiday on the 26th and a half-day on the 27th.
+    fn thanksgiving_week() -> TradingCalendar {
+        use crate::common::time::SessionRange;
+        use crate::common::time::calendar::TradingSession;
+        let date = |day| SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 11, day).unwrap());
+        let session = |day, close| {
+            TradingSession::new(
+                date(day),
+                chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                chrono::NaiveTime::from_hms_opt(close, 0, 0).unwrap(),
+            )
+            .unwrap()
+        };
+        TradingCalendar::new(
+            vec![
+                session(24, 16),
+                session(25, 16),
+                session(27, 13),
+                session(30, 16),
+            ],
+            SessionRange::new(date(23), date(30)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// On Monday the 30th a lookback of three reads Tuesday, Wednesday and the half-day Friday through Friday's
+    /// close, whatever the fund traded; a lookback the calendar cannot fill, or a today with no session before it,
+    /// refuses with the count held rather than reading a shorter window.
+    #[test]
+    fn test_the_index_window_is_the_lookback_before_today_or_refuses_a_short_calendar() {
+        let calendar = thanksgiving_week();
+        let date = |day| SessionDate::from_date(NaiveDate::from_ymd_opt(2026, 11, day).unwrap());
+        let lookback = |periods| LookbackSessions::try_from(periods).unwrap();
+        let window = IndexWindow::of(&calendar, date(30), lookback(3)).unwrap();
+        assert_eq!(window.sessions(), &[date(24), date(25), date(27)]);
+        assert_eq!(window.through(), date(27));
+        assert_eq!(
+            IndexWindow::of(&calendar, date(30), lookback(4)),
+            Err(IndexWindowShort {
+                sessions: 3,
+                lookback: lookback(4),
+            })
+        );
+        assert_eq!(
+            IndexWindow::of(&calendar, date(24), lookback(3)),
+            Err(IndexWindowShort {
+                sessions: 0,
+                lookback: lookback(3),
+            })
+        );
+        assert_eq!(
+            IndexWindowShort {
+                sessions: 3,
+                lookback: lookback(4),
+            }
+            .to_string(),
+            "the calendar holds 3 sessions through yesterday, fewer than the lookback of 4 the index's Sharpe reads"
+        );
+    }
+
+    /// The two readings the boot now journals carry their stored names, and the reading journaled on 2026-12-22,
+    /// refused over the one session traded, still decodes.
+    #[test]
+    fn test_the_index_sharpe_readings_keep_their_stored_names() {
+        let short = IndexSharpeReading::CalendarShort {
+            sessions: 3,
+            lookback: LookbackSessions::try_from(120).unwrap(),
+        };
+        assert_eq!(
+            serde_json::to_string(&IndexSharpeReading::CouplingsDeclared).unwrap(),
+            r#""couplings_declared""#
+        );
+        assert_eq!(
+            serde_json::to_string(&short).unwrap(),
+            r#"{"calendar_short":{"sessions":3,"lookback":120}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<IndexSharpeReading>(&serde_json::to_string(&short).unwrap())
+                .unwrap(),
+            short
+        );
+        let stored = r#"{"refused":{"cause":{"too_few_sessions":{"count":1,"minimum":60}}}}"#;
+        assert_eq!(
+            serde_json::from_str::<IndexSharpeReading>(stored).unwrap(),
+            IndexSharpeReading::Refused {
+                cause: SharpeRefusal::TooFewSessions {
+                    count: 1,
+                    minimum: 60
+                }
+            }
+        );
     }
 
     fn dollars(amount: i128) -> Cash {

@@ -123,11 +123,7 @@ fn fit_sessions(
     yesterday: SessionDate,
     lookback: LookbackSessions,
 ) -> Result<Vec<SessionDate>, CouplingsRefusal> {
-    let returns: Vec<SessionDate> = std::iter::successors(Some(yesterday), |session| {
-        calendar.previous_trading_day(*session)
-    })
-    .take(lookback.periods() + 1)
-    .collect();
+    let returns = calendar.trading_days_through(yesterday, lookback.periods() + 1);
     if returns.len() < lookback.periods() + 1 {
         return Err(CouplingsRefusal::CalendarShort {
             sessions: returns.len(),

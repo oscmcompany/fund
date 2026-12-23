@@ -197,6 +197,19 @@ impl TradingCalendar {
             .collect()
     }
 
+    /// The latest `count` trading days through `last` itself, oldest first; fewer when the range holds fewer.
+    pub fn trading_days_through(&self, last: SessionDate, count: usize) -> Vec<SessionDate> {
+        let mut days: Vec<SessionDate> = self
+            .sessions
+            .range(..=last)
+            .rev()
+            .take(count)
+            .map(|(day, _)| *day)
+            .collect();
+        days.reverse();
+        days
+    }
+
     /// Where `instant` falls in its Eastern date's session, read from the published hours.
     pub fn phase_at(&self, instant: DateTime<Utc>) -> SessionPhase {
         let Some(session) = self.session(SessionDate::at(instant)) else {
@@ -268,6 +281,24 @@ mod tests {
                 close: time(16, 0),
             })
         );
+    }
+
+    /// Three days through the half-day skip Thanksgiving; through a Sunday they end on the Friday; asking for more than
+    /// the range holds answers every day it has, oldest first.
+    #[test]
+    fn test_the_latest_trading_days_through_a_date_count_back_over_holidays() {
+        let held = calendar();
+        let day = |d| date(2026, 11, d);
+        assert_eq!(
+            held.trading_days_through(day(27), 3),
+            vec![day(24), day(25), day(27)]
+        );
+        assert_eq!(held.trading_days_through(day(29), 1), vec![day(27)]);
+        assert_eq!(
+            held.trading_days_through(day(30), 9),
+            vec![day(24), day(25), day(27), day(30)]
+        );
+        assert_eq!(held.trading_days_through(day(23), 2), vec![]);
     }
 
     #[test]
