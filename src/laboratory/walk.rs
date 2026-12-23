@@ -4383,9 +4383,10 @@ mod tests {
         use arrow_array::{Array, Float64Array, Int64Array, StringArray, UInt64Array};
         use arrow_schema::DataType;
 
+        use crate::common::cost::SignedBasisPointsRefusal;
         use crate::common::fold::timing::Horizon;
         use crate::common::laboratory::entry::TouchCrossed;
-        use crate::common::laboratory::forward::SignedBasisPointsRefusal;
+        use crate::common::laboratory::forward::ExitCauseKind;
         use crate::common::laboratory::panel::{PanelTallies, RepeatedName};
         use crate::common::laboratory::sample_table::{
             SessionTables, ShardPanel, ShardTables, WalkTallies,
@@ -4629,20 +4630,44 @@ mod tests {
                 written: None,
             })
         );
-        assert!(read(vec![(rows.clone(), caused(Some("halted_through_close")))]).is_ok());
-        let unexited = recolumned(horizons, "raw", |column, _| {
-            Arc::new(Float64Array::from_iter(
-                (0..column.len()).map(|_| None::<f64>),
+        // A spelling read back is the kind it names, for every name the panel labels.
+        let halted = read(vec![(rows.clone(), caused(Some("halted_through_close")))]).unwrap();
+        let causes: Vec<ExitCauseKind> = halted
+            .instants()
+            .iter()
+            .flat_map(|instant| instant.names().iter().map(|name| name.cause()))
+            .collect();
+        assert_eq!(causes.len(), 1_548);
+        assert!(
+            causes
+                .iter()
+                .all(|cause| *cause == ExitCauseKind::HaltedThroughClose),
+            "{causes:?}"
+        );
+        // A row with no raw move is refused when it carries a net, a cause or both.
+        let nulled = |bytes: &[u8], name: &str| {
+            recolumned(bytes, name, |column, _| {
+                Arc::new(Float64Array::from_iter(
+                    (0..column.len()).map(|_| None::<f64>),
+                ))
+            })
+        };
+        let unexited = nulled(horizons, "raw");
+        let uncaused = recolumned(&unexited, "cause", |column, _| {
+            Arc::new(StringArray::from_iter(
+                (0..column.len()).map(|_| None::<&str>),
             ))
         });
-        assert_eq!(
-            read(vec![(rows.clone(), unexited)]),
-            Err(PanelReadRefusal::Unexited {
-                shard: 0,
-                symbol: symbol("AAA"),
-                at: at(1_772_461_831),
-            })
-        );
+        for horizons in [unexited.clone(), nulled(&unexited, "net"), uncaused] {
+            assert_eq!(
+                read(vec![(rows.clone(), horizons)]),
+                Err(PanelReadRefusal::Unexited {
+                    shard: 0,
+                    symbol: symbol("AAA"),
+                    at: at(1_772_461_831),
+                })
+            );
+        }
         let asks = rows_column::<Int64Array>(rows, "screen_ask_ticks");
         let touched = |bid: &dyn Fn(i64) -> Option<i64>| {
             recolumned(rows, "screen_bid_ticks", |column, offset| {

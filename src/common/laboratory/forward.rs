@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use strum::IntoEnumIterator;
 
 use crate::common::book::Side;
-use crate::common::cost::FillBound;
+use crate::common::cost::{BasisPoints, FillBound, SignedBasisPoints};
 use crate::common::fold::event::{EventNumber, QuoteSides};
 pub use crate::common::fold::halt::{HaltRule, HaltSignal, HaltSpan, HaltSpanRefusal, HaltState};
 use crate::common::fold::halt::{NameHalt, Span};
@@ -93,30 +93,6 @@ fn doubled_mid(quote: &StandingQuote) -> i64 {
     quote.bid().ticks() + quote.ask().ticks()
 }
 
-/// A finite move in basis points, of either sign.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct SignedBasisPoints(f64);
-
-/// A move refused for not being finite, with the value read.
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("{value} is not a finite basis-point move")]
-pub struct SignedBasisPointsRefusal {
-    pub value: f64,
-}
-
-impl SignedBasisPoints {
-    pub fn new(value: f64) -> Result<Self, SignedBasisPointsRefusal> {
-        match value.is_finite() {
-            true => Ok(Self(value)),
-            false => Err(SignedBasisPointsRefusal { value }),
-        }
-    }
-
-    pub fn value(self) -> f64 {
-        self.0
-    }
-}
-
 /// The move from one doubled mid to another, in basis points.
 fn basis_points(from: i64, to: i64) -> SignedBasisPoints {
     SignedBasisPoints::new(10_000.0 * (to as f64 / from as f64 - 1.0))
@@ -163,9 +139,10 @@ impl HorizonLabel {
     }
 
     /// The exit's spread over its mid (`forward_spread_`).
-    pub fn spread(&self) -> f64 {
+    pub fn spread(&self) -> BasisPoints {
         let (bid, ask) = (self.exit.bid().ticks(), self.exit.ask().ticks());
-        20_000.0 * (ask - bid) as f64 / (ask + bid) as f64
+        BasisPoints::new(20_000.0 * (ask - bid) as f64 / (ask + bid) as f64)
+            .expect("an uncrossed touch's ask is at or above its bid")
     }
 
     /// The index mid's return over the same span (`forward_spy_`).
@@ -205,7 +182,10 @@ pub enum ExitCause {
     /// The probe at `probed_at` fell in a halt no firm quote ended by the last read, so the position never exited and
     /// is booked unexited between two bounds: the label's quote, the last firm quote before the halt, is the optimistic
     /// one, and `adverse` holds the worst firm quotes seen since the read for the conservative one; neither is the exit
-    /// that would have happened, since no quote after the halt says where trading resumed.
+    /// that would have happened, since no quote after the halt says where trading resumed. A read tracked inside a pause
+    /// closes at the firm quote before the pause, earlier than the read; and a probe's silence holds until a firm quote
+    /// while the close re-reads the halt at the last read, where a print ends a silence, so one read can be held at
+    /// its probe and close at its horizon.
     HaltedThroughClose {
         probed_at: DateTime<Utc>,
         signal: HaltSignal,
@@ -246,7 +226,7 @@ impl Adverse {
     }
 }
 
-/// A name's worst firm quotes from each whole second of the session on, kept as the seconds whose lowest bid no later
+/// A name's worst firm quotes from each whole second folded on, kept as the seconds whose lowest bid no later
 /// second undercuts and whose highest ask no later second tops, so the worst since any instant is the first kept at or
 /// after it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -290,18 +270,15 @@ impl Worst {
 
 impl std::fmt::Display for ExitCause {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = ExitCauseKind::from(self);
         match self {
-            Self::Horizon => write!(formatter, "horizon"),
-            Self::AfterHalt { probed_at, signal } => write!(
-                formatter,
-                "after_halt({signal}, probed_at={})",
-                probed_at.to_rfc3339()
-            ),
-            Self::HaltedThroughClose {
+            Self::Horizon => write!(formatter, "{kind}"),
+            Self::AfterHalt { probed_at, signal }
+            | Self::HaltedThroughClose {
                 probed_at, signal, ..
             } => write!(
                 formatter,
-                "halted_through_close({signal}, probed_at={})",
+                "{kind}({signal}, probed_at={})",
                 probed_at.to_rfc3339()
             ),
         }
@@ -612,8 +589,8 @@ pub struct Labeler {
     longest: i64,
     /// Per name, the firm quote in force when a quote condition paused it.
     before_halt: BTreeMap<Symbol, StandingQuote>,
-    /// Per name, its worst firm quotes from each second of the session on, which a close read halted at the last read
-    /// is bounded by.
+    /// Per tracked name, its worst firm quotes from each second since its first read awaiting the close, which a close
+    /// read halted at the last read is bounded by.
     worst: BTreeMap<Symbol, Worst>,
     /// The latest instant tracked or observed, before which a read would see later quotes and miss prints.
     through: Option<DateTime<Utc>>,
@@ -755,7 +732,16 @@ impl Labeler {
                 .or_default()
                 .push_back(self.dropped + self.pending.len());
         }
-        self.closing.insert(symbol.clone());
+        if self.closing.insert(symbol.clone()) {
+            // A name's worst quotes start at its first awaiting read's second, seeded from the held extremes.
+            let mut worst = Worst::default();
+            for (second, low, high) in self.extremes.get(symbol).into_iter().flatten() {
+                if *second >= at.timestamp() {
+                    worst.seen(*second, *low, *high);
+                }
+            }
+            self.worst.insert(symbol.clone(), worst);
+        }
         let tracked = Tracked {
             symbol: symbol.clone(),
             quote: read.quote(),
@@ -870,10 +856,9 @@ impl Labeler {
     /// Folds a firm quote into `symbol`'s second, dropping seconds past the longest horizon.
     fn extreme(&mut self, symbol: &Symbol, known_at: DateTime<Utc>, bid: Price, ask: Price) {
         let second = known_at.timestamp();
-        self.worst
-            .entry(symbol.clone())
-            .or_default()
-            .seen(second, bid, ask);
+        if let Some(worst) = self.worst.get_mut(symbol) {
+            worst.seen(second, bid, ask);
+        }
         let seconds = self.extremes.entry(symbol.clone()).or_default();
         match seconds.back_mut() {
             Some((last, low, high)) if *last == second => {
@@ -1977,7 +1962,7 @@ mod tests {
             Touch::new(cents(3000), cents(3002)).unwrap()
         );
         // Every name is silent for the gap by the last read, so each close is held there at its last firm quote, bounded
-        // by the worst firm quotes since its read.
+        // by the worst firm quotes since its read's whole second.
         let closes: Vec<(ExitCause, Touch)> = ["AAA", "BBB", "CCC", "DDD"]
             .into_iter()
             .map(|raw| {
@@ -2140,6 +2125,46 @@ mod tests {
                 },
                 Touch::new(cents(1000), cents(1002)).unwrap()
             )
+        );
+    }
+
+    /// A name's worst quotes start at its first read awaiting the close, so a quote seconds before it is not kept, a
+    /// later read of the name does not restart them, and a name never read keeps none.
+    #[test]
+    fn test_a_name_keeps_its_worst_quotes_only_from_its_first_awaiting_read() {
+        let mut labeler = labeler(&[5], 60);
+        let mut labels = Vec::new();
+        for event in [
+            quote("AAA", 0, two_sided(900, 902)),
+            quote("BBB", 0, two_sided(900, 902)),
+            quote("AAA", 10_000, two_sided(1000, 1002)),
+        ] {
+            labeler.observe(&event, |labeled| labels.push(labeled));
+        }
+        track(
+            &mut labeler,
+            &read("AAA", 3, 10_500, 10_000, 1000, 1002),
+            &mut labels,
+        );
+        labeler.observe(&quote("AAA", 20_000, two_sided(950, 952)), |labeled| {
+            labels.push(labeled)
+        });
+        track(
+            &mut labeler,
+            &read("AAA", 5, 25_000, 20_000, 950, 952),
+            &mut labels,
+        );
+        labeler.observe(&quote("AAA", 30_000, two_sided(1010, 1012)), |labeled| {
+            labels.push(labeled)
+        });
+        assert_eq!(labeler.worst.keys().collect::<Vec<_>>(), [&symbol("AAA")]);
+        assert_eq!(
+            labeler.worst[&symbol("AAA")].since(instant(0)),
+            Adverse::new(Some(cents(950)), Some(cents(1012)))
+        );
+        assert_eq!(
+            labeler.worst[&symbol("AAA")].since(instant(10_500)),
+            Adverse::new(Some(cents(950)), Some(cents(1012)))
         );
     }
 
@@ -2362,13 +2387,13 @@ mod tests {
         let one = after(1).label().label().unwrap();
         assert_eq!(one.exit(), Touch::new(cents(1001), cents(1003)).unwrap());
         assert_near(one.raw().value(), 10_000.0 * (2004.0 / 2002.0 - 1.0));
-        assert_near(one.spread(), 10_000.0 * 0.02 / 10.02);
+        assert_near(one.spread().value(), 10_000.0 * 0.02 / 10.02);
         assert_eq!(one.index().map(SignedBasisPoints::value), Ok(0.0));
         assert_near(one.net().unwrap().value(), one.raw().value());
         let five = after(5).label().label().unwrap();
         assert_eq!(five.exit(), Touch::new(cents(1004), cents(1004)).unwrap());
         assert_near(five.raw().value(), 10_000.0 * (2008.0 / 2002.0 - 1.0));
-        assert_eq!(five.spread(), 0.0);
+        assert_eq!(five.spread().value(), 0.0);
         assert_near(
             five.index().unwrap().value(),
             10_000.0 * (100_202.0 / 100_002.0 - 1.0),
@@ -2946,25 +2971,6 @@ mod tests {
     }
 
     #[test]
-    fn test_a_signed_move_reads_either_sign_and_refuses_what_is_not_finite() {
-        assert_eq!(
-            SignedBasisPoints::new(-12.5).map(SignedBasisPoints::value),
-            Ok(-12.5)
-        );
-        assert_eq!(
-            SignedBasisPoints::new(0.0).map(SignedBasisPoints::value),
-            Ok(0.0)
-        );
-        for value in [f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(
-                SignedBasisPoints::new(value),
-                Err(SignedBasisPointsRefusal { value })
-            );
-        }
-        assert!(SignedBasisPoints::new(f64::NAN).is_err());
-    }
-
-    #[test]
     fn test_an_exit_cause_kind_round_trips_through_its_column_spelling() {
         let kinds: Vec<(ExitCauseKind, &str)> = ExitCauseKind::iter()
             .map(|kind| (kind, kind.into()))
@@ -2982,6 +2988,26 @@ mod tests {
             assert_eq!(spelling.parse::<ExitCauseKind>(), Ok(kind));
         }
         assert!("halted".parse::<ExitCauseKind>().is_err());
+        // A cause displays as its kind's spelling, with the probe and its signal for a halt.
+        let probed_at: DateTime<Utc> = "2026-03-02T14:30:05.500Z".parse().unwrap();
+        assert_eq!(ExitCause::Horizon.to_string(), "horizon");
+        assert_eq!(
+            ExitCause::AfterHalt {
+                probed_at,
+                signal: HaltSignal::QuoteGap,
+            }
+            .to_string(),
+            "after_halt(quote_gap, probed_at=2026-03-02T14:30:05.500+00:00)"
+        );
+        assert_eq!(
+            ExitCause::HaltedThroughClose {
+                probed_at,
+                signal: HaltSignal::Condition,
+                adverse: Adverse::default(),
+            }
+            .to_string(),
+            "halted_through_close(condition, probed_at=2026-03-02T14:30:05.500+00:00)"
+        );
     }
 
     proptest! {
@@ -3003,6 +3029,27 @@ mod tests {
                 later.map(|(_, bid, spread)| cents(bid + spread)).max(),
             );
             prop_assert_eq!(worst.since(DateTime::from_timestamp(from, 0).unwrap()), expected);
+        }
+
+        /// The worst since any second at or after a bound is the same whether the seconds before the bound were folded
+        /// in or never seen, so a name's worst quotes need start only at its first awaiting read.
+        #[test]
+        fn test_the_worst_since_a_bound_needs_no_second_before_it(
+            quotes in proptest::collection::vec((0i64..40, 1i64..60, 0i64..60), 0..60),
+            bound in 0i64..40,
+            after in 0i64..10,
+        ) {
+            let mut quotes = quotes;
+            quotes.sort_by_key(|(second, ..)| *second);
+            let (mut whole, mut bounded) = (Worst::default(), Worst::default());
+            for (second, bid, spread) in &quotes {
+                whole.seen(*second, cents(*bid), cents(bid + spread));
+                if *second >= bound {
+                    bounded.seen(*second, cents(*bid), cents(bid + spread));
+                }
+            }
+            let at = DateTime::from_timestamp(bound + after, 0).unwrap();
+            prop_assert_eq!(whole.since(at), bounded.since(at));
         }
     }
 }

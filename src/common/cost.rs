@@ -166,6 +166,37 @@ impl std::fmt::Display for BasisPoints {
     }
 }
 
+/// A finite reading or move in basis points that, unlike `BasisPoints`, may be negative, with a negative zero stored as
+/// zero.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct SignedBasisPoints(f64);
+
+/// A signed basis-point reading refused for not being finite, with the value read.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("{value} is not a finite basis-point reading")]
+pub struct SignedBasisPointsRefusal {
+    pub value: f64,
+}
+
+impl SignedBasisPoints {
+    pub fn new(value: f64) -> Result<Self, SignedBasisPointsRefusal> {
+        match value.is_finite() {
+            true => Ok(Self(value + 0.0)),
+            false => Err(SignedBasisPointsRefusal { value }),
+        }
+    }
+
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SignedBasisPoints {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}bp", self.0)
+    }
+}
+
 /// How an order reaches the book; only a crossing order's cost can be read off a quoted spread.
 #[derive(
     Debug,
@@ -267,6 +298,27 @@ mod tests {
 
     fn basis_points(value: f64) -> BasisPoints {
         BasisPoints::new(value).unwrap()
+    }
+
+    /// A signed reading keeps either sign, stores a negative zero as zero, and refuses what is not finite with the value.
+    #[test]
+    fn test_a_signed_reading_keeps_its_sign_and_refuses_what_is_not_finite() {
+        assert_eq!(
+            SignedBasisPoints::new(-12.5).map(SignedBasisPoints::value),
+            Ok(-12.5)
+        );
+        assert_eq!(
+            SignedBasisPoints::new(-0.0).unwrap().value().to_bits(),
+            0.0f64.to_bits()
+        );
+        for value in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                SignedBasisPoints::new(value),
+                Err(SignedBasisPointsRefusal { value })
+            );
+        }
+        assert!(SignedBasisPoints::new(f64::NAN).unwrap_err().value.is_nan());
+        assert_eq!(SignedBasisPoints::new(-3.0).unwrap().to_string(), "-3bp");
     }
 
     #[test]

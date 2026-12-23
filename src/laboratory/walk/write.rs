@@ -21,12 +21,12 @@ use strum::IntoEnumIterator;
 
 use crate::common::book::Side;
 use crate::common::cost::FillBound;
+use crate::common::cost::SignedBasisPoints;
 use crate::common::fold::event::EventNumber;
 use crate::common::fold::read::{Feature, Read};
 use crate::common::laboratory::entry::{ExitUnread, Resting, RestingLabels, UnknownCause};
 use crate::common::laboratory::forward::{
-    AtHorizon, CloseMismatch, CloseQuote, ExitCauseKind, Forward, IndexAtRead, Labeled,
-    SignedBasisPoints, close_label,
+    AtHorizon, CloseMismatch, CloseQuote, ExitCauseKind, Forward, IndexAtRead, Labeled, close_label,
 };
 use crate::common::laboratory::sample::Inclusion;
 use crate::common::market::quote_bars::StandingQuote;
@@ -506,7 +506,7 @@ impl<W: Write + Send> Batched<HorizonRow, W> {
                     Some(label.raw().value()),
                     label.index().ok().map(SignedBasisPoints::value),
                     label.net().ok().map(SignedBasisPoints::value),
-                    Some(label.spread()),
+                    Some(label.spread().value()),
                     Some(ExitCauseKind::from(at_horizon.cause()).into()),
                 ),
                 Err(ExitUnread::PastLastRead) => (None, None, None, None, None, None, None),

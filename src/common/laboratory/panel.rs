@@ -7,9 +7,10 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::common::cost::SignedBasisPoints;
 use crate::common::fold::event::EventNumber;
 use crate::common::laboratory::entry::Touch;
-use crate::common::laboratory::forward::{ExitCauseKind, IndexUnquoted, SignedBasisPoints};
+use crate::common::laboratory::forward::{ExitCauseKind, IndexUnquoted};
 use crate::common::market::Symbol;
 
 /// Whether a design writes the panel beside its sample, every traded member read at each instant of a clock.
