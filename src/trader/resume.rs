@@ -169,6 +169,7 @@ pub fn carried(
             | Observation::ReadsTallied(_)
             | Observation::HorizonsHeld(_)
             | Observation::DriftRead(_)
+            | Observation::DriftFollowed(_)
             | Observation::SessionClosed(_)
             | Observation::EquityObserved(_)
             | Observation::CapitalFlowsRead(_)

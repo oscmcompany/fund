@@ -13,7 +13,7 @@ use crate::common::capital::{CapitalFlowsRead, EquityObserved, LedgerFolded, Led
 use crate::common::cost::lineage::CostModelFollowed;
 use crate::common::cost::refit::{CostModelRefitRefused, CostModelRefitted};
 use crate::common::couplings::CouplingsFitted;
-use crate::common::drift::DriftRead;
+use crate::common::drift::{DriftFollowed, DriftRead};
 use crate::common::fold::arrival::{ArrivalBounds, ArrivalLag};
 use crate::common::guard::{OrderGuarded, TradabilityRead, TradabilityUnread};
 use crate::common::heal::{
@@ -303,6 +303,7 @@ pub enum Observation {
     ViabilityTallied(ViabilityTally),
     MarkoutRead(MarkoutRead),
     DriftRead(DriftRead),
+    DriftFollowed(Box<DriftFollowed>),
     SessionClosed(SessionClosed),
     EquityObserved(EquityObserved),
     CapitalFlowsRead(CapitalFlowsRead),
@@ -465,6 +466,7 @@ pub fn pause_window_start<'a>(
             | Observation::ViabilityTallied(_)
             | Observation::MarkoutRead(_)
             | Observation::DriftRead(_)
+            | Observation::DriftFollowed(_)
             | Observation::SessionClosed(_)
             | Observation::EquityObserved(_)
             | Observation::CapitalFlowsRead(_)

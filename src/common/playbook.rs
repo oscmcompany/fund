@@ -19,7 +19,7 @@ use crate::common::fold::timing::{ForecastTiming, Horizon, ReadDelay};
 use crate::common::journal::RunId;
 use crate::common::learning::boosting::ensemble::Booster;
 use crate::common::learning::registry::{
-    Digest, Manifest, Model, ModelName, ModelPin, TrainedUnder, TrainingRefusal,
+    Digest, Manifest, Model, ModelKey, ModelName, ModelPin, TrainedUnder, TrainingRefusal,
 };
 use crate::common::learning::ridge::Ridge;
 use crate::common::market::state::MarketState;
@@ -72,7 +72,7 @@ pub struct ForecastChoice {
     model: ModelName,
     scorer: ScorerKind,
     calibration_slope: CalibrationSlope,
-    horizon: Horizon,
+    horizon_seconds: NonZeroU32,
     read_delay: ReadDelay,
     halt_rule: HaltRule,
     market_universe_size: MarketUniverseSize,
@@ -485,6 +485,27 @@ impl Playbook {
             .collect()
     }
 
+    /// The distinct pinned model, horizon, and calibration slope tuples read by forecast entries, ignoring unused pins.
+    pub fn forecast_specifications(&self) -> BTreeSet<(ModelKey, NonZeroU32, CalibrationSlope)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.choice {
+                Choice::Forecast(forecast) => self
+                    .models
+                    .iter()
+                    .find(|pin| pin.key().name() == &forecast.model)
+                    .map(|pin| {
+                        (
+                            pin.key().clone(),
+                            forecast.horizon_seconds,
+                            forecast.calibration_slope,
+                        )
+                    }),
+                Choice::Flat | Choice::Noise { .. } => None,
+            })
+            .collect()
+    }
+
     /// How the playbook names the cost model every decision under it is priced with.
     pub fn cost(&self) -> &CostRule {
         &self.cost
@@ -511,7 +532,7 @@ impl Playbook {
             .filter_map(|entry| match &entry.choice {
                 Choice::Forecast(forecast) => Some((
                     forecast.read_delay,
-                    forecast.horizon,
+                    Horizon::After(forecast.horizon_seconds),
                     forecast.halt_rule,
                     forecast.market_universe_size,
                 )),
@@ -603,7 +624,7 @@ impl Playbook {
                                     })?;
                             Chosen::Forecast(Box::new(Forecasting::new(
                                 model,
-                                forecast.horizon,
+                                Horizon::After(forecast.horizon_seconds),
                                 forecast.sizing,
                             )))
                         }
@@ -670,7 +691,7 @@ impl TryFrom<EntryFields> for Entry {
                     scorer,
                     calibration_slope: CalibrationSlope::new(calibration_slope)
                         .map_err(|refusal| PlaybookRefusal::InvalidSlope { from, refusal })?,
-                    horizon: Horizon::After(horizon_seconds),
+                    horizon_seconds,
                     read_delay: ReadDelay::from_milliseconds(read_delay_milliseconds),
                     halt_rule,
                     market_universe_size: MarketUniverseSize::new(market_universe_size),
@@ -826,6 +847,10 @@ pub struct PlaybookRead {
 impl PlaybookRead {
     pub fn new(contents: String) -> Self {
         Self { contents }
+    }
+
+    pub fn contents(&self) -> &str {
+        &self.contents
     }
 }
 
@@ -1893,6 +1918,106 @@ note = "Exercise the afternoon on paper"
             playbook
                 .play(&universe(), &BTreeMap::new(), Some(Paper::attested()))
                 .is_ok()
+        );
+    }
+
+    /// Forecast specifications return the distinct `(model, horizon_seconds, calibration_slope)` tuples read by
+    /// forecast entries, preserving version numbers != 1, omitting unused pins on flat/noise/mixed playbooks, and
+    /// separating entries that differ in model, horizon, or calibration slope.
+    #[test]
+    fn test_forecast_specifications_lists_only_pinned_specs_read_by_forecast_entries() {
+        assert!(
+            Playbook::parse(TWO_ENTRIES)
+                .unwrap()
+                .forecast_specifications()
+                .is_empty()
+        );
+        // Unused pins on flat or noise playbooks are ignored.
+        let noise_with_unused_pin = format!("{TWO_ENTRIES}{}", pin("unused_model"));
+        assert!(
+            Playbook::parse(&noise_with_unused_pin)
+                .unwrap()
+                .forecast_specifications()
+                .is_empty()
+        );
+        // Mixed flat + forecast playbook with pinned version != 1 and an unused pin.
+        let version_three_pin = pin("short_ridge").replace("version = 1", "version = 3");
+        let mixed = format!(
+            "{}{}{}",
+            written(&[
+                ("09:30", "12:00", r#"{ kind = "flat" }"#),
+                ("12:00", "16:00", FORECAST),
+            ]),
+            version_three_pin,
+            pin("unused_model"),
+        );
+        let short_v3 = ModelKey::new(
+            ModelName::new("short_ridge").unwrap(),
+            NonZeroU32::new(3).unwrap(),
+        );
+        let slope_half = CalibrationSlope::new(0.5).unwrap();
+        let horizon_120 = NonZeroU32::new(120).unwrap();
+        assert_eq!(
+            Playbook::parse(&mixed).unwrap().forecast_specifications(),
+            BTreeSet::from([(short_v3, horizon_120, slope_half)])
+        );
+        // Same model with a different calibration slope or horizon yields distinct specifications.
+        let recalibrated = FORECAST.replace("calibration_slope = 0.5", "calibration_slope = 0.75");
+        let two_slopes = format!(
+            "{}{}",
+            written(&[
+                ("09:30", "12:00", FORECAST),
+                ("12:00", "16:00", &recalibrated)
+            ]),
+            pin("short_ridge"),
+        );
+        let short_v1 = ModelKey::new(ModelName::new("short_ridge").unwrap(), NonZeroU32::MIN);
+        assert_eq!(
+            Playbook::parse(&two_slopes)
+                .unwrap()
+                .forecast_specifications(),
+            BTreeSet::from([
+                (short_v1.clone(), horizon_120, slope_half),
+                (
+                    short_v1.clone(),
+                    horizon_120,
+                    CalibrationSlope::new(0.75).unwrap(),
+                ),
+            ])
+        );
+        let different_horizon = FORECAST.replace("horizon_seconds = 120", "horizon_seconds = 300");
+        let two_horizons = format!(
+            "{}{}",
+            written(&[
+                ("09:30", "12:00", FORECAST),
+                ("12:00", "16:00", &different_horizon),
+            ]),
+            pin("short_ridge"),
+        );
+        assert_eq!(
+            Playbook::parse(&two_horizons)
+                .unwrap()
+                .forecast_specifications(),
+            BTreeSet::from([
+                (short_v1.clone(), horizon_120, slope_half),
+                (short_v1.clone(), NonZeroU32::new(300).unwrap(), slope_half),
+            ])
+        );
+        // Two distinct models.
+        let long = r#"{ kind = "forecast", model = "long_ridge", scorer = "ridge", calibration_slope = 0.5, horizon_seconds = 900, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }"#;
+        let both = format!(
+            "{}{}{}",
+            written(&[("09:30", "12:00", FORECAST), ("12:00", "16:00", long)]),
+            pin("short_ridge"),
+            pin("long_ridge"),
+        );
+        let long_v1 = ModelKey::new(ModelName::new("long_ridge").unwrap(), NonZeroU32::MIN);
+        assert_eq!(
+            Playbook::parse(&both).unwrap().forecast_specifications(),
+            BTreeSet::from([
+                (long_v1, NonZeroU32::new(900).unwrap(), slope_half),
+                (short_v1, horizon_120, slope_half),
+            ])
         );
     }
 

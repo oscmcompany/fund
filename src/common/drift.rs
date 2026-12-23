@@ -1,22 +1,29 @@
-//! What a forecast said at each read and how far it moved past its own read-to-read noise, and each session's drift
-//! read: its entries' edge and priced cost against what they marked out at, read from the session's journal.
-//! Drift is descriptive: it is read across sessions and feeds no decision.
+//! What a forecast said at each read, each session's drift read against its markouts, and the boot fold of prior
+//! sessions' drift for a forecast specification; drift is descriptive and gates nothing yet.
 
-use std::collections::BTreeMap;
+mod follow;
+mod model;
+mod ratio;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+pub use follow::{DriftFollowReading, DriftFollowed, DriftFollower, DriftSkipped};
+pub use model::{DriftKey, DriftModel, DriftUnkeyed, MultipleModels, MultipleModelsRefusal};
+pub use ratio::{DriftRatio, DriftReading, DriftUnread, DriftVerdict, drift_ratio};
 
 use crate::common::book::{Cash, Side};
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::Expected;
 use crate::common::cost::model::PricedCost;
 use crate::common::cost::refit::realized;
-use crate::common::journal::SinceSchema;
-use crate::common::journal::{self, Observation, ReadLine};
+use crate::common::journal::{self, Observation, ReadLine, RunId, SinceSchema};
 use crate::common::market::{MAXIMUM_PRICE_TICKS, Price, Shares};
 use crate::common::monoid::Monoid;
 use crate::common::order::{ClientOrderId, EntrySpread, FillId, Marked};
+use crate::common::playbook::Playbook;
 use crate::common::time::SessionDate;
 use crate::common::viability::{Coverage, ViabilityRead, per_share_times};
 
@@ -187,26 +194,62 @@ impl Monoid for DriftTally {
     }
 
     fn combine(self, other: Self) -> Self {
-        let sum = |left: Cash, right: Cash| Cash::from_units(left.units() + right.units());
         Self {
             marked: self.marked.saturating_add(other.marked),
             unmarked: self.unmarked.combine(other.unmarked),
-            edge: sum(self.edge, other.edge),
-            priced: sum(self.priced, other.priced),
-            markout: sum(self.markout, other.markout),
+            edge: self.edge.combine(other.edge),
+            priced: self.priced.combine(other.priced),
+            markout: self.markout.combine(other.markout),
         }
     }
 }
 
-/// The squared distance between two amounts, in millionths squared.
-fn squared(left: PerShare, right: PerShare) -> u128 {
-    let distance = (i128::from(left.millionths()) - i128::from(right.millionths())).unsigned_abs();
-    distance * distance
-}
-
 impl DriftTally {
+    pub fn marked(&self) -> u64 {
+        self.marked
+    }
+
+    pub fn unmarked(&self) -> Unmarked {
+        self.unmarked
+    }
+
+    pub fn edge(&self) -> Cash {
+        self.edge
+    }
+
+    pub fn priced(&self) -> Cash {
+        self.priced
+    }
+
+    pub fn markout(&self) -> Cash {
+        self.markout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        marked: u64,
+        unmarked: Unmarked,
+        edge: Cash,
+        priced: Cash,
+        markout: Cash,
+    ) -> Self {
+        Self {
+            marked,
+            unmarked,
+            edge,
+            priced,
+            markout,
+        }
+    }
+
     /// One entry fill of `shares` on `side` at `price` under `priced`, marked out at `marked`.
-    fn of(priced: Priced, side: Side, shares: Shares, price: Price, marked: Marked) -> Self {
+    pub(crate) fn of_fill(
+        priced: Priced,
+        side: Side,
+        shares: Shares,
+        price: Price,
+        marked: Marked,
+    ) -> Self {
         let unmarked = |unmarked: Unmarked| Self {
             unmarked,
             ..Self::default()
@@ -252,6 +295,12 @@ impl DriftTally {
     }
 }
 
+/// The squared distance between two amounts, in millionths squared.
+fn squared(left: PerShare, right: PerShare) -> u128 {
+    let distance = (i128::from(left.millionths()) - i128::from(right.millionths())).unsigned_abs();
+    distance * distance
+}
+
 /// How many decisions a viability reading admitted, or the instant a resumed run's tally starts from, which leaves the
 /// session's count unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,31 +330,133 @@ impl Valued {
     }
 }
 
-/// One session's drift read, journaled at its close: its entries' tally, and its last viability reading's valuation,
-/// `None` when no reading was journaled; decay is read across sessions and never gated on.
+/// One session's drift read, journaled at its close: its forecast specification attributed from each trading run's
+/// `playbook_read`, its entries' tally, and its last viability reading's valuation, `None` when none was journaled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftRead {
     session: SessionDate,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    model: SinceSchema<DriftModel>,
     tally: DriftTally,
     valued: Option<Valued>,
     /// Lines the read could not parse or type, so a partial journal never reads as a whole one.
     unread: u64,
 }
 
-/// The drift read of `session` from its journal `lines`: an order journaled with the admission that licensed it is
-/// that admission's entry, and each of its fills is read at its markout, a markout read or missed by a run that resumed
-/// the session standing over one an earlier run ended unread.
+impl DriftRead {
+    pub fn session(&self) -> SessionDate {
+        self.session
+    }
+
+    pub fn model(&self) -> &SinceSchema<DriftModel> {
+        &self.model
+    }
+
+    pub fn tally(&self) -> &DriftTally {
+        &self.tally
+    }
+
+    pub fn unread(&self) -> u64 {
+        self.unread
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        session: SessionDate,
+        model: SinceSchema<DriftModel>,
+        tally: DriftTally,
+        valued: Option<Valued>,
+        unread: u64,
+    ) -> Self {
+        Self {
+            session,
+            model,
+            tally,
+            valued,
+            unread,
+        }
+    }
+}
+
+/// What a run's journaled `playbook_read` parsed into.
+enum RunPlaybook {
+    Parsed(BTreeSet<DriftKey>),
+    Unreadable,
+}
+
+/// Attributes a session's `DriftModel` from the `playbook_read` records of runs whose admitted entries filled, falling
+/// back to all runs that journaled a `playbook_read` when no admitted entry filled.
+fn attribute_model(
+    filled_runs: &BTreeSet<RunId>,
+    run_playbooks: &BTreeMap<RunId, RunPlaybook>,
+) -> DriftModel {
+    if !filled_runs.is_empty() {
+        let mut keys = BTreeSet::new();
+        let mut unreadable = false;
+        for run_id in filled_runs {
+            match run_playbooks.get(run_id) {
+                None => {
+                    return DriftModel::Unkeyed {
+                        unkeyed: DriftUnkeyed::PlaybookAbsent,
+                    };
+                }
+                Some(RunPlaybook::Unreadable) => unreadable = true,
+                Some(RunPlaybook::Parsed(run_keys)) => keys.extend(run_keys.iter().cloned()),
+            }
+        }
+        if unreadable {
+            return DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::PlaybookUnreadable,
+            };
+        }
+        return DriftModel::of(keys);
+    }
+    if run_playbooks.is_empty() {
+        return DriftModel::Unkeyed {
+            unkeyed: DriftUnkeyed::PlaybookAbsent,
+        };
+    }
+    let mut keys = BTreeSet::new();
+    for parsed in run_playbooks.values() {
+        match parsed {
+            RunPlaybook::Unreadable => {
+                return DriftModel::Unkeyed {
+                    unkeyed: DriftUnkeyed::PlaybookUnreadable,
+                };
+            }
+            RunPlaybook::Parsed(run_keys) => keys.extend(run_keys.iter().cloned()),
+        }
+    }
+    DriftModel::of(keys)
+}
+
+/// The drift read of `session` from its journal `lines`: an order journaled with the admission that licensed it is that
+/// admission's entry, each of its fills is read at its markout (a markout read or missed by a run that resumed the
+/// session standing over one an earlier run ended unread), and the session's forecast specification is attributed from
+/// the `playbook_read` records of the runs whose admitted entries filled.
 pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
-    let mut entries: BTreeMap<ClientOrderId, (Side, Priced)> = BTreeMap::new();
+    let mut run_playbooks: BTreeMap<RunId, RunPlaybook> = BTreeMap::new();
+    let mut entries: BTreeMap<ClientOrderId, (RunId, Side, Priced)> = BTreeMap::new();
     let mut fills: BTreeMap<FillId, (Side, Priced, Shares, Price)> = BTreeMap::new();
+    let mut filled_runs: BTreeSet<RunId> = BTreeSet::new();
     let mut markouts: BTreeMap<FillId, Marked> = BTreeMap::new();
     let mut tally = DriftTally::empty();
     let mut valued: Option<Valued> = None;
-    let unread = journal::observations(lines, |_, observation| match observation {
+    let unread = journal::observations(lines, |line, observation| match observation {
+        Observation::PlaybookRead(playbook_read) => {
+            let parsed = match Playbook::parse(playbook_read.contents()) {
+                Ok(playbook) => RunPlaybook::Parsed(DriftKey::of_playbook(&playbook)),
+                Err(_) => RunPlaybook::Unreadable,
+            };
+            run_playbooks.insert(line.run_id(), parsed);
+        }
         Observation::OrderSubmitted(submitted) => match submitted.entry_spread() {
             SinceSchema::Recorded(EntrySpread::Admitted(entry)) => match entry.priced() {
                 SinceSchema::Recorded(priced) => {
-                    entries.insert(submitted.client_order_id(), (submitted.side(), priced));
+                    entries.insert(
+                        submitted.client_order_id(),
+                        (line.run_id(), submitted.side(), priced),
+                    );
                 }
                 SinceSchema::Predated => {}
             },
@@ -318,9 +469,10 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
             | SinceSchema::Predated => {}
         },
         Observation::OrderFilled(filled) => {
-            if let Some(&(side, priced)) = entries.get(&filled.client_order_id()) {
+            if let Some(&(order_run, side, priced)) = entries.get(&filled.client_order_id()) {
                 let entry = (side, priced, filled.shares(), filled.price());
                 fills.insert(filled.fill_id().clone(), entry);
+                filled_runs.insert(order_run);
             }
         }
         Observation::MarkoutRead(markout) => {
@@ -364,7 +516,6 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         | Observation::ArrivalLagRead(_)
         | Observation::BarBuilt(_)
         | Observation::MinuteAbandoned(_)
-        | Observation::PlaybookRead(_)
         | Observation::PlaybookUploaded(_)
         | Observation::ModelUploaded(_)
         | Observation::CostModelUploaded(_)
@@ -377,6 +528,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         | Observation::HorizonsHeld(_)
         | Observation::ViabilityTallied(_)
         | Observation::DriftRead(_)
+        | Observation::DriftFollowed(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)
         | Observation::LedgerFolded(_)
@@ -391,7 +543,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
     for (fill, (side, priced, shares, price)) in fills {
         match markouts.get(&fill) {
             Some(marked) => {
-                tally = tally.combine(DriftTally::of(priced, side, shares, price, *marked));
+                tally = tally.combine(DriftTally::of_fill(priced, side, shares, price, *marked));
             }
             None => unmarked += 1,
         }
@@ -406,6 +558,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
     let unread = u64::try_from(unread.len()).unwrap_or(u64::MAX);
     DriftRead {
         session,
+        model: SinceSchema::Recorded(attribute_model(&filled_runs, &run_playbooks)),
         tally: tally.combine(unjournaled),
         valued,
         unread,
@@ -432,15 +585,17 @@ pub(crate) fn priced_fixture(edge: i64, point: i64, floor: i64) -> Priced {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU32, NonZeroU64};
 
     use proptest::prelude::*;
     use uuid::Uuid;
 
     use super::*;
     use crate::common::book::{Book, Fill, ValuationRefusal};
+    use crate::common::decision::CalibrationSlope;
     use crate::common::fold::event::EventNumber;
     use crate::common::journal::{Record, RunId, read, read_one};
+    use crate::common::learning::registry::{ModelKey, ModelName};
     use crate::common::market::quote_bars::StandingQuote;
     use crate::common::market::state::LastQuote;
     use crate::common::market::{DollarVolume, Symbol};
@@ -449,6 +604,7 @@ mod tests {
         AdmittedEntry, DecisionQuote, MarkoutHorizon, MarkoutRead, OrderFilled, OrderRequest,
         OrderSubmitted, Pricing,
     };
+    use crate::common::playbook::PlaybookRead;
     use crate::common::risk::{DecideLatency, DecisionTrigger, TargetDecided};
     use crate::common::solver::Solver;
     use crate::common::standing::SessionEnding;
@@ -496,6 +652,67 @@ mod tests {
             crate::common::market::quote_bars::Spread::from_ticks(20_000),
             priced(edge, point, floor),
         ))
+    }
+
+    fn forecast_playbook(
+        name: &str,
+        version: u32,
+        horizon_seconds: u32,
+        slope: f64,
+    ) -> Observation {
+        let digest = "a".repeat(64);
+        let toml = format!(
+            r#"roll_off_minutes = 5
+
+[[entries]]
+from = "09:30"
+until = "16:00"
+strategy = {{ kind = "forecast", model = "{name}", scorer = "ridge", calibration_slope = {slope}, horizon_seconds = {horizon_seconds}, read_delay_milliseconds = 1000, halt_rule = "conditions_unresumed_pause_milliseconds=60000", market_universe_size = 500, notional_dollars = 500, depth_cap = "displayed" }}
+note = "test"
+
+[cost]
+name = "spread_deciles"
+version = 1
+sha256 = "{digest}"
+
+[[models]]
+name = "{name}"
+version = {version}
+manifest_sha256 = "{digest}"
+"#
+        );
+        Observation::PlaybookRead(PlaybookRead::new(toml))
+    }
+
+    fn flat_playbook() -> Observation {
+        let digest = "a".repeat(64);
+        let toml = format!(
+            r#"roll_off_minutes = 5
+
+[[entries]]
+from = "09:30"
+until = "16:00"
+strategy = {{ kind = "flat" }}
+note = "wind down"
+
+[cost]
+name = "spread_deciles"
+version = 1
+sha256 = "{digest}"
+"#
+        );
+        Observation::PlaybookRead(PlaybookRead::new(toml))
+    }
+
+    fn drift_key(name: &str, version: u32, horizon: u32, slope: f64) -> DriftKey {
+        DriftKey::new(
+            ModelKey::new(
+                ModelName::new(name).unwrap(),
+                NonZeroU32::new(version).unwrap(),
+            ),
+            NonZeroU32::new(horizon).unwrap(),
+            CalibrationSlope::new(slope).unwrap(),
+        )
     }
 
     /// A read decision on `raw` journaling `forecast`, wanting nothing and refused, which drift does not read.
@@ -720,11 +937,31 @@ mod tests {
         }
     }
 
-    /// An order journaled with the admission that licensed it is that admission's entry: a buy of AAA filled at 50.01
-    /// and marked at a 50.025 mid reads 0.015 a share on ten shares against a 0.015 edge and a 0.005 exit, and its
-    /// other fills are unmarked by cause. BBB's unpriced sell is no entry, nor is the reducing sell closing a held AAA
-    /// long, though an admitted sell forecast for AAA was journaled before it and the sell was handed an admission, nor
-    /// CCC's, admitted before admissions journaled their terms. The valuation is the last viability reading's.
+    /// A predated `drift_read` JSON record without `model` decodes as `SinceSchema::Predated` and omits `model` when
+    /// re-serialized (`skip_serializing_if`).
+    #[test]
+    fn test_a_predated_drift_read_decodes_and_reserializes_without_model() {
+        let predated_json = serde_json::json!({
+            "session": "2026-10-05",
+            "tally": {
+                "marked": 2,
+                "unmarked": {"missed": 0, "ended": 0, "unquoted": 0, "unrealized": 0, "unjournaled": 0},
+                "edge": "2000000000000",
+                "priced": "500000000000",
+                "markout": "1500000000000"
+            },
+            "valued": null,
+            "unread": 0
+        });
+        let decoded: DriftRead = serde_json::from_value(predated_json.clone()).unwrap();
+        assert_eq!(decoded.model(), &SinceSchema::Predated);
+        let rewritten = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(rewritten, predated_json);
+        assert!(rewritten.get("model").is_none());
+    }
+
+    /// An order journaled with the admission that licensed it is that admission's entry, and its forecast
+    /// specification is attributed from its run's `playbook_read`.
     #[test]
     fn test_a_session_reads_its_entries_by_the_admission_journaled_on_each_order() {
         let first = run(1);
@@ -742,6 +979,7 @@ mod tests {
             quote: touch(50_020_000, 50_030_000),
         };
         let lines = lines(vec![
+            (first, forecast_playbook("short_ridge", 1, 900, 0.5)),
             (
                 first,
                 submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
@@ -815,10 +1053,14 @@ mod tests {
             (run(2), viability(9_000, 3, Coverage::Session)),
         ]);
         let ten = 10 * 1_000_000;
+        let units = 15_000 * ten;
         assert_eq!(
             drift(day(), &lines),
             DriftRead {
                 session: day(),
+                model: SinceSchema::Recorded(DriftModel::Keyed {
+                    key: drift_key("short_ridge", 1, 900, 0.5),
+                }),
                 tally: DriftTally {
                     marked: 1,
                     unmarked: Unmarked {
@@ -828,9 +1070,9 @@ mod tests {
                         unrealized: 0,
                         unjournaled: 1,
                     },
-                    edge: Cash::from_units(15_000 * ten),
+                    edge: Cash::from_units(units),
                     priced: Cash::from_units(5_000 * ten),
-                    markout: Cash::from_units(15_000 * ten),
+                    markout: Cash::from_units(units),
                 },
                 valued: Some(Valued {
                     net: Some(Cash::from_units(9_000)),
@@ -838,6 +1080,125 @@ mod tests {
                 }),
                 unread: 0,
             }
+        );
+    }
+
+    /// Intraday playbook switches attribute strictly from the runs that actually filled admitted entries: a flat
+    /// afternoon wind-down preserves the morning forecast key, switching to a second forecast model that also fills
+    /// records `MultipleModels`, and absent or unreadable playbooks record their own unkeyed causes.
+    #[test]
+    fn test_intraday_playbook_changes_attribute_from_journaled_playbooks() {
+        let (first, second) = (run(1), run(2));
+        let flat = Book::default();
+        let horizon = Marked::Read {
+            quote: touch(50_020_000, 50_030_000),
+        };
+        let fill_one = filled(first, 0, "f1", 10, 50_010_000);
+        let fill_two = filled(second, 0, "f2", 10, 50_010_000);
+
+        // Run 1 trades short_ridge v1; Run 2 winds down under Flat (no admitted entry fills) -> stays keyed to v1.
+        let wind_down = lines(vec![
+            (first, forecast_playbook("short_ridge", 1, 900, 0.5)),
+            (
+                first,
+                submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_one.clone())),
+            (first, marked(&fill_one, horizon)),
+            (second, flat_playbook()),
+            (
+                second,
+                submitted(second, 0, &holding("AAA"), "AAA", 0, EntrySpread::Reducing),
+            ),
+        ]);
+        assert_eq!(
+            drift(day(), &wind_down).model(),
+            &SinceSchema::Recorded(DriftModel::Keyed {
+                key: drift_key("short_ridge", 1, 900, 0.5),
+            })
+        );
+
+        // Run 1 trades short_ridge v1 and fills; Run 2 switches to short_ridge v2 and also fills -> MultipleModels.
+        let switched = lines(vec![
+            (first, forecast_playbook("short_ridge", 1, 900, 0.5)),
+            (
+                first,
+                submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_one.clone())),
+            (first, marked(&fill_one, horizon)),
+            (second, forecast_playbook("short_ridge", 2, 900, 0.5)),
+            (
+                second,
+                submitted(second, 0, &flat, "BBB", 10, admitted(15_000, 5_000, 2_000)),
+            ),
+            (second, Observation::OrderFilled(fill_two.clone())),
+            (second, marked(&fill_two, horizon)),
+        ]);
+        assert_eq!(
+            drift(day(), &switched).model(),
+            &SinceSchema::Recorded(DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::MultipleModels {
+                    models: MultipleModels::new(BTreeSet::from([
+                        drift_key("short_ridge", 1, 900, 0.5),
+                        drift_key("short_ridge", 2, 900, 0.5),
+                    ]))
+                    .unwrap(),
+                },
+            })
+        );
+
+        // Run 1 trades short_ridge v1 with fills; Run 2 has v2 but zero fills -> attributed strictly to v1.
+        let unused_second = lines(vec![
+            (first, forecast_playbook("short_ridge", 1, 900, 0.5)),
+            (
+                first,
+                submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_one.clone())),
+            (first, marked(&fill_one, horizon)),
+            (second, forecast_playbook("short_ridge", 2, 900, 0.5)),
+        ]);
+        assert_eq!(
+            drift(day(), &unused_second).model(),
+            &SinceSchema::Recorded(DriftModel::Keyed {
+                key: drift_key("short_ridge", 1, 900, 0.5),
+            })
+        );
+
+        // Fills from a run with no PlaybookRead -> PlaybookAbsent.
+        let absent = lines(vec![
+            (
+                first,
+                submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_one.clone())),
+            (first, marked(&fill_one, horizon)),
+        ]);
+        assert_eq!(
+            drift(day(), &absent).model(),
+            &SinceSchema::Recorded(DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::PlaybookAbsent,
+            })
+        );
+
+        // Unreadable PlaybookRead -> PlaybookUnreadable.
+        let unreadable = lines(vec![
+            (
+                first,
+                Observation::PlaybookRead(PlaybookRead::new("not valid toml {{{".to_string())),
+            ),
+            (
+                first,
+                submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_one)),
+        ]);
+        assert_eq!(
+            drift(day(), &unreadable).model(),
+            &SinceSchema::Recorded(DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::PlaybookUnreadable,
+            })
         );
     }
 
@@ -858,6 +1219,7 @@ mod tests {
         };
         let drifted = |markouts: Vec<(RunId, Observation)>| {
             let mut observations = vec![
+                (first, flat_playbook()),
                 (
                     first,
                     submitted(first, 0, &flat, "AAA", 10, admitted(15_000, 5_000, 2_000)),
@@ -894,7 +1256,13 @@ mod tests {
     #[test]
     fn test_a_resumed_reading_leaves_the_admitted_count_unread() {
         let resumed = Coverage::ResumedAt(at("14:30:00"));
-        let read = drift(day(), &lines(vec![(run(1), viability(9_000, 3, resumed))]));
+        let read = drift(
+            day(),
+            &lines(vec![
+                (run(1), flat_playbook()),
+                (run(1), viability(9_000, 3, resumed)),
+            ]),
+        );
         assert_eq!(
             read.valued,
             Some(Valued {
@@ -908,21 +1276,32 @@ mod tests {
         );
     }
 
-    /// A session with no viability reading reads no valuation rather than zero admissions, and an empty tally.
+    /// A session with no journal lines reads `PlaybookAbsent`, no valuation, and an empty tally; one with a flat
+    /// playbook reads `Unforecast`.
     #[test]
     fn test_a_session_with_no_reading_reads_no_valuation() {
-        let read = drift(day(), &[]);
+        let empty = drift(day(), &[]);
         assert_eq!(
-            read,
+            empty,
             DriftRead {
                 session: day(),
+                model: SinceSchema::Recorded(DriftModel::Unkeyed {
+                    unkeyed: DriftUnkeyed::PlaybookAbsent,
+                }),
                 tally: DriftTally::empty(),
                 valued: None,
                 unread: 0,
             }
         );
+        let flat = drift(day(), &lines(vec![(run(1), flat_playbook())]));
         assert_eq!(
-            serde_json::to_value(Observation::DriftRead(read)).unwrap()["payload"]["valued"],
+            flat.model(),
+            &SinceSchema::Recorded(DriftModel::Unkeyed {
+                unkeyed: DriftUnkeyed::Unforecast,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Observation::DriftRead(empty)).unwrap()["payload"]["valued"],
             serde_json::Value::Null
         );
     }
@@ -1055,34 +1434,122 @@ mod tests {
         assert_eq!(unfollowed_total, 4);
     }
 
-    /// The `drift` view's fixture is these reads as journaled: a session's earlier and later reads and the next
-    /// session's resumed one, so the view is tested against the payload the trader writes.
+    /// The `drift` view's fixture is these reads as journaled: a session's earlier and later reads, an unforecast
+    /// resumed session, and a three-fill session, so the view is tested against the payload the trader writes.
     #[test]
     fn test_the_view_fixture_is_the_journaled_payload() {
         let first = run(1);
         let flat = Book::default();
         let entry = filled(first, 0, "entry", 100, 50_010_000);
+        let missed = filled(first, 0, "missed", 5, 50_012_000);
+        let ended = filled(first, 0, "ended", 5, 50_012_000);
+        let one_sided = filled(first, 0, "one_sided", 5, 50_012_000);
         let unjournaled = filled(first, 0, "unjournaled", 5, 50_012_000);
         let horizon = Marked::Read {
             quote: touch(50_020_000, 50_030_000),
         };
         let entered = vec![
+            (first, forecast_playbook("short_ridge", 1, 900, 0.5)),
             (
                 first,
                 submitted(first, 0, &flat, "AAA", 100, admitted(20_000, 5_000, 2_000)),
             ),
             (first, Observation::OrderFilled(entry.clone())),
             (first, marked(&entry, horizon)),
+            (first, Observation::OrderFilled(missed.clone())),
+            (
+                first,
+                marked(
+                    &missed,
+                    Marked::Missed {
+                        folded_through: at("14:02:00"),
+                    },
+                ),
+            ),
+            (first, Observation::OrderFilled(ended.clone())),
+            (
+                first,
+                marked(
+                    &ended,
+                    Marked::Ended {
+                        ended_at: at("14:00:30"),
+                        ending: SessionEnding::StoppedTrading,
+                    },
+                ),
+            ),
+            (first, Observation::OrderFilled(one_sided.clone())),
+            (
+                first,
+                marked(
+                    &one_sided,
+                    Marked::Read {
+                        quote: DecisionQuote::OneSided {
+                            quoted_at: at("14:01:00"),
+                        },
+                    },
+                ),
+            ),
             (first, Observation::OrderFilled(unjournaled)),
         ];
         let mut later = entered.clone();
         later.push((first, viability(3_000_000_000_000, 4, Coverage::Session)));
         let mut lines_later = lines(later);
         lines_later.push(read_one(99, "not a journal line"));
-        let resumed = vec![(
-            first,
-            viability(-1_000_000_000_000, 2, Coverage::ResumedAt(at("15:00:00"))),
-        )];
+        let resumed = vec![
+            (first, flat_playbook()),
+            (
+                first,
+                viability(-1_000_000_000_000, 2, Coverage::ResumedAt(at("15:00:00"))),
+            ),
+        ];
+        let fill_one = filled(first, 0, "m1", 10, 50_000_000);
+        let fill_two = filled(first, 1, "m2", 20, 50_000_000);
+        let fill_three = filled(first, 2, "m3", 10, 50_000_000);
+        let three_fills = vec![
+            (first, forecast_playbook("short_ridge", 1, 900, 0.5)),
+            (
+                first,
+                submitted(first, 0, &flat, "AAA", 10, admitted(20_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_one.clone())),
+            (
+                first,
+                marked(
+                    &fill_one,
+                    Marked::Read {
+                        quote: touch(50_005_000, 50_015_000),
+                    },
+                ),
+            ),
+            (
+                first,
+                submitted(first, 1, &flat, "BBB", 20, admitted(15_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_two.clone())),
+            (
+                first,
+                marked(
+                    &fill_two,
+                    Marked::Read {
+                        quote: touch(50_000_000, 50_010_000),
+                    },
+                ),
+            ),
+            (
+                first,
+                submitted(first, 2, &flat, "CCC", 10, admitted(50_000, 5_000, 2_000)),
+            ),
+            (first, Observation::OrderFilled(fill_three.clone())),
+            (
+                first,
+                marked(
+                    &fill_three,
+                    Marked::Read {
+                        quote: touch(50_035_000, 50_045_000),
+                    },
+                ),
+            ),
+        ];
         let session = |day: u32| {
             SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 11, day).unwrap())
         };
@@ -1090,6 +1557,7 @@ mod tests {
             drift(session(2), &lines(entered)),
             drift(session(2), &lines_later),
             drift(session(3), &lines(resumed)),
+            drift(session(4), &lines(three_fills)),
         ]
         .map(Observation::DriftRead)
         .map(|read| serde_json::to_value(read).unwrap()["payload"].clone());

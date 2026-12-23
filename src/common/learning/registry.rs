@@ -307,7 +307,8 @@ impl std::fmt::Display for ModelName {
 }
 
 /// One version of one model, stored under `models/<name>/<version>/`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelKey {
     name: ModelName,
     version: NonZeroU32,
@@ -320,6 +321,10 @@ impl ModelKey {
 
     pub fn name(&self) -> &ModelName {
         &self.name
+    }
+
+    pub fn version(&self) -> NonZeroU32 {
+        self.version
     }
 
     pub fn directory(&self) -> String {
@@ -1059,7 +1064,30 @@ mod tests {
             ModelName::new("tick_fill").unwrap(),
             NonZeroU32::new(3).unwrap(),
         );
+        assert_eq!(key.version(), NonZeroU32::new(3).unwrap());
         assert_eq!(key.directory(), "models/tick_fill/3");
+        let written = serde_json::to_value(&key).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"name": "tick_fill", "version": 3})
+        );
+        assert_eq!(serde_json::from_value::<ModelKey>(written).unwrap(), key);
+        let earlier = ModelKey::new(
+            ModelName::new("alpha_ridge").unwrap(),
+            NonZeroU32::new(9).unwrap(),
+        );
+        let lower_version = ModelKey::new(
+            ModelName::new("tick_fill").unwrap(),
+            NonZeroU32::new(2).unwrap(),
+        );
+        assert!(earlier < lower_version);
+        assert!(lower_version < key);
+        assert!(serde_json::from_str::<ModelKey>(r#"{"name":"tick_fill","version":0}"#).is_err());
+        assert!(serde_json::from_str::<ModelKey>(r#"{"name":"Invalid","version":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<ModelKey>(r#"{"name":"tick_fill","version":1,"extra":true}"#)
+                .is_err()
+        );
     }
 
     #[test]

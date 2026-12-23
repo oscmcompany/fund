@@ -222,6 +222,7 @@ fn found(observation: Observation) -> Option<Found> {
         | Observation::ViabilityTallied(_)
         | Observation::MarkoutRead(_)
         | Observation::DriftRead(_)
+        | Observation::DriftFollowed(_)
         | Observation::SessionClosed(_)
         | Observation::EquityObserved(_)
         | Observation::CapitalFlowsRead(_)

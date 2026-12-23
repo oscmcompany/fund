@@ -314,6 +314,7 @@ pub fn costed(sessions: &[(SessionDate, Vec<ReadLine>)], folded: &BTreeSet<RunId
                 | Observation::ViabilityTallied(_)
                 | Observation::MarkoutRead(_)
                 | Observation::DriftRead(_)
+                | Observation::DriftFollowed(_)
                 | Observation::EquityObserved(_)
                 | Observation::CapitalFlowsRead(_)
                 | Observation::LedgerFolded(_)
