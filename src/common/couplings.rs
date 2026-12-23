@@ -652,7 +652,8 @@ impl CouplingsPriced {
 }
 
 /// A decision's couplings as journaled: the names priced and the inputs their risk price, horizon and band derive
-/// from, so a replay rebuilds the energy from them and the run's fit, or why the decision fell back to declared.
+/// from, so a replay at the record's commit rebuilds the energy from them and the run's fit, or why the decision fell
+/// back to declared.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "couplings")]
 pub enum CouplingsReading {
@@ -1237,6 +1238,36 @@ mod tests {
                 net: NetWidth::Vanished,
                 ..
             }
+        ));
+    }
+
+    /// An index below cash prices risk as cash's Sharpe would, the bar the gate holds, rather than sizing the book
+    /// larger as the index falls, and journals the index's own Sharpe as read.
+    #[test]
+    fn test_an_index_below_cash_prices_risk_at_cash_s_sharpe() {
+        let names = BTreeSet::from([symbol("NA"), symbol("NC")]);
+        let priced = |hundredths| {
+            let CouplingsPriced::Priced { couplings, reading } = priced_source(
+                &LETTERED, hundredths,
+            )
+            .price(&names, dollars(20_000), limit(400), HorizonScale::day()) else {
+                panic!("{hundredths} was not priced");
+            };
+            let Couplings::Priced { risk_price, .. } = couplings else {
+                panic!("{couplings:?}");
+            };
+            (risk_price, reading)
+        };
+        let (falling, reading) = priced(-300);
+        // Target 200 hundredths: 200^2 x 100 over 2 x 252 x 800 x 20,000 dollars' millionths, reduced.
+        assert_eq!(
+            (falling.numerator(), falling.denominator()),
+            (1, 2_016_000_000)
+        );
+        assert_eq!(falling, priced(0).0);
+        assert!(matches!(
+            reading,
+            CouplingsReading::Priced { index_sharpe, .. } if index_sharpe == SharpeHundredths::new(-300)
         ));
     }
 

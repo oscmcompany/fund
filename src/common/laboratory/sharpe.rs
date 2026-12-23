@@ -23,8 +23,12 @@ pub const SESSIONS_PER_YEAR: f64 = 252.0;
 pub const MINIMUM_SESSIONS: usize = 60;
 
 /// How far the Sharpe of a result's residual on the index must clear the better of the index's and cash's over the same
-/// sessions.
-pub const SHARPE_MARGIN_OVER_INDEX: f64 = 2.0;
+/// sessions, in hundredths.
+pub const SHARPE_MARGIN_OVER_INDEX_HUNDREDTHS: i64 = 200;
+const _: () = assert!(SHARPE_MARGIN_OVER_INDEX_HUNDREDTHS > 0);
+
+/// `SHARPE_MARGIN_OVER_INDEX_HUNDREDTHS` as a Sharpe.
+pub const SHARPE_MARGIN_OVER_INDEX: f64 = SHARPE_MARGIN_OVER_INDEX_HUNDREDTHS as f64 / 100.0;
 
 /// The index the live record and the market fold set a result beside.
 pub const INDEX: IndexName = IndexName::Spy;
@@ -35,6 +39,7 @@ pub const INDEX_PROVIDERS: [Provider; 2] = [Provider::Massive, Provider::Alpaca]
 
 /// The mean daily net return on capital a result must reach, in hundredths of a basis point.
 pub const DAILY_RETURN_TARGET_HUNDREDTHS: i64 = 800;
+const _: () = assert!(DAILY_RETURN_TARGET_HUNDREDTHS > 0);
 
 /// The mean daily net return on capital a result must reach, in basis points.
 pub const DAILY_RETURN_TARGET_BASIS_POINTS: f64 = DAILY_RETURN_TARGET_HUNDREDTHS as f64 / 100.0;
@@ -170,8 +175,13 @@ fn sharpe_of_excess(
     {
         return Err(SharpeRefusal::NoDispersion { sessions });
     }
+    let annualized = mean / variance.sqrt() * SESSIONS_PER_YEAR.sqrt();
+    // A deviation that underflows to zero leaves no ratio, as a journaled Sharpe must be finite.
+    if !annualized.is_finite() {
+        return Err(SharpeRefusal::NoDispersion { sessions });
+    }
     Ok(Sharpe {
-        annualized: mean / variance.sqrt() * SESSIONS_PER_YEAR.sqrt(),
+        annualized,
         mean_return,
         sessions,
         undefined,
@@ -386,6 +396,38 @@ pub enum Passive {
     Cash,
 }
 
+/// A Sharpe in some unit, with cash's Sharpe in that unit.
+pub trait SharpeUnit: Copy + PartialOrd {
+    const CASH: Self;
+}
+
+/// An annualized Sharpe as a value to compare, without the sessions it was read over.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+struct AnnualizedSharpe(f64);
+
+impl SharpeUnit for AnnualizedSharpe {
+    const CASH: Self = Self(0.0);
+}
+
+impl Passive {
+    /// The better passive alternative beside an index of Sharpe `index`: the index at or above cash's, else cash, so a
+    /// falling index never lowers a bar below holding cash.
+    pub fn of<U: SharpeUnit>(index: U) -> Self {
+        match index >= U::CASH {
+            true => Self::Index,
+            false => Self::Cash,
+        }
+    }
+
+    /// This alternative's Sharpe beside an index of Sharpe `index`, in the index's unit.
+    pub fn sharpe<U: SharpeUnit>(self, index: U) -> U {
+        match self {
+            Self::Index => index,
+            Self::Cash => U::CASH,
+        }
+    }
+}
+
 /// Why a result could not be set beside the index.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -413,21 +455,17 @@ impl BesideIndex {
         self.residual
     }
 
-    /// The better passive alternative over the same sessions: the index where its Sharpe is at or above cash's, whose
-    /// excess Sharpe is zero by definition, so a falling index never lowers the bar below holding cash.
+    /// The better passive alternative over the same sessions.
     pub fn passive_alternative(self) -> Passive {
-        match self.index.annualized >= 0.0 {
-            true => Passive::Index,
-            false => Passive::Cash,
-        }
+        Passive::of(AnnualizedSharpe(self.index.annualized))
     }
 
     /// The Sharpe of the better passive alternative over the same sessions.
     pub fn passive(self) -> f64 {
-        match self.passive_alternative() {
-            Passive::Index => self.index.annualized,
-            Passive::Cash => 0.0,
-        }
+        let AnnualizedSharpe(passive) = self
+            .passive_alternative()
+            .sharpe(AnnualizedSharpe(self.index.annualized));
+        passive
     }
 
     /// The residual's Sharpe less the better of the index's and cash's, the margin the target reads, refused when the
@@ -607,8 +645,8 @@ impl Gate {
 
 /// A result against both targets; a target is a gate a result passes, never a quantity to search toward. The target
 /// is the Sharpe level `RiskPrice::derived` sizes the whole book toward, while the residual measures what the book
-/// earned independent of the index, so the two diverge three ways: alpha above the aim, a raw margin cleared on beta
-/// alone, or an index below cash, which lowers the sizing target but never the gate's bar.
+/// earned independent of the index, so the two diverge either way: alpha above the aim, or a raw margin cleared on
+/// beta alone. Both read the better of the index and cash, through `Passive::of`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Targets {
     sharpe_margin: Result<Gate, ResidualUnread>,
@@ -851,6 +889,39 @@ mod tests {
                 },
             })),
         }
+    }
+
+    /// An index at cash's zero, signed either way, is the passive alternative and reads its own Sharpe; one the least
+    /// amount below is cash, read as zero.
+    #[test]
+    fn test_an_index_at_zero_is_the_passive_alternative() {
+        let at = |annualized: f64| {
+            let sharpe = Sharpe {
+                annualized,
+                mean_return: 0.0,
+                sessions: 60,
+                undefined: 0,
+            };
+            let beside = orthogonal(sharpe, sharpe);
+            (beside.passive_alternative(), beside.passive())
+        };
+        assert_eq!(at(0.0), (Passive::Index, 0.0));
+        assert_eq!(at(-0.0), (Passive::Index, 0.0));
+        assert_eq!(at(0.25), (Passive::Index, 0.25));
+        assert_eq!(at(-f64::MIN_POSITIVE), (Passive::Cash, 0.0));
+    }
+
+    /// Excess returns that differ beyond rounding but whose deviation underflows to zero give no Sharpe, refused as
+    /// without dispersion, rather than a NaN that a passive rule then reads.
+    #[test]
+    fn test_a_deviation_that_underflows_is_no_dispersion() {
+        let mut excess = vec![0.0; 60];
+        excess[0] = 1e-170;
+        excess[1] = -1e-170;
+        assert_eq!(
+            sharpe_of_excess(&excess, 0.0, 0),
+            Err(SharpeRefusal::NoDispersion { sessions: 60 })
+        );
     }
 
     #[test]

@@ -189,8 +189,8 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
 - **Transition penalty (friction)** — the priced cost of trading from the current book to the candidate, which holds
   the book in place until a move clears it.
 - **Risk price** — the dollars of expected edge given up per dollar squared of the book's variance, derived so that,
-  in the quadratic energy, a book earning the daily return target at the index's Sharpe plus the fund's margin over it
-  scores below any larger or smaller multiple of itself.
+  in the quadratic energy, a book earning the daily return target at the fund's margin over the better of the index's
+  Sharpe and cash's scores below any larger or smaller multiple of itself; the Sharpe gate reads the same benchmark.
 - **Temperature** — how widely a sampler spreads around the lowest energy: at zero it returns only the minimum, above
   zero it draws books in proportion to exp(-energy / temperature). Not the risk price.
 - **Quadratic energy** — an energy built only from each holding times a number and pairs of holdings multiplied
