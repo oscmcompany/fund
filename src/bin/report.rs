@@ -302,14 +302,13 @@ fn print_record(read: &LiveRecordRead) {
     print_margin(record);
 }
 
-/// The compounded mean beside the arithmetic one it is read against, with the drag between them derived here and never
-/// stored.
+/// The compounded mean and its drag below the arithmetic mean, derived here and never stored; the line above already
+/// prints the arithmetic mean against the target.
 fn compounded(arithmetic: f64, geometric: f64) -> String {
     format!(
-        "  compounded mean {:.2}bp a session, {:.2}bp of drag below the mean of {:.2}bp against the {DAILY_RETURN_TARGET_BASIS_POINTS}bp target",
+        "  compounded mean {:.2}bp a session, {:.2}bp of drag below the mean",
         geometric * 10_000.0,
         (arithmetic - geometric) * 10_000.0,
-        arithmetic * 10_000.0
     )
 }
 
@@ -419,7 +418,7 @@ mod tests {
     fn test_the_compounded_mean_prints_its_drag_below_the_arithmetic_mean() {
         assert_eq!(
             compounded(0.0008, 0.0007875),
-            "  compounded mean 7.88bp a session, 0.13bp of drag below the mean of 8.00bp against the 8bp target"
+            "  compounded mean 7.88bp a session, 0.13bp of drag below the mean"
         );
     }
 }

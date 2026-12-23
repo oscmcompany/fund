@@ -1,5 +1,5 @@
-//! What `check-families` reports, run whole against a scripted `duckdb` in place of S3: the script is the contract, so
-//! only the binary it shells out to is replaced.
+//! What `check-families` reports on each exit path, run whole against a scripted `duckdb` in place of S3; its query
+//! against a real `duckdb` is read in tests/test_verdicts_view.rs.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,7 +9,7 @@ fn root() -> PathBuf {
 }
 
 /// Runs the check with a `duckdb` that prints `lines` as the families query's rows, or fails with `error`, after
-/// confirming it was sent the view the query reads.
+/// confirming it was sent the view and `checks/families.sql`.
 fn check(answer: Result<&[&str], &str>) -> (i32, String, String) {
     let directory = std::env::temp_dir().join(format!("check-families-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -27,6 +27,9 @@ fn check(answer: Result<&[&str], &str>) -> (i32, String, String) {
             "input=\"$(cat)\"\n\
              if [[ \"$input\" != *'CREATE OR REPLACE VIEW families AS'* ]]; then\n\
                echo 'the families view was not sent' >&2; exit 1\n\
+             fi\n\
+             if [[ \"$input\" != *\"$(cat checks/families.sql)\"* ]]; then\n\
+               echo 'the families query was not sent' >&2; exit 1\n\
              fi\n{reply}"
         ),
     )
@@ -47,36 +50,48 @@ fn check(answer: Result<&[&str], &str>) -> (i32, String, String) {
     )
 }
 
-/// A label over its family fails the check naming it and both counts; labels within theirs or declaring none pass.
+/// A question over its family fails the check naming it and both counts; questions within theirs pass, and the
+/// preamble's own rows are not read as the query's.
 #[test]
-fn test_a_label_over_its_family_fails_and_one_within_passes() {
+fn test_a_question_over_its_family_fails_and_one_within_passes() {
+    let totals = "Questions within their family: 1; over it: 1; experiments unfamilied: 4; predating the family: 2";
     let (code, stdout, _) = check(Ok(&[
-        "overrun over: 3 experiments over a family of 2",
-        "undeclared undeclared",
-        "within within",
+        "true",
+        "overrun study: grown: 3 experiments over a family of 2",
+        totals,
     ]));
     assert_eq!(
         (code, stdout.as_str()),
         (
             3,
-            "over: 3 experiments over a family of 2\n\
-             Labels within their family: 1; over it: 1; declaring none: 1\n"
+            "study: grown: 3 experiments over a family of 2\n\
+             Questions within their family: 1; over it: 1; experiments unfamilied: 4; predating the family: 2\n"
         )
     );
-    let (code, stdout, _) = check(Ok(&["undeclared undeclared", "within within"]));
-    assert_eq!(
-        (code, stdout.as_str()),
-        (
-            0,
-            "Labels within their family: 1; over it: 0; declaring none: 1\n"
-        )
-    );
+    let totals = "Questions within their family: 2; over it: 0; experiments unfamilied: 0; predating the family: 0";
+    let (code, stdout, _) = check(Ok(&["true", totals]));
+    assert_eq!((code, stdout), (0, format!("{totals}\n")));
 }
 
-/// A view that cannot be read is the check not made, never a pass.
+/// A view that cannot be read, or a query that printed no totals, is the check not made, never a pass.
 #[test]
 fn test_an_unreadable_view_is_the_check_not_made() {
-    let (code, stdout, stderr) = check(Err("IO Error: No files found"));
+    let (code, stdout, stderr) = check(Err("IO Error: Connection refused"));
     assert_eq!((code, stdout.as_str()), (1, ""));
-    assert!(stderr.contains("No files found"), "{stderr}");
+    assert!(stderr.contains("Connection refused"), "{stderr}");
+    let (code, stdout, stderr) = check(Ok(&["true"]));
+    assert_eq!((code, stdout.as_str()), (1, ""));
+    assert!(stderr.contains("printed no totals"), "{stderr}");
+}
+
+/// A profile whose researcher has journaled nothing has no experiments to count, as `check-views` reads it.
+#[test]
+fn test_no_researcher_journal_is_nothing_to_count() {
+    let (code, stdout, stderr) = check(Err(
+        "IO Error: No files found that match the pattern \"s3://records/records/journal/producer=researcher/\"",
+    ));
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (0, "No researcher journal; nothing to count\n", "")
+    );
 }

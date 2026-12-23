@@ -10,6 +10,7 @@ use crate::common::laboratory::recovery::{Attempt, Direction, Recovery, Shortfal
 use crate::common::laboratory::series::Series;
 use crate::common::laboratory::synthetic::generate::GenerationRefusal;
 use crate::common::laboratory::synthetic::{Mechanism, MechanismKind, Specification};
+use crate::common::laboratory::verdict::Question;
 use crate::common::market::Symbol;
 use crate::common::market::record::Partition;
 use crate::common::market::trade_bars::TradeBar;
@@ -203,8 +204,9 @@ fn covering<Refusal>(
 }
 
 /// Reads `arm` over the market `specification` generates for `universe` over `sessions` and over its null, journals
-/// the recovery and its `AccruedCheck` at the caller's `attempt` as one experiment of `study`, and returns the arm
-/// admitted only if it recovered what was planted at the bar of `Attempt::FIRST`, warning where the accrued bar fails.
+/// the recovery and its `AccruedCheck` at the caller's `attempt` as one experiment of `study` read for `question`, and
+/// returns the arm admitted only if it recovered what was planted at the bar of `Attempt::FIRST`, warning where the
+/// accrued bar fails.
 pub fn recover<A: ModelArm>(
     study: &mut Study,
     arm: A,
@@ -212,6 +214,7 @@ pub fn recover<A: ModelArm>(
     universe: &BTreeSet<Symbol>,
     sessions: &[TradingSession],
     attempt: Attempt,
+    question: Question,
 ) -> Result<Recovered<A>, RecoveryError<A::Refusal>> {
     let mechanism = arm.mechanism();
     let (own, others): (Vec<&Mechanism>, Vec<&Mechanism>) = specification
@@ -279,7 +282,9 @@ pub fn recover<A: ModelArm>(
             .chain(accrued.settings()),
     )
     .map_err(RecoveryError::Experiment)?;
-    let outputs = recovery.outputs().map_err(RecoveryError::Experiment)?;
+    let outputs = recovery
+        .outputs(question)
+        .map_err(RecoveryError::Experiment)?;
     study
         .experiment(parameters, &[planted.lineage(), null.lineage()], outputs)
         .map_err(RecoveryError::Study)?;
@@ -456,6 +461,10 @@ mod tests {
         .unwrap()
     }
 
+    fn question() -> Question {
+        Question::new("does the arm recover its plant").unwrap()
+    }
+
     fn directory() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("fund-recovery-{}", uuid::Uuid::new_v4()))
     }
@@ -495,6 +504,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         )
         .unwrap();
         let recovery = recovered.recovery();
@@ -517,6 +527,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         );
         match refused {
             Err(RecoveryError::Unrecovered { recovery, .. }) => {
@@ -541,7 +552,8 @@ mod tests {
                 &twice,
                 &universe(),
                 &sessions(),
-                Attempt::FIRST
+                Attempt::FIRST,
+                question()
             ),
             Err(RecoveryError::PlantedMoreThanOnce {
                 mechanism: MechanismKind::WorkedParent,
@@ -555,7 +567,8 @@ mod tests {
                 &twice.null(),
                 &universe(),
                 &sessions(),
-                Attempt::FIRST
+                Attempt::FIRST,
+                question()
             ),
             Err(RecoveryError::NotPlanted {
                 mechanism: MechanismKind::WorkedParent
@@ -586,7 +599,8 @@ mod tests {
                 &mixed,
                 &universe(),
                 &sessions(),
-                Attempt::FIRST
+                Attempt::FIRST,
+                question()
             ),
             Err(RecoveryError::PlantedOthers {
                 mechanism: MechanismKind::WorkedParent,
@@ -677,6 +691,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         );
         match refused {
             Err(RecoveryError::Unrecovered {
@@ -693,7 +708,8 @@ mod tests {
     }
 
     #[test]
-    fn test_an_arm_whose_reading_falls_is_admitted_on_a_fall_and_journals_its_direction() {
+    fn test_an_arm_whose_reading_falls_is_admitted_on_a_fall_and_journals_its_direction_and_family()
+    {
         let directory = directory();
         let mut study = study(&directory);
         let recovered = recover(
@@ -703,6 +719,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::new(NonZeroU32::new(3).unwrap()),
+            question(),
         )
         .unwrap();
         assert_eq!(
@@ -714,6 +731,10 @@ mod tests {
         let setting = |name: &str| ran.parameters().settings().get(name).cloned();
         assert_eq!(setting("direction").as_deref(), Some("falls"));
         assert_eq!(setting("attempt").as_deref(), Some("3"));
+        assert_eq!(
+            serde_json::to_value(ran.checks().unwrap().family()).unwrap(),
+            serde_json::json!({"declared": {"question": "does the arm recover its plant", "size": 3}})
+        );
         let refused = recover(
             &mut study,
             Altered::new(|series| scaled(series, -1.0), 0),
@@ -721,6 +742,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         );
         assert!(matches!(
             refused,
@@ -755,6 +777,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         )
         .unwrap();
         let recovery = recovered.recovery();
@@ -795,6 +818,7 @@ mod tests {
                 &universe(),
                 &sessions(),
                 Attempt::FIRST,
+                question(),
             );
             match refused {
                 Err(RecoveryError::Unrequested { market, session }) => {
@@ -867,6 +891,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::new(NonZeroU32::new(10).unwrap()),
+            question(),
         )
         .unwrap();
         match recovered.accrued() {
@@ -972,6 +997,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         )
         .unwrap();
         assert_eq!(recovered.accrued(), AccruedCheck::Cleared);
@@ -996,6 +1022,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::new(NonZeroU32::new(10).unwrap()),
+            question(),
         );
         match refused {
             Err(RecoveryError::Unrecovered {
@@ -1033,6 +1060,7 @@ mod tests {
             &universe(),
             &sessions(),
             Attempt::FIRST,
+            question(),
         )
         .unwrap();
         let ran = journaled(&directory);

@@ -41,26 +41,42 @@ impl TryFrom<f64> for DegreesOfFreedom {
     }
 }
 
+/// How many tests a family's bar is shared over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FamilySize(NonZeroU32);
+
+impl FamilySize {
+    pub fn new(tests: NonZeroU32) -> Self {
+        Self(tests)
+    }
+
+    pub fn get(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
 /// The Bonferroni bar for a family of `tests`, two-sided, against Student's t; Bonferroni rather than Šidák because
 /// readings in one family share a universe and a window, and only Bonferroni's bound holds without independence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Haircut {
-    tests: NonZeroU32,
+    family: FamilySize,
 }
 
 impl Haircut {
     pub fn new(tests: NonZeroU32) -> Self {
-        Self { tests }
+        Self {
+            family: FamilySize::new(tests),
+        }
     }
 
-    /// The family's size, the count of tests its bar is shared over.
-    pub fn tests(self) -> NonZeroU32 {
-        self.tests
+    pub fn family(self) -> FamilySize {
+        self.family
     }
 
     /// The share of the family-wise error rate each of the family's tests is read at.
     pub fn error_rate(self) -> f64 {
-        FAMILY_WISE_ERROR_RATE / f64::from(self.tests.get())
+        FAMILY_WISE_ERROR_RATE / f64::from(self.family.get().get())
     }
 
     pub fn required_standard_errors(self, degrees_of_freedom: DegreesOfFreedom) -> f64 {

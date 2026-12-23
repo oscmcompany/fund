@@ -13,7 +13,8 @@ use crate::common::laboratory::estimate::Estimate;
 use crate::common::laboratory::sharpe::IndexReading;
 use crate::common::laboratory::verdict::Checks;
 
-/// Free text naming what a study is about, for searching the catalog; it gates nothing.
+/// Free text naming what a study is about, for searching the catalog; it gates nothing, and `check-families` keys a
+/// family on it only beside the question the experiment was read for.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Label(String);

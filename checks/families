@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Counts each label's journaled experiments against the family size its checks were haircut at, through the `families`
-# view of views.sql against the real profile bucket; a label that ran more tests than its family fails.
-# Exits 0 if no label overruns its family, 3 if any does, 1 if the check could not be made; `DUCKDB` sets the binary.
+# Counts each declared question's journaled experiments against the smallest family they were haircut at, through the
+# `families` view of views.sql and checks/families.sql against the real profile bucket; an overrun question fails.
+# Exits 0 if no question overruns its family, 3 if any does, 1 if the check could not be made; `DUCKDB` sets the binary.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -13,27 +13,28 @@ for variable in AWS_S3_ARCHIVE_BUCKET_NAME AWS_S3_PROFILE_BUCKET_NAME; do
   fi
 done
 
-statement() {
-  awk -v start="CREATE OR REPLACE VIEW $1 AS" \
-    '$0 == start {inside = 1} inside {print} inside && /;[[:space:]]*$/ {exit}' views.sql
-}
+unwritten='No files found that match the pattern'
 preamble="$(awk '/^CREATE OR REPLACE VIEW /{exit} {print}' views.sql)"
-query="SELECT CASE
-    WHEN overrun THEN 'overrun ' || label || ': ' || experiments || ' experiments over a family of ' || family
-    WHEN family IS NULL THEN 'undeclared ' || label
-    ELSE 'within ' || label
-END FROM families ORDER BY label;"
-if ! output="$(printf '%s\n.bail on\n%s\n%s\n' "${preamble}" "$(statement families)" "${query}" \
+statement="$(awk -v start='CREATE OR REPLACE VIEW families AS' \
+  '$0 == start {inside = 1} inside {print} inside && /;[[:space:]]*$/ {exit}' views.sql)"
+if ! output="$(printf '%s\n.bail on\n%s\n%s\n' "${preamble}" "${statement}" "$(cat checks/families.sql)" \
   | "${duckdb}" -list -noheader 2>&1)"; then
+  if [[ "${output}" == *"${unwritten}"* ]]; then
+    echo "No researcher journal; nothing to count"
+    exit 0
+  fi
   echo "Error: the families view could not be read: ${output}" >&2
   exit 1
 fi
 
-overruns="$(grep -c '^overrun ' <<<"${output}" || true)"
-within="$(grep -c '^within ' <<<"${output}" || true)"
-undeclared="$(grep -c '^undeclared ' <<<"${output}" || true)"
+# The preamble prints rows of its own, so only the query's lines are read.
+totals="$(grep '^Questions within their family: ' <<<"${output}" || true)"
+if [[ -z "${totals}" ]]; then
+  echo "Error: the families query printed no totals: ${output}" >&2
+  exit 1
+fi
 grep '^overrun ' <<<"${output}" | sed 's/^overrun //' || true
-echo "Labels within their family: ${within}; over it: ${overruns}; declaring none: ${undeclared}"
-if [[ "${overruns}" -gt 0 ]]; then
+echo "${totals}"
+if grep -q '^overrun ' <<<"${output}"; then
   exit 3
 fi

@@ -30,7 +30,7 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   expect one). **Good:** raise the bar with the count of candidates tried.
 - **Simpson's paradox** — a signal that reads one sign pooled and the other sign within every group, because the
   groups make up different shares of each side compared, so the pooled read is a mix of groups rather than an effect.
-  **Good:** quote a pooled read only after its sign agrees within each group the question declared.
+  **Good:** quote a pooled read only after no declared group differs from it beyond its block error.
 - **Berkson's paradox** — choosing winners on a blend of two measures makes those measures look related among the
   winners even when they are unrelated overall, because a winner weak on one must be strong on the other.
   **Good:** choose on the one declared measure, and read no relation between two measures among winners chosen on

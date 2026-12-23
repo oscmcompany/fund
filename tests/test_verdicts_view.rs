@@ -1,8 +1,13 @@
-//! The `verdicts` and `experiments` views of `views.sql` run by a real `duckdb` over a local journal laid out as the
-//! profile bucket is, so the join to declarations and the glob over sessions are read rather than stubbed.
+//! The `verdicts`, `experiments` and `families` views of `views.sql` and `check-families` run by a real `duckdb` over a
+//! local journal laid out as the profile bucket is, so the joins, groups and globs are read rather than stubbed.
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use fund::common::laboratory::experiment::Metric;
+use fund::common::laboratory::haircut::Haircut;
+use fund::common::laboratory::verdict::{Checks, NullReading, Question};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -192,45 +197,102 @@ fn test_each_journaled_experiment_is_one_row() {
     );
 }
 
-/// An experiment of `label` at `minute` past 14:00 on 2026-12-06 UTC, its checks haircut at `family` where it names one.
-fn haircut(label: &str, minute: u32, family: Option<u32>) -> String {
-    let checks = family.map_or(String::new(), |family| {
-        format!(r#","checks":{{"population":1,"undefined":0,"null":{{"measured":0.0}},"family":{family}}}"#)
-    });
+/// An experiment of `label` at `minute` past 14:00 on 2026-12-06 UTC, with `checks` where it journaled any.
+fn experiment(label: &str, minute: u32, checks: Option<&str>) -> String {
+    let checks = checks.map_or(String::new(), |checks| format!(r#","checks":{checks}"#));
     format!(
         "SELECT 'run' AS run_id, TIMESTAMPTZ '2026-12-06 14:{minute:02}:00+00' AS timestamp, 'abc' AS \"commit\", \
          'experiment_ran' AS event_type, '{{\"label\":\"{label}\",\"parameters\":{{}},\"metrics\":{{}}{checks}}}' AS payload"
     )
 }
 
-/// A label counts every experiment journaled under it, declared or not, against the largest family any declared, never
-/// its first, last or smallest: one that ran more than its family overruns it, one that ran exactly its family does not,
-/// and one that declared none reads null.
-#[test]
-fn test_each_label_counts_its_experiments_against_its_family() {
-    let directory = std::env::temp_dir().join(format!("families-{}", uuid::Uuid::new_v4()));
-    let records = directory.join("records");
+/// Checks as the crate journals them, read for `question` at a family of `size`, or for none.
+fn checks(read_for: Option<(&str, u32)>) -> String {
+    let checks = Checks::new(1, 0, NullReading::Measured(Metric::new(0.0).unwrap())).unwrap();
+    let checks = match read_for {
+        Some((question, size)) => checks.haircut_at(
+            Haircut::new(NonZeroU32::new(size).unwrap()),
+            Question::new(question).unwrap(),
+        ),
+        None => checks,
+    };
+    serde_json::to_string(&checks).unwrap()
+}
+
+/// A researcher journal under `records` whose label `study` asks three questions, one read at a family that grew from
+/// 1 to 3 over two experiments, one read three times at 3 and one read twice at 1, beside the first question's text
+/// under `other` and the second's under `another` each read twice at 1, two experiments read for no question, one
+/// journaled before the family was, and one declaration and one verdict; the four overruns are journaled out of order.
+fn families_journal(records: &Path) {
     let journal = records.join("records/journal/producer=researcher/year=2026/month=12/day=06");
     std::fs::create_dir_all(&journal).unwrap();
+    let (grown_small, grown_large, held, other) = (
+        checks(Some(("grown, then read", 1))),
+        checks(Some(("grown, then read", 3))),
+        checks(Some(("held", 3))),
+        checks(Some(("grown, then read", 1))),
+    );
+    let (later, another) = (checks(Some(("later", 1))), checks(Some(("held", 1))));
+    let unfamilied = checks(None);
     let lines = [
-        haircut("over", 0, Some(2)),
-        haircut("over", 1, None),
-        haircut("over", 2, Some(1)),
-        haircut("within", 3, Some(1)),
-        haircut("within", 4, Some(3)),
-        haircut("within", 5, Some(2)),
-        haircut("undeclared", 6, None),
+        experiment("study", 10, Some(&later)),
+        experiment("other", 9, Some(&other)),
+        experiment("another", 12, Some(&another)),
+        experiment("study", 11, Some(&later)),
+        experiment("another", 13, Some(&another)),
+        experiment("study", 0, Some(&grown_small)),
+        experiment("study", 1, Some(&grown_large)),
+        experiment("study", 2, Some(&held)),
+        experiment("study", 3, Some(&held)),
+        experiment("study", 4, Some(&held)),
+        experiment("other", 5, Some(&other)),
+        experiment("study", 6, Some(&unfamilied)),
+        experiment("study", 7, None),
+        experiment(
+            "study",
+            8,
+            Some(r#"{"population":1,"undefined":0,"null":{"measured":0.0}}"#),
+        ),
+        declared("14:09:00", "study", "held", "1.0"),
+        reached(
+            "14:10:00",
+            "held",
+            r#"{"kind":"refuted","scope":"every name","reopen":"a lower cost"}"#,
+        ),
     ];
+    let output = Command::new("duckdb")
+        .args([
+            "-c",
+            &format!(
+                "SET TimeZone = 'UTC'; COPY ({}) TO '{}/data.parquet';",
+                lines.join(" UNION ALL "),
+                journal.display()
+            ),
+        ])
+        .output()
+        .expect("duckdb is on the path, as devenv provides it");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A declared question counts the experiments read for it against the smallest family any declared, so a family that
+/// grew after an earlier read overruns, one read exactly its family's size does not, the same question under another
+/// label is its own family, and experiments read for no question or journaled before the family are counted beside
+/// them; declarations and verdicts are not experiments.
+#[test]
+fn test_each_declared_question_counts_its_experiments_against_its_smallest_family() {
+    let directory = std::env::temp_dir().join(format!("families-{}", uuid::Uuid::new_v4()));
+    let records = directory.join("records");
+    families_journal(&records);
     // The view is created with only the macros it calls, as `check-views` creates it.
     let script = format!(
-        "SET TimeZone = 'UTC';\n\
-         COPY ({}) TO '{journal}/data.parquet';\n\
-         {}\n\
-         SELECT label, experiments, coalesce(family::VARCHAR, 'none'), coalesce(overrun::VARCHAR, 'none') \
-         FROM families ORDER BY label;\n",
-        lines.join(" UNION ALL "),
+        "SET TimeZone = 'UTC';\n{}\n\
+         SELECT label, standing, coalesce(question, 'none'), experiments, coalesce(family::VARCHAR, 'none'), \
+         coalesce(overrun::VARCHAR, 'none') FROM families ORDER BY label, standing, question;\n",
         pointed(&records, "CREATE OR REPLACE VIEW families AS\n"),
-        journal = journal.display(),
     );
     let output = Command::new("duckdb")
         .args(["-csv", "-noheader", "-c", &script])
@@ -246,9 +308,56 @@ fn test_each_label_counts_its_experiments_against_its_family() {
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            "over,3,2,true",
-            "undeclared,1,none,none",
-            "within,3,3,false",
+            "another,declared,held,2,1,true",
+            "other,declared,\"grown, then read\",2,1,true",
+            "study,declared,\"grown, then read\",2,1,true",
+            "study,declared,held,3,3,false",
+            "study,declared,later,2,1,true",
+            "study,predated,none,1,none,none",
+            "study,undeclared,none,2,none,none",
         ]
+    );
+}
+
+/// `check-families` run whole over the same journal, with a `duckdb` that runs the real binary on what the script sends
+/// after pointing the preamble's S3 reads at the local journal, prints the overrun questions in order and the totals
+/// and fails.
+#[test]
+fn test_check_families_reads_the_journal_and_fails_on_the_overrun_questions() {
+    let directory = std::env::temp_dir().join(format!("check-families-{}", uuid::Uuid::new_v4()));
+    let records = directory.join("records");
+    families_journal(&records);
+    let answers = directory.join("answers.sh");
+    std::fs::write(
+        &answers,
+        // One thread, so a query that drops its ORDER BY prints the same unsorted order on every run.
+        "{ echo 'SET threads = 1;'; sed -E -e \"s#'s3://' [|][|] ##\" \
+         -e '/^(INSTALL|LOAD|CREATE OR REPLACE SECRET) /d'; } | duckdb \"$@\"\n",
+    )
+    .unwrap();
+    let output = Command::new("bash")
+        .arg(root().join("checks/families"))
+        .env("DUCKDB", root().join("tests/fixtures/fake-duckdb"))
+        .env("FAKE_DUCKDB_ANSWERS", &answers)
+        .env("AWS_S3_ARCHIVE_BUCKET_NAME", "archive")
+        .env("AWS_S3_PROFILE_BUCKET_NAME", &records)
+        .output();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = output.unwrap();
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).as_ref(),
+            String::from_utf8_lossy(&output.stderr).as_ref(),
+        ),
+        (
+            Some(3),
+            "another: held: 2 experiments over a family of 1\n\
+             other: grown, then read: 2 experiments over a family of 1\n\
+             study: grown, then read: 2 experiments over a family of 1\n\
+             study: later: 2 experiments over a family of 1\n\
+             Questions within their family: 1; over it: 4; experiments unfamilied: 2; predating the family: 1\n",
+            "",
+        )
     );
 }

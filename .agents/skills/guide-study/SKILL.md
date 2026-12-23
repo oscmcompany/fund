@@ -72,10 +72,9 @@ promoted into the archive.
 - Split a study's data by session, never by row, since names on one session share the market move, and confirm on
   a contiguous block later than everything fit or chosen on, since interleaved weeks share a regime; split the
   sample and test the difference between the halves, never whether both halves point the same way
-- Read the sign of an effect's difference from its null within each stratum the declaration names (volatility
-  tercile, session half, weekday where declared) before quoting the pooled read, since a pooled sign can reverse
-  within every stratum; a stratum whose sign disagrees beyond its block error narrows the hypothesis, as a failed
-  side effect does
+- Test each stratum the declaration names (volatility tercile, session half, weekday where declared) against the
+  pooled read before quoting it, since a pooled sign can reverse within every stratum; a stratum whose difference
+  from the pooled read exceeds its block error narrows the hypothesis, as a failed side effect does
 - Record a confirm read "as of": declare the question with its as-of session through `Study::declare` before
   reading, so the journal stamps what was asked with its commit and time, and re-check the declared metric on the
   sessions after that one rather than counting candidates against a raised bar; a verdict answers the latest
@@ -83,8 +82,9 @@ promoted into the archive.
 - Beside any confirm reading, report how many declared questions were re-checked over the same sessions and the
   standard errors that count requires through `common::laboratory::haircut`, since at a 5% bar at least one of ten
   independent questions read on one block passes by luck about 40% of the time; the count gates no verdict;
-  attach the haircut to the experiment's checks with `Checks::haircut_at`, so `check-families` counts the label's
-  experiments against it
+  the family is the question's, so read the confirm experiment for its question with `Checks::haircut_at`, the
+  `Family` that `compare` and `compare_trades` take or the question `recover` takes, and `check-families` counts the
+  experiments read for that question against the smallest family any declared
 - Read a confirm block's sessions in their declared order through `laboratory::sequential::read_in_order`: the
   futility stop kills an arm once its upper bound at the haircut level sits below the bar with `QUOTED_BLOCKS`
   sessions read, and admits nothing; the success stop, a betting confidence sequence on the same paired differences

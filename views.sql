@@ -556,19 +556,6 @@ ASOF LEFT JOIN declared
     ON declared.label = reached.label AND declared.question = reached.question
     AND declared.timestamp <= reached.timestamp;
 
--- Each label's journaled experiments counted against the largest family any of them was haircut at, read from the
--- journal as `experiments` is so the view creates alone; `family` and `overrun` are null for a label no experiment
--- declared a family for, as every one journaled before the size was.
-CREATE OR REPLACE VIEW families AS
-SELECT
-    payload ->> '$.label' AS label,
-    count(*) AS experiments,
-    max(CAST(payload ->> '$.checks.family' AS UINTEGER)) AS family,
-    count(*) > max(CAST(payload ->> '$.checks.family' AS UINTEGER)) AS overrun
-FROM sessions('profile_bucket', 'records/journal/producer=researcher/')
-WHERE event_type = 'experiment_ran'
-GROUP BY label;
-
 COMMENT ON VIEW verdicts IS 'Every question a study closed, one row per verdict, with the declaration it answered.';
 COMMENT ON COLUMN verdicts.timestamp IS 'Instant the verdict was journaled, UTC.';
 COMMENT ON COLUMN verdicts.session IS 'Session the verdict was journaled in, an America/New_York date.';
@@ -589,6 +576,44 @@ COMMENT ON COLUMN verdicts.as_of IS 'Session after which data is the "as of" con
 COMMENT ON COLUMN verdicts.parameters IS 'Free choices fixed at declaration, as JSON; null when undeclared.';
 COMMENT ON COLUMN verdicts."commit" IS 'Git sha the binary that journaled the verdict was built from.';
 COMMENT ON COLUMN verdicts.run_id IS 'The study run that journaled the verdict.';
+
+-- Each declared question's experiments counted against the smallest family any was haircut at, so a larger later
+-- declaration cannot launder an earlier read; experiments read for no question, or journaled before the family was,
+-- are counted per label beside them. Read from the journal as `experiments` is, so the view creates alone.
+CREATE OR REPLACE VIEW families AS
+WITH standings AS (
+    SELECT
+        payload ->> '$.label' AS label,
+        CASE
+            WHEN json_type(payload, '$.checks.family') = 'OBJECT' THEN 'declared'
+            WHEN json_type(payload, '$.checks') = 'OBJECT' AND json_type(payload, '$.checks.family') IS NULL
+                THEN 'predated'
+            ELSE 'undeclared'
+        END AS standing,
+        payload ->> '$.checks.family.declared.question' AS question,
+        CAST(payload ->> '$.checks.family.declared.size' AS UINTEGER) AS size
+    FROM sessions('profile_bucket', 'records/journal/producer=researcher/')
+    WHERE event_type = 'experiment_ran'
+)
+SELECT
+    label,
+    standing,
+    question,
+    count(*) AS experiments,
+    min(size) AS family,
+    count(*) > min(size) AS overrun
+FROM standings
+GROUP BY label, standing, question;
+
+COMMENT ON VIEW families IS
+    'Experiments counted against the family they were read in, one row per declared question and per label otherwise.';
+COMMENT ON COLUMN families.label IS 'Free text naming what the study is about.';
+COMMENT ON COLUMN families.standing IS
+    'declared, read for a question at a family size; undeclared, read for none; predated, journaled before the family.';
+COMMENT ON COLUMN families.question IS 'The declared question the experiments were read for; null otherwise.';
+COMMENT ON COLUMN families.experiments IS 'Experiments journaled in the row.';
+COMMENT ON COLUMN families.family IS 'Smallest family size any of the experiments was read at; null unless declared.';
+COMMENT ON COLUMN families.overrun IS 'Whether more experiments ran than that family; null unless declared.';
 
 -- Every fill the trader journaled, once, under the first record of it: the immutable trade record. A fill of an order
 -- a run submitted carries the commit that decided it; one no run followed, as a backstop's close, carries none. Each
