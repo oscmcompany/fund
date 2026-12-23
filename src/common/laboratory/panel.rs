@@ -7,8 +7,10 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::common::fold::event::EventNumber;
+use crate::common::laboratory::entry::Touch;
 use crate::common::laboratory::forward::IndexUnquoted;
-use crate::common::market::{Price, Symbol};
+use crate::common::market::Symbol;
 
 /// Whether a design writes the panel beside its sample, every traded member read at each instant of a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -72,13 +74,15 @@ pub enum PanelTallies {
     },
 }
 
+/// A read's key within its session: the name, the quote in force when it was read, and the instant it was read at.
+pub type ReadKey = (Symbol, EventNumber, DateTime<Utc>);
+
 /// One traded name read at a panel instant: the screen touch it was read at, its inputs in the design's feature order
 /// with `None` where a feature had no value, and its moves to the declared horizon in basis points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelName {
     symbol: Symbol,
-    bid: Price,
-    ask: Price,
+    touch: Touch,
     features: Box<[Option<f64>]>,
     raw: f64,
     net: Result<f64, IndexUnquoted>,
@@ -87,15 +91,14 @@ pub struct PanelName {
 impl PanelName {
     pub fn new(
         symbol: Symbol,
-        (bid, ask): (Price, Price),
+        touch: Touch,
         features: Box<[Option<f64>]>,
         raw: f64,
         net: Result<f64, IndexUnquoted>,
     ) -> Self {
         Self {
             symbol,
-            bid,
-            ask,
+            touch,
             features,
             raw,
             net,
@@ -106,9 +109,8 @@ impl PanelName {
         &self.symbol
     }
 
-    /// The screen touch's bid and ask.
-    pub fn touch(&self) -> (Price, Price) {
-        (self.bid, self.ask)
+    pub fn touch(&self) -> Touch {
+        self.touch
     }
 
     pub fn features(&self) -> &[Option<f64>] {
@@ -179,14 +181,16 @@ impl PanelInstant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::market::Price;
 
     fn name(symbol: &str, raw: f64) -> PanelName {
         PanelName::new(
             Symbol::new(symbol).unwrap(),
-            (
+            Touch::new(
                 Price::from_ticks(1_000).unwrap(),
                 Price::from_ticks(1_002).unwrap(),
-            ),
+            )
+            .unwrap(),
             Box::new([Some(raw), None]),
             raw,
             Err(IndexUnquoted),

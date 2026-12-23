@@ -8,6 +8,9 @@ use super::READING_BOUND;
 use crate::common::market::industry::Industry;
 use crate::common::market::{Dollars, Symbol};
 
+/// Basis points in a whole return.
+const BASIS_POINTS_PER_UNIT: f64 = 10_000.0;
+
 /// A simple return over one interval as a fraction, `0.01` being one percent, within the reading bound.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct SimpleReturn(f64);
@@ -25,6 +28,11 @@ impl SimpleReturn {
             true => Ok(Self(value)),
             false => Err(ReturnRefusal::Unbounded { value }),
         }
+    }
+
+    /// A move in basis points, as a panel labels one, as the fraction a fit and a book read.
+    pub fn from_basis_points(basis_points: f64) -> Result<Self, ReturnRefusal> {
+        Self::new(basis_points / BASIS_POINTS_PER_UNIT)
     }
 
     pub fn get(self) -> f64 {
@@ -189,6 +197,17 @@ mod tests {
 
     fn symbol(text: &str) -> Symbol {
         Symbol::new(text).unwrap()
+    }
+
+    #[test]
+    fn test_a_move_in_basis_points_reads_as_its_fraction() {
+        assert_eq!(SimpleReturn::from_basis_points(25.0).unwrap().get(), 0.0025);
+        assert_eq!(
+            SimpleReturn::from_basis_points(f64::INFINITY),
+            Err(ReturnRefusal::Unbounded {
+                value: f64::INFINITY
+            })
+        );
     }
 
     fn member(industry: Option<Industry>, dollars: Option<u64>, simple_return: f64) -> Member {

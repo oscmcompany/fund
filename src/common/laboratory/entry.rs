@@ -191,25 +191,25 @@ impl RestingLabels {
     }
 }
 
-/// The far touch at a horizon after arrival, which an exit takes.
+/// An uncrossed touch, its bid at or below its ask, as an exit takes at a horizon and a panel reads a name at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExitQuote {
+pub struct Touch {
     bid: Price,
     ask: Price,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the exit's bid {bid} is above its ask {ask}")]
-pub struct ExitCrossed {
+#[error("the touch's bid {bid} is above its ask {ask}")]
+pub struct TouchCrossed {
     pub bid: Price,
     pub ask: Price,
 }
 
-impl ExitQuote {
-    pub fn new(bid: Price, ask: Price) -> Result<Self, ExitCrossed> {
+impl Touch {
+    pub fn new(bid: Price, ask: Price) -> Result<Self, TouchCrossed> {
         match bid <= ask {
             true => Ok(Self { bid, ask }),
-            false => Err(ExitCrossed { bid, ask }),
+            false => Err(TouchCrossed { bid, ask }),
         }
     }
 
@@ -237,7 +237,7 @@ pub struct EventRow {
     arrival: DateTime<Utc>,
     touch: StandingQuote,
     trailing_spread: Spread,
-    exit: Result<ExitQuote, ExitUnread>,
+    exit: Result<Touch, ExitUnread>,
     resting: Result<RestingLabels, UnknownCause>,
 }
 
@@ -254,7 +254,7 @@ impl EventRow {
         arrival: DateTime<Utc>,
         touch: StandingQuote,
         trailing_spread: Spread,
-        exit: Result<ExitQuote, ExitUnread>,
+        exit: Result<Touch, ExitUnread>,
         resting: Result<RestingLabels, UnknownCause>,
     ) -> Result<Self, TouchAfterArrival> {
         if touch.since() > arrival {
@@ -295,7 +295,7 @@ impl EventRow {
         self.trailing_spread
     }
 
-    pub fn exit(&self) -> Result<ExitQuote, ExitUnread> {
+    pub fn exit(&self) -> Result<Touch, ExitUnread> {
         self.exit
     }
 

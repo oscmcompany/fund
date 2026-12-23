@@ -26,6 +26,7 @@ use crate::common::market::quote_conditions::{QuoteClass, QuoteCondition, QuoteL
 use crate::common::market::trade_bars::{ConditionCode, Eligibility, TradeConditions};
 use crate::common::storage::{ObjectKey, TickKind, TickProvider, TicksKey};
 use crate::common::time::calendar::TradingSession;
+use crate::laboratory::column::{self, ColumnRefusal};
 use crate::storage::parquet::LAYOUT_VERSION_KEY;
 use crate::storage::ticks::{LAYOUT_VERSION, fetch};
 use crate::storage::{Bucket, BucketError};
@@ -507,18 +508,22 @@ fn typed<'a, T: Array + 'static>(
     name: &str,
     expected: &'static str,
 ) -> Result<&'a T, TapeRefusal> {
-    let refused = |found: String| TapeRefusal::Column {
-        name: name.into(),
-        expected,
-        found,
-    };
-    let array = batch
-        .column_by_name(name)
-        .ok_or_else(|| refused("nothing".into()))?;
-    array
-        .as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| refused(array.data_type().to_string()))
+    column::typed(batch, name, expected).map_err(|refusal| match refusal {
+        ColumnRefusal::Missing { name } => TapeRefusal::Column {
+            name,
+            expected,
+            found: "nothing".into(),
+        },
+        ColumnRefusal::Mistyped {
+            name,
+            expected,
+            found,
+        } => TapeRefusal::Column {
+            name,
+            expected,
+            found: found.to_string(),
+        },
+    })
 }
 
 /// A column counted in millionths.
