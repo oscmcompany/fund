@@ -1833,6 +1833,14 @@ note = "Exercise the afternoon on paper"
             Playbook::parse(TWO_ENTRIES).unwrap().couplings(),
             CouplingsRule::Declared
         );
+        let shortest = format!("{TWO_ENTRIES}\n[couplings]\nsize = 200\nlookback = 60\n");
+        assert_eq!(
+            Playbook::parse(&shortest).unwrap().couplings(),
+            CouplingsRule::Priced {
+                size: UniverseSize::try_from(200).unwrap(),
+                lookback: LookbackSessions::try_from(60).unwrap(),
+            }
+        );
         let priced = format!("{TWO_ENTRIES}\n[couplings]\nsize = 200\nlookback = 120\n");
         assert_eq!(
             Playbook::parse(&priced).unwrap().couplings(),
@@ -1854,6 +1862,10 @@ note = "Exercise the afternoon on paper"
             (
                 "size = 200\nlookback = 2",
                 "`lookback = 2` reads fewer than 3 periods",
+            ),
+            (
+                "size = 200\nlookback = 59",
+                "`lookback = 59` reads fewer than the 60 sessions the index's Sharpe needs",
             ),
         ] {
             let refused = Playbook::parse(&format!("{TWO_ENTRIES}\n[couplings]\n{table}\n"));

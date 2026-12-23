@@ -32,7 +32,9 @@ use crate::common::order::{
     OrderRefused, OrderSubmitted, OrderUnresolved,
 };
 use crate::common::parameter::Parameter;
-use crate::common::performance::{IndexSharpeRead, LiveRecordRead, TradedSessionsCompared};
+use crate::common::performance::{
+    IndexSharpeRead, LiveRecordRead, TradedListingUnread, TradedSessionsCompared,
+};
 use crate::common::playbook::{PlaybookRead, PlaybookUploaded, VersionUploaded};
 use crate::common::reconcile::BookReconciled;
 use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
@@ -313,6 +315,7 @@ pub enum Observation {
     IndexSharpeRead(Box<IndexSharpeRead>),
     CouplingsFitted(Box<CouplingsFitted>),
     TradedSessionsCompared(TradedSessionsCompared),
+    TradedSessionsUnlisted(TradedListingUnread),
 }
 
 /// Payload of a retired observation variant, accepting any historical JSON object without failing journal readers;
@@ -475,6 +478,7 @@ pub fn pause_window_start<'a>(
             | Observation::IndexSharpeRead(_)
             | Observation::CouplingsFitted(_)
             | Observation::TradedSessionsCompared(_)
+            | Observation::TradedSessionsUnlisted(_)
             | Observation::LiveRecordRead(_) => None,
         })
         .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)

@@ -17,7 +17,9 @@ use crate::common::energy::{
     RiskPriceRefusal, SharpeHundredths, StaleIndex,
 };
 use crate::common::laboratory::residual::SimpleReturn;
-use crate::common::laboratory::sharpe::{IndexReadRefusal, adjacent, close_to_close};
+use crate::common::laboratory::sharpe::{
+    IndexReadRefusal, MINIMUM_SESSIONS, adjacent, close_to_close,
+};
 use crate::common::market::industry::{FiledIndustryCodes, Industry, industry_at};
 use crate::common::market::record::Partition;
 use crate::common::market::security_details::DetailsSnapshot;
@@ -46,6 +48,10 @@ pub enum CouplingsRuleRefusal {
     TooFewNames { size: u16 },
     #[error("`lookback = {lookback}` reads fewer than {LEAST_OBSERVATIONS} periods")]
     TooShortLookback { lookback: u16 },
+    #[error(
+        "`lookback = {lookback}` reads fewer than the {minimum} sessions the index's Sharpe needs"
+    )]
+    LookbackShortOfSharpe { lookback: u16, minimum: usize },
 }
 
 impl TryFrom<u16> for UniverseSize {
@@ -94,11 +100,65 @@ impl LookbackSessions {
     }
 }
 
+/// The sessions a priced covariance is fitted over: its lookback of trading days through yesterday, oldest first, and
+/// the session before the first, whose close the first return reads; the index's Sharpe is read over the same ones,
+/// so the risk price and the risk it prices read one market.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitWindow {
+    /// The session before the window, then the window's own.
+    read: Vec<SessionDate>,
+    lookback: LookbackSessions,
+}
+
+impl FitWindow {
+    /// The `lookback` trading days of `calendar` before `today` and the one before them, refused with the count held
+    /// when the calendar has fewer.
+    pub fn of(
+        calendar: &TradingCalendar,
+        today: SessionDate,
+        lookback: LookbackSessions,
+    ) -> Result<Self, CouplingsRefusal> {
+        let yesterday = calendar
+            .previous_trading_day(today)
+            .ok_or(CouplingsRefusal::NoPreviousSession { today })?;
+        let read = calendar.trading_days_through(yesterday, lookback.periods() + 1);
+        match read.len() < lookback.periods() + 1 {
+            true => Err(CouplingsRefusal::CalendarShort {
+                sessions: read.len(),
+                lookback,
+            }),
+            false => Ok(Self { read, lookback }),
+        }
+    }
+
+    /// The window's sessions, each one period's return.
+    pub fn sessions(&self) -> &[SessionDate] {
+        &self.read[1..]
+    }
+
+    /// The window's sessions and the one before them, every close the window's returns read.
+    pub fn read(&self) -> &[SessionDate] {
+        &self.read
+    }
+
+    pub fn lookback(&self) -> LookbackSessions {
+        self.lookback
+    }
+
+    /// The window's last session, through whose close it is fitted and the index's Sharpe read.
+    pub fn through(&self) -> SessionDate {
+        *self
+            .read
+            .last()
+            .expect("a window holds its lookback and the session before it")
+    }
+}
+
 /// How a playbook couples the names a decision holds: declared independent, or priced by a covariance the trader fits
 /// at boot over the session's `size` largest names and `lookback` one-day periods; a playbook without a `[couplings]`
 /// table declares them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(from = "CouplingsRuleFields")]
+#[serde(try_from = "CouplingsRuleFields")]
 pub enum CouplingsRule {
     #[default]
     Declared,
@@ -115,11 +175,21 @@ struct CouplingsRuleFields {
     lookback: LookbackSessions,
 }
 
-impl From<CouplingsRuleFields> for CouplingsRule {
-    fn from(fields: CouplingsRuleFields) -> Self {
-        Self::Priced {
-            size: fields.size,
-            lookback: fields.lookback,
+/// A priced rule, refused when its lookback is shorter than the sessions the index's Sharpe is read over, since its
+/// fit could never be priced.
+impl TryFrom<CouplingsRuleFields> for CouplingsRule {
+    type Error = CouplingsRuleRefusal;
+
+    fn try_from(fields: CouplingsRuleFields) -> Result<Self, Self::Error> {
+        match fields.lookback.periods() < MINIMUM_SESSIONS {
+            true => Err(CouplingsRuleRefusal::LookbackShortOfSharpe {
+                lookback: fields.lookback.into(),
+                minimum: MINIMUM_SESSIONS,
+            }),
+            false => Ok(Self::Priced {
+                size: fields.size,
+                lookback: fields.lookback,
+            }),
         }
     }
 }
@@ -224,7 +294,7 @@ pub enum CouplingsFit {
     Declared,
     Priced {
         size: UniverseSize,
-        lookback: LookbackSessions,
+        window: FitWindow,
         model: Box<CovarianceModel>,
         null: NullReading,
     },
@@ -236,16 +306,16 @@ pub enum CouplingsFit {
 }
 
 impl CouplingsFit {
-    /// The covariance of `periods` as of `as_of` with `market` priced as the market factor, kept only when the panel's
-    /// share clears every rotation's, so the couplings measure co-movement and not noise.
+    /// The covariance of `periods` over `window`, as of its last close, with `market` priced as the market factor, kept
+    /// only when the panel's share clears every rotation's, so the couplings measure co-movement and not noise.
     pub fn of(
         periods: &[Period],
         industries: &BTreeMap<Symbol, Industry>,
         market: &Symbol,
-        as_of: DateTime<Utc>,
+        window: &FitWindow,
         size: UniverseSize,
-        lookback: LookbackSessions,
     ) -> Self {
+        let (as_of, lookback) = (fit_as_of(window.through()), window.lookback());
         let placed = |symbol: &Symbol, _: DateTime<Utc>| industries.get(symbol).copied();
         let fitted = CovarianceModel::fit(periods, placed, as_of)
             .and_then(|model| NullReading::read(periods, placed, as_of).map(|null| (model, null)));
@@ -258,7 +328,7 @@ impl CouplingsFit {
             Ok((model, null)) => match null.clears() {
                 Clearance::Cleared { .. } => Self::Priced {
                     size,
-                    lookback,
+                    window: window.clone(),
                     model: Box::new(model.with_market(market.clone())),
                     null,
                 },
@@ -274,9 +344,9 @@ impl CouplingsFit {
     /// This fit refused for `cause` when it priced, so the run prices nothing; a declared or refused fit is unchanged.
     pub fn refused(self, cause: CouplingsRefusal) -> Self {
         match self {
-            Self::Priced { size, lookback, .. } => Self::Refused {
+            Self::Priced { size, window, .. } => Self::Refused {
                 size,
-                lookback,
+                lookback: window.lookback(),
                 cause,
             },
             Self::Declared | Self::Refused { .. } => self,
@@ -359,12 +429,12 @@ impl CouplingsFitted {
             CouplingsFit::Declared => CouplingsFitReading::Declared,
             CouplingsFit::Priced {
                 size,
-                lookback,
+                window,
                 model,
                 null,
             } => CouplingsFitReading::Priced {
                 size: *size,
-                lookback: *lookback,
+                lookback: window.lookback(),
                 explained: null.explained(),
                 clearance: null.clears(),
                 model: model.clone(),
@@ -690,7 +760,7 @@ pub enum PricingRefusal {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use chrono::{NaiveDate, NaiveTime};
+    use chrono::{Datelike, NaiveDate, NaiveTime};
 
     use super::*;
     use crate::common::market::aggregate::TradeTotals;
@@ -794,19 +864,53 @@ pub(crate) mod fixtures {
         (periods, industries)
     }
 
-    /// The fit of `periods` as of `as_of` with SPY as the market, under a size of ten and their count's lookback.
+    /// The window of `lookback` weekday sessions through `through`, from a calendar of weekdays running back from the
+    /// one after it, so the window is held whatever session it ends on.
+    pub fn window_through(through: SessionDate, lookback: LookbackSessions) -> FitWindow {
+        let weekday = |date: NaiveDate| {
+            !matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+        };
+        let mut dates: Vec<NaiveDate> =
+            std::iter::successors(Some(through.date()), |date| date.pred_opt())
+                .filter(|date| weekday(*date))
+                .take(lookback.periods() + 1)
+                .collect();
+        dates.reverse();
+        let today = std::iter::successors(through.date().succ_opt(), |date| date.succ_opt())
+            .find(|date| weekday(*date))
+            .unwrap();
+        dates.push(today);
+        let (open, close) = (
+            NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+        );
+        let sessions: Vec<SessionDate> = dates.into_iter().map(SessionDate::from_date).collect();
+        let calendar = TradingCalendar::new(
+            sessions
+                .iter()
+                .map(|session| TradingSession::new(*session, open, close).unwrap())
+                .collect(),
+            SessionRange::new(sessions[0], *sessions.last().unwrap()).unwrap(),
+        )
+        .unwrap();
+        FitWindow::of(&calendar, *sessions.last().unwrap(), lookback).unwrap()
+    }
+
+    /// The fit of `periods` through `through`'s close with SPY as the market, under a size of ten and their count's
+    /// lookback.
     pub fn fitted(
         periods: &[Period],
         industries: &BTreeMap<Symbol, Industry>,
-        as_of: DateTime<Utc>,
+        through: SessionDate,
     ) -> CouplingsFit {
+        let lookback =
+            LookbackSessions::try_from(u16::try_from(periods.len().max(3)).unwrap()).unwrap();
         CouplingsFit::of(
             periods,
             industries,
             &symbol("SPY"),
-            as_of,
+            &window_through(through, lookback),
             UniverseSize::try_from(10).unwrap(),
-            LookbackSessions::try_from(u16::try_from(periods.len().max(3)).unwrap()).unwrap(),
         )
     }
 
@@ -814,7 +918,7 @@ pub(crate) mod fixtures {
     /// `hundredths` through the same close.
     pub fn priced_source(names: &[&str], hundredths: i64) -> CouplingsSource {
         let (periods, industries) = co_moving(names, 40, 1.0);
-        let fit = fitted(&periods, &industries, session(39).regular_close());
+        let fit = fitted(&periods, &industries, session(39));
         assert!(matches!(fit, CouplingsFit::Priced { .. }), "{fit:?}");
         CouplingsSource::new(
             fit,
@@ -1008,15 +1112,15 @@ mod tests {
 
     #[test]
     fn test_a_co_moving_panel_is_priced_and_noise_is_refused_with_its_clearance() {
-        let as_of = session(40).regular_close();
+        let through = session(40);
         let (moving, industries) = co_moving(&LETTERED, 40, 1.0);
         assert!(matches!(
-            fitted(&moving, &industries, as_of),
+            fitted(&moving, &industries, through),
             CouplingsFit::Priced { .. }
         ));
         let (noise, industries) = co_moving(&LETTERED, 40, 0.0);
         assert!(matches!(
-            fitted(&noise, &industries, as_of),
+            fitted(&noise, &industries, through),
             CouplingsFit::Refused {
                 cause: CouplingsRefusal::Uncleared {
                     clearance: Clearance::Uncleared { .. }
@@ -1025,7 +1129,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            fitted(&moving[..2], &industries, as_of),
+            fitted(&moving[..2], &industries, through),
             CouplingsFit::Refused {
                 size: UniverseSize::try_from(10).unwrap(),
                 lookback: lookback(3),
@@ -1041,7 +1145,7 @@ mod tests {
     /// over all forty periods through session 39's close.
     #[test]
     fn test_the_guard_s_refusals_ride_on_the_fit_s_record() {
-        let as_of = session(40).regular_close();
+        let through = session(40);
         let (mut moving, mut industries) = co_moving(&LETTERED, 40, 1.0);
         for (index, period) in moving.iter_mut().enumerate() {
             let mut returns = period.returns().clone();
@@ -1057,8 +1161,8 @@ mod tests {
         }
         industries.insert(symbol("YYY"), Industry::Finance);
         industries.insert(symbol("ZZZ"), Industry::Finance);
-        let fit = fitted(&moving, &industries, as_of);
-        let record = CouplingsFitted::new(as_of, TimeDelta::zero(), &fit);
+        let fit = fitted(&moving, &industries, through);
+        let record = CouplingsFitted::new(through.regular_close(), TimeDelta::zero(), &fit);
         let CouplingsFitReading::Priced { model, .. } = record.reading() else {
             panic!("{record:?}");
         };
@@ -1082,14 +1186,18 @@ mod tests {
     /// A priced, a declared and a refused fit each round-trip through the journal, the duration in whole milliseconds.
     #[test]
     fn test_a_couplings_fitted_record_round_trips() {
-        let as_of = session(40).regular_close();
+        let through = session(40);
         let (moving, industries) = co_moving(&LETTERED, 40, 1.0);
-        let fit = fitted(&moving, &industries, as_of);
+        let fit = fitted(&moving, &industries, through);
         let refused = fit
             .clone()
             .refused(CouplingsRefusal::DetailsAbsent { today: session(41) });
         for fit in [fit, CouplingsFit::Declared, refused] {
-            let record = CouplingsFitted::new(as_of, TimeDelta::milliseconds(1_234), &fit);
+            let record = CouplingsFitted::new(
+                through.regular_close(),
+                TimeDelta::milliseconds(1_234),
+                &fit,
+            );
             let journaled = serde_json::to_string(&record).unwrap();
             assert!(
                 journaled.contains(r#""duration_milliseconds":1234"#),
@@ -1112,7 +1220,7 @@ mod tests {
             cause: "disk full".to_string(),
         };
         assert_eq!(
-            fitted(&moving, &industries, session(40).regular_close()).refused(unjournaled()),
+            fitted(&moving, &industries, session(40)).refused(unjournaled()),
             CouplingsFit::Refused {
                 size: UniverseSize::try_from(10).unwrap(),
                 lookback: lookback(40),
@@ -1379,12 +1487,12 @@ mod tests {
         );
     }
 
-    /// The index read at boot over a traded listing ending three sessions before the fit's last period is read through
+    /// The index read at boot over a window ending three sessions before the fit's last period is read through
     /// yesterday's close, so it prices at its own Sharpe rather than reading stale against the covariance.
     #[test]
-    fn test_an_index_read_through_yesterday_prices_over_an_older_listing() {
+    fn test_an_index_read_through_yesterday_prices_over_an_older_window() {
         let (periods, industries) = co_moving(&LETTERED, 70, 1.0);
-        let fit = fitted(&periods, &industries, session(69).regular_close());
+        let fit = fitted(&periods, &industries, session(69));
         let index = Series::new((0..=66).map(|offset| {
             let reading = match offset % 2 {
                 0 => 0.003,
@@ -1523,10 +1631,10 @@ mod tests {
         let (periods, industries) = co_moving(&LETTERED, 40, 1.0);
         let CouplingsFit::Priced {
             size,
-            lookback,
+            window,
             model,
             null,
-        } = fitted(&periods, &industries, session(39).regular_close())
+        } = fitted(&periods, &industries, session(39))
         else {
             panic!("the lettered panel is priced");
         };
@@ -1537,7 +1645,7 @@ mod tests {
         CouplingsSource::new(
             CouplingsFit::Priced {
                 size,
-                lookback,
+                window,
                 model: Box::new(model),
                 null,
             },
