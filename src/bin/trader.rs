@@ -1417,7 +1417,7 @@ async fn journal_couplings_fit(
 
 /// Journals the index's Sharpe over every session the trader shipped a journal for before `today`, from the archive's
 /// daily bars and the 3-month Treasury rate as the live record reads them; a refusal is journaled and warned of but
-/// never fails the run, since under declared couplings no temperature is priced.
+/// never fails the run, since under declared couplings no risk price is derived.
 async fn journal_index_sharpe(
     traded: &Result<BTreeSet<SessionDate>, IndexSharpeUnread>,
     archive: &Bucket,

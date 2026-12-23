@@ -179,7 +179,8 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   covariance, so two names that move together cost extra risk held side by side.
 - **Couplings fallback** — a decision whose energy was meant to price risk between names through the fitted covariance
   but could not, so it was solved with the playbook's declared couplings instead; the journal records the cause (a
-  name the covariance cannot price, the index's Sharpe unread or stale, no temperature or net band derived).
+  name the covariance cannot price, the index's Sharpe unread or stale, no risk price derived (journaled under its
+  former tag `temperature`) or no net band derived).
   **Good:** zero fallbacks in a session; one is a finding, not noise.
 - **Precision (inverse couplings)** — the inverse of the covariance, read as hedge ratios once every other name is
   accounted for; not part of the energy, it maps the fields to the lowest book when no limit or transition binds. In
@@ -187,9 +188,9 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   them the covariance.
 - **Transition penalty (friction)** — the priced cost of trading from the current book to the candidate, which holds
   the book in place until a move clears it.
-- **Risk price** — the dollars of expected edge given up per dollar squared of the book's variance, derived so that a
-  book at the fund's target return and Sharpe scores below any larger or smaller multiple of itself; named
-  `Temperature` in `energy.rs`.
+- **Risk price** — the dollars of expected edge given up per dollar squared of the book's variance, derived so that,
+  in the quadratic energy, a book earning the daily return target at the index's Sharpe plus the fund's margin over it
+  scores below any larger or smaller multiple of itself.
 - **Temperature** — how widely a sampler spreads around the lowest energy: at zero it returns only the minimum, above
   zero it draws books in proportion to exp(-energy / temperature). Not the risk price.
 - **Quadratic energy** — an energy built only from each holding times a number and pairs of holdings multiplied

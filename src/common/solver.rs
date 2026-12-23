@@ -7,7 +7,7 @@ use crate::common::book::{Cash, Position};
 use crate::common::constraint::Constraints;
 use crate::common::cost::PerShare;
 use crate::common::covariance::Covariance;
-use crate::common::energy::{Couplings, Energy, Field, HorizonScale, Placement, Temperature};
+use crate::common::energy::{Couplings, Energy, Field, HorizonScale, Placement, RiskPrice};
 use crate::common::guard::Shortability;
 use crate::common::journal::SinceSchema;
 use crate::common::market::{DollarVolume, Price, SHARE_SCALE, Symbol};
@@ -342,7 +342,7 @@ fn quadratic(problem: &Problem) -> Solution {
                 Couplings::Declared => {}
                 Couplings::Priced {
                     covariance,
-                    temperature,
+                    risk_price,
                     horizon,
                     ..
                 } => {
@@ -350,7 +350,7 @@ fn quadratic(problem: &Problem) -> Solution {
                         problem,
                         energy: &energy,
                         covariance,
-                        temperature: *temperature,
+                        risk_price: *risk_price,
                         horizon: *horizon,
                     };
                     match coupled.relax(&rooms, &placed) {
@@ -416,7 +416,7 @@ struct Coupled<'a> {
     problem: &'a Problem,
     energy: &'a Energy,
     covariance: &'a Covariance,
-    temperature: Temperature,
+    risk_price: RiskPrice,
     horizon: HorizonScale,
 }
 
@@ -558,18 +558,18 @@ impl Coupled<'_> {
         Ok(Relaxed { moves, relaxation })
     }
 
-    /// A step of the inverse of a coordinate's own curvature, `2 x temperature x variance / 1e12` per millionth of a
-    /// dollar at the temperature over the horizon, on `per_share` at `price`, floored once so a field below its
+    /// A step of the inverse of a coordinate's own curvature, `2 x risk price x variance / 1e12` per millionth of a
+    /// dollar at the risk price over the horizon, on `per_share` at `price`, floored once so a field below its
     /// threshold stays at or below it.
     fn step(&self, per_share: i128, variance: i128, price: Price) -> Result<i128, Uncoupled> {
-        let temperature = self
-            .temperature
+        let risk_price = self
+            .risk_price
             .over(self.horizon)
             .map_err(|_| Uncoupled::BeyondRange)?;
         let numerator =
-            i128::try_from(temperature.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
+            i128::try_from(risk_price.numerator()).map_err(|_| Uncoupled::BeyondRange)?;
         let denominator =
-            i128::try_from(temperature.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
+            i128::try_from(risk_price.denominator()).map_err(|_| Uncoupled::BeyondRange)?;
         let scaled = per_share
             .checked_mul(1_000_000_000_000)
             .and_then(|scaled| scaled.checked_mul(denominator));
@@ -929,7 +929,7 @@ mod tests {
     use crate::common::cost::PerShare;
     use crate::common::energy::fixtures::{band, field, held, kept};
     use crate::common::energy::{
-        Couplings, Energy, Field, HorizonScale, SharpeHundredths, Temperature, Term,
+        Couplings, Energy, Field, HorizonScale, RiskPrice, SharpeHundredths, Term,
     };
     use crate::common::fold::halt::HaltSignal;
     use crate::common::guard::{Tradability, TradabilityRead};
@@ -1030,7 +1030,7 @@ mod tests {
     fn priced_over(covariance: Covariance, net: i128) -> Couplings {
         Couplings::Priced {
             covariance,
-            temperature: Temperature::derived(
+            risk_price: RiskPrice::derived(
                 SharpeHundredths::new(50),
                 Cash::from_units(20_000 * DOLLAR),
             )
@@ -1596,17 +1596,14 @@ mod tests {
         );
     }
 
-    /// A temperature derived from an absurd equity takes a coupled step past the integer range, so the priced solve
+    /// A risk price derived from an absurd equity takes a coupled step past the integer range, so the priced solve
     /// refuses to relax, says so, and adds no exposure, rather than pin a saturated value silently.
     #[test]
     fn test_a_relax_past_the_integer_range_adds_no_exposure() {
         let couplings = Couplings::Priced {
             covariance: covariance(50),
-            temperature: Temperature::derived(
-                SharpeHundredths::new(50),
-                Cash::from_units(i128::MAX),
-            )
-            .unwrap(),
+            risk_price: RiskPrice::derived(SharpeHundredths::new(50), Cash::from_units(i128::MAX))
+                .unwrap(),
             horizon: HorizonScale::day(),
             net: band(100_000),
         };
@@ -1843,7 +1840,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), legacy);
     }
 
-    /// A hedged pair priced at a temperature high enough to hold both names inside their rooms converges at a
+    /// A hedged pair priced at a risk price high enough to hold both names inside their rooms converges at a
     /// correlation of 90 hundredths, which the whole-book Jacobi step left capped, but at 99 it contracts by under a
     /// fiftieth a sweep, so the relaxation stops at the cap and journals it as capped.
     #[test]
@@ -1851,7 +1848,7 @@ mod tests {
         let relaxed = |correlation| {
             let couplings = Couplings::Priced {
                 covariance: covariance(correlation),
-                temperature: Temperature::derived(
+                risk_price: RiskPrice::derived(
                     SharpeHundredths::new(2_000),
                     Cash::from_units(20_000 * DOLLAR),
                 )
@@ -1894,7 +1891,7 @@ mod tests {
         let couplings = Couplings::Priced {
             covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), entries)
                 .unwrap(),
-            temperature: Temperature::derived(
+            risk_price: RiskPrice::derived(
                 SharpeHundredths::new(50),
                 Cash::from_units(20_000 * DOLLAR),
             )
@@ -2457,7 +2454,7 @@ mod tests {
             prop_assert_eq!(&with, &without);
             let zero = Couplings::Priced {
                 covariance: Covariance::new(NAMES.iter().map(|raw| symbol(raw)).collect(), vec![0; 16]).unwrap(),
-                temperature: Temperature::derived(SharpeHundredths::new(50), Cash::from_units(20_000 * DOLLAR)).unwrap(),
+                risk_price: RiskPrice::derived(SharpeHundredths::new(50), Cash::from_units(20_000 * DOLLAR)).unwrap(),
                 horizon: HorizonScale::day(),
                 net: band(1_000_000),
             };

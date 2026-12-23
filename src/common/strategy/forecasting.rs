@@ -879,9 +879,7 @@ mod tests {
     fn test_a_filled_and_partial_entry_respect_exit_cost_under_priced_couplings() {
         use crate::common::book::Cash;
         use crate::common::covariance::Covariance;
-        use crate::common::energy::{
-            Couplings, Energy, HorizonScale, SharpeHundredths, Temperature,
-        };
+        use crate::common::energy::{Couplings, Energy, HorizonScale, RiskPrice, SharpeHundredths};
         use crate::common::market::Price;
         use crate::common::problem::{Objective, Venue, formulate};
         use crate::common::risk::{Limits, NameLosses};
@@ -895,7 +893,7 @@ mod tests {
                 vec![2_500_000_000, 0, 0, 2_500_000_000],
             )
             .unwrap(),
-            temperature: Temperature::derived(
+            risk_price: RiskPrice::derived(
                 SharpeHundredths::new(50),
                 Cash::from_units(20_000 * dollar),
             )
