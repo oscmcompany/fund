@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn test_the_latest_trading_days_through_a_date_count_back_over_holidays() {
         let held = calendar();
-        let day = |d| date(2026, 11, d);
+        let day = |day_of_month| date(2026, 11, day_of_month);
         assert_eq!(
             held.trading_days_through(day(27), 3),
             vec![day(24), day(25), day(27)]

@@ -382,7 +382,8 @@ pub enum TradedListingUnread {
 }
 
 /// The sessions the index's Sharpe is read over: the covariance's lookback of trading days through yesterday, so the
-/// risk price and the risk it prices read the same market, held oldest first and never empty.
+/// risk price and the risk it prices read the same market, held oldest first and never empty, with the session before
+/// the first on the calendar so the first return has its previous close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexWindow {
     sessions: Vec<SessionDate>,
@@ -390,14 +391,15 @@ pub struct IndexWindow {
 
 /// Why the index's window could not be taken from the calendar, with the sessions it held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the calendar holds {sessions} sessions through yesterday, fewer than the lookback of {} the index's Sharpe reads", lookback.periods())]
+#[error("the calendar holds {sessions} sessions through yesterday, fewer than the lookback of {} and the session before it the index's Sharpe reads", lookback.periods())]
 pub struct IndexWindowShort {
     pub sessions: usize,
     pub lookback: LookbackSessions,
 }
 
 impl IndexWindow {
-    /// The `lookback` trading days of `calendar` before `today`, refused with the count when it holds fewer.
+    /// The `lookback` trading days of `calendar` before `today`, refused with the count held when the calendar has
+    /// fewer than them and the one before.
     pub fn of(
         calendar: &TradingCalendar,
         today: SessionDate,
@@ -409,13 +411,16 @@ impl IndexWindow {
                 lookback,
             });
         };
-        let sessions = calendar.trading_days_through(yesterday, lookback.periods());
-        match sessions.len() < lookback.periods() {
+        let mut sessions = calendar.trading_days_through(yesterday, lookback.periods() + 1);
+        match sessions.len() < lookback.periods() + 1 {
             true => Err(IndexWindowShort {
                 sessions: sessions.len(),
                 lookback,
             }),
-            false => Ok(Self { sessions }),
+            false => {
+                sessions.remove(0);
+                Ok(Self { sessions })
+            }
         }
     }
 
@@ -970,7 +975,8 @@ mod tests {
         SessionDate::from_date(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Days::new(of))
     }
 
-    /// Thanksgiving week 2026 as the market published it: a holiday on the 26th and a half-day on the 27th.
+    /// Thanksgiving week 2026 as the market published it, a holiday on the 26th and a half-day on the 27th, with the
+    /// Monday before it.
     fn thanksgiving_week() -> TradingCalendar {
         use crate::common::time::SessionRange;
         use crate::common::time::calendar::TradingSession;
@@ -985,6 +991,7 @@ mod tests {
         };
         TradingCalendar::new(
             vec![
+                session(23, 16),
                 session(24, 16),
                 session(25, 16),
                 session(27, 13),
@@ -996,8 +1003,9 @@ mod tests {
     }
 
     /// On Monday the 30th a lookback of three reads Tuesday, Wednesday and the half-day Friday through Friday's
-    /// close, whatever the fund traded; a lookback the calendar cannot fill, or a today with no session before it,
-    /// refuses with the count held rather than reading a shorter window.
+    /// close, with the Monday before them on the calendar for Tuesday's return, whatever the fund traded; a lookback
+    /// the calendar cannot fill with the session before it refuses with the count held rather than reading a shorter
+    /// window.
     #[test]
     fn test_the_index_window_is_the_lookback_before_today_or_refuses_a_short_calendar() {
         let calendar = thanksgiving_week();
@@ -1009,24 +1017,24 @@ mod tests {
         assert_eq!(
             IndexWindow::of(&calendar, date(30), lookback(4)),
             Err(IndexWindowShort {
-                sessions: 3,
+                sessions: 4,
                 lookback: lookback(4),
             })
         );
         assert_eq!(
             IndexWindow::of(&calendar, date(24), lookback(3)),
             Err(IndexWindowShort {
-                sessions: 0,
+                sessions: 1,
                 lookback: lookback(3),
             })
         );
         assert_eq!(
             IndexWindowShort {
-                sessions: 3,
+                sessions: 4,
                 lookback: lookback(4),
             }
             .to_string(),
-            "the calendar holds 3 sessions through yesterday, fewer than the lookback of 4 the index's Sharpe reads"
+            "the calendar holds 4 sessions through yesterday, fewer than the lookback of 4 and the session before it the index's Sharpe reads"
         );
     }
 

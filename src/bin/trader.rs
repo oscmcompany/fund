@@ -1692,8 +1692,7 @@ async fn journal_index_sharpe(
 }
 
 /// The index's Sharpe over the `rule`'s lookback of `calendar`'s sessions before `today`, read through the last of
-/// them, with the digest of the yields response kept in `records`; the boot calendar reaches past that lookback, so
-/// each session's previous close is on it.
+/// them, with the digest of the yields response kept in `records`.
 async fn read_index_sharpe(
     rule: CouplingsRule,
     calendar: &TradingCalendar,
