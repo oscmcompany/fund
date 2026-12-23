@@ -1,12 +1,15 @@
 //! What a study asked and what it concluded: the question declared with its baseline and bar, the checks beside each
 //! experiment, and the verdict that closes the question with its scope and what would reopen it.
 
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
 use crate::common::journal::RunId;
 use crate::common::laboratory::experiment::{
     ExperimentRefusal, Label, Metric, Name, Parameters, text,
 };
+use crate::common::laboratory::haircut::Haircut;
 use crate::common::laboratory::share::Share;
 use crate::common::time::SessionDate;
 
@@ -140,14 +143,17 @@ pub enum NullReading {
     Unmeasured { cause: Cause },
 }
 
-/// What an experiment's estimate stands on: the population it read, how many of those left it undefined, and the
-/// null it must clear.
+/// What an experiment's estimate stands on: the population it read, how many of those left it undefined, the null it
+/// must clear, and the size of the family whose haircut it was read at.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ChecksFields")]
 pub struct Checks {
     population: u64,
     undefined: u64,
     null: NullReading,
+    /// `None` where the study declared no family, as every record before the size was journaled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<NonZeroU32>,
 }
 
 #[derive(Deserialize)]
@@ -155,13 +161,18 @@ struct ChecksFields {
     population: u64,
     undefined: u64,
     null: NullReading,
+    #[serde(default)]
+    family: Option<NonZeroU32>,
 }
 
 impl TryFrom<ChecksFields> for Checks {
     type Error = ExperimentRefusal;
 
     fn try_from(fields: ChecksFields) -> Result<Self, Self::Error> {
-        Self::new(fields.population, fields.undefined, fields.null)
+        Self::new(fields.population, fields.undefined, fields.null).map(|checks| Self {
+            family: fields.family,
+            ..checks
+        })
     }
 }
 
@@ -181,7 +192,16 @@ impl Checks {
             population,
             undefined,
             null,
+            family: None,
         })
+    }
+
+    /// The checks read at `haircut`, journaling its family's size for `check-families` to count against.
+    pub fn haircut_at(self, haircut: Haircut) -> Self {
+        Self {
+            family: Some(haircut.tests()),
+            ..self
+        }
     }
 
     pub fn population(&self) -> u64 {
@@ -199,6 +219,10 @@ impl Checks {
 
     pub fn null(&self) -> &NullReading {
         &self.null
+    }
+
+    pub fn family(&self) -> Option<NonZeroU32> {
+        self.family
     }
 }
 
@@ -302,6 +326,28 @@ mod tests {
             r#"{"population":4,"undefined":5,"null":{"measured":0.0}}"#,
         );
         assert!(decoded.is_err(), "{decoded:?}");
+    }
+
+    /// Checks read at a haircut journal its family's size and read it back; checks journaled before the size existed
+    /// decode with none, and checks read at no haircut encode as they always did.
+    #[test]
+    fn test_checks_journal_the_family_they_were_haircut_at() {
+        let null = || NullReading::Measured(Metric::new(0.0).unwrap());
+        let haircut = Haircut::new(NonZeroU32::new(6).unwrap());
+        let checks = Checks::new(4, 1, null()).unwrap().haircut_at(haircut);
+        let encoded = serde_json::to_string(&checks).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"population":4,"undefined":1,"null":{"measured":0.0},"family":6}"#
+        );
+        assert_eq!(serde_json::from_str::<Checks>(&encoded).unwrap(), checks);
+        assert_eq!(checks.family(), NonZeroU32::new(6));
+        let predated = r#"{"population":4,"undefined":1,"null":{"measured":0.0}}"#;
+        let decoded = serde_json::from_str::<Checks>(predated).unwrap();
+        assert_eq!(decoded.family(), None);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), predated);
+        let empty = r#"{"population":4,"undefined":1,"null":{"measured":0.0},"family":0}"#;
+        assert!(serde_json::from_str::<Checks>(empty).is_err());
     }
 
     #[test]

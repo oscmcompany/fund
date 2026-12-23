@@ -191,3 +191,65 @@ fn test_each_journaled_experiment_is_one_row() {
         ]
     );
 }
+
+/// An experiment of `label` at `minute` past 14:00 on 2026-12-06 UTC, its checks haircut at `family` where it names one.
+fn haircut(label: &str, minute: u32, family: Option<u32>) -> String {
+    let checks = family.map_or(String::new(), |family| {
+        format!(r#","checks":{{"population":1,"undefined":0,"null":{{"measured":0.0}},"family":{family}}}"#)
+    });
+    format!(
+        "SELECT 'run' AS run_id, TIMESTAMPTZ '2026-12-06 14:{minute:02}:00+00' AS timestamp, 'abc' AS \"commit\", \
+         'experiment_ran' AS event_type, '{{\"label\":\"{label}\",\"parameters\":{{}},\"metrics\":{{}}{checks}}}' AS payload"
+    )
+}
+
+/// A label counts every experiment journaled under it, declared or not, against the largest family any declared, never
+/// its first, last or smallest: one that ran more than its family overruns it, one that ran exactly its family does not,
+/// and one that declared none reads null.
+#[test]
+fn test_each_label_counts_its_experiments_against_its_family() {
+    let directory = std::env::temp_dir().join(format!("families-{}", uuid::Uuid::new_v4()));
+    let records = directory.join("records");
+    let journal = records.join("records/journal/producer=researcher/year=2026/month=12/day=06");
+    std::fs::create_dir_all(&journal).unwrap();
+    let lines = [
+        haircut("over", 0, Some(2)),
+        haircut("over", 1, None),
+        haircut("over", 2, Some(1)),
+        haircut("within", 3, Some(1)),
+        haircut("within", 4, Some(3)),
+        haircut("within", 5, Some(2)),
+        haircut("undeclared", 6, None),
+    ];
+    let views = std::fs::read_to_string(root().join("views.sql")).unwrap();
+    let script = format!(
+        "SET TimeZone = 'UTC';\n\
+         COPY ({}) TO '{journal}/data.parquet';\n\
+         {}\n{}\n\
+         SELECT label, experiments, coalesce(family::VARCHAR, 'none'), coalesce(overrun::VARCHAR, 'none') \
+         FROM families ORDER BY label;\n",
+        lines.join(" UNION ALL "),
+        pointed(&records, "CREATE OR REPLACE VIEW experiments AS\n"),
+        statement(&views, "CREATE OR REPLACE VIEW families AS\n"),
+        journal = journal.display(),
+    );
+    let output = Command::new("duckdb")
+        .args(["-csv", "-noheader", "-c", &script])
+        .output();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = output.expect("duckdb is on the path, as devenv provides it");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "over,3,2,true",
+            "undeclared,1,none,none",
+            "within,3,3,false",
+        ]
+    );
+}

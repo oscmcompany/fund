@@ -556,6 +556,17 @@ ASOF LEFT JOIN declared
     ON declared.label = reached.label AND declared.question = reached.question
     AND declared.timestamp <= reached.timestamp;
 
+-- Each label's journaled experiments counted against the largest family any of them was haircut at; `family` and
+-- `overrun` are null for a label no experiment declared a family for, as every one journaled before the size was.
+CREATE OR REPLACE VIEW families AS
+SELECT
+    label,
+    count(*) AS experiments,
+    max(CAST(payload ->> '$.checks.family' AS UINTEGER)) AS family,
+    count(*) > max(CAST(payload ->> '$.checks.family' AS UINTEGER)) AS overrun
+FROM experiments
+GROUP BY label;
+
 COMMENT ON VIEW verdicts IS 'Every question a study closed, one row per verdict, with the declaration it answered.';
 COMMENT ON COLUMN verdicts.timestamp IS 'Instant the verdict was journaled, UTC.';
 COMMENT ON COLUMN verdicts.session IS 'Session the verdict was journaled in, an America/New_York date.';

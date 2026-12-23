@@ -127,6 +127,7 @@ fn test_every_view_in_views_sql_is_checked() {
         ("logs", Answer::Rows(3)),
         ("experiments", Answer::Rows(1)),
         ("verdicts", Answer::Rows(0)),
+        ("families", Answer::Rows(0)),
         ("drift", Answer::Rows(0)),
         ("drift_followed", Answer::Rows(0)),
         ("relaxations", Answer::Rows(0)),
@@ -178,6 +179,7 @@ fn test_every_view_in_views_sql_is_checked() {
             "logs",
             "experiments",
             "verdicts",
+            "families",
             "trades",
             "equity",
             "runs",
@@ -405,7 +407,7 @@ fn test_every_view_ends_on_its_first_line_ending_in_a_semicolon() {
         );
         ended.push(view);
     }
-    assert_eq!(ended.len(), 41, "{ended:?}");
+    assert_eq!(ended.len(), 42, "{ended:?}");
 }
 
 /// Each `(bucket, series)` the views of `views.sql` pass to the `sessions`, `snapshots` and `preferred` macros, in file

@@ -151,6 +151,9 @@ in {
   scripts.check-views.exec = ''
     "$DEVENV_ROOT/checks/views" "$@"
   '';
+  scripts.check-families.exec = ''
+    "$DEVENV_ROOT/checks/families" "$@"
+  '';
 
   scripts.researcher.exec = ''
     "$DEVENV_ROOT/host/researcher" "$@"
@@ -304,6 +307,8 @@ in {
       echo "    start-inkling [claude args] Claude Code on Inkling (INKLING_MODEL"
       echo "                                picks mini or small)"
       echo "    check-views                 Fail on any archive view that is empty"
+      echo "    check-families              Fail on a label that ran more experiments"
+      echo "                                than the family it was haircut at"
       echo "    mutate-rust <diff>          Mutation-test the lines a diff changes"
       echo "    prove-rust [harness]        Run the Kani proofs in src/common, or"
       echo "                                those whose name contains harness"

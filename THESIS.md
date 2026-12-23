@@ -23,6 +23,7 @@
 - We think, we talk, we tinker
 - A hypothesis becomes a comparison against its baseline in a day, and the comparison carries its own null
 - The question is declared before the answer is read
+- Every test a family runs counts against it, declared or not, and the catalog is the count
 - Work runs in parallel, on a laptop or a box, and the box runs what the laptop ran
 - An agent sits in every session, in the same headspace as us
 - Not a process-heavy shop

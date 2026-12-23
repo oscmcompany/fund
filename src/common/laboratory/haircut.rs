@@ -53,6 +53,11 @@ impl Haircut {
         Self { tests }
     }
 
+    /// The family's size, the count of tests its bar is shared over.
+    pub fn tests(self) -> NonZeroU32 {
+        self.tests
+    }
+
     /// The share of the family-wise error rate each of the family's tests is read at.
     pub fn error_rate(self) -> f64 {
         FAMILY_WISE_ERROR_RATE / f64::from(self.tests.get())

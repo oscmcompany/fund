@@ -58,6 +58,8 @@ promoted into the archive.
 - Assume an automated search or fit has exploited its metric's blind spots, and before reading a winner's score look
   for how it could have — names with an undefined or zero cost, sessions a filter dropped; for the same reason a
   performance target is a gate a result passes, never a quantity to optimize toward
+- Select arms on the declared metric alone rather than on a blend of it with another, and read no relation between
+  two metrics among arms chosen on both, since selecting on two metrics manufactures one among the winners
 - Read the worst session and the loss tail beside Sharpe for any strategy that supplies liquidity or sells
   insurance, since its returns are smooth until the session they are not
 - State a new direction's admission criteria before opening it — a returns bar, a reachable size, an underserved
@@ -70,13 +72,19 @@ promoted into the archive.
 - Split a study's data by session, never by row, since names on one session share the market move, and confirm on
   a contiguous block later than everything fit or chosen on, since interleaved weeks share a regime; split the
   sample and test the difference between the halves, never whether both halves point the same way
+- Read the sign of an effect's difference from its null within each stratum the declaration names (volatility
+  tercile, session half, weekday where declared) before quoting the pooled read, since a pooled sign can reverse
+  within every stratum; a stratum whose sign disagrees beyond its block error narrows the hypothesis, as a failed
+  side effect does
 - Record a confirm read "as of": declare the question with its as-of session through `Study::declare` before
   reading, so the journal stamps what was asked with its commit and time, and re-check the declared metric on the
   sessions after that one rather than counting candidates against a raised bar; a verdict answers the latest
   declaration before it, so re-declaring moves the bar; an automated search never reads a confirm set
 - Beside any confirm reading, report how many declared questions were re-checked over the same sessions and the
   standard errors that count requires through `common::laboratory::haircut`, since at a 5% bar at least one of ten
-  independent questions read on one block passes by luck about 40% of the time; the count informs and gates nothing
+  independent questions read on one block passes by luck about 40% of the time; the count gates no verdict;
+  attach the haircut to the experiment's checks with `Checks::haircut_at`, so `check-families` counts the label's
+  experiments against it
 - Read a confirm block's sessions in their declared order through `laboratory::sequential::read_in_order`: the
   futility stop kills an arm once its upper bound at the haircut level sits below the bar with `QUOTED_BLOCKS`
   sessions read, and admits nothing; the success stop, a betting confidence sequence on the same paired differences
