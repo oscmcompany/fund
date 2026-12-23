@@ -9,7 +9,7 @@ fn root() -> PathBuf {
 }
 
 /// Runs the check with a `duckdb` that prints `lines` as the families query's rows, or fails with `error`, after
-/// confirming it was sent both views the query reads.
+/// confirming it was sent the view the query reads.
 fn check(answer: Result<&[&str], &str>) -> (i32, String, String) {
     let directory = std::env::temp_dir().join(format!("check-families-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -25,11 +25,9 @@ fn check(answer: Result<&[&str], &str>) -> (i32, String, String) {
         &answers,
         format!(
             "input=\"$(cat)\"\n\
-             for view in experiments families; do\n\
-               if [[ \"$input\" != *\"CREATE OR REPLACE VIEW $view AS\"* ]]; then\n\
-                 echo \"the $view view was not sent\" >&2; exit 1\n\
-               fi\n\
-             done\n{reply}"
+             if [[ \"$input\" != *'CREATE OR REPLACE VIEW families AS'* ]]; then\n\
+               echo 'the families view was not sent' >&2; exit 1\n\
+             fi\n{reply}"
         ),
     )
     .unwrap();

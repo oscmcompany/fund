@@ -495,8 +495,8 @@ fn test_every_series_views_sql_reads_is_a_key_series() {
     let called = macro_series();
     // 12 bar and 7 reference series views, the six neutral views' two reads each, `journal`, `drift`,
     // `drift_followed`, `relaxations`, `couplings`' two reads, `net_exposure`'s two reads, `logs`, `experiments`,
-    // `verdicts`, `bar_seam`'s two reads, and the five bookkeeping views' one each.
-    assert_eq!(called.len(), 49, "{called:?}");
+    // `verdicts`, `families`, `bar_seam`'s two reads, and the five bookkeeping views' one each.
+    assert_eq!(called.len(), 50, "{called:?}");
     for (bucket, series) in &called {
         let expected_bucket = if series.starts_with("records/") {
             "profile_bucket"

@@ -23,8 +23,8 @@ query="SELECT CASE
     WHEN family IS NULL THEN 'undeclared ' || label
     ELSE 'within ' || label
 END FROM families ORDER BY label;"
-if ! output="$(printf '%s\n.bail on\n%s\n%s\n%s\n' "${preamble}" "$(statement experiments)" \
-  "$(statement families)" "${query}" | "${duckdb}" -list -noheader 2>&1)"; then
+if ! output="$(printf '%s\n.bail on\n%s\n%s\n' "${preamble}" "$(statement families)" "${query}" \
+  | "${duckdb}" -list -noheader 2>&1)"; then
   echo "Error: the families view could not be read: ${output}" >&2
   exit 1
 fi

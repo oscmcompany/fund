@@ -24,8 +24,8 @@ fn statement(views: &str, opening: &str) -> String {
     panic!("{opening} never ends a line in `;`")
 }
 
-/// The macros `verdicts` and `experiments` call and the view opening on `view`, reading `records` in place of the
-/// profile bucket.
+/// The macros `verdicts`, `experiments` and `families` call and the view opening on `view`, reading `records` in
+/// place of the profile bucket.
 fn pointed(records: &Path, view: &str) -> String {
     let views = std::fs::read_to_string(root().join("views.sql")).unwrap();
     let script = format!(
@@ -221,16 +221,15 @@ fn test_each_label_counts_its_experiments_against_its_family() {
         haircut("within", 5, Some(2)),
         haircut("undeclared", 6, None),
     ];
-    let views = std::fs::read_to_string(root().join("views.sql")).unwrap();
+    // The view is created with only the macros it calls, as `check-views` creates it.
     let script = format!(
         "SET TimeZone = 'UTC';\n\
          COPY ({}) TO '{journal}/data.parquet';\n\
-         {}\n{}\n\
+         {}\n\
          SELECT label, experiments, coalesce(family::VARCHAR, 'none'), coalesce(overrun::VARCHAR, 'none') \
          FROM families ORDER BY label;\n",
         lines.join(" UNION ALL "),
-        pointed(&records, "CREATE OR REPLACE VIEW experiments AS\n"),
-        statement(&views, "CREATE OR REPLACE VIEW families AS\n"),
+        pointed(&records, "CREATE OR REPLACE VIEW families AS\n"),
         journal = journal.display(),
     );
     let output = Command::new("duckdb")
