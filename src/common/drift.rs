@@ -1568,9 +1568,12 @@ sha256 = "{digest}"
         assert_eq!(serde_json::Value::Array(reads.to_vec()), fixture);
     }
 
-    /// A decision journaled with its couplings fallen back, or its relaxation capped as the journal writes it.
-    fn mechanism(raw: &str, fallback: bool, capped: bool) -> Observation {
+    /// A decision journaled with its couplings fallen back, its relaxation capped, or its delta refused inside its floor,
+    /// as the journal writes each.
+    fn mechanism(raw: &str, fallback: bool, capped: bool, refused: bool) -> Observation {
+        use crate::common::cost::admission::DeltaRefusal;
         use crate::common::couplings::{CouplingsReading, PricingRefusal};
+        use crate::common::strategy::Unlicensed;
 
         let Observation::TargetDecided(decision) = decided(raw, Forecast::new(per_share(1), None))
         else {
@@ -1596,13 +1599,25 @@ sha256 = "{digest}"
                 }),
             );
         }
+        if refused {
+            let refusal = Unlicensed::Refused(DeltaRefusal::InsideFloor {
+                net: Cash::from_units(1),
+                quadrature_floor: Cash::from_units(2),
+            });
+            value.as_object_mut().unwrap().insert(
+                "licensed".to_string(),
+                serde_json::json!({"target": {}, "licensing": {"unlicensed": refusal}}),
+            );
+        }
         Observation::TargetDecided(serde_json::from_value(value).unwrap())
     }
 
-    /// A viability reading netting `net` units over one admission and `refused` candidates refused at the floor.
-    fn viable(net: i128, refused: u64) -> Observation {
+    /// A viability reading netting `net` units over one admission and two candidates the tally priced and did not
+    /// admit, which no cause counts, since a candidate priced past its floor may still trade nothing.
+    fn viable(net: i128) -> Observation {
         use crate::common::decision::assess;
         use crate::common::decision::fixtures::{cost, model, read};
+        let refused = 2;
         let one = assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap();
         let tally = (0..refused)
             .map(|_| ViabilityTally::priced(per_share(100)))
@@ -1630,35 +1645,44 @@ sha256 = "{digest}"
         use crate::common::order::{BrokerFill, BrokerOrderId, FillUncosted, UncostedCause};
         use crate::common::viability::{LossAttributed, LossAttribution, LossCause};
 
-        let fill = BrokerFill::new(
-            FillId::new("uncosted".to_string()),
-            BrokerOrderId::new("broker-close".to_string()),
-            Fill::new(
-                at("14:00:01"),
-                symbol("AAA"),
-                Side::Sell,
-                Shares::whole(1).unwrap(),
-                price(50_000_000),
-                DollarVolume::default(),
+        let fill = |filled_at: DateTime<Utc>| {
+            BrokerFill::new(
+                FillId::new("uncosted".to_string()),
+                BrokerOrderId::new("broker-close".to_string()),
+                Fill::new(
+                    filled_at,
+                    symbol("AAA"),
+                    Side::Sell,
+                    Shares::whole(1).unwrap(),
+                    price(50_000_000),
+                    DollarVolume::default(),
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        );
-        let uncosted = || {
+        };
+        let uncosted_at = |filled_at| {
             Observation::FillUncosted(FillUncosted::new(
-                &fill,
+                &fill(filled_at),
                 UncostedCause::Unacknowledged,
                 Vec::new(),
             ))
         };
+        let uncosted = || uncosted_at(at("14:00:01"));
         let first = run(1);
         let lost = LossAttributed::of(
             day(),
             &lines(vec![
-                (first, mechanism("AAA", true, false)),
-                (first, mechanism("BBB", true, true)),
-                (first, mechanism("CCC", false, false)),
+                (first, mechanism("AAA", true, false, false)),
+                (first, mechanism("BBB", true, true, false)),
+                (first, mechanism("CCC", false, false, false)),
+                (first, mechanism("DDD", false, false, true)),
                 (first, uncosted()),
-                (first, viable(-5, 0)),
+                // A fill of the session before, recovered into this journal, is not this session's cause.
+                (
+                    first,
+                    uncosted_at(at("14:00:01") - chrono::TimeDelta::days(1)),
+                ),
+                (first, viable(-5)),
             ]),
         );
         let keys: Vec<LossCause> = lost.counts().keys().copied().collect();
@@ -1673,7 +1697,7 @@ sha256 = "{digest}"
         );
         assert_eq!(
             lost.counts().values().copied().collect::<Vec<_>>(),
-            [2, 1, 1, 0]
+            [2, 1, 1, 1]
         );
         assert_eq!(
             (lost.net(), lost.attribution()),
@@ -1684,24 +1708,21 @@ sha256 = "{digest}"
                         LossCause::CouplingsFallback,
                         LossCause::RelaxationCapped,
                         LossCause::FillUncosted,
+                        LossCause::RefusedInsideFloor,
                     ]
                 }
             )
         );
-        let nominal = LossAttributed::of(day(), &lines(vec![(first, viable(-5, 0))]));
+        let nominal = LossAttributed::of(day(), &lines(vec![(first, viable(-5))]));
         assert_eq!(nominal.counts().len(), 4);
         assert_eq!(nominal.attribution(), LossAttribution::Nominal);
         // A lost session whose journal held an unreadable line is not nominal, since that line may have held a cause.
-        let mut torn = lines(vec![(first, viable(-5, 0))]);
+        let mut torn = lines(vec![(first, viable(-5))]);
         torn.extend(read("not json"));
         let unread = LossAttributed::of(day(), &torn);
         assert_eq!(unread.attribution(), LossAttribution::Unread { lines: 1 });
-        // The last reading of the session is the one read: two refusals at the floor and a net of zero, which is no loss.
-        let won = LossAttributed::of(
-            day(),
-            &lines(vec![(first, viable(-5, 0)), (first, viable(0, 2))]),
-        );
-        assert_eq!(won.counts()[&LossCause::RefusedInsideFloor], 2);
+        // The last reading of the session is the one read, a net of zero, which is no loss.
+        let won = LossAttributed::of(day(), &lines(vec![(first, viable(-5)), (first, viable(0))]));
         assert_eq!(won.attribution(), LossAttribution::Won);
         let unvalued = LossAttributed::of(day(), &lines(vec![(first, uncosted())]));
         assert_eq!(
@@ -1715,7 +1736,7 @@ sha256 = "{digest}"
         let journaled = serde_json::to_string(&lost).unwrap();
         assert!(
             journaled.ends_with(
-                r#""unread":0,"attribution":{"kind":"lost","causes":["couplings_fallback","relaxation_capped","fill_uncosted"]}}"#
+                r#""unread":0,"attribution":{"kind":"lost","causes":["couplings_fallback","relaxation_capped","fill_uncosted","refused_inside_floor"]}}"#
             ),
             "{journaled}"
         );

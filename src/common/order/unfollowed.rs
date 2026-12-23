@@ -75,6 +75,10 @@ impl FillUncosted {
     pub fn cause(&self) -> UncostedCause {
         self.cause
     }
+
+    pub fn filled_at(&self) -> DateTime<Utc> {
+        self.filled_at
+    }
 }
 
 /// What the journal `lines` of the sessions read, from every run, leave out of the account's `fills`: a fill of an

@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 
 use crate::common::book::{Cash, Fill, ValuationRefusal};
 use crate::common::cost::PerShare;
+use crate::common::cost::admission::DeltaRefusal;
 use crate::common::cost::admission::{Admitted, Threshold};
 use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind, FeeRegime, Liquidity};
 use crate::common::couplings::CouplingsReading;
@@ -20,7 +21,7 @@ use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
 use crate::common::market::{DollarVolume, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally};
 use crate::common::solver::Relaxation;
-use crate::common::strategy::Paper;
+use crate::common::strategy::{LicensedRecord, Paper, Unlicensed};
 use crate::common::time::SessionDate;
 
 /// The least and greatest floor among the candidates a session priced; producer: `PricedCost::floor`, the cost model's
@@ -528,7 +529,7 @@ pub enum LossCause {
     RelaxationCapped,
     /// A fill no run followed from a decision, which carries no cost.
     FillUncosted,
-    /// A priced candidate whose net lay inside the cost model's floor.
+    /// A decision whose delta's summed net lay inside its legs' floors in quadrature, so it was not licensed.
     RefusedInsideFloor,
 }
 
@@ -585,10 +586,10 @@ impl From<LossAttributed> for LossWritten {
 }
 
 impl LossAttributed {
-    /// `session`'s causes counted from its journal `lines`: each journaled decision whose couplings fell back or whose
-    /// relaxation capped, each uncosted fill journaled, and the candidates the last viability reading's tally priced
-    /// but did not admit, beside that reading's net. Counts what was journaled, so a decision journaled once and
-    /// repeated unjournaled counts once.
+    /// `session`'s causes counted from its journal `lines`: each journaled decision whose couplings fell back, whose
+    /// relaxation capped or whose delta was refused inside its floor, and each uncosted fill filled in the session,
+    /// beside the last viability reading's net. Counts what was journaled, so a decision journaled once and repeated
+    /// unjournaled counts once.
     pub fn of(session: SessionDate, lines: &[ReadLine]) -> Self {
         let mut counts: BTreeMap<LossCause, u64> =
             LossCause::iter().map(|cause| (cause, 0)).collect();
@@ -606,8 +607,27 @@ impl LossAttributed {
                     Some(Relaxation::Capped { .. }) => count(LossCause::RelaxationCapped),
                     Some(Relaxation::Skipped | Relaxation::Converged { .. }) | None => {}
                 }
+                match decided.licensed_record().and_then(LicensedRecord::refusal) {
+                    Some(Unlicensed::Refused(DeltaRefusal::InsideFloor { .. })) => {
+                        count(LossCause::RefusedInsideFloor)
+                    }
+                    Some(
+                        Unlicensed::Refused(
+                            DeltaRefusal::Repeated { .. } | DeltaRefusal::BeyondRange,
+                        )
+                        | Unlicensed::Unwanted { .. }
+                        | Unlicensed::Mixed,
+                    )
+                    | None => {}
+                }
             }
-            Observation::FillUncosted(_) => count(LossCause::FillUncosted),
+            // A fill recovered from an earlier session is journaled today but cost nothing today.
+            Observation::FillUncosted(uncosted)
+                if SessionDate::at(uncosted.filled_at()) == session =>
+            {
+                count(LossCause::FillUncosted)
+            }
+            Observation::FillUncosted(_) => {}
             Observation::ViabilityRead(reading) => viability = Some(*reading),
             Observation::ConfigurationResolved(_)
             | Observation::PartitionWritten(_)
@@ -670,16 +690,6 @@ impl LossAttributed {
             | Observation::MarkoutRead(_)
             | Observation::LossAttributed(_) => {}
         });
-        let refused = viability.as_ref().map_or(0, |reading| {
-            let tally = reading.tally();
-            tally.floor().map_or(0, |floor| {
-                floor
-                    .candidates()
-                    .get()
-                    .saturating_sub(tally.admitted_count())
-            })
-        });
-        counts.insert(LossCause::RefusedInsideFloor, refused);
         Self {
             session,
             net: viability.as_ref().and_then(ViabilityRead::net),

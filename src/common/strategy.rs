@@ -644,6 +644,18 @@ pub struct LicensedRecord {
     refused: Option<Unlicensed>,
 }
 
+impl LicensedRecord {
+    /// The refusal the decision's delta met: the first solve's, kept beside a re-solved licence, else the licence's own.
+    pub fn refusal(&self) -> Option<&Unlicensed> {
+        match &self.licensing {
+            Licensing::Unlicensed(refused) => Some(self.refused.as_ref().unwrap_or(refused)),
+            Licensing::Reducing | Licensing::Admitted(_) | Licensing::Paper => {
+                self.refused.as_ref()
+            }
+        }
+    }
+}
+
 /// The target a decision may trade to: the solve's ground state when its delta is licensed whole, else the ground state
 /// with every exposure-adding leg returned to the book, since a reduction needs no licence and a forced exit must go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1150,6 +1162,39 @@ mod tests {
 
     fn symbol(raw: &str) -> Symbol {
         Symbol::new(raw).unwrap()
+    }
+
+    /// A record's refusal is the first solve's when one was kept, whatever the re-solve's licence, else the licence's.
+    #[test]
+    fn test_a_record_reads_the_first_solves_refusal_before_its_licence() {
+        use super::{LicensedRecord, Unlicensed};
+        use crate::common::cost::admission::DeltaRefusal;
+        let inside = Unlicensed::Refused(DeltaRefusal::InsideFloor {
+            net: Cash::from_units(1),
+            quadrature_floor: Cash::from_units(2),
+        });
+        let record = |licensing: serde_json::Value, refused: Option<&Unlicensed>| {
+            let mut value = serde_json::json!({"target": {}, "licensing": licensing});
+            if let Some(refused) = refused {
+                value["refused"] = serde_json::to_value(refused).unwrap();
+            }
+            serde_json::from_value::<LicensedRecord>(value).unwrap()
+        };
+        let mixed = serde_json::json!({"unlicensed": Unlicensed::Mixed});
+        assert_eq!(
+            record(mixed.clone(), Some(&inside)).refusal(),
+            Some(&inside)
+        );
+        assert_eq!(
+            record(serde_json::json!("reducing"), Some(&inside)).refusal(),
+            Some(&inside)
+        );
+        assert_eq!(
+            record(serde_json::json!({"unlicensed": inside.clone()}), None).refusal(),
+            Some(&inside)
+        );
+        assert_eq!(record(mixed, None).refusal(), Some(&Unlicensed::Mixed));
+        assert_eq!(record(serde_json::json!("reducing"), None).refusal(), None);
     }
 
     fn filled(order: &Order, ticks: i64) -> Fill {

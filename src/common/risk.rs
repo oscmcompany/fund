@@ -545,6 +545,11 @@ impl TargetDecided {
         }
     }
 
+    /// The target the solution's delta licensed and what licensed it, `None` on a record journaled before licences.
+    pub fn licensed_record(&self) -> Option<&LicensedRecord> {
+        self.licensed.as_deref()
+    }
+
     /// This decision with the target its solution's delta licensed.
     pub fn licensed(mut self, licensed: LicensedRecord) -> Self {
         self.licensed = Some(Box::new(licensed));

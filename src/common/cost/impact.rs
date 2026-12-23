@@ -66,8 +66,21 @@ impl From<ImpactCoefficient> for i64 {
 }
 
 /// Why no impact coefficient is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum ImpactUnfitted {
     /// Paper fills carry no impact, so the coefficient waits on live fills to read it against.
     NoLiveFills,
@@ -225,6 +238,15 @@ mod tests {
     fn test_an_impact_round_trips_and_its_form_is_spelled_snake_case() {
         let forms: Vec<&str> = ImpactForm::iter().map(Into::into).collect();
         assert_eq!(forms, ["square_root"]);
+        let causes: Vec<&str> = ImpactUnfitted::iter().map(Into::into).collect();
+        assert_eq!(causes, ["no_live_fills"]);
+        for cause in ImpactUnfitted::iter() {
+            assert_eq!(cause.to_string().parse::<ImpactUnfitted>(), Ok(cause));
+            assert_eq!(
+                serde_json::to_string(&cause).unwrap(),
+                format!("\"{cause}\"")
+            );
+        }
         assert_eq!(
             "square_root".parse::<ImpactForm>(),
             Ok(ImpactForm::SquareRoot)
