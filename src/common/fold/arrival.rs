@@ -385,6 +385,7 @@ pub fn session_arrival_lag(lines: &[ReadLine]) -> ArrivalLag {
         | Observation::CouplingsFitted(_)
         | Observation::TradedSessionsCompared(_)
         | Observation::TradedSessionsUnlisted(_)
+        | Observation::LossAttributed(_)
         | Observation::LiveRecordRead(_) => {}
     });
     session

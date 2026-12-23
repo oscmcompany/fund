@@ -537,6 +537,7 @@ pub fn drift(session: SessionDate, lines: &[ReadLine]) -> DriftRead {
         | Observation::CouplingsFitted(_)
         | Observation::TradedSessionsCompared(_)
         | Observation::TradedSessionsUnlisted(_)
+        | Observation::LossAttributed(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });
@@ -1565,5 +1566,187 @@ sha256 = "{digest}"
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/drift_reads.json")).unwrap();
         assert_eq!(serde_json::Value::Array(reads.to_vec()), fixture);
+    }
+
+    /// A decision journaled with its couplings fallen back, or its relaxation capped as the journal writes it.
+    fn mechanism(raw: &str, fallback: bool, capped: bool) -> Observation {
+        use crate::common::couplings::{CouplingsReading, PricingRefusal};
+
+        let Observation::TargetDecided(decision) = decided(raw, Forecast::new(per_share(1), None))
+        else {
+            unreachable!("a decision fixture")
+        };
+        let decision = match fallback {
+            true => decision.with_couplings(CouplingsReading::Fallback {
+                cause: PricingRefusal::IndexUnread,
+            }),
+            false => decision,
+        };
+        let mut value = serde_json::to_value(&decision).unwrap();
+        if capped {
+            let object = value.as_object_mut().unwrap();
+            assert!(object.remove("refused").is_some(), "{object:?}");
+            object.insert(
+                "solution".to_string(),
+                serde_json::json!({
+                    "target": {},
+                    "cuts": [],
+                    "risk": {"capped": {"per_name": "5", "gross": "7"}},
+                    "relaxation": {"capped": {"sweeps": 256}},
+                }),
+            );
+        }
+        Observation::TargetDecided(serde_json::from_value(value).unwrap())
+    }
+
+    /// A viability reading netting `net` units over one admission and `refused` candidates refused at the floor.
+    fn viable(net: i128, refused: u64) -> Observation {
+        use crate::common::decision::assess;
+        use crate::common::decision::fixtures::{cost, model, read};
+        let one = assess(&model(), &cost(), &read("AAA", 1, 1.0), &mut Vec::new()).unwrap();
+        let tally = (0..refused)
+            .map(|_| ViabilityTally::priced(per_share(100)))
+            .fold(
+                ViabilityTally::admitted(&one, Shares::whole(1).unwrap()),
+                ViabilityTally::combine,
+            );
+        let line = IsoLine::new(Cash::from_units(1), DollarVolume::from_units(1)).unwrap();
+        Observation::ViabilityRead(Box::new(ViabilityRead::new(
+            day(),
+            tally,
+            CoverageRead::new(Coverage::Session, CoverageSource::Journal),
+            Gross::Valued(Cash::from_units(net)),
+            Fees::Modeled(ModeledFees::default()),
+            line,
+            None,
+        )))
+    }
+
+    /// A losing session counts each cause its journal holds and is attributed to those it counted; one that lost with
+    /// none counted is nominal, one that won is attributed nothing, and one no reading valued is unvalued, each with every
+    /// cause keyed.
+    #[test]
+    fn test_a_losing_session_is_attributed_to_the_causes_its_journal_counts() {
+        use crate::common::order::{BrokerFill, BrokerOrderId, FillUncosted, UncostedCause};
+        use crate::common::viability::{LossAttributed, LossAttribution, LossCause};
+
+        let fill = BrokerFill::new(
+            FillId::new("uncosted".to_string()),
+            BrokerOrderId::new("broker-close".to_string()),
+            Fill::new(
+                at("14:00:01"),
+                symbol("AAA"),
+                Side::Sell,
+                Shares::whole(1).unwrap(),
+                price(50_000_000),
+                DollarVolume::default(),
+            )
+            .unwrap(),
+        );
+        let uncosted = || {
+            Observation::FillUncosted(FillUncosted::new(
+                &fill,
+                UncostedCause::Unacknowledged,
+                Vec::new(),
+            ))
+        };
+        let first = run(1);
+        let lost = LossAttributed::of(
+            day(),
+            &lines(vec![
+                (first, mechanism("AAA", true, false)),
+                (first, mechanism("BBB", true, true)),
+                (first, mechanism("CCC", false, false)),
+                (first, uncosted()),
+                (first, viable(-5, 0)),
+            ]),
+        );
+        let keys: Vec<LossCause> = lost.counts().keys().copied().collect();
+        assert_eq!(
+            keys,
+            [
+                LossCause::CouplingsFallback,
+                LossCause::RelaxationCapped,
+                LossCause::FillUncosted,
+                LossCause::RefusedInsideFloor,
+            ]
+        );
+        assert_eq!(
+            lost.counts().values().copied().collect::<Vec<_>>(),
+            [2, 1, 1, 0]
+        );
+        assert_eq!(
+            (lost.net(), lost.attribution()),
+            (
+                Some(Cash::from_units(-5)),
+                LossAttribution::Lost {
+                    causes: vec![
+                        LossCause::CouplingsFallback,
+                        LossCause::RelaxationCapped,
+                        LossCause::FillUncosted,
+                    ]
+                }
+            )
+        );
+        let nominal = LossAttributed::of(day(), &lines(vec![(first, viable(-5, 0))]));
+        assert_eq!(nominal.counts().len(), 4);
+        assert_eq!(nominal.attribution(), LossAttribution::Nominal);
+        // A lost session whose journal held an unreadable line is not nominal, since that line may have held a cause.
+        let mut torn = lines(vec![(first, viable(-5, 0))]);
+        torn.extend(read("not json"));
+        let unread = LossAttributed::of(day(), &torn);
+        assert_eq!(unread.attribution(), LossAttribution::Unread { lines: 1 });
+        // The last reading of the session is the one read: two refusals at the floor and a net of zero, which is no loss.
+        let won = LossAttributed::of(
+            day(),
+            &lines(vec![(first, viable(-5, 0)), (first, viable(0, 2))]),
+        );
+        assert_eq!(won.counts()[&LossCause::RefusedInsideFloor], 2);
+        assert_eq!(won.attribution(), LossAttribution::Won);
+        let unvalued = LossAttributed::of(day(), &lines(vec![(first, uncosted())]));
+        assert_eq!(
+            (
+                unvalued.net(),
+                unvalued.attribution(),
+                unvalued.counts().len()
+            ),
+            (None, LossAttribution::Unvalued, 4)
+        );
+        let journaled = serde_json::to_string(&lost).unwrap();
+        assert!(
+            journaled.ends_with(
+                r#""unread":0,"attribution":{"kind":"lost","causes":["couplings_fallback","relaxation_capped","fill_uncosted"]}}"#
+            ),
+            "{journaled}"
+        );
+        assert_eq!(
+            serde_json::from_str::<LossAttributed>(&journaled).unwrap(),
+            lost
+        );
+    }
+
+    #[test]
+    fn test_a_loss_cause_round_trips_through_its_spelling() {
+        use strum::IntoEnumIterator;
+
+        use crate::common::viability::LossCause;
+
+        let spellings: Vec<&str> = LossCause::iter().map(Into::into).collect();
+        assert_eq!(
+            spellings,
+            [
+                "couplings_fallback",
+                "relaxation_capped",
+                "fill_uncosted",
+                "refused_inside_floor"
+            ]
+        );
+        for cause in LossCause::iter() {
+            assert_eq!(cause.to_string().parse::<LossCause>(), Ok(cause));
+            assert_eq!(
+                serde_json::to_string(&cause).unwrap(),
+                format!("\"{cause}\"")
+            );
+        }
     }
 }

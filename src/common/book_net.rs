@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use crate::common::cost::PerShare;
+use crate::common::cost::impact::leg_cost;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE};
 use crate::common::energy::{Couplings, Energy, Field, RiskPriceRefusal};
 use crate::common::journal::SinceSchema;
 use crate::common::laboratory::residual::SimpleReturn;
 use crate::common::learning::matrix::{Cholesky, Unfactored, Weight, WeightRefusal};
 use crate::common::learning::ridge::{CoupledInstant, CoupledShape};
-use crate::common::market::{PRICE_SCALE, Price, SHARE_SCALE, Symbol};
+use crate::common::market::{PRICE_SCALE, Price, SHARE_SCALE, Shares, Symbol};
 use crate::common::problem::{Objective, Problem};
 use crate::common::risk::Cut;
 use crate::common::solver::{Relaxation, Solution};
@@ -359,8 +360,16 @@ impl BookNet {
                     false => (from.unsigned_abs() - to.unsigned_abs(), 0),
                 },
             };
-            transition += (added as f64 * energy.transition(symbol).millionths() as f64
-                + sold as f64 * reduction(energy, symbol).millionths() as f64)
+            let shares = |units: u128| {
+                Shares::from_units(
+                    u64::try_from(units).expect("a holding's shares fit a share count"),
+                )
+            };
+            let (added, sold) = (shares(added), shares(sold));
+            let impact = energy.impact();
+            transition += (leg_cost(energy.transition(symbol), added, impact.point_on(added))
+                + leg_cost(reduction(energy, symbol), sold, impact.point_on(sold)))
+                as f64
                 / scale;
         }
         Self::of_worth(&worths, realized, transition, risk)
@@ -1261,6 +1270,20 @@ mod tests {
         // $100 long earning 1% and $100 short losing 2%; ten shares at a cent and three at two cents.
         assert!((net.net() - -1.0).abs() < 1e-12, "{net:?}");
         assert!((net.transition() - 0.16).abs() < 1e-12, "{net:?}");
+        // A fitted tenth of a cent per root share adds ten shares' root (3,163 thousandths) and three's (1,733).
+        let fitted = energy
+            .clone()
+            .with_impact(crate::common::cost::impact::Impact::Fitted {
+                form: crate::common::cost::impact::ImpactForm::SquareRoot,
+                point: crate::common::cost::impact::ImpactCoefficient::from_millionths(1_000)
+                    .unwrap(),
+                error: crate::common::cost::impact::ImpactCoefficient::from_millionths(0).unwrap(),
+            });
+        let impacted = BookNet::of(&ground, &previous, &closes, &realized, &fitted, risk).unwrap();
+        assert!(
+            (impacted.transition() - 0.164_896).abs() < 1e-12,
+            "{impacted:?}"
+        );
         // Each $100 at a 5% daily deviation, uncorrelated: 2 x 100^2 x 0.0025 at the risk price per dollar.
         let per_dollar = 6_250_000.0 / 8_064_000_000_000_000.0 * 1e6;
         assert!((net.risk() - per_dollar * 50.0).abs() < 1e-12, "{net:?}");

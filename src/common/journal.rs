@@ -41,7 +41,7 @@ use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
-use crate::common::viability::{ViabilityRead, ViabilityTally};
+use crate::common::viability::{LossAttributed, ViabilityRead, ViabilityTally};
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
 /// statement that the value was unmeasurable.
@@ -316,6 +316,7 @@ pub enum Observation {
     CouplingsFitted(Box<CouplingsFitted>),
     TradedSessionsCompared(TradedSessionsCompared),
     TradedSessionsUnlisted(TradedListingUnread),
+    LossAttributed(Box<LossAttributed>),
 }
 
 /// Payload of a retired observation variant, accepting any historical JSON object without failing journal readers;
@@ -479,6 +480,7 @@ pub fn pause_window_start<'a>(
             | Observation::CouplingsFitted(_)
             | Observation::TradedSessionsCompared(_)
             | Observation::TradedSessionsUnlisted(_)
+            | Observation::LossAttributed(_)
             | Observation::LiveRecordRead(_) => None,
         })
         .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)

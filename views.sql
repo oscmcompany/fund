@@ -337,6 +337,26 @@ SELECT
     unread
 FROM latest;
 
+-- Each trader session's latest loss attribution: its net in dollars, each cause's count, how the loss was attributed
+-- (won, unvalued, nominal or lost), the causes a lost session counted, and unreadable journal lines.
+CREATE OR REPLACE VIEW losses AS
+SELECT
+    CAST(payload ->> '$.session' AS DATE) AS session,
+    trillionths(payload ->> '$.net') AS net,
+    CAST(payload ->> '$.counts.couplings_fallback' AS UBIGINT) AS couplings_fallback,
+    CAST(payload ->> '$.counts.relaxation_capped' AS UBIGINT) AS relaxation_capped,
+    CAST(payload ->> '$.counts.fill_uncosted' AS UBIGINT) AS fill_uncosted,
+    CAST(payload ->> '$.counts.refused_inside_floor' AS UBIGINT) AS refused_inside_floor,
+    payload ->> '$.attribution.kind' AS attribution,
+    CAST(payload -> '$.attribution.causes' AS VARCHAR[]) AS causes,
+    CAST(payload ->> '$.unread' AS UBIGINT) AS unread
+FROM sessions('profile_bucket', 'records/journal/producer=trader/')
+WHERE event_type = 'loss_attributed'
+QUALIFY row_number() OVER (
+    PARTITION BY CAST(payload ->> '$.session' AS DATE)
+    ORDER BY timestamp DESC, sequence DESC, run_id DESC
+) = 1;
+
 -- Each trader run's boot drift reading over prior sessions of its playbook's forecast specification: the matched,
 -- active, and unscanned session counts, exact dollar tallies, block-clustered realized ratio, standard error, and
 -- Student-t half-width, verdict against one (or why none was read or followed), skipped sessions by cause, and

@@ -151,6 +151,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
         | Observation::CouplingsFitted(_)
         | Observation::TradedSessionsCompared(_)
         | Observation::TradedSessionsUnlisted(_)
+        | Observation::LossAttributed(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });

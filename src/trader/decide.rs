@@ -316,7 +316,11 @@ impl<D: Decide> Session<D> {
             &self.book,
             Ok(&self.losses),
             |symbol| self.fresh_price(symbol, now),
-            Objective::Joint(Energy::of(&decided, couplings.couplings())),
+            Objective::Joint(Energy::of(
+                &decided,
+                couplings.couplings(),
+                self.cost.impact(),
+            )),
             &Venue::Read {
                 tradability: &tradability,
                 halted: &halted,

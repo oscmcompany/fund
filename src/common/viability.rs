@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+use strum::IntoEnumIterator;
 
 use chrono::{DateTime, Utc};
 
@@ -13,9 +14,12 @@ use crate::common::book::{Cash, Fill, ValuationRefusal};
 use crate::common::cost::PerShare;
 use crate::common::cost::admission::{Admitted, Threshold};
 use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind, FeeRegime, Liquidity};
+use crate::common::couplings::CouplingsReading;
+use crate::common::journal::{Observation, ReadLine, observations};
 use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
 use crate::common::market::{DollarVolume, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally};
+use crate::common::solver::Relaxation;
 use crate::common::strategy::Paper;
 use crate::common::time::SessionDate;
 
@@ -496,6 +500,230 @@ impl ViabilityRead {
                 net.units().div_euclid(i128::from(admitted)),
             ))
         })
+    }
+}
+
+/// A mechanism a losing session can name as what it missed, counted from the session's journal.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum LossCause {
+    /// A decision whose couplings fell back to declared, so its risk was not priced.
+    CouplingsFallback,
+    /// A solve whose relaxation hit its sweep cap short of a fixed point.
+    RelaxationCapped,
+    /// A fill no run followed from a decision, which carries no cost.
+    FillUncosted,
+    /// A priced candidate whose net lay inside the cost model's floor.
+    RefusedInsideFloor,
+}
+
+/// Why a session's loss was or was not attributed, derived from its net and its causes' counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum LossAttribution {
+    /// The session netted zero or more, so nothing is attributed.
+    Won,
+    /// No viability reading valued the session, so whether it lost is unknown.
+    Unvalued,
+    /// The session lost with every mechanism nominal, the reading that says the forecast or the market lost it.
+    Nominal,
+    /// The session lost with no cause counted, but `lines` of its journal did not read, any of which may have held one.
+    Unread { lines: u64 },
+    /// The session lost with each of `causes` counted at least once.
+    Lost { causes: Vec<LossCause> },
+}
+
+/// What a session's journal counts of each cause a loss can name, beside its net; every cause is counted every
+/// session, so the record's keys never change, and the attribution is derived from them rather than stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "LossWritten")]
+pub struct LossAttributed {
+    session: SessionDate,
+    /// The net of the session's last viability reading, `None` when none valued it.
+    net: Option<Cash>,
+    counts: BTreeMap<LossCause, u64>,
+    /// The session's lines that did not read, any of which may have held a cause.
+    unread: u64,
+}
+
+/// A loss record as journaled, with the attribution it derives.
+#[derive(Serialize)]
+struct LossWritten {
+    session: SessionDate,
+    net: Option<Cash>,
+    counts: BTreeMap<LossCause, u64>,
+    unread: u64,
+    attribution: LossAttribution,
+}
+
+impl From<LossAttributed> for LossWritten {
+    fn from(record: LossAttributed) -> Self {
+        let attribution = record.attribution();
+        Self {
+            session: record.session,
+            net: record.net,
+            counts: record.counts,
+            unread: record.unread,
+            attribution,
+        }
+    }
+}
+
+impl LossAttributed {
+    /// `session`'s causes counted from its journal `lines`: each journaled decision whose couplings fell back or whose
+    /// relaxation capped, each uncosted fill journaled, and the candidates the last viability reading's tally priced
+    /// but did not admit, beside that reading's net. Counts what was journaled, so a decision journaled once and
+    /// repeated unjournaled counts once.
+    pub fn of(session: SessionDate, lines: &[ReadLine]) -> Self {
+        let mut counts: BTreeMap<LossCause, u64> =
+            LossCause::iter().map(|cause| (cause, 0)).collect();
+        let mut count = |cause: LossCause| {
+            *counts.entry(cause).or_default() += 1;
+        };
+        let mut viability: Option<ViabilityRead> = None;
+        let unread = observations(lines, |_, observation| match observation {
+            Observation::TargetDecided(decided) => {
+                match decided.couplings() {
+                    Some(CouplingsReading::Fallback { .. }) => count(LossCause::CouplingsFallback),
+                    Some(CouplingsReading::Declared | CouplingsReading::Priced { .. }) | None => {}
+                }
+                match decided.relaxation() {
+                    Some(Relaxation::Capped { .. }) => count(LossCause::RelaxationCapped),
+                    Some(Relaxation::Skipped | Relaxation::Converged { .. }) | None => {}
+                }
+            }
+            Observation::FillUncosted(_) => count(LossCause::FillUncosted),
+            Observation::ViabilityRead(reading) => viability = Some(*reading),
+            Observation::ConfigurationResolved(_)
+            | Observation::PartitionWritten(_)
+            | Observation::PartitionFailed(_)
+            | Observation::ConditionsWritten(_)
+            | Observation::TicksCopied(_)
+            | Observation::TicksFound(_)
+            | Observation::TicksDeleted(_)
+            | Observation::HealFinished(_)
+            | Observation::ArchiveSurveyed(_)
+            | Observation::ViewsChecked(_)
+            | Observation::DatasetRead(_)
+            | Observation::ExperimentRan(_)
+            | Observation::QuestionDeclared(_)
+            | Observation::VerdictReached(_)
+            | Observation::OrderAcknowledged(_)
+            | Observation::OrderClosed(_)
+            | Observation::OrderFillsUnmatched(_)
+            | Observation::OrderRefused(_)
+            | Observation::OrderUnresolved(_)
+            | Observation::OrderGuarded(_)
+            | Observation::TradabilityRead(_)
+            | Observation::TradabilityUnread(_)
+            | Observation::BookReconciled(_)
+            | Observation::DecisionSkipped(_)
+            | Observation::SessionOpened(_)
+            | Observation::NamesWatched(_)
+            | Observation::StreamSubscribed(_)
+            | Observation::StreamResubscribed(_)
+            | Observation::ArrivalBoundsDerived(_)
+            | Observation::ArrivalLagRead(_)
+            | Observation::BarBuilt(_)
+            | Observation::MinuteAbandoned(_)
+            | Observation::PlaybookUploaded(_)
+            | Observation::ModelUploaded(_)
+            | Observation::CostModelUploaded(_)
+            | Observation::CostModelRefitted(_)
+            | Observation::CostModelFollowed(_)
+            | Observation::CostModelRefitRefused(_)
+            | Observation::SessionHalted(_)
+            | Observation::BookFlattened(_)
+            | Observation::ReadsTallied(_)
+            | Observation::HorizonsHeld(_)
+            | Observation::ViabilityTallied(_)
+            | Observation::DriftRead(_)
+            | Observation::DriftFollowed(_)
+            | Observation::EquityObserved(_)
+            | Observation::CapitalFlowsRead(_)
+            | Observation::LedgerFolded(_)
+            | Observation::LedgerRefused(_)
+            | Observation::IndexSharpeRead(_)
+            | Observation::CouplingsFitted(_)
+            | Observation::TradedSessionsCompared(_)
+            | Observation::TradedSessionsUnlisted(_)
+            | Observation::LiveRecordRead(_)
+            | Observation::SessionClosed(_)
+            | Observation::PlaybookRead(_)
+            | Observation::OrderSubmitted(_)
+            | Observation::OrderFilled(_)
+            | Observation::MarkoutRead(_)
+            | Observation::LossAttributed(_) => {}
+        });
+        let refused = viability.as_ref().map_or(0, |reading| {
+            let tally = reading.tally();
+            tally.floor().map_or(0, |floor| {
+                floor
+                    .candidates()
+                    .get()
+                    .saturating_sub(tally.admitted_count())
+            })
+        });
+        counts.insert(LossCause::RefusedInsideFloor, refused);
+        Self {
+            session,
+            net: viability.as_ref().and_then(ViabilityRead::net),
+            counts,
+            unread: unread.len() as u64,
+        }
+    }
+
+    pub fn session(&self) -> SessionDate {
+        self.session
+    }
+
+    pub fn net(&self) -> Option<Cash> {
+        self.net
+    }
+
+    pub fn counts(&self) -> &BTreeMap<LossCause, u64> {
+        &self.counts
+    }
+
+    pub fn unread(&self) -> u64 {
+        self.unread
+    }
+
+    /// Nothing for a session that netted zero or more, the causes counted for one that lost, `Nominal` when it lost
+    /// with none and every line read, `Unread` when it lost with none and some did not, and `Unvalued` without a net.
+    pub fn attribution(&self) -> LossAttribution {
+        match self.net {
+            None => LossAttribution::Unvalued,
+            Some(net) if net >= Cash::default() => LossAttribution::Won,
+            Some(_) => {
+                let causes: Vec<LossCause> = self
+                    .counts
+                    .iter()
+                    .filter(|(_, count)| **count > 0)
+                    .map(|(cause, _)| *cause)
+                    .collect();
+                match (causes.is_empty(), self.unread) {
+                    (true, 0) => LossAttribution::Nominal,
+                    (true, lines) => LossAttribution::Unread { lines },
+                    (false, _) => LossAttribution::Lost { causes },
+                }
+            }
+        }
     }
 }
 

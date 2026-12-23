@@ -179,6 +179,7 @@ pub fn carried(
             | Observation::CouplingsFitted(_)
             | Observation::TradedSessionsCompared(_)
             | Observation::TradedSessionsUnlisted(_)
+            | Observation::LossAttributed(_)
             | Observation::LiveRecordRead(_) => {}
         }
     });

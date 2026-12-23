@@ -18,7 +18,7 @@ use fund::common::performance::{
 };
 use fund::common::storage::{ConfigurationKey, Host, JournalKey, ObjectKey, SeriesPrefix};
 use fund::common::time::SessionDate;
-use fund::common::viability::ViabilityRead;
+use fund::common::viability::{LossAttributed, LossAttribution, ViabilityRead};
 use fund::records::{SessionJournalRefusal, shipped_journal, shipped_sessions};
 use fund::storage::{Bucket, BucketError};
 
@@ -36,6 +36,7 @@ async fn main() -> ExitCode {
     };
     let Readings {
         viability,
+        loss,
         record,
         ledger,
     } = match newest_readings(&profile).await {
@@ -52,6 +53,10 @@ async fn main() -> ExitCode {
             serde_json::to_string_pretty(&reading).expect("a viability reading serializes")
         ),
         None => println!("  no viability_read in the newest {SEARCHED_SESSIONS} shipped sessions"),
+    }
+    match loss {
+        Some(attributed) => println!("{}", attributed_line(&attributed)),
+        None => println!("  no loss_attributed in the newest {SEARCHED_SESSIONS} shipped sessions"),
     }
     println!("Live record");
     let record = match record {
@@ -84,6 +89,7 @@ async fn main() -> ExitCode {
 #[derive(Default)]
 struct Readings {
     viability: Option<(SessionDate, Box<ViabilityRead>)>,
+    loss: Option<Box<LossAttributed>>,
     record: Option<Box<LiveRecordRead>>,
     ledger: Option<Box<LedgerFolded>>,
 }
@@ -133,6 +139,7 @@ async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> 
             Some(Found::Viability(reading)) => {
                 session_readings.viability = Some((*session, reading));
             }
+            Some(Found::Loss(attributed)) => session_readings.loss = Some(attributed),
             Some(Found::Record(read)) => session_readings.record = Some(read),
             Some(Found::Ledger(folded)) => session_readings.ledger = Some(folded),
             None => {}
@@ -147,9 +154,14 @@ async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> 
             eprintln!("Lines of {session}'s journal that did not read: {kinds:?}");
         }
         readings.viability = readings.viability.or(session_readings.viability);
+        readings.loss = readings.loss.or(session_readings.loss);
         readings.record = readings.record.or(session_readings.record);
         readings.ledger = readings.ledger.or(session_readings.ledger);
-        if readings.viability.is_some() && readings.record.is_some() && readings.ledger.is_some() {
+        if readings.viability.is_some()
+            && readings.loss.is_some()
+            && readings.record.is_some()
+            && readings.ledger.is_some()
+        {
             break;
         }
     }
@@ -159,6 +171,7 @@ async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> 
 /// A reading the report prints.
 enum Found {
     Viability(Box<ViabilityRead>),
+    Loss(Box<LossAttributed>),
     Record(Box<LiveRecordRead>),
     Ledger(Box<LedgerFolded>),
 }
@@ -167,6 +180,7 @@ enum Found {
 fn found(observation: Observation) -> Option<Found> {
     match observation {
         Observation::ViabilityRead(reading) => Some(Found::Viability(reading)),
+        Observation::LossAttributed(attributed) => Some(Found::Loss(attributed)),
         Observation::LiveRecordRead(read) => Some(Found::Record(read)),
         Observation::LedgerFolded(folded) => Some(Found::Ledger(folded)),
         Observation::ConfigurationResolved(_)
@@ -302,6 +316,36 @@ fn print_record(read: &LiveRecordRead) {
     print_margin(record);
 }
 
+/// The session's loss attribution and every cause's count, on one line.
+fn attributed_line(attributed: &LossAttributed) -> String {
+    let counts: Vec<String> = attributed
+        .counts()
+        .iter()
+        .map(|(cause, count)| format!("{cause} {count}"))
+        .collect();
+    let attribution = match attributed.attribution() {
+        LossAttribution::Won => "won".to_string(),
+        LossAttribution::Unvalued => "unvalued".to_string(),
+        LossAttribution::Nominal => "lost with every mechanism nominal".to_string(),
+        LossAttribution::Unread { lines } => {
+            format!("lost with no cause counted and {lines} journal lines unread")
+        }
+        LossAttribution::Lost { causes } => format!(
+            "lost with {}",
+            causes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    format!(
+        "  loss_attributed of {}: {attribution}; {}",
+        attributed.session(),
+        counts.join(", ")
+    )
+}
+
 /// The compounded mean and its drag below the arithmetic mean, derived here and never stored; the line above already
 /// prints the arithmetic mean against the target.
 fn compounded(arithmetic: f64, geometric: f64) -> String {
@@ -413,6 +457,20 @@ fn presented(cash: Cash) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lost session's line names its causes and every count, read back from the record as journaled.
+    #[test]
+    fn test_a_loss_attribution_prints_its_causes_and_every_count() {
+        let attributed: LossAttributed = serde_json::from_str(
+            r#"{"session":"2026-12-22","net":"-5","counts":{"couplings_fallback":2,"relaxation_capped":0,"fill_uncosted":1,"refused_inside_floor":0},"unread":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            attributed_line(&attributed),
+            "  loss_attributed of 2026-12-22: lost with couplings_fallback, fill_uncosted; couplings_fallback 2, \
+             relaxation_capped 0, fill_uncosted 1, refused_inside_floor 0"
+        );
+    }
 
     #[test]
     fn test_the_compounded_mean_prints_its_drag_below_the_arithmetic_mean() {

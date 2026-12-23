@@ -8,6 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::common::book::{Book, CASH_PER_DOLLAR, Cash, Position};
 use crate::common::cost::PerShare;
+use crate::common::cost::impact::Impact;
 use crate::common::covariance::{Covariance, SQUARED_RETURN_SCALE, VarianceError};
 use crate::common::decision::clears_reduction;
 use crate::common::fold::timing::Horizon;
@@ -423,11 +424,13 @@ pub enum AssemblyRefusal {
     Uncovered { symbol: Symbol },
 }
 
-/// An assembled energy: each name's field and transition cost, and the couplings declared.
+/// An assembled energy: each name's field and transition cost, the impact a leg is charged at its size, and the
+/// couplings declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Energy {
     fields: BTreeMap<Symbol, Field>,
     transitions: BTreeMap<Symbol, PerShare>,
+    impact: Impact,
     couplings: Couplings,
 }
 
@@ -502,6 +505,7 @@ impl Energy {
         Ok(Self {
             fields,
             transitions,
+            impact: Impact::default(),
             couplings,
         })
     }
@@ -513,7 +517,7 @@ impl Energy {
     /// hold or a paper exercise is held at its holding, with no transition. A net rebate floors a reduction or
     /// transition cost at zero, so selling a held share still requires a strictly negative forecast rather than selling
     /// for a rebate alone.
-    pub fn of(decided: &Decided, couplings: Couplings) -> Self {
+    pub fn of(decided: &Decided, couplings: Couplings, impact: Impact) -> Self {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();
         for (symbol, want) in decided.wants() {
@@ -547,6 +551,7 @@ impl Energy {
         Self {
             fields,
             transitions,
+            impact,
             couplings,
         }
     }
@@ -560,6 +565,7 @@ impl Energy {
                 .map(|(symbol, holding)| (symbol.clone(), Field::Held { wanted: *holding }))
                 .collect(),
             transitions: BTreeMap::new(),
+            impact: Impact::default(),
             couplings: Couplings::Declared,
         }
     }
@@ -574,6 +580,18 @@ impl Energy {
             .get(symbol)
             .copied()
             .unwrap_or(PerShare::ZERO)
+    }
+
+    /// This energy charging `impact`, for a test of a fitted coefficient before any model fits one.
+    #[cfg(test)]
+    pub fn with_impact(self, impact: Impact) -> Self {
+        Self { impact, ..self }
+    }
+
+    /// The impact a leg is charged at its size; the quadratic solver's step reads the transition alone, so a fitted
+    /// impact is charged in admission and the book's net but only approximated in the solve.
+    pub fn impact(&self) -> Impact {
+        self.impact
     }
 
     /// Where `symbol` lands within its room on its own field alone: at its room's end when absent, held fixed, priced
@@ -1053,7 +1071,7 @@ mod tests {
             let decided = Decided::flat()
                 .keep(&book, symbol("AAA"), long(10))
                 .rescored(&book, &symbol("AAA"), |_| Ok(rebated_field(forecast)));
-            Energy::of(&decided, Couplings::Declared)
+            Energy::of(&decided, Couplings::Declared, Impact::default())
         };
         let zero_energy = keep_at(0);
         assert_eq!(
@@ -1100,7 +1118,7 @@ mod tests {
                 expected,
             )
             .unwrap();
-        let enter_energy = Energy::of(&entered, Couplings::Declared);
+        let enter_energy = Energy::of(&entered, Couplings::Declared, Impact::default());
         assert_eq!(
             enter_energy.fields()[&symbol("AAA")],
             Field::Priced {
