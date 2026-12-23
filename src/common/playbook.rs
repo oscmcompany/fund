@@ -1496,7 +1496,7 @@ note = "Exercise the afternoon on paper"
 
         use crate::common::fold::market::MarketUniverseSize;
         use crate::common::journal::Commit;
-        use crate::common::learning::registry::{Inputs, ModelKey, Weights};
+        use crate::common::learning::registry::{FittedTo, Inputs, ModelKey, Weights};
         use crate::common::time::{SessionDate, SessionRange};
 
         let text = format!(
@@ -1525,6 +1525,7 @@ note = "Exercise the afternoon on paper"
                     halt_rule.parse().unwrap(),
                     MarketUniverseSize::new(NonZeroU16::new(names).unwrap()),
                 ),
+                FittedTo::ReturnError,
                 &weights,
             )
             .unwrap();

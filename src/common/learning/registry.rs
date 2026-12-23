@@ -382,6 +382,28 @@ impl TrainedUnder {
     }
 }
 
+/// What a model's fit minimized: each name's return error on its own, or the realized energy of the book the solver
+/// built from its forecasts.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum FittedTo {
+    ReturnError,
+    BookNet,
+}
+
 /// Why a model may not be read under an entry: its manifest predates recording what it was trained under, or the entry
 /// reads under a value other than the one it was trained under.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -414,6 +436,7 @@ pub struct Manifest {
     window: SessionRange,
     known_at: DateTime<Utc>,
     trained_under: SinceSchema<TrainedUnder>,
+    fitted_to: SinceSchema<FittedTo>,
     weights: Digest,
 }
 
@@ -430,6 +453,8 @@ struct ManifestFields {
     known_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "SinceSchema::predates")]
     trained_under: SinceSchema<TrainedUnder>,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    fitted_to: SinceSchema<FittedTo>,
     weights_sha256: Digest,
 }
 
@@ -455,6 +480,10 @@ pub enum ManifestRefusal {
 }
 
 impl Manifest {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one independent field the manifest records"
+    )]
     pub fn new<M: Fitted>(
         key: ModelKey,
         architecture: Commit,
@@ -462,6 +491,7 @@ impl Manifest {
         window: SessionRange,
         known_at: DateTime<Utc>,
         trained_under: TrainedUnder,
+        fitted_to: FittedTo,
         weights: &Weights<M>,
     ) -> Result<Self, ManifestRefusal> {
         Self::checked(
@@ -471,10 +501,15 @@ impl Manifest {
             window,
             known_at,
             SinceSchema::Recorded(trained_under),
+            SinceSchema::Recorded(fitted_to),
             Digest::of(&weights.encode()),
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one independent field the manifest records"
+    )]
     fn checked(
         key: ModelKey,
         architecture: Commit,
@@ -482,6 +517,7 @@ impl Manifest {
         window: SessionRange,
         known_at: DateTime<Utc>,
         trained_under: SinceSchema<TrainedUnder>,
+        fitted_to: SinceSchema<FittedTo>,
         weights: Digest,
     ) -> Result<Self, ManifestRefusal> {
         if architecture.is_dirty() {
@@ -500,6 +536,7 @@ impl Manifest {
             window,
             known_at,
             trained_under,
+            fitted_to,
             weights,
         })
     }
@@ -514,6 +551,15 @@ impl Manifest {
 
     pub fn known_at(&self) -> DateTime<Utc> {
         self.known_at
+    }
+
+    /// What the model's fit minimized; a manifest written before the record was fitted to return error, the only
+    /// objective there was.
+    pub fn fitted_to(&self) -> FittedTo {
+        match self.fitted_to {
+            SinceSchema::Recorded(fitted_to) => fitted_to,
+            SinceSchema::Predated => FittedTo::ReturnError,
+        }
     }
 
     /// What the model was recorded as trained under, refused as `Unrecorded` for a manifest predating the record.
@@ -559,6 +605,7 @@ impl Manifest {
             last_session: self.window.last(),
             known_at: self.known_at,
             trained_under: self.trained_under,
+            fitted_to: self.fitted_to,
             weights_sha256: self.weights.clone(),
         };
         serde_json::to_vec_pretty(&fields).expect("a manifest serializes to JSON")
@@ -599,6 +646,7 @@ impl Manifest {
             window,
             fields.known_at,
             fields.trained_under,
+            fields.fitted_to,
             fields.weights_sha256,
         )
     }
@@ -785,6 +833,7 @@ mod tests {
             SessionRange::new(session(2), session(6)).unwrap(),
             Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
             trained_under(),
+            FittedTo::ReturnError,
             weights,
         )
         .unwrap()
@@ -803,6 +852,61 @@ mod tests {
             Digest::of(manifest).as_str()
         ))
         .unwrap()
+    }
+
+    /// Each objective's name is the same to strum and serde, pinned so a rename shows as a changed stored name.
+    #[test]
+    fn test_fitted_to_names_round_trip() {
+        use strum::IntoEnumIterator;
+
+        let names: Vec<(FittedTo, &str)> = FittedTo::iter()
+            .map(|fitted_to| (fitted_to, fitted_to.into()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (FittedTo::ReturnError, "return_error"),
+                (FittedTo::BookNet, "book_net")
+            ]
+        );
+        for (fitted_to, name) in names {
+            assert_eq!(
+                serde_json::to_string(&fitted_to).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(name.parse::<FittedTo>(), Ok(fitted_to));
+        }
+    }
+
+    /// A manifest records what its fit minimized; one stored before the record reads as fitted to return error and
+    /// encodes back to its own bytes, so its pin still holds.
+    #[test]
+    fn test_a_manifest_records_what_its_fit_minimized() {
+        let (_, manifest, weights) = stored(&["a"]);
+        let written: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(written["fitted_to"], "return_error");
+        let weights = Weights::<Ridge>::decode(&weights, &Inputs::new(&["a"]).unwrap()).unwrap();
+        let book_net = Manifest::new(
+            ModelKey::new(ModelName::new("tick_fill").unwrap(), NonZeroU32::MIN),
+            Commit::new(SHA).unwrap(),
+            RunId::new(Uuid::nil()),
+            SessionRange::new(session(2), session(6)).unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 7, 1, 0, 0).unwrap(),
+            trained_under(),
+            FittedTo::BookNet,
+            &weights,
+        )
+        .unwrap();
+        assert_eq!(
+            Manifest::decode(&book_net.encode()).unwrap().fitted_to(),
+            FittedTo::BookNet
+        );
+        let text = String::from_utf8(manifest).unwrap();
+        let predated = text.replace("  \"fitted_to\": \"return_error\",\n", "");
+        assert_ne!(predated, text);
+        let decoded = Manifest::decode(predated.as_bytes()).unwrap();
+        assert_eq!(decoded.fitted_to(), FittedTo::ReturnError);
+        assert_eq!(decoded.encode(), predated.into_bytes());
     }
 
     #[test]
@@ -995,6 +1099,7 @@ mod tests {
                 window,
                 known_at,
                 trained_under(),
+                FittedTo::ReturnError,
                 &weights,
             )
         };
