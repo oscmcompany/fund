@@ -171,11 +171,13 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
 ## Thermodynamic structure
 
 - **Energy** — one number scoring a candidate book given the market: minus its expected edge, plus its risk, plus the
-  cost of trading to it; the allocator picks the lowest. **Good:** below the current book's, so the trades improve
+  cost of trading to it; the allocator seeks the lowest. **Good:** below the current book's, so the trades improve
   the risk-adjusted score after their cost; a book can score lower while giving up expected net dollars to shed risk.
-- **Solver** — the method that finds the book the energy scores lowest, kept apart from the energy: the energy scores
-  any book and the solver chooses one, either each name at its own lowest (clipping) or sweeps moving one book until
-  it stops (quadratic), then cuts it to the net and gross limits; no solver lists every candidate book.
+- **Solver** — the method that searches for the book the energy scores lowest, kept apart from the energy: the energy
+  scores any book and the solver chooses one, then cuts it to the net and gross limits. Clipping places each name at
+  its own lowest and ignores the couplings, so it misses the joint minimum wherever a priced coupling binds; the
+  quadratic solver sweeps one book until no name moves, or keeps the last sweep's book at its cap, journaled as
+  capped; no solver lists every candidate book.
 - **Assembled and learned energy** — one energy, its fields set by forecasting models graded two ways: assembled, as
   `energy.rs` builds it today, takes forecasts graded each on its own return error; learned, planned and not built,
   would grade them by the net of the book the solver builds from them. Either way the models forecast, the energy
@@ -206,7 +208,8 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   stays convex yet leaves the solver's closed-form step; a cardinality cap, whole lots or impact concave in shares
   break the convexity and can make several bottoms.
 - **Ground state** — the lowest-energy book within each name's room, before the net and gross limits cut it to the
-  target; the trades are the target's difference from the current book.
+  target; the trades are the target's difference from the current book. The solver's book reaches it only when the
+  quadratic solver converges or no priced coupling binds.
 - **Energy basin** — a valley of the energy that every start inside it settles into; a convex energy, as ours is
   today, has one, and several basins are what make a solve depend on where it starts.
 - **Eigenmodes** — the independent directions the energy's bowl curves along, each with its own steepness; for the
