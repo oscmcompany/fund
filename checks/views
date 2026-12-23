@@ -25,12 +25,12 @@ case "${FUND_PROFILE:-}" in
   # A developer's studies may ship researcher journals and scratch sample tables (which expire), and a paper trader its
   # journal and logs.
   development | development/*)
-    optional=" journal logs experiments verdicts drift drift_followed relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger sample_tables "
+    optional=" journal logs experiments verdicts families drift drift_followed relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger sample_tables "
     ;;
   # The archiver ships production's journal and logs nightly; researcher records, trader records and scratch sample
   # tables may be absent.
   *)
-    optional=" experiments verdicts drift drift_followed relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger sample_tables "
+    optional=" experiments verdicts families drift drift_followed relaxations couplings net_exposure bar_seam trades equity runs capital_flows ledger sample_tables "
     ;;
 esac
 

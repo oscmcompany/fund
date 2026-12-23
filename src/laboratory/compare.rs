@@ -23,7 +23,7 @@ use crate::common::laboratory::sharpe::{
 use crate::common::laboratory::trades::{
     Booked, BookingError, Borrows, BracketBound, LEDGER_COLUMNS, Terms, Trade, book,
 };
-use crate::common::laboratory::verdict::{Cause, Checks, NullReading};
+use crate::common::laboratory::verdict::{Cause, Checks, Family, NullReading};
 use crate::common::market::Symbol;
 use crate::common::market::record::Partition;
 use crate::common::monoid::Monoid;
@@ -208,7 +208,7 @@ impl<R> Comparison<R> {
 
 /// Replays both arms over `dataset` with one fill model, opening and controls, deciding on the dataset's own bars, so
 /// they differ only in the strategy, and journals one experiment naming both arms, with the candidate set beside
-/// `benchmark`; both arms must have been built for the dataset's leg.
+/// `benchmark` and its checks read in `family`; both arms must have been built for the dataset's leg.
 ///
 /// ```compile_fail,E0308
 /// # use fund::common::laboratory::dataset::{DailyBars, MinuteBars};
@@ -230,6 +230,7 @@ pub fn compare<L: Leg, C: Strategy, B: Strategy>(
     opening: Opening,
     controls: Controls,
     benchmark: &Benchmark,
+    family: Family,
 ) -> Result<Comparison<Replay>, ReplayStudyError> {
     let decision = L::LEG.interval();
     let parameters = beside(
@@ -272,7 +273,7 @@ pub fn compare<L: Leg, C: Strategy, B: Strategy>(
         (returns(&candidate_replay)?, returns(&baseline_replay)?);
     let difference = paired(Treatment(&candidate_returns), Control(&baseline_returns))
         .map_err(ReplayStudyError::Estimate)?;
-    let checks = checks(&candidate_returns, &baseline_returns, difference)?;
+    let checks = checks(&candidate_returns, &baseline_returns, difference, family)?;
     let by_name = name_differences(
         candidate_replay.name_marks(),
         baseline_replay.name_marks(),
@@ -344,11 +345,13 @@ impl From<CheckRefusal> for ReplayStudyError {
 }
 
 /// The difference's sessions as its population, those it could not read as undefined, and the share of sign flips of
-/// its session readings at least as far from zero as its own, unmeasured with its cause below two readings.
+/// its session readings at least as far from zero as its own, unmeasured with its cause below two readings, read in
+/// `family`.
 fn checks(
     candidate: &Series,
     baseline: &Series,
     difference: Estimate,
+    family: Family,
 ) -> Result<Checks, CheckRefusal> {
     let differences = candidate
         .zip_with(baseline, |candidate, baseline| candidate - baseline)
@@ -366,6 +369,7 @@ fn checks(
         difference.undefined(),
         null,
     )
+    .map(|checks| checks.in_family(family))
     .map_err(CheckRefusal::Experiment)
 }
 
@@ -540,8 +544,9 @@ fn trade_differences(
 
 /// Books both trade lists through the one account `terms` describes, so the arms differ only in their trades, and
 /// journals them as one experiment naming both arms, the borrow provenance and the terms, with the candidate set
-/// beside `benchmark`. Both arms close every one of `sessions`, the study's own population, so a session neither
-/// arm traded still reads as a session of nothing and the paired difference reads on one series.
+/// beside `benchmark` and its checks read in `family`. Both arms close every one of `sessions`, the study's own
+/// population, so a session neither arm traded still reads as a session of nothing and the paired difference reads on
+/// one series.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one condition both arms share, named at the call so none is mistaken for another"
@@ -555,6 +560,7 @@ pub fn compare_trades(
     borrows: &Borrows,
     sessions: &BTreeSet<SessionDate>,
     benchmark: &Benchmark,
+    family: Family,
 ) -> Result<TradeComparison, CompareTradesError> {
     if sessions.is_empty() {
         return Err(CompareTradesError::NoSessions);
@@ -647,7 +653,7 @@ pub fn compare_trades(
         baseline_unexited = baseline_conservative.unexited().trades,
         "Bracket read"
     );
-    let checks = checks(&candidate_returns, &baseline_returns, difference)?;
+    let checks = checks(&candidate_returns, &baseline_returns, difference, family)?;
     let differences = trade_differences(&candidate_booked, &baseline_optimistic);
     if differences.is_empty() {
         return Err(CompareTradesError::NothingTaken);
@@ -885,9 +891,11 @@ pub(crate) mod tests {
     use crate::common::journal::{Observation, ReadLine, read};
     use crate::common::laboratory::blocks::{Grouping, GroupingRefusal};
     use crate::common::laboratory::experiment::{ExperimentRan, Label};
+    use crate::common::laboratory::haircut::FamilySize;
     use crate::common::laboratory::sharpe::{
         BesideIndexRefusal, ResidualReading, SharpeRefusal, Verdict,
     };
+    use crate::common::laboratory::verdict::Question;
     use crate::common::market::state::MarketState;
     use crate::common::market::{Shares, Symbol};
     use crate::common::strategy::Target;
@@ -1063,6 +1071,10 @@ pub(crate) mod tests {
             opening(),
             Controls::Unrestrained,
             &benchmark,
+            Family::Declared {
+                question: Question::new("does one share beat flat").unwrap(),
+                size: FamilySize::new(NonZeroU32::new(4).unwrap()),
+            },
         )
         .unwrap();
         assert_eq!(comparison.candidate().fills().len(), 1);
@@ -1140,6 +1152,10 @@ pub(crate) mod tests {
             (3, 0, &NullReading::Measured(Metric::new(1.0).unwrap()))
         );
         assert_eq!(checks, comparison.checks());
+        assert_eq!(
+            serde_json::to_value(checks.family()).unwrap(),
+            serde_json::json!({"declared": {"question": "does one share beat flat", "size": 4}})
+        );
         let coarsenings: Vec<_> = ran.coarsenings().keys().map(Name::as_str).collect();
         assert_eq!(coarsenings, [DECISION_DIFFERENCE]);
         let coarsening = &ran.coarsenings()[DECISION_DIFFERENCE];
@@ -1223,6 +1239,7 @@ pub(crate) mod tests {
             opening(),
             Controls::Unrestrained,
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -1317,6 +1334,7 @@ pub(crate) mod tests {
             opening(),
             Controls::Unrestrained,
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -1448,6 +1466,7 @@ pub(crate) mod tests {
             opening(),
             Controls::Unrestrained,
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -1508,6 +1527,7 @@ pub(crate) mod tests {
             opening(),
             crate::laboratory::replay::tests::restrained(15, untradable),
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -1607,6 +1627,7 @@ pub(crate) mod tests {
             opening,
             Controls::Unrestrained,
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -1814,6 +1835,7 @@ pub(crate) mod tests {
             opening(),
             Controls::Unrestrained,
             &benchmark,
+            Family::Undeclared,
         );
         let _ = std::fs::remove_dir_all(&directory);
         assert!(matches!(
@@ -1991,9 +2013,17 @@ pub(crate) mod tests {
             &snapshot_borrows(),
             &fit_sessions(),
             &benchmark,
+            Family::Declared {
+                question: Question::new("do the candidate's trades beat the baseline's").unwrap(),
+                size: FamilySize::new(NonZeroU32::new(2).unwrap()),
+            },
         )
         .unwrap();
         let ran = journaled(&directory);
+        assert_eq!(
+            serde_json::to_value(ran.checks().unwrap().family()).unwrap(),
+            serde_json::json!({"declared": {"question": "do the candidate's trades beat the baseline's", "size": 2}})
+        );
         let difference = comparison.conservative().difference();
         assert_eq!(comparison.optimistic().difference(), difference);
         assert!(
@@ -2111,6 +2141,7 @@ pub(crate) mod tests {
             &snapshot_borrows(),
             &fit_sessions(),
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -2169,6 +2200,7 @@ pub(crate) mod tests {
             &unknown,
             &fit_sessions(),
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -2227,6 +2259,7 @@ pub(crate) mod tests {
             &snapshot_borrows(),
             &fit_sessions(),
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -2280,6 +2313,7 @@ pub(crate) mod tests {
             &snapshot_borrows(),
             &fit_sessions(),
             &benchmark,
+            Family::Undeclared,
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -2327,6 +2361,7 @@ pub(crate) mod tests {
                 &snapshot_borrows(),
                 &BTreeSet::new(),
                 &benchmark,
+                Family::Undeclared,
             ),
             Err(CompareTradesError::NoSessions)
         ));
@@ -2357,6 +2392,7 @@ pub(crate) mod tests {
                 &snapshot_borrows(),
                 &fit_sessions(),
                 &benchmark,
+                Family::Undeclared,
             ),
             Err(CompareTradesError::NothingTaken)
         ));
@@ -2412,6 +2448,7 @@ pub(crate) mod tests {
                 &snapshot_borrows(),
                 &fit_sessions(),
                 &benchmark,
+                Family::Undeclared,
             ),
             Err(CompareTradesError::PointInTimeDiffers {
                 candidate,

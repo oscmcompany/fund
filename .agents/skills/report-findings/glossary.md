@@ -28,6 +28,13 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   large enough to pay.
 - **Multiple testing** — trying many candidates until one passes, so some pass by luck alone (20 tries at p 0.05
   expect one). **Good:** raise the bar with the count of candidates tried.
+- **Simpson's paradox** — a signal that reads one sign pooled and the other sign within every group, because the
+  groups make up different shares of each side compared, so the pooled read is a mix of groups rather than an effect.
+  **Good:** quote a pooled read only after no declared group differs from it beyond its block error.
+- **Berkson's paradox** — choosing winners on a blend of two measures makes those measures look related among the
+  winners even when they are unrelated overall, because a winner weak on one must be strong on the other.
+  **Good:** choose on the one declared measure, and read no relation between two measures among winners chosen on
+  both.
 - **Statistical power** — the chance a test detects an effect that is really there; an injected-signal check
   measures it. **Good:** confirm the test can see a planted effect before trusting it to report none.
 - **Synthetic recovery** — an arm is run on a generated market with an effect planted at a stated strength and on
@@ -167,6 +174,10 @@ quoted ahead of these. Add terms here as they appear, and record a value a study
   per trade but nonzero, unlike the zero commission.
 - **Dollar volume** — shares traded times price; the honest measure of liquidity, unlike share volume.
 - **Universe** — the set of names a study is run over; it is part of the answer and journaled beside it.
+- **Volatility drag (geometric against arithmetic mean)** — compounding daily returns grows money at the geometric
+  mean, which sits below the plain average by about half the daily variance, so two strategies with the same average
+  compound differently. **Good:** small beside the mean at low volatility; at 8bp a day and 50bp daily volatility the
+  drag is about 0.1bp.
 
 ## Thermodynamic structure
 

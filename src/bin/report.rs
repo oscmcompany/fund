@@ -285,10 +285,7 @@ fn print_record(read: &LiveRecordRead) {
     );
     match record.geometric_mean_return() {
         SinceSchema::Recorded(GeometricMean::Read { mean_return }) => {
-            println!(
-                "  compounded mean {:.2}bp a session",
-                mean_return * 10_000.0
-            )
+            println!("{}", compounded(record.mean_return(), mean_return))
         }
         SinceSchema::Recorded(GeometricMean::Ruined { session, reading }) => println!(
             "  no compounded mean: {session} returned {:.2}bp",
@@ -303,6 +300,16 @@ fn print_record(read: &LiveRecordRead) {
         record.drawdown()
     );
     print_margin(record);
+}
+
+/// The compounded mean and its drag below the arithmetic mean, derived here and never stored; the line above already
+/// prints the arithmetic mean against the target.
+fn compounded(arithmetic: f64, geometric: f64) -> String {
+    format!(
+        "  compounded mean {:.2}bp a session, {:.2}bp of drag below the mean",
+        geometric * 10_000.0,
+        (arithmetic - geometric) * 10_000.0,
+    )
 }
 
 fn print_margin(record: &LiveRecord) {
@@ -401,4 +408,17 @@ fn print_economics(
 
 fn presented(cash: Cash) -> String {
     format!("${:.2}", cash.dollars())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_compounded_mean_prints_its_drag_below_the_arithmetic_mean() {
+        assert_eq!(
+            compounded(0.0008, 0.0007875),
+            "  compounded mean 7.88bp a session, 0.13bp of drag below the mean"
+        );
+    }
 }

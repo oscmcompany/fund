@@ -3,10 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::journal::RunId;
+use crate::common::journal::{RunId, SinceSchema};
 use crate::common::laboratory::experiment::{
     ExperimentRefusal, Label, Metric, Name, Parameters, text,
 };
+use crate::common::laboratory::haircut::{FamilySize, Haircut};
 use crate::common::laboratory::share::Share;
 use crate::common::time::SessionDate;
 
@@ -140,14 +141,28 @@ pub enum NullReading {
     Unmeasured { cause: Cause },
 }
 
-/// What an experiment's estimate stands on: the population it read, how many of those left it undefined, and the
-/// null it must clear.
+/// The question an experiment was read for and the size of the family whose haircut it was read at, or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Family {
+    /// Read for no declared question, as exploration, an oracle or a null arm is, so it counts against no family.
+    Undeclared,
+    Declared {
+        question: Question,
+        size: FamilySize,
+    },
+}
+
+/// What an experiment's estimate stands on: the population it read, how many of those left it undefined, the null it
+/// must clear, and the family it was read in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ChecksFields")]
 pub struct Checks {
     population: u64,
     undefined: u64,
     null: NullReading,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    family: SinceSchema<Family>,
 }
 
 #[derive(Deserialize)]
@@ -155,17 +170,23 @@ struct ChecksFields {
     population: u64,
     undefined: u64,
     null: NullReading,
+    #[serde(default)]
+    family: SinceSchema<Family>,
 }
 
 impl TryFrom<ChecksFields> for Checks {
     type Error = ExperimentRefusal;
 
     fn try_from(fields: ChecksFields) -> Result<Self, Self::Error> {
-        Self::new(fields.population, fields.undefined, fields.null)
+        Self::new(fields.population, fields.undefined, fields.null).map(|checks| Self {
+            family: fields.family,
+            ..checks
+        })
     }
 }
 
 impl Checks {
+    /// Checks read in no family until `in_family` or `haircut_at` names one.
     pub fn new(
         population: u64,
         undefined: u64,
@@ -181,6 +202,23 @@ impl Checks {
             population,
             undefined,
             null,
+            family: SinceSchema::Recorded(Family::Undeclared),
+        })
+    }
+
+    /// The checks read in `family`, journaled for `check-families` to count against.
+    pub fn in_family(self, family: Family) -> Self {
+        Self {
+            family: SinceSchema::Recorded(family),
+            ..self
+        }
+    }
+
+    /// The checks read for `question` at `haircut`, so the family is the question's, sized as the haircut is.
+    pub fn haircut_at(self, haircut: Haircut, question: Question) -> Self {
+        self.in_family(Family::Declared {
+            question,
+            size: haircut.family(),
         })
     }
 
@@ -199,6 +237,10 @@ impl Checks {
 
     pub fn null(&self) -> &NullReading {
         &self.null
+    }
+
+    pub fn family(&self) -> &SinceSchema<Family> {
+        &self.family
     }
 }
 
@@ -258,6 +300,8 @@ impl VerdictReached {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use chrono::NaiveDate;
     use proptest::prelude::*;
     use uuid::Uuid;
@@ -304,6 +348,48 @@ mod tests {
         assert!(decoded.is_err(), "{decoded:?}");
     }
 
+    /// Checks read for a question at a haircut journal the question and the family's size, checks read in no family
+    /// say so, and checks journaled before the family existed decode as predating it and encode as they always did.
+    #[test]
+    fn test_checks_journal_the_family_they_were_haircut_at() {
+        let null = || NullReading::Measured(Metric::new(0.0).unwrap());
+        let haircut = Haircut::new(NonZeroU32::new(6).unwrap());
+        let question = Question::new("does the arm beat its baseline").unwrap();
+        let checks = Checks::new(4, 1, null())
+            .unwrap()
+            .haircut_at(haircut, question.clone());
+        let encoded = serde_json::to_string(&checks).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"population":4,"undefined":1,"null":{"measured":0.0},"#.to_string()
+                + r#""family":{"declared":{"question":"does the arm beat its baseline","size":6}}}"#
+        );
+        assert_eq!(serde_json::from_str::<Checks>(&encoded).unwrap(), checks);
+        assert_eq!(
+            checks.family(),
+            &SinceSchema::Recorded(Family::Declared {
+                question,
+                size: FamilySize::new(NonZeroU32::new(6).unwrap())
+            })
+        );
+        let undeclared = Checks::new(4, 1, null()).unwrap();
+        let encoded = serde_json::to_string(&undeclared).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"population":4,"undefined":1,"null":{"measured":0.0},"family":"undeclared"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Checks>(&encoded).unwrap().family(),
+            &SinceSchema::Recorded(Family::Undeclared)
+        );
+        let predated = r#"{"population":4,"undefined":1,"null":{"measured":0.0}}"#;
+        let decoded = serde_json::from_str::<Checks>(predated).unwrap();
+        assert_eq!(decoded.family(), &SinceSchema::Predated);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), predated);
+        let empty = r#"{"population":4,"undefined":1,"null":{"measured":0.0},"family":{"declared":{"question":"q","size":0}}}"#;
+        assert!(serde_json::from_str::<Checks>(empty).is_err());
+    }
+
     #[test]
     fn test_the_research_records_encode_to_their_wire_format() {
         let declared = QuestionDeclared::new(
@@ -335,7 +421,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&checks).unwrap(),
-            r#"{"population":1254,"undefined":3,"null":{"unmeasured":{"cause":"no permutation run"}}}"#
+            r#"{"population":1254,"undefined":3,"null":{"unmeasured":{"cause":"no permutation run"}},"family":"undeclared"}"#
         );
         let run = RunId::new(Uuid::nil());
         let verdicts = [

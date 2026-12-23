@@ -10,7 +10,7 @@ use crate::common::laboratory::estimate::{
 use crate::common::laboratory::experiment::{ExperimentRefusal, Metric, Outputs};
 use crate::common::laboratory::haircut::Haircut;
 use crate::common::laboratory::series::Series;
-use crate::common::laboratory::verdict::{Checks, NullReading};
+use crate::common::laboratory::verdict::{Checks, NullReading, Question};
 
 /// A reading a recovery journals, by the name it is journaled under.
 #[derive(
@@ -217,8 +217,8 @@ impl Recovery {
     }
 
     /// Every reading by its `RecoveryOutput` name, with the sessions read, those either market left unmeasured, and
-    /// the null market's reading as the checks.
-    pub fn outputs(&self) -> Result<Outputs, ExperimentRefusal> {
+    /// the null market's reading as the checks, read for `question` at the haircut of the recovery's attempt.
+    pub fn outputs(&self, question: Question) -> Result<Outputs, ExperimentRefusal> {
         let name = |output: RecoveryOutput| -> &'static str { output.into() };
         let mut outputs = Outputs::default()
             .estimate(
@@ -242,11 +242,14 @@ impl Recovery {
             outputs = outputs.metric(name(RecoveryOutput::RecoveredShare), share)?;
         }
         let null = Metric::new(self.null.mean()).expect("an estimate's mean is finite");
-        outputs.checks(Checks::new(
-            self.recovered.sessions() + self.recovered.undefined(),
-            self.recovered.undefined(),
-            NullReading::Measured(null),
-        )?)
+        outputs.checks(
+            Checks::new(
+                self.recovered.sessions() + self.recovered.undefined(),
+                self.recovered.undefined(),
+                NullReading::Measured(null),
+            )?
+            .haircut_at(Haircut::new(self.attempt.get()), question),
+        )
     }
 }
 
@@ -460,7 +463,9 @@ mod tests {
     fn test_the_outputs_name_every_reading_and_the_checks_count_the_unmeasured() {
         let null = [Some(2.0), None, Some(1.0), Some(2.5)];
         let planted = [Some(21.0), Some(23.0), None, Some(22.0)];
-        let outputs = recovery(20.0, &planted, &null).outputs().unwrap();
+        let outputs = attempted(20.0, Direction::Rises, 3, &planted, &null)
+            .outputs(Question::new("does the arm recover its plant").unwrap())
+            .unwrap();
         let journaled = crate::common::laboratory::experiment::ExperimentRan::new(
             crate::common::laboratory::experiment::Label::new("recovery").unwrap(),
             crate::common::laboratory::experiment::Machine::new(
@@ -508,6 +513,13 @@ mod tests {
         );
         let checks = journaled.checks().unwrap();
         assert_eq!((checks.population(), checks.undefined()), (4, 2));
+        let encoded = serde_json::to_string(checks).unwrap();
+        assert!(
+            encoded.ends_with(
+                r#""family":{"declared":{"question":"does the arm recover its plant","size":3}}}"#
+            ),
+            "{encoded}"
+        );
         match checks.null() {
             NullReading::Measured(metric) => {
                 assert!((metric.value() - 5.5 / 3.0).abs() < 1e-9, "{metric:?}");
