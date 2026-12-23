@@ -4630,6 +4630,19 @@ mod tests {
             })
         );
         assert!(read(vec![(rows.clone(), caused(Some("halted_through_close")))]).is_ok());
+        let unexited = recolumned(horizons, "raw", |column, _| {
+            Arc::new(Float64Array::from_iter(
+                (0..column.len()).map(|_| None::<f64>),
+            ))
+        });
+        assert_eq!(
+            read(vec![(rows.clone(), unexited)]),
+            Err(PanelReadRefusal::Unexited {
+                shard: 0,
+                symbol: symbol("AAA"),
+                at: at(1_772_461_831),
+            })
+        );
         let asks = rows_column::<Int64Array>(rows, "screen_ask_ticks");
         let touched = |bid: &dyn Fn(i64) -> Option<i64>| {
             recolumned(rows, "screen_bid_ticks", |column, offset| {

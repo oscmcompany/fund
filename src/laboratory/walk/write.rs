@@ -1504,6 +1504,100 @@ pub(crate) mod tests {
         )
     }
 
+    /// A name paused from just after its read through the last read writes `halted_through_close` at both its horizon
+    /// and its close, so a fit reading the file can drop it.
+    #[test]
+    fn test_label_writer_names_a_name_halted_through_the_close() {
+        let trading = session();
+        let horizons =
+            ForwardHorizons::from_seconds(BTreeSet::from([NonZeroU32::new(30).unwrap()]));
+        let mut labeler = Labeler::new(
+            &horizons,
+            RestingWindow::from_seconds(NonZeroU32::new(60).unwrap()),
+            &trading,
+            crate::common::laboratory::forward::HaltRule::Conditions {
+                unresumed_pause: crate::common::fold::halt::HaltSpan::new(
+                    chrono::TimeDelta::seconds(60),
+                )
+                .unwrap(),
+            },
+        );
+        let mut writer =
+            LabelWriter::with_batch_rows(Vec::new(), Vec::new(), spill_file(), NonZeroUsize::MIN)
+                .unwrap();
+        let standing = || {
+            StandingQuote::new(
+                instant(0),
+                price(1_000),
+                price(1_002),
+                Shares::whole(100).unwrap(),
+                Shares::whole(100).unwrap(),
+            )
+            .unwrap()
+        };
+        let quote = |raw: &str| {
+            FoldEvent::Quote(
+                QuoteUpdate::new(
+                    Symbol::new(raw).unwrap(),
+                    instant(0),
+                    instant(0),
+                    QuoteSides::of(
+                        Some(price(1_000)),
+                        Some(price(1_002)),
+                        Shares::whole(100).unwrap(),
+                        Shares::whole(100).unwrap(),
+                    ),
+                )
+                .unwrap(),
+            )
+        };
+        let mut emit = |labeled: Labeled| writer.push(trading.date(), &labeled).unwrap();
+        labeler.observe(&quote("SPY"), &mut emit);
+        labeler.observe(&quote("AAA"), &mut emit);
+        let read = Read::new(
+            Symbol::new("AAA").unwrap(),
+            EventNumber::FIRST,
+            instant(1),
+            DecisionQuote::Quoted(LastQuote::of_standing(&standing())),
+            Features::measure(|_| Err(Unmeasured::BeforeFirstLookback)),
+            crate::common::fold::halt::HaltState::Trading,
+        );
+        emit(Labeled::AwaitingClose(labeler.track(&read).unwrap()));
+        labeler.observe(
+            &FoldEvent::Halt(crate::common::fold::event::HaltUpdate::new(
+                Symbol::new("AAA").unwrap(),
+                instant(2),
+                crate::common::market::quote_conditions::Halt::Paused,
+            )),
+            &mut emit,
+        );
+        labeler.close(&mut emit);
+        let written = writer.finish().unwrap();
+        let mut rows = Vec::new();
+        for batch in read_batches(written.horizons.0) {
+            let text = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .clone()
+            };
+            let (horizon, cause) = (text("horizon"), text("cause"));
+            for row in 0..batch.num_rows() {
+                rows.push((horizon.value(row).to_string(), cause.value(row).to_string()));
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                ("seconds_30".to_string(), "halted_through_close".to_string()),
+                ("close".to_string(), "halted_through_close".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn test_label_writer_refuses_a_repeated_close_quote_and_a_read_whose_close_never_came() {
         let date = session().date();

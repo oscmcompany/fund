@@ -246,6 +246,48 @@ impl Adverse {
     }
 }
 
+/// A name's worst firm quotes from each whole second of the session on, kept as the seconds whose lowest bid no later
+/// second undercuts and whose highest ask no later second tops, so the worst since any instant is the first kept at or
+/// after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Worst {
+    lows: Vec<(i64, Price)>,
+    highs: Vec<(i64, Price)>,
+}
+
+impl Worst {
+    fn seen(&mut self, second: i64, bid: Price, ask: Price) {
+        fn keep(
+            kept: &mut Vec<(i64, Price)>,
+            second: i64,
+            price: Price,
+            worse: fn(Price, Price) -> bool,
+        ) {
+            if kept
+                .last()
+                .is_some_and(|(last, held)| *last == second && !worse(price, *held))
+            {
+                return;
+            }
+            while kept.last().is_some_and(|(_, held)| !worse(*held, price)) {
+                kept.pop();
+            }
+            kept.push((second, price));
+        }
+        keep(&mut self.lows, second, bid, |price, than| price < than);
+        keep(&mut self.highs, second, ask, |price, than| price > than);
+    }
+
+    /// The worst firm quotes from `at`'s whole second on.
+    fn since(&self, at: DateTime<Utc>) -> Adverse {
+        let first = |kept: &[(i64, Price)]| {
+            let from = kept.partition_point(|(second, _)| *second < at.timestamp());
+            kept.get(from).map(|(_, price)| *price)
+        };
+        Adverse::new(first(&self.lows), first(&self.highs))
+    }
+}
+
 impl std::fmt::Display for ExitCause {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -359,14 +401,16 @@ impl IndexAtRead {
     }
 }
 
-/// A tracked name's last valid quote and the index's doubled mid at the session's last read, against which every
-/// read of the name awaiting the close is labeled.
+/// A tracked name's quote and the index's doubled mid at the session's last read, against which every read of the name
+/// awaiting the close is labeled: its last valid quote, or for a name halted at the last read, the last firm quote
+/// before the halt with its worst firm quotes, from which each read's are taken.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CloseQuote {
     symbol: Symbol,
     exit_at: DateTime<Utc>,
     quote: StandingQuote,
     index: Option<i64>,
+    halted: Option<(HaltSignal, Worst)>,
 }
 
 impl CloseQuote {
@@ -413,6 +457,14 @@ pub fn close_label(
         &close.quote,
         awaiting.label.0.zip(close.index),
     );
+    let cause = match &close.halted {
+        None => ExitCause::Horizon,
+        Some((signal, worst)) => ExitCause::HaltedThroughClose {
+            probed_at: close.exit_at,
+            signal: *signal,
+            adverse: worst.since(awaiting.at),
+        },
+    };
     Ok(Forward {
         symbol: awaiting.symbol.clone(),
         quote: awaiting.quote,
@@ -422,7 +474,7 @@ pub fn close_label(
             horizon: Horizon::Close,
             exit_at: close.exit_at,
             label: Ok(label),
-            cause: ExitCause::Horizon,
+            cause,
         },
     })
 }
@@ -560,6 +612,9 @@ pub struct Labeler {
     longest: i64,
     /// Per name, the firm quote in force when a quote condition paused it.
     before_halt: BTreeMap<Symbol, StandingQuote>,
+    /// Per name, its worst firm quotes from each second of the session on, which a close read halted at the last read
+    /// is bounded by.
+    worst: BTreeMap<Symbol, Worst>,
     /// The latest instant tracked or observed, before which a read would see later quotes and miss prints.
     through: Option<DateTime<Utc>>,
     /// Each name's halt state, advanced as the fold advances its own over the same events.
@@ -617,6 +672,7 @@ impl Labeler {
                 .max()
                 .unwrap_or(0),
             before_halt: BTreeMap::new(),
+            worst: BTreeMap::new(),
             through: None,
             halts: BTreeMap::new(),
             spans: BTreeMap::new(),
@@ -645,6 +701,7 @@ impl Labeler {
             extremes: BTreeMap::new(),
             longest: self.longest,
             before_halt: BTreeMap::new(),
+            worst: BTreeMap::new(),
             through: None,
             halts: BTreeMap::new(),
             spans: BTreeMap::new(),
@@ -813,6 +870,10 @@ impl Labeler {
     /// Folds a firm quote into `symbol`'s second, dropping seconds past the longest horizon.
     fn extreme(&mut self, symbol: &Symbol, known_at: DateTime<Utc>, bid: Price, ask: Price) {
         let second = known_at.timestamp();
+        self.worst
+            .entry(symbol.clone())
+            .or_default()
+            .seen(second, bid, ask);
         let seconds = self.extremes.entry(symbol.clone()).or_default();
         match seconds.back_mut() {
             Some((last, low, high)) if *last == second => {
@@ -1028,6 +1089,7 @@ impl Labeler {
             halts,
             extremes,
             before_halt,
+            worst,
             waiting,
             rule,
             ..
@@ -1157,12 +1219,30 @@ impl Labeler {
                 });
             }
             *closed = true;
+            // A name halted or silent at the last read closes as a probe there would, at the last firm quote before it.
             for symbol in std::mem::take(closing) {
+                let signal = match halts
+                    .get(&symbol)
+                    .copied()
+                    .unwrap_or_default()
+                    .at(*last_read, *rule)
+                {
+                    HaltState::Halted(signal) => Some(signal),
+                    HaltState::Trading => None,
+                };
+                let quote = match signal {
+                    Some(HaltSignal::Condition) => {
+                        before_halt.get(&symbol).unwrap_or(&quotes[&symbol])
+                    }
+                    Some(HaltSignal::QuoteGap) | None => &quotes[&symbol],
+                };
                 emit(Labeled::Close(CloseQuote {
-                    quote: quotes[&symbol].clone(),
-                    symbol,
+                    quote: quote.clone(),
                     exit_at: *last_read,
                     index: index_mid,
+                    halted: signal
+                        .map(|signal| (signal, worst.get(&symbol).cloned().unwrap_or_default())),
+                    symbol,
                 }));
             }
         }
@@ -1896,6 +1976,41 @@ mod tests {
             five("CCC").label().unwrap().exit(),
             Touch::new(cents(3000), cents(3002)).unwrap()
         );
+        // Every name is silent for the gap by the last read, so each close is held there at its last firm quote, bounded
+        // by the worst firm quotes since its read.
+        let closes: Vec<(ExitCause, Touch)> = ["AAA", "BBB", "CCC", "DDD"]
+            .into_iter()
+            .map(|raw| {
+                let close = at_horizon(&labels, raw, 500, Horizon::Close).label();
+                (close.cause(), close.label().unwrap().exit())
+            })
+            .collect();
+        let held = |low, high| ExitCause::HaltedThroughClose {
+            probed_at: instant(23_399_000),
+            signal: HaltSignal::QuoteGap,
+            adverse: Adverse::new(Some(cents(low)), Some(cents(high))),
+        };
+        assert_eq!(
+            closes,
+            [
+                (
+                    held(1000, 1012),
+                    Touch::new(cents(1010), cents(1012)).unwrap()
+                ),
+                (
+                    held(2000, 2102),
+                    Touch::new(cents(2100), cents(2102)).unwrap()
+                ),
+                (
+                    held(3000, 3002),
+                    Touch::new(cents(3000), cents(3002)).unwrap()
+                ),
+                (
+                    held(4000, 4002),
+                    Touch::new(cents(4000), cents(4002)).unwrap()
+                ),
+            ]
+        );
         // DDD never quotes or prints again, so only a silence still open at the last read holds its label.
         assert_eq!(
             ["AAA", "BBB", "CCC", "DDD"].map(|raw| labeler.spans_halt(&Labeled::Horizon(
@@ -1953,6 +2068,15 @@ mod tests {
                 labeler.observe(&event, |labeled| labels.push(labeled));
             }
             labeler.close(|labeled| labels.push(labeled));
+            // Resumed and quoted before the last read, the close exits at its horizon at the quote after the halt.
+            let close = at_horizon(&labels, "AAA", 500, Horizon::Close).label();
+            assert_eq!(
+                (close.cause(), close.label().unwrap().exit()),
+                (
+                    ExitCause::Horizon,
+                    Touch::new(cents(1010), cents(1012)).unwrap()
+                )
+            );
             let five = at_horizon(&labels, "AAA", 500, Horizon::After(seconds(5))).label();
             (five.exit_at(), five.cause())
         };
@@ -2003,6 +2127,19 @@ mod tests {
         assert_eq!(
             five.label().unwrap().exit(),
             Touch::new(cents(1000), cents(1002)).unwrap()
+        );
+        // Paused at the last read, its close is labeled as the probe is, at the last read.
+        let close = at_horizon(&labels, "AAA", 500, Horizon::Close).label();
+        assert_eq!(
+            (close.cause(), close.label().unwrap().exit()),
+            (
+                ExitCause::HaltedThroughClose {
+                    probed_at: instant(23_399_000),
+                    signal: HaltSignal::Condition,
+                    adverse: Adverse::new(Some(cents(900)), Some(cents(1002))),
+                },
+                Touch::new(cents(1000), cents(1002)).unwrap()
+            )
         );
     }
 
@@ -2845,5 +2982,27 @@ mod tests {
             assert_eq!(spelling.parse::<ExitCauseKind>(), Ok(kind));
         }
         assert!("halted".parse::<ExitCauseKind>().is_err());
+    }
+
+    proptest! {
+        /// The worst firm quotes since any second are the lowest bid and highest ask over every second from it on.
+        #[test]
+        fn test_the_worst_since_an_instant_is_the_extreme_of_every_later_second(
+            quotes in proptest::collection::vec((0i64..40, 1i64..60, 0i64..60), 0..60),
+            from in -1i64..45,
+        ) {
+            let mut quotes = quotes;
+            quotes.sort_by_key(|(second, ..)| *second);
+            let mut worst = Worst::default();
+            for (second, bid, spread) in &quotes {
+                worst.seen(*second, cents(*bid), cents(bid + spread));
+            }
+            let later = quotes.iter().filter(|(second, ..)| *second >= from);
+            let expected = Adverse::new(
+                later.clone().map(|(_, bid, _)| cents(*bid)).min(),
+                later.map(|(_, bid, spread)| cents(bid + spread)).max(),
+            );
+            prop_assert_eq!(worst.since(DateTime::from_timestamp(from, 0).unwrap()), expected);
+        }
     }
 }

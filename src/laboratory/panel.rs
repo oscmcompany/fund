@@ -134,6 +134,14 @@ pub enum PanelReadRefusal {
         cause: SignedBasisPointsRefusal,
     },
     #[error(
+        "shard {shard} labels {symbol}'s read at {at} past the last read, yet with a net move or a cause"
+    )]
+    Unexited {
+        shard: usize,
+        symbol: Symbol,
+        at: DateTime<Utc>,
+    },
+    #[error(
         "shard {shard} labels {symbol}'s read at {at} with an exit but no cause it names: {written:?}"
     )]
     Uncaused {
@@ -291,7 +299,7 @@ fn keys(shard: usize, batch: &RecordBatch) -> Result<Vec<ReadKey>, PanelReadRefu
 }
 
 /// Each read's label at the horizon whose column suffix is `suffix`, keyed by the read; a row with a raw move must
-/// name its cause, and a null net reads as the index unquoted.
+/// name its cause, a null net reads as the index unquoted, and a row with no raw move carries neither.
 fn labels(
     shard: usize,
     horizons: &[u8],
@@ -320,7 +328,8 @@ fn labels(
             };
             let written = (!causes.is_null(row)).then(|| causes.value(row));
             let label = match raws.is_null(row) {
-                true => Label::PastLastRead,
+                true if nets.is_null(row) && written.is_none() => Label::PastLastRead,
+                true => return Err(PanelReadRefusal::Unexited { shard, symbol, at }),
                 false => Label::Exited {
                     raw: moved(raws)?,
                     net: match nets.is_null(row) {
