@@ -10,6 +10,7 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::impact::Impact;
 use super::model::{CostKey, CostModel, CostOpenRefusal, CostPin, Origin};
 use super::refit::{
     CostModelRefitted, Reach, RefitRefusal, Refitting, after, costed, reached, refit_into,
@@ -236,11 +237,12 @@ impl Unrecorded {
 }
 
 /// What the session journals hold that a lineage is checked against: every run that journaled a readable line, by the
-/// session it journaled in, and the pin of every version a refit journaled before writing it.
+/// session it journaled in, and the pin of every version a refit journaled before writing it, with the impact it
+/// journaled that version charging.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Journaled {
     runs: BTreeMap<SessionDate, BTreeSet<RunId>>,
-    refits: Vec<CostPin>,
+    refits: Vec<(CostPin, Impact)>,
 }
 
 impl Journaled {
@@ -259,9 +261,9 @@ impl Journaled {
                 .or_default()
                 .insert(line.run_id());
             match line.typed().ok().and_then(cost_record) {
-                Some(CostRecord::Refitted(refitted)) => {
-                    journaled.refits.push(refitted.refit().clone())
-                }
+                Some(CostRecord::Refitted(refitted)) => journaled
+                    .refits
+                    .push((refitted.refit().clone(), refitted.impact())),
                 Some(CostRecord::Followed(_)) | None => {}
             }
         }
@@ -789,7 +791,7 @@ fn above<'a>(
 /// Follows the lineage from `root` through the stored `versions` under its name, in any order: each version above it,
 /// in order, joins the chain when it reads, names the verified version below as its prior, names only runs `journaled`
 /// holds, and is stored as bytes a refit journaled; one naming a refused or unreached version is unreached, and any other
-/// is refused. Refused only when the root does not open.
+/// is refused. Refused only when the root does not open, and the chosen model charges the impact its refit journaled.
 pub fn follow(
     root: &CostPin,
     versions: &[(CostKey, Vec<u8>)],
@@ -835,6 +837,13 @@ pub fn follow(
     }
     let unreached = u32::try_from(skipped.len() - refusals.len()).unwrap_or(u32::MAX);
     let (chosen, _) = chain.last().expect("the chain holds its root");
+    // The stored bytes carry no impact, so the chosen version charges what its refit journaled, unfitted when none did.
+    let impact = journaled
+        .refits
+        .iter()
+        .find(|(refit, _)| refit == chosen)
+        .map_or_else(Impact::default, |(_, impact)| *impact);
+    let model = model.with_impact(impact);
     let record = CostModelFollowed {
         root: root.clone(),
         chosen: chosen.clone(),
@@ -1006,15 +1015,15 @@ fn link(
         });
     }
     let pin = CostPin::of(key.clone(), bytes);
-    if !journaled.refits.contains(&pin) {
+    if !journaled.refits.iter().any(|(refit, _)| *refit == pin) {
         return Err(LinkRefusal::Digest {
             version,
             stored: pin.digest().clone(),
             journaled: journaled
                 .refits
                 .iter()
-                .filter(|journaled| journaled.key() == key)
-                .map(|journaled| journaled.digest().clone())
+                .filter(|(journaled, _)| journaled.key() == key)
+                .map(|(journaled, _)| journaled.digest().clone())
                 .collect(),
         });
     }
@@ -1051,6 +1060,48 @@ mod tests {
             Refitting::Next(next) => *next,
             Refitting::NothingCosted { uncosted } => panic!("{uncosted:?}"),
         }
+    }
+
+    /// The pin of every version `journaled` holds a refit of, in the order journaled.
+    fn pins(journaled: &Journaled) -> Vec<CostPin> {
+        journaled
+            .refits
+            .iter()
+            .map(|(pin, _)| pin.clone())
+            .collect()
+    }
+
+    /// The chosen version charges the impact its refit journaled, so a fitted coefficient survives a restart; one no
+    /// refit journaled a fitted impact for, as every refit journals today, charges none.
+    #[test]
+    fn test_a_followed_model_charges_the_impact_its_refit_journaled() {
+        use crate::common::cost::impact::{ImpactCoefficient, ImpactError, ImpactForm};
+
+        let written = written(&[vec![vec![50_020_000], vec![]], vec![vec![50_016_000]]]);
+        let journaled = written.journaled();
+        let followed = follow(&root().1, written.stored(), &journaled).unwrap();
+        assert_eq!(followed.record().chosen(), &written.pin(2));
+        assert_eq!(followed.model().impact(), Impact::default());
+        let fitted = Impact::Fitted {
+            form: ImpactForm::SquareRoot,
+            point: ImpactCoefficient::from_millionths(1_000).unwrap(),
+            error: ImpactError::from_millionths(250).unwrap(),
+        };
+        // The chosen version's refit, the last journaled, written with a fitted impact and read back from its line.
+        let mut sessions = written.sessions().to_vec();
+        let line = sessions
+            .iter_mut()
+            .flatten()
+            .rfind(|line| line.contains(r#""event_type":"cost_model_refitted""#))
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        value["payload"]["impact"] = serde_json::to_value(fitted).unwrap();
+        *line = value.to_string();
+        let refollowed = follow(&root().1, written.stored(), &journaled_of(&sessions)).unwrap();
+        assert_eq!(
+            (refollowed.record().chosen(), refollowed.model().impact()),
+            (&written.pin(2), fitted)
+        );
     }
 
     /// `follow`'s record and model.
@@ -1552,14 +1603,14 @@ mod tests {
         };
         let (first, second) = (of(1), of(2));
         assert_eq!(
-            (first.runs.clone(), first.refits.clone()),
+            (first.runs.clone(), pins(&first)),
             (
                 BTreeMap::from([(session(1), BTreeSet::from([run(1), run(2)]))]),
                 vec![written.pin(1)]
             )
         );
         assert_eq!(
-            (second.runs.clone(), second.refits.clone()),
+            (second.runs.clone(), pins(&second)),
             (
                 BTreeMap::from([(session(2), BTreeSet::from([run(3)]))]),
                 vec![written.pin(2)]
@@ -1573,7 +1624,7 @@ mod tests {
                 (session(2), BTreeSet::from([run(3)])),
             ])
         );
-        assert_eq!(both.refits, [written.pin(1), written.pin(2)]);
+        assert_eq!(pins(&both), [written.pin(1), written.pin(2)]);
         assert_eq!(Journaled::empty().combine(first.clone()), first);
         assert_eq!(first.clone().combine(Journaled::empty()), first);
         let torn = format!("{}\n{{\"run_id\":", written.sessions()[1].join("\n"));
@@ -1854,7 +1905,7 @@ mod tests {
         let journals = [journal(1, &yesterday), journal(2, &today)];
         let journaled = Journaled::of(session(1), &journals[0].1)
             .combine(Journaled::of(session(2), &journals[1].1));
-        assert_eq!(journaled.refits, [rooted.clone(), above.clone()]);
+        assert_eq!(pins(&journaled), [rooted.clone(), above.clone()]);
         let lineage = follow(&rooted, &stored, &journaled).unwrap();
         assert_eq!(
             (

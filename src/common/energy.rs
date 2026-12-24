@@ -437,6 +437,8 @@ pub struct Energy {
 impl Energy {
     /// The energy `terms` assemble: one field and at most one transition per name, every transition on a field, an
     /// entry's value and every cost nonnegative, and couplings declared exactly once, covering every field when priced.
+    /// It charges no impact, since no term carries one; outside tests a fitted impact reaches an energy only through
+    /// `Energy::of`.
     pub fn assemble(terms: impl IntoIterator<Item = Term>) -> Result<Self, AssemblyRefusal> {
         let mut fields = BTreeMap::new();
         let mut transitions = BTreeMap::new();

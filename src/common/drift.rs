@@ -1586,16 +1586,21 @@ sha256 = "{digest}"
             false => decision,
         };
         let mut value = serde_json::to_value(&decision).unwrap();
-        if capped {
+        // A capped relaxation and a licence each come only with a solution, so either replaces the refusal with one.
+        if capped || refused {
             let object = value.as_object_mut().unwrap();
             assert!(object.remove("refused").is_some(), "{object:?}");
+            let relaxation = match capped {
+                true => serde_json::json!({"capped": {"sweeps": 256}}),
+                false => serde_json::json!({"converged": {"sweeps": 1}}),
+            };
             object.insert(
                 "solution".to_string(),
                 serde_json::json!({
                     "target": {},
                     "cuts": [],
                     "risk": {"capped": {"per_name": "5", "gross": "7"}},
-                    "relaxation": {"capped": {"sweeps": 256}},
+                    "relaxation": relaxation,
                 }),
             );
         }
@@ -1672,10 +1677,11 @@ sha256 = "{digest}"
         let lost = LossAttributed::of(
             day(),
             &lines(vec![
-                (first, mechanism("AAA", true, false, false)),
-                (first, mechanism("BBB", true, true, false)),
-                (first, mechanism("CCC", false, false, false)),
+                (first, mechanism("AAA", true, true, true)),
+                (first, mechanism("BBB", true, true, true)),
+                (first, mechanism("CCC", false, true, true)),
                 (first, mechanism("DDD", false, false, true)),
+                (first, mechanism("EEE", false, false, false)),
                 (first, uncosted()),
                 // A fill of the session before, recovered into this journal, is not this session's cause.
                 (
@@ -1697,7 +1703,7 @@ sha256 = "{digest}"
         );
         assert_eq!(
             lost.counts().values().copied().collect::<Vec<_>>(),
-            [2, 1, 1, 1]
+            [2, 3, 1, 4]
         );
         assert_eq!(
             (lost.net(), lost.attribution()),
@@ -1724,6 +1730,35 @@ sha256 = "{digest}"
         // The last reading of the session is the one read, a net of zero, which is no loss.
         let won = LossAttributed::of(day(), &lines(vec![(first, viable(-5)), (first, viable(0))]));
         assert_eq!(won.attribution(), LossAttribution::Won);
+        // The newest reading by timestamp is read though an older run's reading follows it, as a merge leaves them.
+        let stamped = |entries: Vec<(RunId, u64, &str, Observation)>| {
+            let text = entries
+                .into_iter()
+                .map(|(run, sequence, time, observation)| {
+                    Record::new(
+                        run,
+                        NonZeroU64::new(sequence).unwrap(),
+                        at(time),
+                        None,
+                        observation,
+                    )
+                    .encode()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            read(&text)
+        };
+        let reversed = LossAttributed::of(
+            day(),
+            &stamped(vec![
+                (run(2), 1, "15:30:00", viable(0)),
+                (first, 9, "15:00:00", viable(-5)),
+            ]),
+        );
+        assert_eq!(
+            (reversed.net(), reversed.attribution()),
+            (Some(Cash::from_units(0)), LossAttribution::Won)
+        );
         let unvalued = LossAttributed::of(day(), &lines(vec![(first, uncosted())]));
         assert_eq!(
             (

@@ -645,7 +645,8 @@ pub struct LicensedRecord {
 }
 
 impl LicensedRecord {
-    /// The refusal the decision's delta met: the first solve's, kept beside a re-solved licence, else the licence's own.
+    /// The refusal the decision's delta met: the first solve's, the delta it wanted, kept beside a re-solved licence,
+    /// else the licence's own, which is then the first solve's; a re-solve's refusal is never read.
     pub fn refusal(&self) -> Option<&Unlicensed> {
         match &self.licensing {
             Licensing::Unlicensed(refused) => Some(self.refused.as_ref().unwrap_or(refused)),
@@ -1195,6 +1196,18 @@ mod tests {
         );
         assert_eq!(record(mixed, None).refusal(), Some(&Unlicensed::Mixed));
         assert_eq!(record(serde_json::json!("reducing"), None).refusal(), None);
+        // A first solve refused for a repeated name reads as that refusal, though its held re-solve lay inside its floor.
+        let repeated = Unlicensed::Refused(DeltaRefusal::Repeated {
+            symbol: symbol("AAA"),
+        });
+        assert_eq!(
+            record(
+                serde_json::json!({"unlicensed": inside.clone()}),
+                Some(&repeated)
+            )
+            .refusal(),
+            Some(&repeated)
+        );
     }
 
     fn filled(order: &Order, ticks: i64) -> Fill {
@@ -2064,7 +2077,7 @@ mod tests {
                 form: crate::common::cost::impact::ImpactForm::SquareRoot,
                 point: crate::common::cost::impact::ImpactCoefficient::from_millionths(1_000_000)
                     .unwrap(),
-                error: crate::common::cost::impact::ImpactCoefficient::from_millionths(0).unwrap(),
+                error: crate::common::cost::impact::ImpactError::from_millionths(1).unwrap(),
             },
         );
         assert_eq!(impacted.target(), &Target::default());

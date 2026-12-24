@@ -989,6 +989,15 @@ impl Line {
         SessionDate::at(self.timestamp)
     }
 
+    /// The key the views read a session's newest record by.
+    pub fn recency(&self) -> Recency {
+        Recency {
+            timestamp: self.timestamp,
+            sequence: self.sequence(),
+            run_id: self.run_id,
+        }
+    }
+
     /// The line typed as this build's `Record`, panicking with its event type when it does not type.
     #[cfg(test)]
     pub fn record(&self) -> Record {
@@ -1056,6 +1065,42 @@ pub fn observations<'a>(
         }
     }
     skipped
+}
+
+/// How new a line is, ordered as the views order a session's records: by timestamp, then sequence, then run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Recency {
+    timestamp: DateTime<Utc>,
+    sequence: u64,
+    run_id: RunId,
+}
+
+/// The value offered beside the newest line by `Line::recency`, whatever order lines are offered in, so a session two
+/// hosts shipped reads as the views read it; of two lines at one key, the later offered is kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Newest<T> {
+    held: Option<(Recency, T)>,
+}
+
+impl<T> Default for Newest<T> {
+    fn default() -> Self {
+        Self { held: None }
+    }
+}
+
+impl<T> Newest<T> {
+    /// Keeps `value` when `line` is at least as new as the line held.
+    pub fn offer(&mut self, line: &Line, value: T) {
+        let recency = line.recency();
+        match &self.held {
+            Some((held, _)) if *held > recency => {}
+            Some(_) | None => self.held = Some((recency, value)),
+        }
+    }
+
+    pub fn into_value(self) -> Option<T> {
+        self.held.map(|(_, value)| value)
+    }
 }
 
 /// Why a line's envelope did not read.

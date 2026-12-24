@@ -40,18 +40,20 @@ fn pointed(records: &Path) -> String {
     script
 }
 
-/// A `loss_attributed` line of `session` at `instant`, its net in trillionths, its four counts and its attribution.
+/// A `loss_attributed` line of `session` at `instant`, its net in trillionths, its four counts, its unread lines and
+/// its attribution.
 fn attributed(
     instant: &str,
     sequence: u64,
     session: &str,
     net: &str,
     counts: [u64; 4],
+    unread: u64,
     attribution: &str,
 ) -> String {
     let [fallback, capped, uncosted, refused] = counts;
     let payload = format!(
-        r#"{{"session":"{session}","net":{net},"counts":{{"couplings_fallback":{fallback},"relaxation_capped":{capped},"fill_uncosted":{uncosted},"refused_inside_floor":{refused}}},"unread":0,"attribution":{attribution}}}"#
+        r#"{{"session":"{session}","net":{net},"counts":{{"couplings_fallback":{fallback},"relaxation_capped":{capped},"fill_uncosted":{uncosted},"refused_inside_floor":{refused}}},"unread":{unread},"attribution":{attribution}}}"#
     );
     format!(
         "SELECT 'fixture' AS run_id, {sequence} AS sequence, TIMESTAMPTZ '{instant}+00' AS timestamp, 'abc' AS \"commit\", \
@@ -60,7 +62,7 @@ fn attributed(
 }
 
 /// Each session reads its latest record, its net in dollars and each count, a lost session its causes and a won one
-/// none, and other events are not losses.
+/// none, an unvalued session no net and an unread one its unread lines, and other events are not losses.
 #[test]
 fn test_each_session_reads_its_latest_loss_attribution() {
     let directory = std::env::temp_dir().join(format!("losses-{}", uuid::Uuid::new_v4()));
@@ -77,8 +79,8 @@ fn test_each_session_reads_its_latest_loss_attribution() {
         (
             day(22),
             [
-                attributed("2026-12-22 21:00:00", 1, "2026-12-22", r#""-1000000000000""#, [0; 4], r#"{"kind":"nominal"}"#),
-                attributed("2026-12-22 21:05:00", 2, "2026-12-22", r#""-2500000000000""#, [3, 0, 1, 0], lost),
+                attributed("2026-12-22 21:00:00", 1, "2026-12-22", r#""-1000000000000""#, [0; 4], 0, r#"{"kind":"nominal"}"#),
+                attributed("2026-12-22 21:05:00", 2, "2026-12-22", r#""-2500000000000""#, [3, 0, 1, 0], 0, lost),
                 "SELECT 'fixture' AS run_id, 3 AS sequence, TIMESTAMPTZ '2026-12-22 21:06:00+00' AS timestamp, \
                  'abc' AS \"commit\", 'drift_read' AS event_type, '{}' AS payload"
                     .to_string(),
@@ -87,7 +89,15 @@ fn test_each_session_reads_its_latest_loss_attribution() {
         ),
         (
             day(23),
-            attributed("2026-12-23 21:00:00", 1, "2026-12-23", r#""4000000000000""#, [0, 1, 0, 2], r#"{"kind":"won"}"#),
+            attributed("2026-12-23 21:00:00", 1, "2026-12-23", r#""4000000000000""#, [0, 1, 0, 2], 0, r#"{"kind":"won"}"#),
+        ),
+        (
+            day(24),
+            attributed("2026-12-24 21:00:00", 1, "2026-12-24", "null", [1, 0, 0, 0], 0, r#"{"kind":"unvalued"}"#),
+        ),
+        (
+            day(25),
+            attributed("2026-12-25 21:00:00", 1, "2026-12-25", r#""-3000000000000""#, [0; 4], 2, r#"{"kind":"unread","lines":2}"#),
         ),
     ];
     let mut copies = String::new();
@@ -119,6 +129,8 @@ fn test_each_session_reads_its_latest_loss_attribution() {
         [
             "2026-12-22,-2.500000000000,3,0,1,0,lost,couplings_fallback|fill_uncosted,0",
             "2026-12-23,4.000000000000,0,1,0,2,won,none,0",
+            "2026-12-24,NULL,1,0,0,0,unvalued,none,0",
+            "2026-12-25,-3.000000000000,0,0,0,0,unread,none,2",
         ]
     );
 }

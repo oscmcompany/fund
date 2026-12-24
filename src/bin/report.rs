@@ -9,7 +9,7 @@ use fund::common::book::Cash;
 use fund::common::capital::LedgerFolded;
 use fund::common::economics::{AnnualRate, Capital, Economics, EconomicsRefusal};
 use fund::common::journal::SinceSchema;
-use fund::common::journal::{Observation, observations};
+use fund::common::journal::{Newest, Observation, ReadLine, Unread, observations};
 use fund::common::laboratory::sharpe::{
     DAILY_RETURN_TARGET_BASIS_POINTS, IndexReading, ResidualReading, SHARPE_MARGIN_OVER_INDEX,
 };
@@ -18,7 +18,9 @@ use fund::common::performance::{
 };
 use fund::common::storage::{ConfigurationKey, Host, JournalKey, ObjectKey, SeriesPrefix};
 use fund::common::time::SessionDate;
-use fund::common::viability::{LossAttributed, LossAttribution, ViabilityRead};
+use fund::common::viability::{
+    LossAttributed, LossAttribution, LossAttributionKind, ViabilityRead,
+};
 use fund::records::{SessionJournalRefusal, shipped_journal, shipped_sessions};
 use fund::storage::{Bucket, BucketError};
 
@@ -119,8 +121,8 @@ enum EconomicsUnread {
     Refused(EconomicsRefusal),
 }
 
-/// The newest viability reading, live record and folded ledger among the newest `SEARCHED_SESSIONS` sessions the
-/// trader shipped.
+/// The newest viability reading, loss attribution, live record and folded ledger among the newest `SEARCHED_SESSIONS`
+/// sessions the trader shipped.
 async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> {
     let sessions = shipped_sessions(profile, Host::Trader)
         .await
@@ -133,17 +135,7 @@ async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> 
                 session: *session,
                 cause,
             })?;
-        // Lines run oldest first, so within a session the last one found is its newest.
-        let mut session_readings = Readings::default();
-        let unread = observations(&lines, |_, observation| match found(observation) {
-            Some(Found::Viability(reading)) => {
-                session_readings.viability = Some((*session, reading));
-            }
-            Some(Found::Loss(attributed)) => session_readings.loss = Some(attributed),
-            Some(Found::Record(read)) => session_readings.record = Some(read),
-            Some(Found::Ledger(folded)) => session_readings.ledger = Some(folded),
-            None => {}
-        });
+        let (session_readings, unread) = session_readings(*session, &lines);
         if !unread.is_empty() {
             let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
             for line in &unread {
@@ -166,6 +158,29 @@ async fn newest_readings(profile: &Bucket) -> Result<Readings, JournalsRefusal> 
         }
     }
     Ok(readings)
+}
+
+/// The newest of each reading `session`'s `lines` hold by `Line::recency`, as the views order them, so a session two
+/// hosts shipped reads its newest whatever order the hosts shipped in, beside the lines that did not read.
+fn session_readings(session: SessionDate, lines: &[ReadLine]) -> (Readings, Vec<Unread<'_>>) {
+    let mut viability = Newest::default();
+    let mut loss = Newest::default();
+    let mut record = Newest::default();
+    let mut ledger = Newest::default();
+    let unread = observations(lines, |line, observation| match found(observation) {
+        Some(Found::Viability(reading)) => viability.offer(line, (session, reading)),
+        Some(Found::Loss(attributed)) => loss.offer(line, attributed),
+        Some(Found::Record(read)) => record.offer(line, read),
+        Some(Found::Ledger(folded)) => ledger.offer(line, folded),
+        None => {}
+    });
+    let readings = Readings {
+        viability: viability.into_value(),
+        loss: loss.into_value(),
+        record: record.into_value(),
+        ledger: ledger.into_value(),
+    };
+    (readings, unread)
 }
 
 /// A reading the report prints.
@@ -323,15 +338,17 @@ fn attributed_line(attributed: &LossAttributed) -> String {
         .iter()
         .map(|(cause, count)| format!("{cause} {count}"))
         .collect();
-    let attribution = match attributed.attribution() {
-        LossAttribution::Won => "won".to_string(),
-        LossAttribution::Unvalued => "unvalued".to_string(),
-        LossAttribution::Nominal => "lost with every mechanism nominal".to_string(),
+    let attribution = attributed.attribution();
+    let kind = LossAttributionKind::from(&attribution);
+    let attribution = match attribution {
+        LossAttribution::Won | LossAttribution::Unvalued | LossAttribution::Nominal => {
+            kind.to_string()
+        }
         LossAttribution::Unread { lines } => {
-            format!("lost with no cause counted and {lines} journal lines unread")
+            format!("{kind}: no cause counted, {lines} journal lines unread")
         }
         LossAttribution::Lost { causes } => format!(
-            "lost with {}",
+            "{kind} with {}",
             causes
                 .iter()
                 .map(ToString::to_string)
@@ -469,6 +486,28 @@ mod tests {
             attributed_line(&attributed),
             "  loss_attributed of 2026-12-22: lost with couplings_fallback, fill_uncosted; couplings_fallback 2, \
              relaxation_capped 0, fill_uncosted 1, refused_inside_floor 0"
+        );
+    }
+
+    /// Of two loss records in one session, the newer by timestamp is read though an older run shipped it second.
+    #[test]
+    fn test_a_session_reads_its_newest_loss_whatever_order_it_shipped_in() {
+        let loss = |run: u128, sequence: u64, time: &str, net: &str| {
+            format!(
+                r#"{{"schema_version":1,"run_id":"{}","sequence":{sequence},"timestamp":"2026-12-22T{time}Z","event_type":"loss_attributed","payload":{{"session":"2026-12-22","net":"{net}","counts":{{"couplings_fallback":0,"relaxation_capped":0,"fill_uncosted":0,"refused_inside_floor":0}},"unread":0}}}}"#,
+                uuid::Uuid::from_u128(run)
+            )
+        };
+        let session =
+            SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap());
+        let lines = fund::common::journal::read(
+            &[loss(2, 1, "21:05:00", "-5"), loss(1, 7, "21:00:00", "3")].join("\n"),
+        );
+        let (readings, unread) = session_readings(session, &lines);
+        assert!(unread.is_empty());
+        assert_eq!(
+            readings.loss.map(|attributed| attributed.net()),
+            Some(Some(Cash::from_units(-5)))
         );
     }
 

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use std::num::NonZeroU32;
 
+use super::impact::Impact;
 use super::model::{CostKey, CostModel, CostPin, Folding, KeyedEstimate, Origin};
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
@@ -463,6 +464,9 @@ pub struct CostModelRefitted {
     costed: u64,
     uncosted: Tally<Uncosted>,
     estimates: Vec<KeyedEstimate>,
+    /// The impact the refit model charges, `Predated` on a record journaled before impact was, which reads unfitted.
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    impact: SinceSchema<Impact>,
 }
 
 impl CostModelRefitted {
@@ -485,6 +489,7 @@ impl CostModelRefitted {
             costed: costed.fills.len() as u64,
             uncosted: costed.uncosted.clone(),
             estimates: model.estimates(),
+            impact: SinceSchema::Recorded(model.impact()),
         }
     }
 
@@ -508,6 +513,14 @@ impl CostModelRefitted {
 
     pub fn estimates(&self) -> &[KeyedEstimate] {
         &self.estimates
+    }
+
+    /// The impact the refit model charges, unfitted for a record journaled before impact was.
+    pub fn impact(&self) -> Impact {
+        match self.impact {
+            SinceSchema::Recorded(impact) => impact,
+            SinceSchema::Predated => Impact::default(),
+        }
     }
 }
 
@@ -1843,8 +1856,23 @@ mod tests {
             ])
         );
         assert_eq!(
-            serde_json::from_value::<CostModelRefitted>(journaled).unwrap(),
+            journaled["impact"],
+            serde_json::json!({"unfitted": {"cause": "no_live_fills"}})
+        );
+        assert_eq!(
+            serde_json::from_value::<CostModelRefitted>(journaled.clone()).unwrap(),
             refitted
+        );
+        // A record journaled before impact was reads unfitted and writes no impact back.
+        let mut predated = journaled;
+        predated.as_object_mut().unwrap().remove("impact");
+        let predated = serde_json::from_value::<CostModelRefitted>(predated).unwrap();
+        assert_eq!(predated.impact(), Impact::default());
+        assert!(
+            serde_json::to_value(&predated)
+                .unwrap()
+                .get("impact")
+                .is_none()
         );
     }
 

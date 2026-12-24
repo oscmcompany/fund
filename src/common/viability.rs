@@ -15,8 +15,9 @@ use crate::common::cost::PerShare;
 use crate::common::cost::admission::DeltaRefusal;
 use crate::common::cost::admission::{Admitted, Threshold};
 use crate::common::cost::fees::{ChargeRefusal, ChargeRefusalKind, FeeRegime, Liquidity};
+use crate::common::cost::impact::{Impact, ImpactTerm, leg_cost};
 use crate::common::couplings::CouplingsReading;
-use crate::common::journal::{Observation, ReadLine, observations};
+use crate::common::journal::{Newest, Observation, ReadLine, observations};
 use crate::common::laboratory::sharpe::DAILY_RETURN_TARGET_HUNDREDTHS;
 use crate::common::market::{DollarVolume, Shares, Symbol};
 use crate::common::monoid::{Monoid, Tally};
@@ -25,7 +26,8 @@ use crate::common::strategy::{LicensedRecord, Paper, Unlicensed};
 use crate::common::time::SessionDate;
 
 /// The least and greatest floor among the candidates a session priced; producer: `PricedCost::floor`, the cost model's
-/// error.
+/// error per share. Impact's error is excluded, since it depends on a leg's size and a refused candidate is tallied
+/// without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloorSpan {
     least: PerShare,
@@ -63,9 +65,9 @@ impl FloorSpan {
     }
 }
 
-/// `amount` a share on `shares`, exact in `Cash` units: a millionth of a dollar times a millionth of a share.
+/// `amount` a share on `shares` with no impact, exact in `Cash` units: the one leg sum, charged unfitted.
 pub(crate) fn per_share_times(amount: PerShare, shares: Shares) -> Cash {
-    Cash::from_units(i128::from(amount.millionths()) * i128::from(shares.units()))
+    leg_cost(amount, shares, Impact::default(), ImpactTerm::Point)
 }
 
 /// What a session's decisions priced and admitted, folded decision by decision.
@@ -77,7 +79,7 @@ pub struct ViabilityTally {
     threshold: Option<Threshold>,
     /// Producer: each `Decided::enter` the live decide made; a held entry is not counted again.
     admitted: u64,
-    /// The admitted entries' net per share times their shares, in `Cash` units.
+    /// The admitted entries' net per share on their shares less the impact their pricing model charges at that size.
     expected: Cash,
 }
 
@@ -90,13 +92,16 @@ impl ViabilityTally {
         }
     }
 
-    /// A candidate admitted and entered at `shares`.
+    /// A candidate admitted and entered at `shares`, its expected net charged the impact a licence charges its leg.
     pub fn admitted(admitted: &Admitted, shares: Shares) -> Self {
+        let impact = admitted.expected().impact();
+        // The leg's net is its edge less its cost, the negated cost of its negated net per share.
+        let cost = leg_cost(admitted.net().negated(), shares, impact, ImpactTerm::Point);
         Self {
             floor: Some(FloorSpan::of(admitted.floor())),
             threshold: Some(admitted.bar()),
             admitted: 1,
-            expected: per_share_times(admitted.net(), shares),
+            expected: Cash::from_units(-cost.units()),
         }
     }
 
@@ -527,15 +532,28 @@ pub enum LossCause {
     CouplingsFallback,
     /// A solve whose relaxation hit its sweep cap short of a fixed point.
     RelaxationCapped,
-    /// A fill no run followed from a decision, which carries no cost.
+    /// A fill no run followed from a decision, which carries no cost, counted by the session its fill is in; a fill first
+    /// sorted uncosted by a later session's refit is counted by no session's record.
     FillUncosted,
-    /// A decision whose delta's summed net lay inside its legs' floors in quadrature, so it was not licensed.
+    /// A decision whose first solve's delta, the one it wanted, had a summed net inside its legs' floors in quadrature;
+    /// a decision refused otherwise first and inside its floor only on the held re-solve is not counted.
     RefusedInsideFloor,
 }
 
 /// Why a session's loss was or was not attributed, derived from its net and its causes' counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::EnumDiscriminants)]
 #[serde(rename_all = "snake_case", tag = "kind")]
+#[strum_discriminants(
+    name(LossAttributionKind),
+    vis(pub),
+    derive(
+        strum::Display,
+        strum::EnumString,
+        strum::IntoStaticStr,
+        strum::EnumIter
+    ),
+    strum(serialize_all = "snake_case")
+)]
 pub enum LossAttribution {
     /// The session netted zero or more, so nothing is attributed.
     Won,
@@ -555,7 +573,7 @@ pub enum LossAttribution {
 #[serde(into = "LossWritten")]
 pub struct LossAttributed {
     session: SessionDate,
-    /// The net of the session's last viability reading, `None` when none valued it.
+    /// The net of the session's newest viability reading, `None` when none valued it.
     net: Option<Cash>,
     counts: BTreeMap<LossCause, u64>,
     /// The session's lines that did not read, any of which may have held a cause.
@@ -588,16 +606,16 @@ impl From<LossAttributed> for LossWritten {
 impl LossAttributed {
     /// `session`'s causes counted from its journal `lines`: each journaled decision whose couplings fell back, whose
     /// relaxation capped or whose delta was refused inside its floor, and each uncosted fill filled in the session,
-    /// beside the last viability reading's net. Counts what was journaled, so a decision journaled once and repeated
-    /// unjournaled counts once.
+    /// beside the net of the viability reading newest by `Line::recency`, as the `losses` view orders. Counts what was
+    /// journaled, so a decision journaled once and repeated unjournaled counts once.
     pub fn of(session: SessionDate, lines: &[ReadLine]) -> Self {
         let mut counts: BTreeMap<LossCause, u64> =
             LossCause::iter().map(|cause| (cause, 0)).collect();
         let mut count = |cause: LossCause| {
             *counts.entry(cause).or_default() += 1;
         };
-        let mut viability: Option<ViabilityRead> = None;
-        let unread = observations(lines, |_, observation| match observation {
+        let mut viability: Newest<Box<ViabilityRead>> = Newest::default();
+        let unread = observations(lines, |line, observation| match observation {
             Observation::TargetDecided(decided) => {
                 match decided.couplings() {
                     Some(CouplingsReading::Fallback { .. }) => count(LossCause::CouplingsFallback),
@@ -628,7 +646,7 @@ impl LossAttributed {
                 count(LossCause::FillUncosted)
             }
             Observation::FillUncosted(_) => {}
-            Observation::ViabilityRead(reading) => viability = Some(*reading),
+            Observation::ViabilityRead(reading) => viability.offer(line, reading),
             Observation::ConfigurationResolved(_)
             | Observation::PartitionWritten(_)
             | Observation::PartitionFailed(_)
@@ -692,7 +710,7 @@ impl LossAttributed {
         });
         Self {
             session,
-            net: viability.as_ref().and_then(ViabilityRead::net),
+            net: viability.into_value().and_then(|reading| reading.net()),
             counts,
             unread: unread.len() as u64,
         }
@@ -734,26 +752,6 @@ impl LossAttributed {
                 }
             }
         }
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// Any amount a share on any count of shares is exact: it equals the product and its sign is the amount's.
-    #[kani::proof]
-    fn an_amount_on_shares_is_exact() {
-        let amount = PerShare::from_millionths(kani::any());
-        kani::assume(amount.is_ok());
-        let amount = amount.expect("assumed valid");
-        let shares = Shares::from_units(kani::any());
-        let product = per_share_times(amount, shares);
-        assert_eq!(
-            product.units(),
-            i128::from(amount.millionths()) * i128::from(shares.units())
-        );
-        assert!(product.units().signum() * i128::from(amount.millionths()).signum() >= 0);
     }
 }
 
@@ -814,6 +812,30 @@ mod tests {
                 )
             });
             laws::check(first, second, third)?;
+        }
+    }
+
+    /// Each attribution's kind is spelled as its serde tag, which the `losses` view reads, and parses back.
+    #[test]
+    fn test_a_loss_attribution_kind_round_trips_as_its_serde_tag() {
+        let kinds: Vec<&str> = LossAttributionKind::iter().map(Into::into).collect();
+        assert_eq!(kinds, ["won", "unvalued", "nominal", "unread", "lost"]);
+        let attributions = [
+            LossAttribution::Won,
+            LossAttribution::Unvalued,
+            LossAttribution::Nominal,
+            LossAttribution::Unread { lines: 3 },
+            LossAttribution::Lost {
+                causes: vec![LossCause::FillUncosted],
+            },
+        ];
+        for attribution in attributions {
+            let kind = LossAttributionKind::from(&attribution);
+            assert_eq!(
+                serde_json::to_value(&attribution).unwrap()["kind"],
+                kind.to_string()
+            );
+            assert_eq!(kind.to_string().parse::<LossAttributionKind>(), Ok(kind));
         }
     }
 

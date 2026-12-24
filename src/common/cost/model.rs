@@ -624,6 +624,11 @@ impl CostModel {
         self.impact
     }
 
+    /// This model charging `impact`, as a refit journaled it; the stored bytes carry no impact.
+    pub fn with_impact(self, impact: Impact) -> Self {
+        Self { impact, ..self }
+    }
+
     /// This model with each of `fills` folded into the estimate its name or spread bin keys, the bins' bounds kept,
     /// so a refit is the prior's sums plus the fills' and refitting in batches equals refitting at once.
     pub fn refit(&self, fills: &[CostedFill]) -> Self {
