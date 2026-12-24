@@ -75,6 +75,10 @@ impl FillUncosted {
     pub fn cause(&self) -> UncostedCause {
         self.cause
     }
+
+    pub fn filled_at(&self) -> DateTime<Utc> {
+        self.filled_at
+    }
 }
 
 /// What the journal `lines` of the sessions read, from every run, leave out of the account's `fills`: a fill of an
@@ -151,6 +155,7 @@ pub fn unfollowed(lines: &[ReadLine], fills: &[BrokerFill]) -> Vec<Observation> 
         | Observation::CouplingsFitted(_)
         | Observation::TradedSessionsCompared(_)
         | Observation::TradedSessionsUnlisted(_)
+        | Observation::LossAttributed(_)
         | Observation::LiveRecordRead(_)
         | Observation::SessionClosed(_) => {}
     });

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::common::book::{Cash, Side};
 use crate::common::cost::fees::Liquidity;
+use crate::common::cost::impact::{Impact, ImpactTerm, leg_cost};
 use crate::common::cost::model::{AdmissionRefusal, CostModel, PricedCost, PricingRefusal};
 use crate::common::cost::{PerShare, PerShareRefusal};
 use crate::common::market::quote_bars::{Spread, StandingQuote};
@@ -34,7 +35,8 @@ impl Threshold {
 }
 
 /// A candidate's trade: the name it prices, its entry side, the mid of the touch it was read at, its edge per share net
-/// of the entry, what the entry costs, the trailing spread its exit was priced at, and the priced cost of that exit.
+/// of the entry, what the entry costs, the trailing spread its exit was priced at, the priced cost of that exit, and
+/// the impact its pricing model charges a leg at its size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     symbol: Symbol,
@@ -44,6 +46,7 @@ pub struct Expected {
     entry: PerShare,
     trailing: Spread,
     priced: PricedCost,
+    impact: Impact,
 }
 
 /// Why a candidate has no expectation, with the forecast or the refusal beneath.
@@ -84,6 +87,11 @@ impl Expected {
 
     pub fn priced(&self) -> PricedCost {
         self.priced
+    }
+
+    /// The impact the model that priced the candidate charges a leg at its size, which the viability tally reads.
+    pub fn impact(&self) -> Impact {
+        self.impact
     }
 
     /// The trailing spread the exit was priced at, which keys the exit's fills when the model is refit.
@@ -194,12 +202,13 @@ impl AdmittedDelta {
         &self.legs
     }
 
-    /// Each leg's net per share times its shares, summed.
+    /// Each leg's net per share on its shares less impact's point at its size, summed.
     pub fn net(&self) -> Cash {
         self.net
     }
 
-    /// The root of the summed squares of each leg's cost error per share times its shares, rounded down to the unit.
+    /// The root of the summed squares of each leg's floor on its shares, impact's error included, rounded down to the
+    /// unit.
     pub fn quadrature_floor(&self) -> Cash {
         self.quadrature_floor
     }
@@ -229,19 +238,21 @@ pub enum DeltaRefusal {
 
 /// Admits every leg or none: `legs`, the shares each adds under the candidate that priced its name, one leg a name, are
 /// licensed when their summed net lies strictly above their floors summed in quadrature, so a leg inside its own floor
-/// rides on the rest. A leg's floor is its floor per share times its shares, which share one error; the rule assumes
-/// different names' cost errors independent, so a correlated error across names is under-floored.
+/// rides on the rest. A leg's net is its net per share on its shares less `impact`'s point at its size, and its floor
+/// its floor per share on them plus impact's error; the rule treats a leg's per-share error and its impact error as one
+/// error, so a leg is over-floored rather than under, and assumes different names' cost errors independent, so a
+/// correlated error across names is under-floored.
 pub fn admit_delta<'a>(
     legs: impl IntoIterator<Item = (Shares, &'a Expected)>,
+    impact: Impact,
 ) -> Result<AdmittedDelta, DeltaRefusal> {
     let mut admitted_legs = BTreeMap::new();
     let (mut net, mut squared): (i128, u128) = (0, 0);
     for (shares, leg) in legs {
-        let units = i128::from(shares.units());
-        let times = |per_share: PerShare| units.checked_mul(i128::from(per_share.millionths()));
-        let leg_floor = times(leg.priced().floor()).ok_or(DeltaRefusal::BeyondRange)?;
-        net = times(leg.net())
-            .and_then(|added| net.checked_add(added))
+        let leg_floor = leg_cost(leg.priced().floor(), shares, impact, ImpactTerm::Error).units();
+        // The leg's net is its edge less its cost, the negated cost of its negated net per share.
+        net = net
+            .checked_add(-leg_cost(leg.net().negated(), shares, impact, ImpactTerm::Point).units())
             .ok_or(DeltaRefusal::BeyondRange)?;
         squared = leg_floor
             .unsigned_abs()
@@ -323,6 +334,7 @@ pub fn expect(
         entry: entry_cost,
         trailing,
         priced,
+        impact: model.impact(),
     })
 }
 
@@ -411,6 +423,67 @@ mod tests {
         );
     }
 
+    /// A square-root impact of `point` millionths a root share with an error of `error`.
+    fn fitted(point: i64, error: i64) -> Impact {
+        use crate::common::cost::impact::{ImpactCoefficient, ImpactError, ImpactForm};
+
+        Impact::Fitted {
+            form: ImpactForm::SquareRoot,
+            point: ImpactCoefficient::from_millionths(point).unwrap(),
+            error: ImpactError::from_millionths(error).unwrap(),
+        }
+    }
+
+    /// The viability tally expects the net the licence charged: priced under a fitted impact, a leg's expected net on its
+    /// ten shares is its 3,000 a share less impact on their root, the licence's own net, and not 3,000 a share alone.
+    #[test]
+    fn test_a_tally_expects_the_net_its_licence_charged() {
+        use crate::common::viability::ViabilityTally;
+
+        let leg = expect(
+            &model(1_000, 300).with_impact(fitted(1_000, 100)),
+            &Symbol::new("AAA").unwrap(),
+            &quote(49_999_000, 50_001_000),
+            Spread::from_ticks(1),
+            per_share(5_000),
+        )
+        .unwrap();
+        let shares = Shares::whole(10).unwrap();
+        let licensed = admit_delta([(shares, &leg)], leg.impact()).unwrap();
+        let tally = ViabilityTally::admitted(&leg.admit().unwrap(), shares);
+        assert_eq!(
+            (licensed.net(), tally.expected()),
+            (
+                Cash::from_units(26_837_000_000),
+                Cash::from_units(26_837_000_000)
+            )
+        );
+    }
+
+    /// A fitted impact is charged on each leg's root shares: its point comes off the net and its error joins the leg's
+    /// floor, so a leg admitted at its cost per share alone is refused once impact at its size outweighs its net.
+    #[test]
+    fn test_a_fitted_impact_comes_off_a_legs_net_and_joins_its_floor() {
+        // Nets 3,000 a share over a floor of 307 on ten shares, whose root of 3,162.28 thousandths is charged as 3,163.
+        let strong = expected(5_000, 49_999_000, 50_001_000, 1_000, 300);
+        let shares = Shares::whole(10).unwrap();
+        let admitted = admit_delta([(shares, &strong)], fitted(1_000, 100)).unwrap();
+        assert_eq!(
+            (admitted.net(), admitted.quadrature_floor()),
+            (
+                Cash::from_units(26_837_000_000),
+                Cash::from_units(3_386_300_000)
+            )
+        );
+        assert_eq!(
+            admit_delta([(shares, &strong)], fitted(10_000, 1_000)),
+            Err(DeltaRefusal::InsideFloor {
+                net: Cash::from_units(-1_630_000_000),
+                quadrature_floor: Cash::from_units(6_233_000_000)
+            })
+        );
+    }
+
     /// A leg inside its own floor is licensed beside one far above its floor, since the delta is read whole; alone it
     /// is refused with both sums; a delta of no legs adds nothing worth a licence.
     #[test]
@@ -420,7 +493,7 @@ mod tests {
         let weak = expected_in("BBB", 2_200, 49_999_000, 50_001_000, 1_000, 300);
         assert!(weak.clone().admit().is_err());
         let shares = Shares::whole(10).unwrap();
-        let both = admit_delta([(shares, &strong), (shares, &weak)]).unwrap();
+        let both = admit_delta([(shares, &strong), (shares, &weak)], Impact::default()).unwrap();
         assert_eq!(
             (both.net(), both.quadrature_floor()),
             (
@@ -433,14 +506,14 @@ mod tests {
             ["AAA", "BBB"]
         );
         assert_eq!(
-            admit_delta([(shares, &weak)]),
+            admit_delta([(shares, &weak)], Impact::default()),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::from_units(2_000_000_000),
                 quadrature_floor: Cash::from_units(3_070_000_000)
             })
         );
         assert_eq!(
-            admit_delta(std::iter::empty()),
+            admit_delta(std::iter::empty(), Impact::default()),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::default(),
                 quadrature_floor: Cash::default()
@@ -454,7 +527,10 @@ mod tests {
         let leg = expected(2_200, 49_999_000, 50_001_000, 1_000, 10_000_000);
         assert!(leg.priced().floor().millionths() > 9_000_000, "{leg:?}");
         assert_eq!(
-            admit_delta([(Shares::from_units(10_000_000_000_000), &leg)]),
+            admit_delta(
+                [(Shares::from_units(10_000_000_000_000), &leg)],
+                Impact::default()
+            ),
             Err(DeltaRefusal::BeyondRange)
         );
     }
@@ -488,7 +564,8 @@ mod tests {
         let legs: Vec<Expected> = ["AAA", "BBB", "CCC"]
             .map(|symbol| expected_in(symbol, 2_200, 49_999_000, 50_001_000, 1_000, 300))
             .into();
-        let admitted = admit_delta(legs.iter().map(|leg| (shares, leg))).unwrap();
+        let admitted =
+            admit_delta(legs.iter().map(|leg| (shares, leg)), Impact::default()).unwrap();
         assert_eq!(
             (admitted.net(), admitted.quadrature_floor()),
             (
@@ -497,7 +574,7 @@ mod tests {
             )
         );
         assert_eq!(
-            admit_delta(legs[..2].iter().map(|leg| (shares, leg))),
+            admit_delta(legs[..2].iter().map(|leg| (shares, leg)), Impact::default()),
             Err(DeltaRefusal::InsideFloor {
                 net: Cash::from_units(4_000_000_000),
                 quadrature_floor: Cash::from_units(4_341_635_636)
@@ -512,7 +589,7 @@ mod tests {
         let weak = expected(2_200, 49_999_000, 50_001_000, 1_000, 300);
         let shares = Shares::whole(10).unwrap();
         assert_eq!(
-            admit_delta([(shares, &strong), (shares, &weak)]),
+            admit_delta([(shares, &strong), (shares, &weak)], Impact::default()),
             Err(DeltaRefusal::Repeated {
                 symbol: Symbol::new("AAA").unwrap()
             })
@@ -550,11 +627,11 @@ mod tests {
                 Err(DeltaRefusal::InsideFloor { quadrature_floor, .. }) => quadrature_floor.units(),
                 Err(DeltaRefusal::Repeated { .. } | DeltaRefusal::BeyondRange) => -1,
             };
-            let forward = admit_delta(legs.iter().map(|(shares, leg)| (*shares, leg)));
+            let forward = admit_delta(legs.iter().map(|(shares, leg)| (*shares, leg)), Impact::default());
             let quadrature = floor(forward.clone());
             prop_assert!(quadrature >= *floors.iter().max().unwrap());
             prop_assert!(quadrature <= floors.iter().sum::<i128>());
-            prop_assert_eq!(quadrature, floor(admit_delta(legs.iter().rev().map(|(shares, leg)| (*shares, leg)))));
+            prop_assert_eq!(quadrature, floor(admit_delta(legs.iter().rev().map(|(shares, leg)| (*shares, leg)), Impact::default())));
             prop_assert_eq!(forward.is_ok(), net > quadrature);
         }
 

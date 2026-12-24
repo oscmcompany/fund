@@ -41,7 +41,7 @@ use crate::common::risk::{DecisionSkipped, ReadsTallied, TargetDecided};
 use crate::common::standing::{BookFlattened, SessionClosed, SessionHalted};
 use crate::common::storage::{Key, TickKind, TickProvider, TicksKey};
 use crate::common::time::SessionDate;
-use crate::common::viability::{ViabilityRead, ViabilityTally};
+use crate::common::viability::{LossAttributed, ViabilityRead, ViabilityTally};
 
 /// A field journaled since a schema change: recorded, or absent from a record written before the change, which is no
 /// statement that the value was unmeasurable.
@@ -316,6 +316,7 @@ pub enum Observation {
     CouplingsFitted(Box<CouplingsFitted>),
     TradedSessionsCompared(TradedSessionsCompared),
     TradedSessionsUnlisted(TradedListingUnread),
+    LossAttributed(Box<LossAttributed>),
 }
 
 /// Payload of a retired observation variant, accepting any historical JSON object without failing journal readers;
@@ -479,6 +480,7 @@ pub fn pause_window_start<'a>(
             | Observation::CouplingsFitted(_)
             | Observation::TradedSessionsCompared(_)
             | Observation::TradedSessionsUnlisted(_)
+            | Observation::LossAttributed(_)
             | Observation::LiveRecordRead(_) => None,
         })
         .unwrap_or(open - PREDATED_PRE_OPEN_HALT_WINDOW)
@@ -987,6 +989,15 @@ impl Line {
         SessionDate::at(self.timestamp)
     }
 
+    /// The key the views read a session's newest record by.
+    pub fn recency(&self) -> Recency {
+        Recency {
+            timestamp: self.timestamp,
+            sequence: self.sequence(),
+            run_id: self.run_id,
+        }
+    }
+
     /// The line typed as this build's `Record`, panicking with its event type when it does not type.
     #[cfg(test)]
     pub fn record(&self) -> Record {
@@ -1054,6 +1065,42 @@ pub fn observations<'a>(
         }
     }
     skipped
+}
+
+/// How new a line is, ordered as the views order a session's records: by timestamp, then sequence, then run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Recency {
+    timestamp: DateTime<Utc>,
+    sequence: u64,
+    run_id: RunId,
+}
+
+/// The value offered beside the newest line by `Line::recency`, whatever order lines are offered in, so a session two
+/// hosts shipped reads as the views read it; of two lines at one key, the later offered is kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Newest<T> {
+    held: Option<(Recency, T)>,
+}
+
+impl<T> Default for Newest<T> {
+    fn default() -> Self {
+        Self { held: None }
+    }
+}
+
+impl<T> Newest<T> {
+    /// Keeps `value` when `line` is at least as new as the line held.
+    pub fn offer(&mut self, line: &Line, value: T) {
+        let recency = line.recency();
+        match &self.held {
+            Some((held, _)) if *held > recency => {}
+            Some(_) | None => self.held = Some((recency, value)),
+        }
+    }
+
+    pub fn into_value(self) -> Option<T> {
+        self.held.map(|(_, value)| value)
+    }
 }
 
 /// Why a line's envelope did not read.

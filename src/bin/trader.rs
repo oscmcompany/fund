@@ -68,7 +68,7 @@ use fund::common::storage::{
 use fund::common::strategy::{Decide, Paper};
 use fund::common::time::calendar::TradingCalendar;
 use fund::common::time::{SessionDate, SessionRange};
-use fund::common::viability::{CoverageRead, CoverageSource};
+use fund::common::viability::{CoverageRead, CoverageSource, LossAttributed};
 use fund::execution::CachedTradability;
 use fund::ingest::alpaca::Alpaca;
 use fund::ingest::massive::Massive;
@@ -935,6 +935,16 @@ async fn trade(
     *refit_refused = refit_cost(&broker, profile, &chosen, &calendar, today, journal)
         .await
         .err();
+    journal_loss(
+        today,
+        Utc::now,
+        journal,
+        shipped_sessions(profile, Host::Trader).await,
+        async |journal, shipped, session| {
+            session_journal(profile, Host::Trader, journal, shipped, session).await
+        },
+    )
+    .await;
     *books_refused = keep_books(
         broker.inner(),
         profile,
@@ -1306,6 +1316,39 @@ async fn journal_drift(
     let read = drift(today, &lines);
     if let Err(error) = journal.append(now(), Observation::DriftRead(read)) {
         tracing::error!(%error, "Drift read was not journaled");
+    }
+}
+
+/// Journals what `today`'s journal counts of each cause a loss can name, read once the cost refit has journaled the
+/// session's uncosted fills; an unlisted or unread journal is logged and nothing is journaled.
+async fn journal_loss(
+    today: SessionDate,
+    now: impl FnOnce() -> DateTime<Utc>,
+    journal: &mut Journal,
+    shipped: Result<BTreeSet<SessionDate>, BucketError>,
+    read: impl AsyncFn(
+        &Journal,
+        &BTreeSet<SessionDate>,
+        SessionDate,
+    ) -> Result<SessionLines, SessionJournalRefusal>,
+) {
+    let shipped = match shipped {
+        Ok(shipped) => shipped,
+        Err(error) => {
+            tracing::error!(%error, "Loss not attributed: the shipped journals were not listed");
+            return;
+        }
+    };
+    let lines = match read(journal, &shipped, today).await {
+        Ok(lines) => lines.lines(),
+        Err(error) => {
+            tracing::error!(%error, "Loss not attributed: the journal did not read");
+            return;
+        }
+    };
+    let attributed = LossAttributed::of(today, &lines);
+    if let Err(error) = journal.append(now(), Observation::LossAttributed(Box::new(attributed))) {
+        tracing::error!(%error, "Loss attribution was not journaled");
     }
 }
 

@@ -18,7 +18,7 @@ use crate::common::monoid::{Monoid, concatenate};
 use crate::common::order::DecisionQuote;
 use crate::common::playbook::Stretch;
 use crate::common::problem::Untraded;
-use crate::common::solver::{Solution, Solver};
+use crate::common::solver::{Relaxation, Solution, Solver};
 use crate::common::strategy::{Holding, LicensedRecord, Target};
 use crate::common::time::calendar::SessionPhase;
 
@@ -532,6 +532,22 @@ impl TargetDecided {
             SinceSchema::Recorded(couplings) => Some(couplings),
             SinceSchema::Predated => None,
         }
+    }
+
+    /// How the solve's relaxation ended, `None` for a refused decision or a solution journaled before relaxations were.
+    pub fn relaxation(&self) -> Option<Relaxation> {
+        match &self.decision {
+            Decision::Solution { solution, .. } => match solution.relaxation() {
+                SinceSchema::Recorded(relaxation) => Some(relaxation),
+                SinceSchema::Predated => None,
+            },
+            Decision::Refused(_) => None,
+        }
+    }
+
+    /// The target the solution's delta licensed and what licensed it, `None` on a record journaled before licences.
+    pub fn licensed_record(&self) -> Option<&LicensedRecord> {
+        self.licensed.as_deref()
     }
 
     /// This decision with the target its solution's delta licensed.

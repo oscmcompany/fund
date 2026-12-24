@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
 use super::fees::{ChargeRefusal, FeeRegime, Liquidity};
+use super::impact::Impact;
 use super::refit::CostedFill;
 use super::{PerShare, PerShareRefusal};
 use crate::common::book::Side;
@@ -596,20 +597,36 @@ impl PricedCost {
     }
 }
 
-/// The cost of a fill under `fees`, its execution estimate read from `basis`.
+/// The cost of a fill under `fees`, its execution estimate read from `basis`, and the impact a leg is charged at its
+/// size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CostModel {
     basis: CostBasis,
     fees: FeeRegime,
+    impact: Impact,
 }
 
 impl CostModel {
+    /// A model with impact unfitted, as every model is until live fills read a coefficient.
     pub fn new(basis: CostBasis, fees: FeeRegime) -> Self {
-        Self { basis, fees }
+        Self {
+            basis,
+            fees,
+            impact: Impact::default(),
+        }
     }
 
     pub fn fees(&self) -> FeeRegime {
         self.fees
+    }
+
+    pub fn impact(&self) -> Impact {
+        self.impact
+    }
+
+    /// This model charging `impact`, as a refit journaled it; the stored bytes carry no impact.
+    pub fn with_impact(self, impact: Impact) -> Self {
+        Self { impact, ..self }
     }
 
     /// This model with each of `fills` folded into the estimate its name or spread bin keys, the bins' bounds kept,
@@ -628,7 +645,11 @@ impl CostModel {
                 CostBasis::BySpreadBin(bins) => bins.absorb(fill.spread(), cost),
             }
         }
-        Self::new(basis, self.fees)
+        Self {
+            basis,
+            fees: self.fees,
+            impact: self.impact,
+        }
     }
 
     /// Each estimate the model holds, keyed as it is priced, with its fills and its point and error or why it has none.

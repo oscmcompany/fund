@@ -14,6 +14,7 @@ use crate::common::book::{Book, OpposesHolding, Position, Side, admits_entry};
 use crate::common::cost::admission::{
     AdmittedDelta, AdmittedDeltaRecord, DeltaRefusal, Expected, admit_delta,
 };
+use crate::common::cost::impact::Impact;
 use crate::common::cost::model::{AdmissionRefusal, CostModel};
 use crate::common::cost::{PerShare, PerShareRefusal};
 use crate::common::couplings::CouplingsSource;
@@ -25,7 +26,7 @@ use crate::common::fold::timing::Horizon;
 use crate::common::market::state::MarketState;
 use crate::common::market::{SHARE_SCALE, Shares, Symbol};
 use crate::common::monoid::Monoid;
-use crate::common::problem::Problem;
+use crate::common::problem::{Objective, Problem};
 use crate::common::solver::{Solution, Solver};
 use crate::common::viability::ViabilityTally;
 
@@ -643,6 +644,19 @@ pub struct LicensedRecord {
     refused: Option<Unlicensed>,
 }
 
+impl LicensedRecord {
+    /// The refusal the decision's delta met: the first solve's, the delta it wanted, kept beside a re-solved licence,
+    /// else the licence's own, which is then the first solve's; a re-solve's refusal is never read.
+    pub fn refusal(&self) -> Option<&Unlicensed> {
+        match &self.licensing {
+            Licensing::Unlicensed(refused) => Some(self.refused.as_ref().unwrap_or(refused)),
+            Licensing::Reducing | Licensing::Admitted(_) | Licensing::Paper => {
+                self.refused.as_ref()
+            }
+        }
+    }
+}
+
 /// The target a decision may trade to: the solve's ground state when its delta is licensed whole, else the ground state
 /// with every exposure-adding leg returned to the book, since a reduction needs no licence and a forced exit must go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,7 +696,7 @@ impl Licensed {
 /// Reads the delta from `book` to `ground` as one decision: each leg adding exposure must be wanted on its side by
 /// `decided`, and the priced ones are admitted together by `admit_delta`, all or none; a ground state equal to the
 /// book adds nothing and so trades nothing.
-pub fn license(book: &Book, ground: &Target, decided: &Decided) -> Licensed {
+pub fn license(book: &Book, ground: &Target, decided: &Decided, impact: Impact) -> Licensed {
     let mut priced = Vec::new();
     let mut paper = None;
     let mut unwanted = None;
@@ -716,7 +730,7 @@ pub fn license(book: &Book, ground: &Target, decided: &Decided) -> Licensed {
         (None, true, None) => Ok(DeltaLicence::Reducing),
         (None, true, Some(paper)) => Ok(DeltaLicence::Paper(paper)),
         (None, false, Some(_)) => Err(Unlicensed::Mixed),
-        (None, false, None) => admit_delta(priced)
+        (None, false, None) => admit_delta(priced, impact)
             .map(DeltaLicence::Admitted)
             .map_err(Unlicensed::Refused),
     };
@@ -751,15 +765,20 @@ fn adding(book: &Book, ground: &Target) -> BTreeSet<Symbol> {
 
 /// Solves `problem` and licenses the ground state's delta from `book`; a refused licence holds every exposure-adding
 /// leg where the book holds it and solves again, so the cuts that made room for the refused legs are undone, and that
-/// second ground state is licensed with the first refusal kept beside it.
+/// second ground state is licensed with the first refusal kept beside it; each leg is charged the impact the problem's
+/// energy charges, none for a nearest target.
 pub fn solve_licensed(
     solver: Solver,
     problem: &Problem,
     book: &Book,
     decided: &Decided,
 ) -> (Solution, Licensed) {
+    let impact = match problem.objective() {
+        Objective::Joint(energy) => energy.impact(),
+        Objective::Nearest(_) => Impact::default(),
+    };
     let solution = solver.solve(problem);
-    let licensed = license(book, solution.target(), decided);
+    let licensed = license(book, solution.target(), decided, impact);
     match licensed.licence {
         Ok(_) => (solution, licensed),
         Err(refused) => {
@@ -767,7 +786,7 @@ pub fn solve_licensed(
             let solution = solver.solve(&held);
             let licensed = Licensed {
                 refused: Some(refused),
-                ..license(book, solution.target(), decided)
+                ..license(book, solution.target(), decided, impact)
             };
             (solution, licensed)
         }
@@ -1127,6 +1146,7 @@ pub fn orders(book: &Book, target: &Target) -> Vec<Order> {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::cost::impact::Impact;
     use chrono::{DateTime, Utc};
     use proptest::prelude::*;
 
@@ -1143,6 +1163,51 @@ mod tests {
 
     fn symbol(raw: &str) -> Symbol {
         Symbol::new(raw).unwrap()
+    }
+
+    /// A record's refusal is the first solve's when one was kept, whatever the re-solve's licence, else the licence's.
+    #[test]
+    fn test_a_record_reads_the_first_solves_refusal_before_its_licence() {
+        use super::{LicensedRecord, Unlicensed};
+        use crate::common::cost::admission::DeltaRefusal;
+        let inside = Unlicensed::Refused(DeltaRefusal::InsideFloor {
+            net: Cash::from_units(1),
+            quadrature_floor: Cash::from_units(2),
+        });
+        let record = |licensing: serde_json::Value, refused: Option<&Unlicensed>| {
+            let mut value = serde_json::json!({"target": {}, "licensing": licensing});
+            if let Some(refused) = refused {
+                value["refused"] = serde_json::to_value(refused).unwrap();
+            }
+            serde_json::from_value::<LicensedRecord>(value).unwrap()
+        };
+        let mixed = serde_json::json!({"unlicensed": Unlicensed::Mixed});
+        assert_eq!(
+            record(mixed.clone(), Some(&inside)).refusal(),
+            Some(&inside)
+        );
+        assert_eq!(
+            record(serde_json::json!("reducing"), Some(&inside)).refusal(),
+            Some(&inside)
+        );
+        assert_eq!(
+            record(serde_json::json!({"unlicensed": inside.clone()}), None).refusal(),
+            Some(&inside)
+        );
+        assert_eq!(record(mixed, None).refusal(), Some(&Unlicensed::Mixed));
+        assert_eq!(record(serde_json::json!("reducing"), None).refusal(), None);
+        // A first solve refused for a repeated name reads as that refusal, though its held re-solve lay inside its floor.
+        let repeated = Unlicensed::Refused(DeltaRefusal::Repeated {
+            symbol: symbol("AAA"),
+        });
+        assert_eq!(
+            record(
+                serde_json::json!({"unlicensed": inside.clone()}),
+                Some(&repeated)
+            )
+            .refusal(),
+            Some(&repeated)
+        );
     }
 
     fn filled(order: &Order, ticks: i64) -> Fill {
@@ -1308,7 +1373,7 @@ mod tests {
             ],
         );
         let reducing = Target::new(BTreeMap::from([(symbol("BBB"), Shares::whole(1).unwrap())]));
-        let licensed = license(&book, &reducing, &Decided::flat());
+        let licensed = license(&book, &reducing, &Decided::flat(), Impact::default());
         assert_eq!(licensed.licence(), &Ok(DeltaLicence::Reducing));
         assert_eq!(licensed.target(), &reducing);
         let decided = Decided::flat()
@@ -1323,7 +1388,7 @@ mod tests {
             (symbol("AAA"), Shares::whole(9).unwrap()),
             (symbol("BBB"), Shares::whole(1).unwrap()),
         ]));
-        let licensed = license(&book, &ground, &decided);
+        let licensed = license(&book, &ground, &decided, Impact::default());
         let Ok(DeltaLicence::Admitted(delta)) = licensed.licence() else {
             panic!("{licensed:?}");
         };
@@ -1391,12 +1456,12 @@ mod tests {
             )]))
         };
         for kept in [3, 5] {
-            let licensed = license(&book, &ground(kept), &decided);
+            let licensed = license(&book, &ground(kept), &decided, Impact::default());
             assert_eq!(licensed.licence(), &Ok(DeltaLicence::Reducing));
             assert_eq!(licensed.target(), &ground(kept));
         }
         assert_eq!(
-            license(&book, &ground(6), &decided).licence(),
+            license(&book, &ground(6), &decided, Impact::default()).licence(),
             &Err(Unlicensed::Unwanted {
                 symbol: symbol("AAA")
             })
@@ -1528,7 +1593,7 @@ mod tests {
             &book,
             Ok(&NameLosses::default()),
             price,
-            Objective::Joint(Energy::of(&rolled, Couplings::Declared)),
+            Objective::Joint(Energy::of(&rolled, Couplings::Declared, Impact::default())),
             &Venue::Unrestricted,
         )
         .unwrap();
@@ -1576,7 +1641,8 @@ mod tests {
             "{incoming_clearing:?}"
         );
         assert_eq!(
-            Energy::of(&incoming_clearing, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&incoming_clearing, Couplings::Declared, Impact::default())
+                .placement(&symbol("AAA")),
             Placement::Flat
         );
 
@@ -1816,7 +1882,7 @@ mod tests {
             (symbol("BBB"), Shares::whole(1).unwrap()),
             (symbol("CCC"), Shares::whole(4).unwrap()),
         ]));
-        let licensed = license(&book, &ground, &decided);
+        let licensed = license(&book, &ground, &decided, Impact::default());
         assert_eq!(
             licensed.licence(),
             &Err(Unlicensed::Unwanted {
@@ -1833,7 +1899,7 @@ mod tests {
         let paper = Paper::attested();
         let exercised = Decided::exercised(&ground, paper);
         assert_eq!(
-            license(&book, &ground, &exercised).licence(),
+            license(&book, &ground, &exercised, Impact::default()).licence(),
             &Ok(DeltaLicence::Paper(paper))
         );
         let mut mixed = decided.clone();
@@ -1845,7 +1911,7 @@ mod tests {
             },
         );
         assert_eq!(
-            license(&book, &ground, &mixed).licence(),
+            license(&book, &ground, &mixed, Impact::default()).licence(),
             &Err(Unlicensed::Mixed)
         );
     }
@@ -1911,7 +1977,7 @@ mod tests {
             &book,
             Ok(&NameLosses::default()),
             ten,
-            Objective::Joint(Energy::of(&decided, Couplings::Declared)),
+            Objective::Joint(Energy::of(&decided, Couplings::Declared, Impact::default())),
             &Venue::Unrestricted,
         )
         .unwrap();
@@ -1951,7 +2017,7 @@ mod tests {
             TimeDelta::minutes(15),
         )
         .unwrap();
-        let solved = |imbalance: f64| {
+        let solved = |imbalance: f64, impact: Impact| {
             let expected = assessed(
                 &model(),
                 &cost(),
@@ -1969,7 +2035,8 @@ mod tests {
                 "{decided:?}"
             );
             assert_eq!(
-                Energy::of(&decided, Couplings::Declared).placement(&symbol("AAA")),
+                Energy::of(&decided, Couplings::Declared, Impact::default())
+                    .placement(&symbol("AAA")),
                 match imbalance == 1.0 {
                     true => crate::common::energy::Placement::RoomEnd,
                     false => crate::common::energy::Placement::Book,
@@ -1984,16 +2051,16 @@ mod tests {
                 &book,
                 Ok(&NameLosses::default()),
                 ten,
-                Objective::Joint(Energy::of(&decided, Couplings::Declared)),
+                Objective::Joint(Energy::of(&decided, Couplings::Declared, impact)),
                 &Venue::Unrestricted,
             )
             .unwrap();
             solve_licensed(Solver::Quadratic, &problem, &book, &decided).1
         };
-        let inside = solved(0.1);
+        let inside = solved(0.1, Impact::default());
         assert_eq!(inside.target(), &Target::default());
         assert_eq!(inside.licence(), &Ok(DeltaLicence::Reducing));
-        let cleared = solved(1.0);
+        let cleared = solved(1.0, Impact::default());
         assert_eq!(
             cleared.target(),
             &Target::new(BTreeMap::from([(symbol("AAA"), Shares::whole(9).unwrap())]))
@@ -2001,6 +2068,27 @@ mod tests {
         assert!(
             matches!(cleared.licence(), Ok(DeltaLicence::Admitted(_))),
             "{cleared:?}"
+        );
+        // The problem's fitted impact reaches the licence: a dollar per root share outweighs the entry's net, so the
+        // delta is refused and the held book is licensed instead.
+        let impacted = solved(
+            1.0,
+            Impact::Fitted {
+                form: crate::common::cost::impact::ImpactForm::SquareRoot,
+                point: crate::common::cost::impact::ImpactCoefficient::from_millionths(1_000_000)
+                    .unwrap(),
+                error: crate::common::cost::impact::ImpactError::from_millionths(1).unwrap(),
+            },
+        );
+        assert_eq!(impacted.target(), &Target::default());
+        assert!(
+            matches!(
+                impacted.refused,
+                Some(super::Unlicensed::Refused(
+                    super::DeltaRefusal::InsideFloor { .. }
+                ))
+            ),
+            "{impacted:?}"
         );
     }
 
@@ -2083,7 +2171,7 @@ mod tests {
                 &book,
                 Ok(&NameLosses::default()),
                 ten,
-                Objective::Joint(Energy::of(&decided, couplings)),
+                Objective::Joint(Energy::of(&decided, couplings, Impact::default())),
                 &Venue::Unrestricted,
             )
             .unwrap();

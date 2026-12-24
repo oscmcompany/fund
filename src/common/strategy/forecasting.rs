@@ -292,6 +292,7 @@ impl Decide for Forecasting {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::cost::impact::Impact;
     use std::num::NonZeroU32;
 
     use super::*;
@@ -408,7 +409,7 @@ mod tests {
             "{inside:?}"
         );
         assert_eq!(
-            Energy::of(&inside, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&inside, Couplings::Declared, Impact::default()).placement(&symbol("AAA")),
             Placement::Book
         );
         assert_eq!(inside.tally().floor().unwrap().candidates().get(), 1);
@@ -564,7 +565,7 @@ mod tests {
                 matches!(decided.wants()[&symbol("AAA")], Want::Enter { .. }),
                 "{decided:?}"
             );
-            let energy = Energy::of(&decided, Couplings::Declared);
+            let energy = Energy::of(&decided, Couplings::Declared, Impact::default());
             (
                 energy.fields()[&symbol("AAA")],
                 energy.transition(&symbol("AAA")),
@@ -630,8 +631,9 @@ mod tests {
                 panic!("{other:?}")
             }
         };
-        let energy_field =
-            |decided: &Decided| Energy::of(decided, Couplings::Declared).fields()[&symbol("AAA")];
+        let energy_field = |decided: &Decided| {
+            Energy::of(decided, Couplings::Declared, Impact::default()).fields()[&symbol("AAA")]
+        };
         let toward = scored(0.5);
         assert_eq!(held_field(&toward).forecast(), per_share(100_000));
         assert_eq!(held_field(&toward).reduction(), per_share(10_214));
@@ -920,7 +922,7 @@ mod tests {
                 book,
                 Ok(&NameLosses::default()),
                 price,
-                Objective::Joint(Energy::of(decided, couplings.clone())),
+                Objective::Joint(Energy::of(decided, couplings.clone(), Impact::default())),
                 &Venue::Unrestricted,
             )
             .unwrap();
@@ -1117,7 +1119,8 @@ mod tests {
             PerShare::from_millionths(10_000).unwrap()
         );
         assert_eq!(
-            Energy::of(&inside_same_side, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&inside_same_side, Couplings::Declared, Impact::default())
+                .placement(&symbol("AAA")),
             Placement::RoomEnd
         );
         // Strong opposing-side admitted live read (-1.0) must still retire via side mismatch into Flat.
@@ -1135,7 +1138,8 @@ mod tests {
         );
         assert!(opposing.topping_up.is_empty(), "{:?}", opposing.topping_up);
         assert_eq!(
-            Energy::of(&opposite_admitted, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&opposite_admitted, Couplings::Declared, Impact::default())
+                .placement(&symbol("AAA")),
             Placement::Flat
         );
         let mut mild_strategy = forecasting();
@@ -1163,7 +1167,7 @@ mod tests {
             PerShare::from_millionths(-10_000).unwrap()
         );
         assert_eq!(
-            Energy::of(&mild, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&mild, Couplings::Declared, Impact::default()).placement(&symbol("AAA")),
             Placement::RoomEnd
         );
         let mut reversal = forecasting();
@@ -1187,7 +1191,7 @@ mod tests {
             PerShare::from_millionths(-12_000).unwrap()
         );
         assert_eq!(
-            Energy::of(&exited, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&exited, Couplings::Declared, Impact::default()).placement(&symbol("AAA")),
             Placement::Flat
         );
     }
@@ -1225,7 +1229,7 @@ mod tests {
                 book,
                 Ok(&NameLosses::default()),
                 price,
-                Objective::Joint(Energy::of(decided, Couplings::Declared)),
+                Objective::Joint(Energy::of(decided, Couplings::Declared, Impact::default())),
                 &Venue::Unrestricted,
             )
             .unwrap();
@@ -1495,7 +1499,7 @@ mod tests {
         );
         assert!(strategy.topping_up.is_empty(), "{:?}", strategy.topping_up);
         assert_eq!(
-            Energy::of(&weakened, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&weakened, Couplings::Declared, Impact::default()).placement(&symbol("AAA")),
             Placement::RoomEnd
         );
         on_read(&mut strategy, &book(&[]), "AAA", 6, -1.0);
@@ -1511,7 +1515,7 @@ mod tests {
         );
         assert!(strategy.topping_up.is_empty(), "{:?}", strategy.topping_up);
         assert_eq!(
-            Energy::of(&reversed, Couplings::Declared).placement(&symbol("AAA")),
+            Energy::of(&reversed, Couplings::Declared, Impact::default()).placement(&symbol("AAA")),
             Placement::Flat
         );
     }

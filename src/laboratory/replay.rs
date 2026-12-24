@@ -534,6 +534,7 @@ pub(crate) mod tests {
                     | Observation::CouplingsFitted(_)
                     | Observation::TradedSessionsCompared(_)
                     | Observation::TradedSessionsUnlisted(_)
+                    | Observation::LossAttributed(_)
                     | Observation::LiveRecordRead(_)
                     | Observation::CostModelRefitted(_)
                     | Observation::CostModelRefitRefused(_)
