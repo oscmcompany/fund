@@ -263,8 +263,8 @@ pub enum Outcome {
     },
 }
 
-/// A question closed, with the runs it rests on and its best Sharpe deflated by its family; `runs` is empty for a
-/// finding recorded after its runs' journals. The deflated reading gates nothing.
+/// A question closed, with the runs it rests on and its best residual Sharpe deflated by its trials; `runs` is empty
+/// for a finding recorded after its runs' journals. The deflated reading gates nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerdictReached {
     label: Label,

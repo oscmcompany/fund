@@ -1,16 +1,26 @@
 //! The deflated Sharpe (Bailey and Lopez de Prado, 2014): the Sharpe the best of a family's trials reaches by luck
 //! alone, and the probability a Sharpe's true value clears it once its returns' skewness and kurtosis widen its error.
 
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
 use crate::common::journal::SinceSchema;
-use crate::common::laboratory::experiment::ExperimentRan;
+use crate::common::laboratory::experiment::{Behaviour, ExperimentRan};
 use crate::common::laboratory::haircut::FamilySize;
-use crate::common::laboratory::sharpe::{IndexReading, Moments, SESSIONS_PER_YEAR, Sharpe};
+use crate::common::laboratory::sharpe::{
+    IndexReading, Moments, ResidualReading, SESSIONS_PER_YEAR, Sharpe, SharpeRefusal,
+};
 use crate::common::laboratory::verdict::{Family, Question};
 
-/// The expected maximum of `trials` null daily Sharpes over `sessions`. The null's variance of a daily Sharpe over T
-/// sessions is taken as 1/T, since the paper's variance across the trials is unavailable when each is journaled alone.
+/// The standard error of a daily Sharpe whose true value is zero, read over `sessions`, which number at least two.
+fn null_standard_error(sessions: usize) -> f64 {
+    1.0 / ((sessions - 1) as f64).sqrt()
+}
+
+/// The expected maximum of `trials` null daily Sharpes over `sessions`. The null's variance across the trials is taken
+/// as that of one null Sharpe, since the paper's variance across the trials is unavailable when each is journaled alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LuckBar {
     trials: FamilySize,
@@ -37,7 +47,7 @@ impl LuckBar {
     }
 
     pub fn daily(self) -> f64 {
-        self.standard_errors() / (self.sessions as f64).sqrt()
+        self.standard_errors() * null_standard_error(self.sessions)
     }
 
     pub fn annualized(self) -> f64 {
@@ -89,8 +99,11 @@ impl From<Probability> for f64 {
 }
 
 /// Why a Sharpe was not deflated, with the number that refused it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Serialize, Deserialize, thiserror::Error, strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum DeflatedRefusal {
     #[error("a family of {trials} has no expected maximum, which takes at least two trials")]
     TooFewTrials { trials: u32 },
@@ -100,6 +113,12 @@ pub enum DeflatedRefusal {
     MomentsPredated,
     #[error("the Sharpe's variance under its moments reads {radicand}, which is not positive")]
     NoVariance { radicand: f64 },
+    #[error("the confidence reads {value}, which is not a probability")]
+    NotAProbability { value: f64 },
+    #[error("the reading beside the index was journaled before its residual was")]
+    ResidualPredated,
+    #[error("the residual's Sharpe: {cause}")]
+    ResidualRefused { cause: SharpeRefusal },
 }
 
 /// A Sharpe set against the bar its family's luck reaches: the bar annualized, the trials it is the best of, and the
@@ -166,6 +185,7 @@ impl Deflated {
     }
 }
 
+/// The confidence of `sharpe` against `bar`, which was built over the Sharpe's own sessions.
 fn confidence(
     sharpe: Sharpe,
     moments: Moments,
@@ -177,14 +197,15 @@ fn confidence(
     match radicand > 0.0 {
         true => {
             let statistic =
-                (daily - bar.daily()) * ((sharpe.sessions() - 1) as f64).sqrt() / radicand.sqrt();
-            Ok(Probability(normal_cdf(statistic)))
+                (daily - bar.daily()) / null_standard_error(bar.sessions) / radicand.sqrt();
+            Probability::new(normal_cumulative_distribution(statistic))
+                .map_err(|ProbabilityRefusal { value }| DeflatedRefusal::NotAProbability { value })
         }
         false => Err(DeflatedRefusal::NoVariance { radicand }),
     }
 }
 
-/// What a verdict deflates: its question's best Sharpe against the family it was read in, or why there is none.
+/// What a verdict deflates: its question's best residual Sharpe against its trials' luck, or why there is none.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeflatedReading {
@@ -196,12 +217,14 @@ pub enum DeflatedReading {
     },
 }
 
-/// A Sharpe read beside the index for a declared question, at the size of the family it was read in.
+/// An experiment read beside the index for a declared question: the size of the family it was read in, its behaviour,
+/// and its residual's Sharpe on the index, which the gate reads, or why that Sharpe was not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trial {
     question: Question,
     trials: FamilySize,
-    sharpe: Sharpe,
+    behaviour: SinceSchema<Behaviour>,
+    sharpe: Result<Sharpe, DeflatedRefusal>,
 }
 
 impl Trial {
@@ -215,36 +238,70 @@ impl Trial {
             Family::Declared { question, size } => (question, *size),
             Family::Undeclared => return None,
         };
-        match ran.index() {
-            Some(IndexReading::Read(beside)) => Some(Self {
-                question: question.clone(),
-                trials,
-                sharpe: beside.result(),
-            }),
-            Some(IndexReading::Refused { .. }) | None => None,
-        }
+        let beside = match ran.index() {
+            Some(IndexReading::Read(beside)) => beside,
+            Some(IndexReading::Refused { .. }) | None => return None,
+        };
+        let sharpe = match beside.residual() {
+            SinceSchema::Recorded(ResidualReading::Read(residual)) => Ok(residual.sharpe()),
+            SinceSchema::Recorded(ResidualReading::Refused { cause }) => {
+                Err(DeflatedRefusal::ResidualRefused { cause })
+            }
+            SinceSchema::Predated => Err(DeflatedRefusal::ResidualPredated),
+        };
+        Some(Self {
+            question: question.clone(),
+            trials,
+            behaviour: ran.behaviour().clone(),
+            sharpe,
+        })
     }
 }
 
-/// The best Sharpe among `trials` read for `question`, deflated by its own family's size.
+/// The best residual Sharpe among `trials` read for `question`, deflated by the larger of its family's declared size
+/// and the question's distinct behaviours, a trial without a behaviour counting as its own; a trial whose residual was
+/// not read counts toward the family but cannot be the best. Equal Sharpes take the larger declared family.
 pub fn reading(question: &Question, trials: &[Trial]) -> DeflatedReading {
-    let best = trials
+    let asked: Vec<&Trial> = trials
         .iter()
         .filter(|trial| &trial.question == question)
-        .max_by(|left, right| {
-            left.sharpe
-                .annualized()
-                .total_cmp(&right.sharpe.annualized())
+        .collect();
+    let (digested, undigested) = asked.iter().fold(
+        (BTreeSet::new(), 0usize),
+        |(mut digested, undigested), trial| match &trial.behaviour {
+            SinceSchema::Recorded(behaviour) => {
+                digested.insert(behaviour.as_str());
+                (digested, undigested)
+            }
+            SinceSchema::Predated => (digested, undigested + 1),
+        },
+    );
+    let best = asked
+        .iter()
+        .filter_map(|trial| trial.sharpe.ok().map(|sharpe| (trial.trials, sharpe)))
+        .max_by(|(left_size, left), (right_size, right)| {
+            left.annualized()
+                .total_cmp(&right.annualized())
+                .then(left_size.cmp(right_size))
         });
-    match best.map(|trial| Deflated::read(trial.sharpe, trial.trials)) {
-        Some(Ok(deflated)) => DeflatedReading::Read(deflated),
-        Some(Err(cause)) => DeflatedReading::Refused { cause },
-        None => DeflatedReading::Unread,
+    match (best, asked.iter().find_map(|trial| trial.sharpe.err())) {
+        (Some((declared, sharpe)), _) => {
+            let counted =
+                NonZeroU32::new(u32::try_from(digested.len() + undigested).unwrap_or(u32::MAX))
+                    .map(FamilySize::new);
+            let trials = counted.map_or(declared, |counted| declared.max(counted));
+            match Deflated::read(sharpe, trials) {
+                Ok(deflated) => DeflatedReading::Read(deflated),
+                Err(cause) => DeflatedReading::Refused { cause },
+            }
+        }
+        (None, Some(cause)) => DeflatedReading::Refused { cause },
+        (None, None) => DeflatedReading::Unread,
     }
 }
 
-/// The standard normal CDF by Abramowitz and Stegun 26.2.17, absolute error under 7.5e-8.
-fn normal_cdf(statistic: f64) -> f64 {
+/// The standard normal cumulative distribution by Abramowitz and Stegun 26.2.17, absolute error under 7.5e-8.
+fn normal_cumulative_distribution(statistic: f64) -> f64 {
     const COEFFICIENTS: [f64; 5] = [
         0.319_381_530,
         -0.356_563_782,
@@ -320,8 +377,6 @@ fn normal_quantile(probability: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
     use chrono::NaiveDate;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -341,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_normal_cdf_and_quantile_match_their_tables() {
+    fn test_the_normal_cumulative_distribution_and_quantile_match_their_tables() {
         for (statistic, expected) in [
             (0.0, 0.5),
             (1.96, 0.975_002_1),
@@ -349,7 +404,7 @@ mod tests {
             (2.5, 0.993_790_3),
             (-3.0, 0.001_349_9),
         ] {
-            let read = normal_cdf(statistic);
+            let read = normal_cumulative_distribution(statistic);
             assert!((read - expected).abs() < 1e-7, "{statistic}: {read}");
         }
         for (probability, expected) in [
@@ -364,8 +419,8 @@ mod tests {
         }
     }
 
-    /// The bar in null standard errors at the formula's values, divided by the root of the sessions for a day and
-    /// scaled by the root of a year's sessions when annualized; one trial has no maximum to expect.
+    /// The bar in null standard errors at the formula's values, over 101 sessions divided by the root of 100 for a day
+    /// and scaled by the root of a year's sessions when annualized; one trial has no maximum to expect.
     #[test]
     fn test_the_luck_bar_is_the_expected_maximum_of_null_sharpes() {
         for (count, expected) in [
@@ -375,7 +430,7 @@ mod tests {
             (1000, 3.2551),
             (2000, 3.4473),
         ] {
-            let bar = LuckBar::new(trials(count), 100).unwrap();
+            let bar = LuckBar::new(trials(count), 101).unwrap();
             assert!(
                 (bar.standard_errors() - expected).abs() < 5e-5,
                 "{count}: {bar:?}"
@@ -397,6 +452,28 @@ mod tests {
             LuckBar::new(trials(2), 1),
             Err(DeflatedRefusal::TooFewSessions { sessions: 1 })
         );
+    }
+
+    /// A daily Sharpe of 0.2 over 101 sessions with a skewness of -1 and a kurtosis of 6, against the bar of 10 trials,
+    /// reads the paper's statistic computed by hand: bar 0.157460 a day, statistic 0.380491, confidence 0.648209.
+    #[test]
+    fn test_the_confidence_is_the_papers_statistic_at_pinned_values() {
+        let read: Sharpe = serde_json::from_str(&format!(
+            r#"{{"annualized":{},"mean_return":0.001,"sessions":101,"undefined":0,
+            "moments":{{"skewness":-1.0,"kurtosis":6.0}}}}"#,
+            0.2 * 252f64.sqrt()
+        ))
+        .unwrap();
+        let deflated = Deflated::read(read, trials(10)).unwrap();
+        assert!(
+            (deflated.bar() - 0.157_459_830_134_575 * 252f64.sqrt()).abs() < 1e-6,
+            "{deflated:?}"
+        );
+        assert!(
+            (deflated.confidence().get() - 0.648_209_454_963_541).abs() < 1e-6,
+            "{deflated:?}"
+        );
+        assert_eq!(deflated.trials(), trials(10));
     }
 
     /// The Sharpe of one arm's 252 sessions of normal returns with a daily Sharpe of `edge`, at a zero risk-free rate.
@@ -432,10 +509,10 @@ mod tests {
     }
 
     /// Noise read by many arms rarely passes: its best arm reaches 95% confidence on few seeds, since the bar is the
-    /// best arm's expected luck; and the same arms with an edge planted on one pass it on the median seed, so the
-    /// judge neither passes noise nor refuses an edge.
+    /// best arm's expected luck; an edge planted exactly at the bar reads near even odds on the median seed, which a bar
+    /// a fifth lower or higher would not; and a large edge passes on the median seed.
     #[test]
-    fn test_the_deflated_sharpe_fails_noise_and_passes_a_planted_edge() {
+    fn test_the_deflated_sharpe_fails_noise_and_reads_an_edge_at_its_bar() {
         let best = |arms: &[Sharpe]| {
             *arms
                 .iter()
@@ -445,6 +522,9 @@ mod tests {
         let null = confidences(0.0, best);
         let passed = null.iter().filter(|confidence| **confidence > 0.95).count();
         assert!(passed <= 2, "{passed} of 101: {null:?}");
+        let bar = LuckBar::new(trials(100), 252).unwrap().daily();
+        let at_bar = confidences(bar, |arms: &[Sharpe]| arms[0]);
+        assert!((0.4..=0.6).contains(&at_bar[50]), "{at_bar:?}");
         let planted = confidences(0.3, |arms: &[Sharpe]| arms[0]);
         assert!(planted[50] > 0.95, "{planted:?}");
     }
@@ -473,8 +553,66 @@ mod tests {
         }
     }
 
-    /// A verdict deflates the best Sharpe read for its own question at that trial's family, ignores another question's,
-    /// and reads nothing when none was read for it; the reading round-trips through the journal.
+    /// Each refusal's name, which the `verdicts` view prints, is its serde key.
+    #[test]
+    fn test_each_refusal_is_named_as_it_is_journaled() {
+        let refusals = [
+            DeflatedRefusal::TooFewTrials { trials: 1 },
+            DeflatedRefusal::TooFewSessions { sessions: 1 },
+            DeflatedRefusal::MomentsPredated,
+            DeflatedRefusal::NoVariance { radicand: -1.0 },
+            DeflatedRefusal::NotAProbability { value: 2.0 },
+            DeflatedRefusal::ResidualPredated,
+            DeflatedRefusal::ResidualRefused {
+                cause: SharpeRefusal::NoDispersion { sessions: 60 },
+            },
+        ];
+        let names: Vec<&'static str> = refusals.iter().map(|refusal| refusal.into()).collect();
+        assert_eq!(
+            names,
+            [
+                "too_few_trials",
+                "too_few_sessions",
+                "moments_predated",
+                "no_variance",
+                "not_a_probability",
+                "residual_predated",
+                "residual_refused",
+            ]
+        );
+        for (refusal, name) in refusals.iter().zip(names) {
+            let journaled = match serde_json::to_value(refusal).unwrap() {
+                serde_json::Value::String(unit) => unit,
+                serde_json::Value::Object(data) => data.keys().next().unwrap().clone(),
+                other @ (serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::Array(_)) => panic!("{other}"),
+            };
+            assert_eq!(journaled, name);
+        }
+    }
+
+    /// A trial for `question` at a declared family of `count` with the behaviour digit `behaviour`.
+    fn trial(
+        question: &Question,
+        count: u32,
+        behaviour: char,
+        sharpe: Result<Sharpe, DeflatedRefusal>,
+    ) -> Trial {
+        Trial {
+            question: question.clone(),
+            trials: trials(count),
+            behaviour: SinceSchema::Recorded(
+                Behaviour::try_from(behaviour.to_string().repeat(64)).unwrap(),
+            ),
+            sharpe,
+        }
+    }
+
+    /// A verdict deflates the best Sharpe read for its own question wherever it sits, ignores another question's, reads
+    /// nothing when none was read for it, and passes over a trial whose residual was unread; the reading round-trips
+    /// through the journal.
     #[test]
     fn test_a_verdict_deflates_its_questions_best_sharpe() {
         let question = Question::new("does the arm beat its baseline").unwrap();
@@ -485,15 +623,10 @@ mod tests {
             arm(&mut generator, 0.3),
             arm(&mut generator, 0.6),
         );
-        let trial = |question: &Question, count: u32, sharpe: Sharpe| Trial {
-            question: question.clone(),
-            trials: trials(count),
-            sharpe,
-        };
         let read = [
-            trial(&question, 20, weak),
-            trial(&question, 10, strong),
-            trial(&other, 20, elsewhere),
+            trial(&question, 10, 'a', Ok(strong)),
+            trial(&question, 20, 'b', Ok(weak)),
+            trial(&other, 20, 'c', Ok(elsewhere)),
         ];
         assert_eq!(
             reading(&question, &read),
@@ -517,11 +650,39 @@ mod tests {
         assert_eq!(
             reading(
                 &question,
-                &[trial(&question, 10, strong), trial(&question, 10, predated)]
+                &[
+                    trial(&question, 10, 'a', Ok(weak)),
+                    trial(&question, 10, 'b', Ok(predated)),
+                    trial(&question, 10, 'c', Ok(strong)),
+                ]
             ),
             DeflatedReading::Refused {
                 cause: DeflatedRefusal::MomentsPredated
             }
+        );
+        let unread = DeflatedRefusal::ResidualRefused {
+            cause: SharpeRefusal::NoDispersion { sessions: 252 },
+        };
+        assert_eq!(
+            reading(
+                &question,
+                &[
+                    trial(&question, 10, 'a', Err(unread)),
+                    trial(&question, 10, 'b', Ok(strong)),
+                    trial(&question, 10, 'c', Err(DeflatedRefusal::ResidualPredated)),
+                ]
+            ),
+            DeflatedReading::Read(Deflated::read(strong, trials(10)).unwrap())
+        );
+        assert_eq!(
+            reading(
+                &question,
+                &[
+                    trial(&question, 10, 'a', Err(unread)),
+                    trial(&question, 10, 'b', Err(DeflatedRefusal::ResidualPredated)),
+                ]
+            ),
+            DeflatedReading::Refused { cause: unread }
         );
         assert!(
             serde_json::from_str::<Deflated>(r#"{"bar":1.0,"trials":1,"confidence":0.5}"#).is_err()
@@ -531,14 +692,61 @@ mod tests {
         );
     }
 
+    /// A question read with more distinct behaviours than it declared deflates at the count, never softer than its
+    /// declaration; a repeated behaviour counts once, a trial journaled before behaviours counts as its own, and equal
+    /// best Sharpes take the larger declared family.
+    #[test]
+    fn test_a_verdict_deflates_at_the_larger_of_its_declaration_and_its_behaviours() {
+        let question = Question::new("does the arm beat its baseline").unwrap();
+        let mut generator = StdRng::seed_from_u64(7);
+        let (weak, strong) = (arm(&mut generator, 0.0), arm(&mut generator, 0.3));
+        let deflated_at = |read: &[Trial]| match reading(&question, read) {
+            DeflatedReading::Read(deflated) => deflated.trials(),
+            other @ (DeflatedReading::Unread | DeflatedReading::Refused { .. }) => {
+                panic!("{other:?}")
+            }
+        };
+        assert_eq!(
+            deflated_at(&[
+                trial(&question, 2, 'a', Ok(weak)),
+                trial(&question, 2, 'b', Ok(strong)),
+                trial(&question, 2, 'c', Ok(weak)),
+            ]),
+            trials(3)
+        );
+        assert_eq!(
+            deflated_at(&[
+                trial(&question, 2, 'a', Ok(strong)),
+                trial(&question, 2, 'a', Ok(strong)),
+            ]),
+            trials(2)
+        );
+        let undigested = |sharpe: Sharpe| Trial {
+            behaviour: SinceSchema::Predated,
+            ..trial(&question, 2, 'a', Ok(sharpe))
+        };
+        assert_eq!(
+            deflated_at(&[undigested(strong), undigested(strong), undigested(weak)]),
+            trials(3)
+        );
+        assert_eq!(
+            deflated_at(&[
+                trial(&question, 30, 'a', Ok(strong)),
+                trial(&question, 10, 'a', Ok(strong)),
+            ]),
+            trials(30)
+        );
+    }
+
     /// A journaled experiment is a trial only when read for a declared question with a Sharpe beside the index, and
-    /// then carries that question, its family's size and the result's Sharpe rather than the index's.
+    /// then carries that question, its family's size, its behaviour and its residual's Sharpe rather than the result's
+    /// or the index's; a reading journaled before its residual is a trial whose Sharpe is refused for it.
     #[test]
     fn test_a_trial_is_an_experiment_read_beside_the_index_in_a_declared_family() {
         use crate::common::laboratory::experiment::{
             Elapsed, Label, Machine, Metric, Outputs, Parameters, SourceDigest,
         };
-        use crate::common::laboratory::sharpe::beside_index;
+        use crate::common::laboratory::sharpe::{BesideIndex, beside_index};
         use crate::common::laboratory::verdict::{Checks, NullReading};
 
         let question = Question::new("does the arm beat its baseline").unwrap();
@@ -555,8 +763,18 @@ mod tests {
         let (returns, index) = (series(0.01), series(0.02));
         let rate = Series::new((0..252).map(|day| (session(day), Some(0.0)))).unwrap();
         let beside = beside_index(&returns, &index, &rate).unwrap();
+        let residual = match beside.residual() {
+            SinceSchema::Recorded(ResidualReading::Read(residual)) => residual.sharpe(),
+            other @ (SinceSchema::Recorded(ResidualReading::Refused { .. })
+            | SinceSchema::Predated) => {
+                panic!("{other:?}")
+            }
+        };
+        let mut unresidualed = serde_json::to_value(beside).unwrap();
+        unresidualed.as_object_mut().unwrap().remove("residual");
+        let unresidualed: BesideIndex = serde_json::from_value(unresidualed).unwrap();
         let checks = Checks::new(252, 0, NullReading::Measured(Metric::new(0.1).unwrap())).unwrap();
-        let ran = |family: Option<Family>, read: bool| {
+        let ran = |family: Option<Family>, read: Option<BesideIndex>| {
             let outputs = match family {
                 Some(family) => Outputs::default()
                     .checks(checks.clone().in_family(family))
@@ -564,8 +782,8 @@ mod tests {
                 None => Outputs::default(),
             };
             let outputs = match read {
-                true => outputs.index(IndexReading::Read(beside)).unwrap(),
-                false => outputs,
+                Some(beside) => outputs.index(IndexReading::Read(beside)).unwrap(),
+                None => outputs,
             };
             ExperimentRan::new(
                 Label::new("arm").unwrap(),
@@ -582,16 +800,27 @@ mod tests {
             size: trials(7),
         };
         assert_ne!(beside.result(), beside.index());
+        assert_ne!(beside.result(), residual);
+        let journaled = ran(Some(declared.clone()), Some(beside));
         assert_eq!(
-            Trial::of(&ran(Some(declared.clone()), true)),
+            Trial::of(&journaled),
             Some(Trial {
-                question,
+                question: question.clone(),
                 trials: trials(7),
-                sharpe: beside.result(),
+                behaviour: journaled.behaviour().clone(),
+                sharpe: Ok(residual),
             })
         );
-        assert_eq!(Trial::of(&ran(Some(declared), false)), None);
-        assert_eq!(Trial::of(&ran(Some(Family::Undeclared), true)), None);
-        assert_eq!(Trial::of(&ran(None, true)), None);
+        assert!(matches!(journaled.behaviour(), SinceSchema::Recorded(_)));
+        assert_eq!(
+            Trial::of(&ran(Some(declared.clone()), Some(unresidualed))).map(|trial| trial.sharpe),
+            Some(Err(DeflatedRefusal::ResidualPredated))
+        );
+        assert_eq!(Trial::of(&ran(Some(declared), None)), None);
+        assert_eq!(
+            Trial::of(&ran(Some(Family::Undeclared), Some(beside))),
+            None
+        );
+        assert_eq!(Trial::of(&ran(None, Some(beside))), None);
     }
 }

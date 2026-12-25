@@ -8,6 +8,7 @@ use std::process::Command;
 use fund::common::laboratory::deflated::{DeflatedReading, DeflatedRefusal};
 use fund::common::laboratory::experiment::{Label, Metric};
 use fund::common::laboratory::haircut::Haircut;
+use fund::common::laboratory::sharpe::SharpeRefusal;
 use fund::common::laboratory::verdict::{Checks, NullReading, Outcome, Question, VerdictReached};
 
 fn root() -> PathBuf {
@@ -49,7 +50,8 @@ fn pointed(records: &Path, view: &str) -> String {
 /// A researcher journal line at `time` on 2026-11-02 UTC.
 fn line(time: &str, event_type: &str, payload: &str) -> String {
     format!(
-        "SELECT 'fixture' AS run_id, TIMESTAMPTZ '2026-11-02 {time}+00' AS timestamp, 'abc' AS \"commit\", \
+        "SELECT 'fixture' AS run_id, 1 AS sequence, TIMESTAMPTZ '2026-11-02 {time}+00' AS timestamp, \
+         'abc' AS \"commit\", \
          '{event_type}' AS event_type, '{payload}' AS payload"
     )
 }
@@ -206,12 +208,24 @@ fn experiment(label: &str, minute: u32, checks: Option<&str>) -> String {
 
 /// An experiment as `experiment` journals it, with `behaviour` as its digest where it carries one.
 fn behaved(label: &str, minute: u32, checks: Option<&str>, behaviour: Option<char>) -> String {
+    sequenced(label, minute, minute, checks, behaviour)
+}
+
+/// An experiment as `behaved` journals it, at `sequence` in its run.
+fn sequenced(
+    label: &str,
+    minute: u32,
+    sequence: u32,
+    checks: Option<&str>,
+    behaviour: Option<char>,
+) -> String {
     let checks = checks.map_or(String::new(), |checks| format!(r#","checks":{checks}"#));
     let behaviour = behaviour.map_or(String::new(), |digit| {
         format!(r#","behaviour":"{}""#, digit.to_string().repeat(64))
     });
     format!(
-        "SELECT 'run' AS run_id, TIMESTAMPTZ '2026-12-06 14:{minute:02}:00+00' AS timestamp, 'abc' AS \"commit\", \
+        "SELECT 'run' AS run_id, {sequence} AS sequence, TIMESTAMPTZ '2026-12-06 14:{minute:02}:00+00' AS timestamp, \
+         'abc' AS \"commit\", \
          'experiment_ran' AS event_type, '{{\"label\":\"{label}\",\"parameters\":{{}},\"metrics\":{{}}{checks}{behaviour}}}' AS payload"
     )
 }
@@ -231,10 +245,11 @@ fn checks(read_for: Option<(&str, u32)>) -> String {
 
 /// A researcher journal under `records` whose label `study` asks three questions, one read at a family that grew from
 /// 1 to 3 over two experiments, one read three times at 3 and one read twice at 1, beside the first question's text
-/// under `other` and the second's under `another` each read twice at 1, two experiments read for no question, one
+/// under `other` and the second's under `another` each read twice at 1, four experiments read for no question, one
 /// journaled before the family was, and one declaration and one verdict; the four overruns are journaled out of order.
 /// Under `resumed` one behaviour journaled twice at a family of 1 is one trial, and under `tweaked` two behaviours
-/// are two.
+/// are two; under `repeated` three experiments of two behaviours are two trials, and under `stamped` two experiments
+/// journaled before the digest at one instant are two; two of the experiments read for no question share a behaviour.
 fn families_journal(records: &Path) {
     let journal = records.join("records/journal/producer=researcher/year=2026/month=12/day=06");
     std::fs::create_dir_all(&journal).unwrap();
@@ -247,7 +262,13 @@ fn families_journal(records: &Path) {
     let (later, another) = (checks(Some(("later", 1))), checks(Some(("held", 1))));
     let unfamilied = checks(None);
     let once = checks(Some(("read once", 1)));
+    let repeated = checks(Some(("repeated", 1)));
     let lines = [
+        behaved("repeated", 20, Some(&repeated), Some('a')),
+        behaved("repeated", 21, Some(&repeated), Some('a')),
+        behaved("repeated", 22, Some(&repeated), Some('b')),
+        sequenced("stamped", 18, 1, Some(&once), None),
+        sequenced("stamped", 18, 2, Some(&once), None),
         behaved("resumed", 14, Some(&once), Some('a')),
         behaved("tweaked", 15, Some(&once), Some('b')),
         behaved("resumed", 16, Some(&once), Some('a')),
@@ -264,6 +285,8 @@ fn families_journal(records: &Path) {
         experiment("study", 4, Some(&held)),
         experiment("other", 5, Some(&other)),
         experiment("study", 6, Some(&unfamilied)),
+        behaved("study", 23, Some(&unfamilied), Some('d')),
+        behaved("study", 24, Some(&unfamilied), Some('d')),
         experiment("study", 7, None),
         experiment(
             "study",
@@ -327,12 +350,14 @@ fn test_each_declared_question_counts_its_experiments_against_its_smallest_famil
         [
             "another,declared,held,2,2,1,true",
             "other,declared,\"grown, then read\",2,2,1,true",
+            "repeated,declared,repeated,3,2,1,true",
             "resumed,declared,read once,2,1,1,false",
+            "stamped,declared,read once,2,2,1,true",
             "study,declared,\"grown, then read\",2,2,1,true",
             "study,declared,held,3,3,3,false",
             "study,declared,later,2,2,1,true",
             "study,predated,none,1,1,none,none",
-            "study,undeclared,none,2,2,none,none",
+            "study,undeclared,none,4,3,none,none",
             "tweaked,declared,read once,2,2,1,true",
         ]
     );
@@ -373,10 +398,12 @@ fn test_check_families_reads_the_journal_and_fails_on_the_overrun_questions() {
             Some(3),
             "another: held: 2 trials of 2 experiments over a family of 1\n\
              other: grown, then read: 2 trials of 2 experiments over a family of 1\n\
+             repeated: repeated: 2 trials of 3 experiments over a family of 1\n\
+             stamped: read once: 2 trials of 2 experiments over a family of 1\n\
              study: grown, then read: 2 trials of 2 experiments over a family of 1\n\
              study: later: 2 trials of 2 experiments over a family of 1\n\
              tweaked: read once: 2 trials of 2 experiments over a family of 1\n\
-             Questions within their family: 2; over it: 5; experiments unfamilied: 2 (2 trials); predating the \
+             Questions within their family: 2; over it: 7; experiments unfamilied: 4 (3 trials); predating the \
              family: 1 (1 trials)\n",
             "",
         )
@@ -401,7 +428,8 @@ fn deflated_verdict(time: &str, question: &str, deflated: DeflatedReading) -> St
 }
 
 /// Each verdict's deflated reading is read off its payload: its kind, and the bar, trials and confidence of a read or
-/// the cause of a refusal, both a unit and a data cause, while a verdict journaled before the reading reads null.
+/// the cause of a refusal, a unit cause and data causes flat and nested, while a verdict journaled before the reading
+/// reads null.
 #[test]
 fn test_each_verdict_reads_its_deflated_reading() {
     let directory = std::env::temp_dir().join(format!("deflated-{}", uuid::Uuid::new_v4()));
@@ -426,6 +454,15 @@ fn test_each_verdict_reads_its_deflated_reading() {
             "moments predated",
             DeflatedReading::Refused {
                 cause: DeflatedRefusal::MomentsPredated,
+            },
+        ),
+        deflated_verdict(
+            "14:50:00",
+            "residual refused",
+            DeflatedReading::Refused {
+                cause: DeflatedRefusal::ResidualRefused {
+                    cause: SharpeRefusal::NoDispersion { sessions: 60 },
+                },
             },
         ),
     ];
@@ -461,7 +498,8 @@ fn test_each_verdict_reads_its_deflated_reading() {
             "read",
             "unread",
             "too few trials",
-            "moments predated"
+            "moments predated",
+            "residual refused"
         ]
     );
     assert_eq!(
@@ -472,6 +510,7 @@ fn test_each_verdict_reads_its_deflated_reading() {
             "unread,unread,none,none,none,none",
             "too few trials,refused,none,none,none,too_few_trials",
             "moments predated,refused,none,none,none,moments_predated",
+            "residual refused,refused,none,none,none,residual_refused",
         ]
     );
 }

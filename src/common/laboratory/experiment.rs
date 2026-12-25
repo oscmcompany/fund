@@ -309,16 +309,21 @@ pub struct ExperimentRan {
     behaviour: SinceSchema<Behaviour>,
 }
 
-/// The SHA-256 of an experiment's estimates and metrics as JSON, exact rather than rounded, so `check-families` counts
-/// a bit-identical re-run once and any change anew.
+/// The SHA-256 of an experiment's estimates, metrics and reading beside the index as JSON, exact rather than rounded, so
+/// `check-families` counts a bit-identical re-run once and any change anew. Checks and coarsenings are left out, so
+/// experiments differing only there count as one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Behaviour(SourceDigest);
 
 impl Behaviour {
-    fn of(estimates: &BTreeMap<Name, Estimate>, metrics: &BTreeMap<Name, Metric>) -> Self {
-        let encoded = serde_json::to_vec(&(estimates, metrics))
-            .expect("named estimates and metrics serialize");
+    fn of(
+        estimates: &BTreeMap<Name, Estimate>,
+        metrics: &BTreeMap<Name, Metric>,
+        index: Option<&IndexReading>,
+    ) -> Self {
+        let encoded = serde_json::to_vec(&(estimates, metrics, index))
+            .expect("named estimates, metrics and the index reading serialize");
         let hexadecimal: String = Sha256::digest(encoded)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -478,7 +483,7 @@ impl ExperimentRan {
         since_opened: Elapsed,
         source_digest: SourceDigest,
     ) -> Self {
-        let behaviour = Behaviour::of(&outputs.estimates, &outputs.metrics);
+        let behaviour = Behaviour::of(&outputs.estimates, &outputs.metrics, outputs.index.as_ref());
         Self {
             label,
             machine,
@@ -554,6 +559,7 @@ mod tests {
     use crate::common::laboratory::dataset::{DatasetLeg, PartitionRead};
     use crate::common::laboratory::estimate::summarize;
     use crate::common::laboratory::series::Series;
+    use crate::common::laboratory::sharpe::{BesideIndexRefusal, SharpeRefusal};
     use crate::common::laboratory::verdict::NullReading;
     use crate::common::storage::{EntityTag, Provider};
     use crate::common::time::calendar::{TradingCalendar, TradingSession};
@@ -788,8 +794,8 @@ mod tests {
         )
     }
 
-    /// The behaviour is the SHA-256 of the estimates and metrics as JSON, the same however long into the study it ran
-    /// and different when one metric moves.
+    /// The behaviour is the SHA-256 of the estimates, metrics and index reading as JSON, the same however long into the
+    /// study it ran and different when one metric or the index reading moves.
     #[test]
     fn test_a_behaviour_digests_the_outputs_and_moves_with_any_metric() {
         let outputs = |net: f64| {
@@ -805,7 +811,7 @@ mod tests {
         let first = ran(outputs(-1.25), 5);
         assert_eq!(
             digest(&first),
-            "534c11fece32ebdc3a18b662dcc2f6d9329c86de0ed27d6ddf948897885bb958"
+            "faed6f3c059520f802cf2f124919c4aeff586f70b905dd0b21d0f7dbec03f17c"
         );
         assert_eq!(digest(&ran(outputs(-1.25), 900)), digest(&first));
         assert_ne!(
@@ -814,9 +820,27 @@ mod tests {
         );
         let encoded = serde_json::to_string(&first).unwrap();
         assert!(encoded.ends_with(
-            r#""behaviour":"534c11fece32ebdc3a18b662dcc2f6d9329c86de0ed27d6ddf948897885bb958"}"#
+            r#""behaviour":"faed6f3c059520f802cf2f124919c4aeff586f70b905dd0b21d0f7dbec03f17c"}"#
         ));
         assert!(serde_json::from_str::<Behaviour>(&format!("\"{}\"", "A1".repeat(32))).is_err());
+        let beside = |cause: SharpeRefusal| {
+            ran(
+                Outputs::default()
+                    .index(IndexReading::Refused {
+                        cause: BesideIndexRefusal::Result(cause),
+                    })
+                    .unwrap(),
+                5,
+            )
+        };
+        assert_ne!(
+            digest(&beside(SharpeRefusal::NoDispersion { sessions: 60 })),
+            digest(&beside(SharpeRefusal::NoDispersion { sessions: 61 }))
+        );
+        assert_ne!(
+            digest(&beside(SharpeRefusal::NoDispersion { sessions: 60 })),
+            digest(&ran(Outputs::default(), 5))
+        );
     }
 
     #[test]

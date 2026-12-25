@@ -600,10 +600,10 @@ COMMENT ON COLUMN verdicts.reopen IS 'What would reopen a refutation; null other
 COMMENT ON COLUMN verdicts.cause IS 'Why an inconclusive outcome did not decide; null otherwise.';
 COMMENT ON COLUMN verdicts.runs IS 'Study runs the verdict rests on; empty for a finding recorded after its journals.';
 COMMENT ON COLUMN verdicts.deflated_reading IS
-    'read, unread or refused: the best Sharpe for the question deflated by its family; null when journaled before it.';
+    'read, unread or refused: the best residual Sharpe on the index for the question, deflated; null when journaled before it.';
 COMMENT ON COLUMN verdicts.deflated_bar_annualized IS
     'Annualized Sharpe the best of the family reaches by luck alone; null unless read.';
-COMMENT ON COLUMN verdicts.deflated_trials IS 'Family size the best Sharpe was deflated by; null unless read.';
+COMMENT ON COLUMN verdicts.deflated_trials IS 'Trials the best Sharpe was deflated by, at least its declared family; null unless read.';
 COMMENT ON COLUMN verdicts.deflated_confidence IS
     'Probability the best Sharpe''s true value clears that bar; null unless read.';
 COMMENT ON COLUMN verdicts.deflated_refusal IS 'Why the Sharpe was not deflated, by name; null unless refused.';
@@ -632,7 +632,7 @@ WITH standings AS (
         END AS standing,
         payload ->> '$.checks.family.declared.question' AS question,
         CAST(payload ->> '$.checks.family.declared.size' AS UINTEGER) AS size,
-        coalesce(payload ->> '$.behaviour', run_id || timestamp) AS behaviour
+        coalesce(payload ->> '$.behaviour', run_id || '#' || sequence) AS behaviour
     FROM sessions('profile_bucket', 'records/journal/producer=researcher/')
     WHERE event_type = 'experiment_ran'
 )
