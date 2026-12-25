@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::common::journal::{Observation, RunId};
 use crate::common::laboratory::dataset::Fingerprint;
+use crate::common::laboratory::deflated::{Trial, reading};
 use crate::common::laboratory::experiment::{
     DatasetRead, Elapsed, ExperimentRan, ExperimentRefusal, Label, Machine, Name, Outputs,
     Parameters, SourceDigest,
@@ -48,6 +49,8 @@ pub struct Study {
     source_digest: SourceDigest,
     machine: Machine,
     opened: Instant,
+    /// Every Sharpe this run journaled for a declared question, which its verdict deflates.
+    trials: Vec<Trial>,
     /// Held open so `finish` elsewhere leaves this run's notes alone until the run ends.
     #[expect(
         dead_code,
@@ -109,6 +112,7 @@ impl Study {
             source_digest,
             machine,
             opened: Instant::now(),
+            trials: Vec::new(),
             notes_lock,
         })
     }
@@ -205,9 +209,12 @@ impl Study {
             ),
             self.source_digest.clone(),
         );
+        let trial = Trial::of(&ran);
         self.journal
             .append(Utc::now(), Observation::ExperimentRan(Box::new(ran)))
-            .map_err(StudyError::Journal)
+            .map_err(StudyError::Journal)?;
+        self.trials.extend(trial);
+        Ok(())
     }
 
     /// Journals a question: the baseline skill is quoted against, the metric and bar that decide it, and the session
@@ -236,14 +243,16 @@ impl Study {
         )
     }
 
-    /// Journals how `question` closed and the runs the outcome rests on, which may include other runs than this one.
+    /// Journals how `question` closed and the runs the outcome rests on, which may include other runs than this one,
+    /// with the best residual Sharpe this run journaled for the question, deflated as `reading` counts its trials.
     pub fn verdict(
         &mut self,
         question: Question,
         outcome: Outcome,
         runs: Vec<RunId>,
     ) -> io::Result<()> {
-        let reached = VerdictReached::new(self.label.clone(), question, outcome, runs);
+        let deflated = reading(&question, &self.trials);
+        let reached = VerdictReached::new(self.label.clone(), question, outcome, runs, deflated);
         self.journal
             .append(Utc::now(), Observation::VerdictReached(Box::new(reached)))
     }
@@ -700,6 +709,119 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// Experiments journaled beside the index for a declared question reach its verdict: three distinct behaviours and
+    /// a repeat at a declared family of 2, beside another question's, deflate the best residual Sharpe at 3 trials.
+    #[test]
+    fn test_a_study_deflates_its_verdict_by_the_trials_it_journaled() {
+        use rand::SeedableRng;
+
+        use crate::common::journal::{ReadLine, SinceSchema, read};
+        use crate::common::laboratory::deflated::{Deflated, DeflatedReading};
+        use crate::common::laboratory::experiment::Metric;
+        use crate::common::laboratory::haircut::FamilySize;
+        use crate::common::laboratory::series::Series;
+        use crate::common::laboratory::sharpe::{IndexReading, ResidualReading, beside_index};
+        use crate::common::laboratory::synthetic::draw::standard_normal;
+        use crate::common::laboratory::verdict::{Checks, Family, NullReading};
+
+        let directory = std::env::temp_dir().join(format!("fund-study-{}", Uuid::new_v4()));
+        let mut study = Study::open(
+            Label::new("records").unwrap(),
+            &directory,
+            Source::new("records.rs", "fn main() {}"),
+        )
+        .unwrap();
+        let (question, other) = (
+            Question::new("does the arm beat its baseline").unwrap(),
+            Question::new("does another arm").unwrap(),
+        );
+        let start = SessionDate::from_date(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap());
+        let mut generator = rand::rngs::StdRng::seed_from_u64(3);
+        let mut series = |scale: f64, edge: f64| {
+            Series::new((0..252).map(|day| {
+                (
+                    start.plus_calendar_days(day),
+                    Some(scale * (standard_normal(&mut generator) + edge)),
+                )
+            }))
+            .unwrap()
+        };
+        let index = series(0.02, 0.05);
+        let (weak, strong) = (series(0.01, 0.0), series(0.01, 0.2));
+        let rate =
+            Series::new((0..252).map(|day| (start.plus_calendar_days(day), Some(0.0)))).unwrap();
+        let (weak, strong) = (
+            beside_index(&weak, &index, &rate).unwrap(),
+            beside_index(&strong, &index, &rate).unwrap(),
+        );
+        let checks = Checks::new(252, 0, NullReading::Measured(Metric::new(0.1).unwrap())).unwrap();
+        let mut journal = |question: &Question, net: f64, beside| {
+            let family = Family::Declared {
+                question: question.clone(),
+                size: FamilySize::new(std::num::NonZeroU32::new(2).unwrap()),
+            };
+            let outputs = Outputs::default()
+                .metric("net", net)
+                .and_then(|outputs| outputs.checks(checks.clone().in_family(family)))
+                .and_then(|outputs| outputs.index(IndexReading::Read(beside)))
+                .unwrap();
+            study
+                .experiment(Parameters::default(), &[], outputs)
+                .unwrap();
+        };
+        journal(&question, 1.0, weak);
+        journal(&question, 2.0, strong);
+        journal(&question, 3.0, weak);
+        journal(&question, 2.0, strong);
+        journal(&other, 4.0, strong);
+        let outcome = Outcome::Live {
+            reading: Metric::new(2.0).unwrap(),
+        };
+        study
+            .verdict(question.clone(), outcome, vec![study.run_id()])
+            .unwrap();
+        let file = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .unwrap();
+        let Some(ReadLine::Read(last)) = read(&std::fs::read_to_string(&file).unwrap()).pop()
+        else {
+            panic!("the journal ends in a readable line");
+        };
+        let record = last.record();
+        let Observation::VerdictReached(reached) = record.observation() else {
+            panic!("the journal ends in the verdict: {record:?}");
+        };
+        let deflated = *reached.deflated();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let residual = match strong.residual() {
+            SinceSchema::Recorded(ResidualReading::Read(residual)) => residual.sharpe(),
+            other @ (SinceSchema::Recorded(ResidualReading::Refused { .. })
+            | SinceSchema::Predated) => {
+                panic!("{other:?}")
+            }
+        };
+        let three = FamilySize::new(std::num::NonZeroU32::new(3).unwrap());
+        assert_eq!(
+            deflated,
+            SinceSchema::Recorded(DeflatedReading::Read(
+                Deflated::read(residual, three).unwrap()
+            ))
+        );
+        let SinceSchema::Recorded(DeflatedReading::Read(read)) = deflated else {
+            panic!("{deflated:?}");
+        };
+        assert_eq!(read.trials(), three);
+        assert!(
+            (read.bar() - 0.854_501_621_204_730_8).abs() < 1e-6,
+            "{read:?}"
+        );
+    }
+
     /// A declaration, an experiment carrying its checks and the verdict that closes the question read back from the
     /// journal in the order the study wrote them.
     #[test]
@@ -776,6 +898,12 @@ mod tests {
                 assert_eq!(
                     (reached.question(), reached.outcome(), reached.runs()),
                     (&question, &outcome, &[study.run_id()][..])
+                );
+                assert_eq!(
+                    reached.deflated(),
+                    &crate::common::journal::SinceSchema::Recorded(
+                        crate::common::laboratory::deflated::DeflatedReading::Unread
+                    )
                 );
             }
             other => panic!("{other:?}"),

@@ -52,6 +52,8 @@ pub struct Sharpe {
     mean_return: f64,
     sessions: usize,
     undefined: usize,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    moments: SinceSchema<Moments>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +62,58 @@ struct SharpeFields {
     mean_return: f64,
     sessions: usize,
     undefined: usize,
+    #[serde(default)]
+    moments: SinceSchema<Moments>,
+}
+
+/// The skewness and kurtosis of the excess returns a Sharpe was read from, each about the mean over the sample deviation
+/// the Sharpe divides by; the kurtosis is the raw fourth standardized moment, near 3 for a normal.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "MomentsFields")]
+pub struct Moments {
+    skewness: f64,
+    kurtosis: f64,
+}
+
+#[derive(Deserialize)]
+struct MomentsFields {
+    skewness: f64,
+    kurtosis: f64,
+}
+
+impl TryFrom<MomentsFields> for Moments {
+    type Error = Inadmissible;
+
+    fn try_from(fields: MomentsFields) -> Result<Self, Self::Error> {
+        match fields.skewness.is_finite() && fields.kurtosis.is_finite() {
+            true => Ok(Self {
+                skewness: fields.skewness,
+                kurtosis: fields.kurtosis,
+            }),
+            false => Err(Inadmissible),
+        }
+    }
+}
+
+impl Moments {
+    /// The moments of `excess` about its `mean` over its `deviation`, standardized before they are raised so no power
+    /// underflows, and refused when one is not finite.
+    fn of(excess: &[f64], mean: f64, deviation: f64) -> Result<Self, Inadmissible> {
+        let count = excess.len() as f64;
+        let standardized = || excess.iter().map(move |value| (value - mean) / deviation);
+        Self::try_from(MomentsFields {
+            skewness: standardized().map(|value| value.powi(3)).sum::<f64>() / count,
+            kurtosis: standardized().map(|value| value.powi(4)).sum::<f64>() / count,
+        })
+    }
+
+    pub fn skewness(self) -> f64 {
+        self.skewness
+    }
+
+    pub fn kurtosis(self) -> f64 {
+        self.kurtosis
+    }
 }
 
 /// Why a stored Sharpe or reading beside the index was refused: it is not one `beside_index` could have produced.
@@ -80,6 +134,7 @@ impl TryFrom<SharpeFields> for Sharpe {
                 mean_return: fields.mean_return,
                 sessions: fields.sessions,
                 undefined: fields.undefined,
+                moments: fields.moments,
             }),
             false => Err(Inadmissible),
         }
@@ -109,6 +164,10 @@ impl Sharpe {
 
     pub fn undefined(self) -> usize {
         self.undefined
+    }
+
+    pub fn moments(self) -> SinceSchema<Moments> {
+        self.moments
     }
 }
 
@@ -175,16 +234,20 @@ fn sharpe_of_excess(
     {
         return Err(SharpeRefusal::NoDispersion { sessions });
     }
-    let annualized = mean / variance.sqrt() * SESSIONS_PER_YEAR.sqrt();
+    let deviation = variance.sqrt();
+    let annualized = mean / deviation * SESSIONS_PER_YEAR.sqrt();
     // A deviation that underflows to zero leaves no ratio, as a journaled Sharpe must be finite.
     if !annualized.is_finite() {
         return Err(SharpeRefusal::NoDispersion { sessions });
     }
+    let moments = Moments::of(excess, mean, deviation)
+        .map_err(|Inadmissible| SharpeRefusal::NoDispersion { sessions })?;
     Ok(Sharpe {
         annualized,
         mean_return,
         sessions,
         undefined,
+        moments: SinceSchema::Recorded(moments),
     })
 }
 
@@ -901,6 +964,7 @@ mod tests {
                 mean_return: 0.0,
                 sessions: 60,
                 undefined: 0,
+                moments: SinceSchema::Predated,
             };
             let beside = orthogonal(sharpe, sharpe);
             (beside.passive_alternative(), beside.passive())
@@ -924,6 +988,59 @@ mod tests {
         );
     }
 
+    /// The moments of a short known series over its sample deviation, a two-point series reading no skew and the
+    /// least kurtosis at that deviation, a Sharpe journaled before its moments decoding and encoding as it was, and a
+    /// non-finite moment refused.
+    #[test]
+    fn test_a_sharpe_carries_the_moments_of_its_excess_returns() {
+        let moments = Moments::of(&[1.0, 2.0, 3.0, 4.0, 10.0], 4.0, 12.5f64.sqrt()).unwrap();
+        assert!(
+            (moments.skewness() - 0.814_587_011_926_902_7).abs() < 1e-12,
+            "{moments:?}"
+        );
+        assert!((moments.kurtosis() - 1.784_32).abs() < 1e-12, "{moments:?}");
+        match sharpe(&series(&alternating()), &constant(0.0, 60))
+            .unwrap()
+            .moments()
+        {
+            SinceSchema::Recorded(moments) => {
+                assert!(moments.skewness().abs() < 1e-12, "{moments:?}");
+                assert!(
+                    (moments.kurtosis() - 0.966_944_444_444_444_4).abs() < 1e-12,
+                    "{moments:?}"
+                );
+            }
+            SinceSchema::Predated => panic!("a Sharpe read now records its moments"),
+        }
+        let predated = r#"{"annualized":1.5,"mean_return":0.001,"sessions":60,"undefined":0}"#;
+        let decoded: Sharpe = serde_json::from_str(predated).unwrap();
+        assert_eq!(decoded.moments(), SinceSchema::Predated);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), predated);
+        for (skewness, kurtosis) in [(f64::NAN, 3.0), (0.0, f64::INFINITY)] {
+            assert_eq!(
+                Moments::try_from(MomentsFields { skewness, kurtosis }),
+                Err(Inadmissible)
+            );
+        }
+        let tiny: Vec<f64> = (0..60)
+            .map(|index| match index % 4 {
+                0 => 2e-162,
+                1 => -2e-162,
+                _ => 0.0,
+            })
+            .collect();
+        match sharpe(&series(&tiny), &constant(0.0, 60)) {
+            Ok(read) => match read.moments() {
+                SinceSchema::Recorded(moments) => assert!(
+                    moments.skewness().is_finite() && moments.kurtosis().is_finite(),
+                    "{moments:?}"
+                ),
+                SinceSchema::Predated => panic!("a Sharpe read now records its moments"),
+            },
+            Err(refusal) => assert_eq!(refusal, SharpeRefusal::NoDispersion { sessions: 60 }),
+        }
+    }
+
     #[test]
     fn test_a_result_is_gated_on_both_targets() {
         let beside = orthogonal(
@@ -932,12 +1049,14 @@ mod tests {
                 mean_return: 0.0010,
                 sessions: 60,
                 undefined: 0,
+                moments: SinceSchema::Predated,
             },
             Sharpe {
                 annualized: 1.5,
                 mean_return: 0.0004,
                 sessions: 60,
                 undefined: 0,
+                moments: SinceSchema::Predated,
             },
         );
         let targets = against_targets(beside);
@@ -969,12 +1088,14 @@ mod tests {
                 mean_return: 0.0008,
                 sessions: 60,
                 undefined: 0,
+                moments: SinceSchema::Predated,
             },
             Sharpe {
                 annualized: 1.5,
                 mean_return: 0.0004,
                 sessions: 60,
                 undefined: 0,
+                moments: SinceSchema::Predated,
             },
         );
         let reached = against_targets(at_the_targets);

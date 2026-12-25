@@ -84,7 +84,8 @@ promoted into the archive.
   independent questions read on one block passes by luck about 40% of the time; the count gates no verdict;
   the family is the question's, so read the confirm experiment for its question with `Checks::haircut_at`, the
   `Family` that `compare` and `compare_trades` take or the question `recover` takes, and `check-families` counts the
-  experiments read for that question against the smallest family any declared
+  experiments read for that question against the smallest family any declared, as distinct behaviours (the digest
+  of an experiment's estimates and metrics), so a resumed run's repeat counts once and any tweak counts anew
 - Read a confirm block's sessions in their declared order through `laboratory::sequential::read_in_order`: the
   futility stop kills an arm once its upper bound at the haircut level sits below the bar with `QUOTED_BLOCKS`
   sessions read, and admits nothing; the success stop, a betting confidence sequence on the same paired differences

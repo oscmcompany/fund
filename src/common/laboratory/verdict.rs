@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::common::journal::{RunId, SinceSchema};
+use crate::common::laboratory::deflated::DeflatedReading;
 use crate::common::laboratory::experiment::{
     ExperimentRefusal, Label, Metric, Name, Parameters, text,
 };
@@ -262,22 +263,32 @@ pub enum Outcome {
     },
 }
 
-/// A question closed, with the runs it rests on; `runs` is empty for a finding recorded after its runs' journals.
+/// A question closed, with the runs it rests on and its best residual Sharpe deflated by its trials; `runs` is empty
+/// for a finding recorded after its runs' journals. The deflated reading gates nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerdictReached {
     label: Label,
     question: Question,
     outcome: Outcome,
     runs: Vec<RunId>,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    deflated: SinceSchema<DeflatedReading>,
 }
 
 impl VerdictReached {
-    pub fn new(label: Label, question: Question, outcome: Outcome, runs: Vec<RunId>) -> Self {
+    pub fn new(
+        label: Label,
+        question: Question,
+        outcome: Outcome,
+        runs: Vec<RunId>,
+        deflated: DeflatedReading,
+    ) -> Self {
         Self {
             label,
             question,
             outcome,
             runs,
+            deflated: SinceSchema::Recorded(deflated),
         }
     }
 
@@ -295,6 +306,10 @@ impl VerdictReached {
 
     pub fn runs(&self) -> &[RunId] {
         &self.runs
+    }
+
+    pub fn deflated(&self) -> &SinceSchema<DeflatedReading> {
+        &self.deflated
     }
 }
 
@@ -452,12 +467,13 @@ mod tests {
                 Question::new("q").unwrap(),
                 outcome,
                 vec![run],
+                DeflatedReading::Unread,
             );
             let wire = serde_json::to_string(&reached).unwrap();
             assert_eq!(
                 wire,
                 format!(
-                    r#"{{"label":"study","question":"q","outcome":{encoded},"runs":["00000000-0000-0000-0000-000000000000"]}}"#
+                    r#"{{"label":"study","question":"q","outcome":{encoded},"runs":["00000000-0000-0000-0000-000000000000"],"deflated":"unread"}}"#
                 )
             );
             assert_eq!(
@@ -466,6 +482,11 @@ mod tests {
             );
             assert!(encoded.contains(&format!(r#""kind":"{kind}""#)));
         }
+        let predated =
+            r#"{"label":"study","question":"q","outcome":{"kind":"live","reading":2.0},"runs":[]}"#;
+        let decoded = serde_json::from_str::<VerdictReached>(predated).unwrap();
+        assert_eq!(decoded.deflated(), &SinceSchema::Predated);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), predated);
     }
 
     proptest! {

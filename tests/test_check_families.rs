@@ -50,25 +50,28 @@ fn check(answer: Result<&[&str], &str>) -> (i32, String, String) {
     )
 }
 
-/// A question over its family fails the check naming it and both counts; questions within theirs pass, and the
+/// A question over its family fails the check naming it and its counts; questions within theirs pass, and the
 /// preamble's own rows are not read as the query's.
 #[test]
 fn test_a_question_over_its_family_fails_and_one_within_passes() {
-    let totals = "Questions within their family: 1; over it: 1; experiments unfamilied: 4; predating the family: 2";
+    let totals = "Questions within their family: 1; over it: 1; experiments unfamilied: 4 (3 trials); \
+                  predating the family: 2 (2 trials)";
     let (code, stdout, _) = check(Ok(&[
         "true",
-        "overrun study: grown: 3 experiments over a family of 2",
+        "overrun study: grown: 3 trials of 4 experiments over a family of 2",
         totals,
     ]));
     assert_eq!(
         (code, stdout.as_str()),
         (
             3,
-            "study: grown: 3 experiments over a family of 2\n\
-             Questions within their family: 1; over it: 1; experiments unfamilied: 4; predating the family: 2\n"
+            "study: grown: 3 trials of 4 experiments over a family of 2\n\
+             Questions within their family: 1; over it: 1; experiments unfamilied: 4 (3 trials); predating the \
+             family: 2 (2 trials)\n"
         )
     );
-    let totals = "Questions within their family: 2; over it: 0; experiments unfamilied: 0; predating the family: 0";
+    let totals = "Questions within their family: 2; over it: 0; experiments unfamilied: 0 (0 trials); \
+                  predating the family: 0 (0 trials)";
     let (code, stdout, _) = check(Ok(&["true", totals]));
     assert_eq!((code, stdout), (0, format!("{totals}\n")));
 }
