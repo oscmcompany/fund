@@ -133,7 +133,9 @@ pub enum NoIndustryLoading {
         "{observations} observations shared a period with a peer, fewer than {SHARED_OBSERVATIONS}"
     )]
     TooFewShared { observations: usize },
-    #[error("the peers' residuals did not vary over the {observations} shared observations")]
+    #[error(
+        "the peers' residuals carried at most a rounding unit of their returns' variance over the {observations} shared observations"
+    )]
     FlatPeers { observations: usize },
 }
 
@@ -541,32 +543,38 @@ impl CovarianceModel {
                     .collect()
             })
             .collect();
-        let mut sums: BTreeMap<(Industry, usize), (f64, usize)> = BTreeMap::new();
+        // Each industry's residual and return sums in each period, and the names that traded in it.
+        let mut sums: BTreeMap<(Industry, usize), (f64, f64, usize)> = BTreeMap::new();
         let mut members: BTreeMap<Industry, usize> = BTreeMap::new();
         for (name, residual) in series.values().zip(&residuals) {
             let Some(industry) = name.industry else {
                 continue;
             };
             *members.entry(industry).or_default() += 1;
-            for (index, value) in residual {
+            for ((index, value), (_, raw, _)) in residual.iter().zip(&name.points) {
                 let entry = sums.entry((industry, *index)).or_default();
                 entry.0 += value;
-                entry.1 += 1;
+                entry.1 += raw;
+                entry.2 += 1;
             }
         }
         // An industry's factor is measured only in a period one of its names traded.
         let factor = |industry: Industry, index: usize| -> Option<f64> {
             sums.get(&(industry, index))
-                .map(|(sum, count)| sum / *count as f64)
+                .map(|(sum, _, count)| sum / *count as f64)
         };
-        // A name's loading is read against its industry's other names, so its own residual never explains itself.
-        let others = |industry: Industry, index: usize, own: f64| -> Option<f64> {
-            sums.get(&(industry, index))
-                .and_then(|(sum, count)| match *count {
-                    0 | 1 => None,
-                    peers => Some((sum - own) / (peers - 1) as f64),
-                })
-        };
+        // The mean residual and mean return of a name's industry peers, so its own residual never explains its loading.
+        let others =
+            |industry: Industry, index: usize, own: f64, own_raw: f64| -> Option<(f64, f64)> {
+                sums.get(&(industry, index))
+                    .and_then(|(sum, raw_sum, count)| match *count {
+                        0 | 1 => None,
+                        peers => {
+                            let peers = (peers - 1) as f64;
+                            Some(((sum - own) / peers, (raw_sum - own_raw) / peers))
+                        }
+                    })
+            };
         let industry_estimates: Vec<Result<(f64, f64), NoIndustryLoading>> = series
             .values()
             .zip(&residuals)
@@ -577,24 +585,35 @@ impl CovarianceModel {
                 if members.get(&industry).is_none_or(|count| *count < 2) {
                     return Err(NoIndustryLoading::Alone);
                 }
-                let shared: Vec<(f64, f64)> = residual
+                let shared: Vec<(f64, f64, f64)> = residual
                     .iter()
-                    .filter_map(|(index, value)| {
-                        others(industry, *index, *value).map(|peer| (*value, peer))
+                    .zip(&name.points)
+                    .filter_map(|((index, value), (_, raw, _))| {
+                        others(industry, *index, *value, *raw)
+                            .map(|(peer, peer_raw)| (*value, peer, peer_raw))
                     })
                     .collect();
                 let observations = shared.len();
                 if observations < SHARED_OBSERVATIONS {
                     return Err(NoIndustryLoading::TooFewShared { observations });
                 }
-                let spread: f64 = shared.iter().map(|(_, peer)| peer * peer).sum();
-                if spread == 0.0 {
+                let spread: f64 = shared.iter().map(|(_, peer, _)| peer * peer).sum();
+                let peer_variance: f64 = shared
+                    .iter()
+                    .map(|(_, _, peer_raw)| peer_raw * peer_raw)
+                    .sum();
+                // Flat when the market leaves the peers no more than a rounding unit of their returns' variance.
+                if spread <= f64::EPSILON * peer_variance {
                     return Err(NoIndustryLoading::FlatPeers { observations });
                 }
-                let loading = shared.iter().map(|(value, peer)| value * peer).sum::<f64>() / spread;
+                let loading = shared
+                    .iter()
+                    .map(|(value, peer, _)| value * peer)
+                    .sum::<f64>()
+                    / spread;
                 let squared_error = shared
                     .iter()
-                    .map(|(value, peer)| (value - loading * peer).powi(2))
+                    .map(|(value, peer, _)| (value - loading * peer).powi(2))
                     .sum::<f64>()
                     / (observations - 3) as f64;
                 Ok((loading, squared_error / spread))
@@ -1721,6 +1740,54 @@ mod tests {
         assert!(loading.industry_loading().is_ok());
         let freedom = 2.0 * loading.residual().powi(2) / loading.error().residual.powi(2);
         assert!((freedom - 1.0).abs() < 0.01, "{freedom}");
+    }
+
+    /// A peer whose residual after the market is a rounding unit of its returns' variance is flat, so the name loaded
+    /// on it is fitted against the market alone rather than on a loading of millions that the shrinkage spreads.
+    #[test]
+    fn test_a_peer_nearly_collinear_with_the_market_is_flat() {
+        let names = [
+            ("AAA", 0.5, 4.547_734_964_883_612e-12),
+            ("BBB", 0.677_769_611_680_136_8, 9.709_893_731_416_66e-7),
+        ];
+        let periods: Vec<Period> = (0..4_u64)
+            .map(|index| {
+                let market = 0.01 * wobble(1, index);
+                let returns: Vec<(&str, f64)> = names
+                    .iter()
+                    .zip(2_u64..)
+                    .map(|((raw, beta, noise), seed)| {
+                        (*raw, beta * market + noise * wobble(seed, index))
+                    })
+                    .collect();
+                period(index as i64, market, &returns)
+            })
+            .collect();
+        let industries = BTreeMap::from([
+            (symbol("AAA"), Industry::Energy),
+            (symbol("BBB"), Industry::Energy),
+        ]);
+        let model = CovarianceModel::fit(&periods, placed(&industries), at(100)).unwrap();
+        assert_eq!(
+            model.loading(&symbol("BBB")).unwrap().industry_loading(),
+            Err(NoIndustryLoading::FlatPeers { observations: 4 })
+        );
+        assert!(
+            model
+                .loading(&symbol("AAA"))
+                .unwrap()
+                .industry_loading()
+                .is_ok()
+        );
+        assert!(model.explained() > 0.99, "{}", model.explained());
+        assert_eq!(
+            model
+                .priced(&[symbol("AAA"), symbol("BBB")])
+                .unwrap()
+                .symbols()
+                .len(),
+            2
+        );
     }
 
     /// Two names whose cross term sums to 112,485,328.49999999 squared millionths in one order and 112,485,328.5 in the
