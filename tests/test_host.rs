@@ -1468,7 +1468,9 @@ fn test_a_box_under_the_disk_floor_refuses_before_the_push() {
     std::fs::write(home.join("working-tree/kept"), "earlier").unwrap();
     let push = researcher(&home, &["push"]);
     let kept = std::fs::read_to_string(home.join("working-tree/kept"));
-    let entries = std::fs::read_dir(home.join("working-tree")).unwrap().count();
+    let entries = std::fs::read_dir(home.join("working-tree"))
+        .unwrap()
+        .count();
     std::fs::remove_dir_all(&home).unwrap();
     assert_eq!(push.status.code(), Some(1));
     assert_eq!(
