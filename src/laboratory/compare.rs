@@ -479,9 +479,20 @@ pub enum CompareTradesError {
     Notes(std::io::Error),
 }
 
-/// Whether a trade comparison writes its booked ledgers into the study's notes, which run to gigabytes an arm, so a
-/// sweep can journal every comparison while keeping the ledgers of only the reads an audit will open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether a trade comparison writes its booked ledgers into the study's notes. The choice is journaled as the
+/// comparison's `ledgers` setting, so a journal without ledger files says whether they were withheld.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
 pub enum Ledgers {
     Written,
     Unwritten,
@@ -595,6 +606,7 @@ pub fn compare_trades(
             ),
             (INDEX.to_string(), benchmark.symbol.as_str().to_string()),
             ("borrow".to_string(), borrows.flag()),
+            ("ledgers".to_string(), ledgers.to_string()),
         ]
         .into_iter()
         .chain(
@@ -2068,6 +2080,7 @@ pub(crate) mod tests {
             "TimeDelta { secs: 600, nanos: 0 }"
         );
         assert_eq!(settings["index"], "SPY");
+        assert_eq!(settings["ledgers"], "written");
         assert_eq!(settings["read_delay_milliseconds"], "1000");
         assert_eq!(settings["opening_settle_minutes"], "15");
         assert_eq!(settings["flat_before_close_minutes"], "10");
@@ -2124,7 +2137,19 @@ pub(crate) mod tests {
         assert_eq!(ran.fingerprints(), [dataset.fingerprint().unwrap().clone()]);
     }
 
-    /// An unwritten comparison journals its experiment and writes no ledger, so the next written one is numbered first.
+    /// Each ledgers choice journals under its own name and reads back from it.
+    #[test]
+    fn test_a_ledgers_choice_round_trips_through_its_name() {
+        let names: Vec<String> = Ledgers::iter().map(|ledgers| ledgers.to_string()).collect();
+        assert_eq!(names, ["written", "unwritten"]);
+        for ledgers in Ledgers::iter() {
+            assert_eq!(ledgers.to_string().parse::<Ledgers>(), Ok(ledgers));
+            assert_eq!(<&str>::from(ledgers), ledgers.to_string());
+        }
+    }
+
+    /// An unwritten comparison journals its experiment with the ledgers withheld and writes no ledger, so the next
+    /// written one is numbered first.
     #[test]
     fn test_an_unwritten_comparison_journals_without_ledgers() {
         let (mut study, directory) = study();
@@ -2170,12 +2195,19 @@ pub(crate) mod tests {
             written
         };
         let unwritten = ledgers_after(&mut study, Ledgers::Unwritten);
-        let journaled_unwritten = experiments(&directory).len();
+        let journaled_unwritten = experiments(&directory);
+        let withheld = journaled_unwritten[0]
+            .parameters()
+            .settings()
+            .iter()
+            .find(|(name, _)| name.as_str() == "ledgers")
+            .map(|(_, value)| value.clone());
         let written = ledgers_after(&mut study, Ledgers::Written);
         let journaled_written = experiments(&directory).len();
         std::fs::remove_dir_all(&directory).unwrap();
         assert_eq!(unwritten, Vec::<String>::new());
-        assert_eq!(journaled_unwritten, 1);
+        assert_eq!(journaled_unwritten.len(), 1);
+        assert_eq!(withheld.as_deref(), Some("unwritten"));
         assert_eq!(
             written,
             [

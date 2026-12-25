@@ -16,11 +16,12 @@ crash_loop_seconds="${FUND_CRASH_LOOP_SECONDS:-$default_crash_loop_seconds}"
 default_maximum_iterations=20
 maximum_iterations_limit=100
 maximum_iterations="${FUND_MAXIMUM_ITERATIONS:-$default_maximum_iterations}"
+kib_per_gib=$((1024 * 1024))
 disk_floor_gib=10
-disk_floor_kib=$((disk_floor_gib * 1024 * 1024))
+disk_floor_kib=$((disk_floor_gib * kib_per_gib))
 disk_poll_seconds=10
 journal_warning_gib=50
-journal_warning_kib=$((journal_warning_gib * 1024 * 1024))
+journal_warning_kib=$((journal_warning_gib * kib_per_gib))
 
 usage() {
   cat <<EOF
@@ -28,7 +29,7 @@ Usage: researcher <command>
   start                               hold the box with fund-hold, start it for at most 12 hours, wait for SSH
   push                                copy this working tree's files to ~/working-tree on the box
   run <study> [arguments]             push, then run it on the box with its output here
-                                      (run and detach refuse a box under ${disk_floor_gib} GiB free and warn when studies/journal passes ${journal_warning_gib} GiB; a detached study whose box falls under ${disk_floor_gib} GiB is stopped)
+                                      (push, run and detach refuse a box under ${disk_floor_gib} GiB free and warn when studies/journal passes ${journal_warning_gib} GiB; a detached study whose box falls under ${disk_floor_gib} GiB is stopped)
   detach <study> [arguments]          push, build once, then run in the background, resuming on exit 75 or signals (>= 128) until exit 0, then power off
                                       (${backstop_hours}-hour backstop and ${iteration_timeout_minutes}-minute timeout per iteration; crash-loop stop after ${crash_loop_limit} consecutive runs under ${default_crash_loop_minutes} minutes [FUND_CRASH_LOOP_SECONDS]; ${default_maximum_iterations}-iteration cap [FUND_MAXIMUM_ITERATIONS])
   detach <hours> <study> [arguments]  push, then run it once in the background, killed after <hours>, then power off
@@ -144,8 +145,24 @@ upload="$(date +%s)-$$-$RANDOM"
 owned="$claim && if [ \"\$(cat ~/working-tree/.upload 2>/dev/null)\" != $(quoted "$upload")]; then
   echo 'Error: another push replaced this upload before it could run' >&2; exit 1; fi"
 
+# The box's `free_kib`, which prints the KiB free on the disk holding its home.
+# shellcheck disable=SC2016 # expanded on the box
+free_kib_function='free_kib() { df -Pk "$HOME" | awk '\''NR == 2 {print $4}'\''; }'
+
+# Refuses on a box under the disk floor, draining the upload on its input so the laptop's `tar` ends cleanly, and warns
+# when the journal has grown past the warning size, since nothing on the box expires it.
+# shellcheck disable=SC2016 # expanded on the box
+room="$free_kib_function"' &&
+  free=$(free_kib) && journal=$(du -skc ~/working-tree/studies/journal ~/working-tree/journal 2>/dev/null | awk '\''$2 == "total" {print $1}'\'') &&
+  if ! [ "$free" -ge 0 ] 2>/dev/null; then echo "Error: the box'\''s free space read as \"$free\", not a number of KiB" >&2; cat > /dev/null; exit 1; fi &&
+  if [ "$free" -lt '"$disk_floor_kib"' ]; then
+    echo "Error: the box has $((free / '"$kib_per_gib"')) GiB free, under the '"$disk_floor_gib"' GiB a run needs" >&2; cat > /dev/null; exit 1; fi &&
+  if [ "${journal:-0}" -ge '"$journal_warning_kib"' ]; then
+    echo "Warning: the box'\''s study journal holds $((journal / '"$kib_per_gib"')) GiB, which nothing expires" >&2; fi'
+
 # Tracked and untracked files that git does not ignore, plus the gitignored studies and jobs the box runs; the box keeps
-# its build and `studies/journal/`, into which a root `journal/` moves unless both exist, when neither is removed.
+# its build and `studies/journal/`, into which a root `journal/` moves unless both exist, when neither is removed; the
+# `room` check heads the same remote command, so a box under the floor refuses before any file is replaced.
 push() {
   local commit
   commit="$(git rev-parse HEAD)"
@@ -157,7 +174,7 @@ push() {
   } | while IFS= read -r -d '' file; do
     if [[ -f "$file" ]]; then printf '%s\0' "$file"; fi
   done | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -czf - |
-    connect "$claim && mkdir -p ~/working-tree && cd ~/working-tree &&
+    connect "$claim && $room && mkdir -p ~/working-tree && cd ~/working-tree &&
       { [ ! -d journal ] || [ -e studies/journal ] || { mkdir -p studies && mv journal studies/journal; }; } &&
       find . -mindepth 1 -maxdepth 1 ! -name target ! -name '.devenv*' ! -name journal ! -name studies -exec rm -rf {} + &&
       mkdir -p studies && find studies -mindepth 1 -maxdepth 1 ! -name journal -exec rm -rf {} + &&
@@ -165,25 +182,14 @@ push() {
   echo "Pushed $commit to $instance"
 }
 
-# Refuses a push to a box under the disk floor and warns when the journal, whose walk caches nothing expires, has grown
-# past the warning size.
-room() {
-  # shellcheck disable=SC2016 # expanded on the box
-  connect 'free=$(df -Pk ~ | awk '\''NR == 2 {print $4}'\'') && journal=$(du -sk ~/working-tree/studies/journal 2>/dev/null | cut -f1) &&
-    if ! [ "$free" -ge 0 ] 2>/dev/null; then echo "Error: the box'\''s free space read as \"$free\", not a number of KiB" >&2; exit 1; fi &&
-    if [ "$free" -lt '"$disk_floor_kib"' ]; then
-      echo "Error: the box has $((free / 1048576)) GiB free, under the '"$disk_floor_gib"' GiB a run needs; clear ~/working-tree/studies/journal first" >&2; exit 1; fi &&
-    if [ "${journal:-0}" -ge '"$journal_warning_kib"' ]; then
-      echo "Warning: ~/working-tree/studies/journal holds $((journal / 1048576)) GiB, which nothing expires" >&2; fi'
-}
-
-# The box's `guard`, which stops the run `$1` with SIGTERM once free space falls under the floor and marks `$2`, so a
-# full disk ends the study while the box still answers SSH and SSM and can ship its log.
-guard_function="disk_floor_kib=$disk_floor_kib disk_poll_seconds=$disk_poll_seconds
+# The box's `guard`, which stops the run `$1` with SIGTERM once free space falls under the floor and marks `$2`.
+guard_function="$free_kib_function
+disk_floor_kib=$disk_floor_kib disk_poll_seconds=$disk_poll_seconds
 $(cat <<'GUARD'
 guard() {
   while kill -0 "$1" 2>/dev/null; do
-    if [ "$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')" -lt "$disk_floor_kib" ]; then
+    if [ "$(free_kib)" -lt "$disk_floor_kib" ]; then
+      # Written to the disk it guards, so a disk already full by this poll leaves the stop unmarked.
       : > "$2"
       kill -TERM "$1"
       return
@@ -194,12 +200,12 @@ guard() {
 GUARD
 )"
 
-# The command that runs `$1`, which starts with `timeout` so the signal reaches its whole process group, under the box's
-# `guard` marking `$2`, ending with the run's status.
+# The command that runs `$2` under a `timeout` of `$1`, which signals its whole process group, with the box's `guard`
+# marking `$3`, ending with the run's status.
 guarded() {
-  echo "rm -f $2; $1 & run_pid=\$!; guard \"\$run_pid\" $2 >/dev/null 2>&1 & guard_pid=\$!
+  echo "rm -f $3; timeout --kill-after=60 $1 bash -c $(quoted "$2") & run_pid=\$!; guard \"\$run_pid\" $3 >/dev/null 2>&1 & guard_pid=\$!
     wait \"\$run_pid\"; run_status=\$?; kill \"\$guard_pid\" 2>/dev/null
-    if [ -e $2 ]; then echo 'Stopped: free space fell under $disk_floor_gib GiB'; fi; exit \"\$run_status\""
+    if [ -e $3 ]; then echo 'Stopped: free space fell under $disk_floor_gib GiB'; fi; exit \"\$run_status\""
 }
 
 # The command that builds and runs the study `$1` with the arguments after it.
@@ -269,18 +275,16 @@ case "$command" in
     ;;
   push) push ;;
   run)
-    room
     push
     connect -t "$owned && bash -c $(quoted "$(remote "Running the study $1" "$(logged "$1" "$(program "$@")")")")"
     ;;
   detach)
-    room
     push
     disk_low="\"\$HOME/runs/$study.disk-low\""
     if [[ -n "$hours" ]]; then
       shutdown_minutes=$((hours * 60 + backstop_margin_minutes))
       detach_body="$guard_function
-$(logged "$study" "$(guarded "timeout --kill-after=60 ${hours}h bash -c $(quoted "$(program "$@")")" "$disk_low")")"
+$(logged "$study" "$(guarded "${hours}h" "$(program "$@")" "$disk_low")")"
       detach_redirect=">"
       detach_started="Started $study for at most $hours h, then power-off; follow it with: researcher log $study"
     else
@@ -312,8 +316,14 @@ monotonic_seconds() {
     printf '%s\n' "\$SECONDS"
   fi
 }
-{ $build_command; } 2>&1 | tee -a "\$log_directory/\$study-\$(TZ=America/New_York date +%F).log"
+{ $(guarded "${iteration_timeout_minutes}m" "$build_command" "$disk_low"); } 2>&1 | tee -a "\$log_directory/\$study-\$(TZ=America/New_York date +%F).log"
 build_status="\${PIPESTATUS[0]}"
+if [ -e $disk_low ]; then
+  note "Build stopped by the disk guard (exit \$build_status)"
+  note "Stopping: free space fell under $disk_floor_gib GiB; powering off"
+  ship
+  exit "\$build_status"
+fi
 if [ "\$build_status" -ne 0 ]; then
   note "Stopping: build failed with exit \$build_status; powering off"
   ship
@@ -330,7 +340,7 @@ while true; do
   started="\$(monotonic_seconds)"
   note "Iteration \$iteration starting"
   session_log="\$log_directory/\$study-\$(TZ=America/New_York date +%F).log"
-  { $(guarded "timeout --kill-after=60 ${iteration_timeout_minutes}m bash -c $(quoted "$run_command")" "$disk_low"); } 2>&1 | tee -a "\$session_log"
+  { $(guarded "${iteration_timeout_minutes}m" "$run_command" "$disk_low"); } 2>&1 | tee -a "\$session_log"
   status="\${PIPESTATUS[0]}"
   elapsed=\$((\$(monotonic_seconds) - started))
   if [ -e $disk_low ]; then

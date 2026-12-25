@@ -378,7 +378,8 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
 /// unpacks into `working-tree`; `devenv`, `secretspec`, `cargo`, `sudo` and `flock` are stubs, and `cargo`, a blank
 /// line ending each call, and `sudo` record their arguments; `sudo` fails unless `sudo_succeeds` exists, the ship fails
 /// while `ship_fails` exists, and `ssh` rewrites `.upload` before any but a push while `replace` exists; `df` reports
-/// the KiB in `free_kib` free (ample without it) and `du` the KiB in `journal_kib` (none without it).
+/// the KiB in `free_kib` free (ample without it), `du` totals the KiB each existing directory argument holds in its
+/// `kib` file and prints nothing when none exists, and `cargo build` fills the disk and hangs while `build_fills` exists.
 fn researcher_home() -> PathBuf {
     let directory = std::env::temp_dir().join(format!("researcher-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -397,7 +398,7 @@ fn researcher_home() -> PathBuf {
         ),
         (
             "du",
-            "#!/usr/bin/env bash\nprintf '%s\\t%s\\n' \"$(cat \"$HOME/journal_kib\" 2>/dev/null || echo 0)\" \"${@: -1}\"\n",
+            "#!/usr/bin/env bash\ntotal=0 found=\nfor path in \"$@\"; do\n  [[ -d \"$path\" ]] || continue\n  found=yes total=$((total + $(cat \"$path/kib\" 2>/dev/null || echo 0)))\ndone\n[[ -z \"$found\" ]] || printf '%s\\ttotal\\n' \"$total\"\n",
         ),
         (
             "ssh-keygen",
@@ -421,7 +422,7 @@ fn researcher_home() -> PathBuf {
         ),
         (
             ".nix-profile/bin/cargo",
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" '' >> \"$HOME/cargo\"\nif [[ -e \"$HOME/build_fails\" && \"$1\" == build ]]; then echo 'compile error' >&2; exit 101; fi\n[[ ! -e \"$HOME/ship_fails\" || \"$*\" != *ship_study_log* ]]\n",
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" '' >> \"$HOME/cargo\"\nif [[ -e \"$HOME/build_fails\" && \"$1\" == build ]]; then echo 'compile error' >&2; exit 101; fi\nif [[ -e \"$HOME/build_fills\" && \"$1\" == build ]]; then echo 1048576 > \"$HOME/free_kib\"; sleep 60; fi\n[[ ! -e \"$HOME/ship_fails\" || \"$*\" != *ship_study_log* ]]\n",
         ),
     ] {
         let path = directory.join(name);
@@ -1285,12 +1286,13 @@ fn test_a_resuming_detached_study_fails_fast_on_non_resumable_exits_build_errors
         ]
     );
 
-    // Per-iteration timeout (exit 124) is terminal, ships the output and stop reason, and passes 4310m to `timeout`.
+    // Per-iteration timeout (exit 124) is terminal, ships the output and stop reason, and passes 4310m to `timeout`
+    // for the build and the run.
     let timeout_home = detached_home();
     let timeout_stub = timeout_home.join("timeout");
     std::fs::write(
         &timeout_stub,
-        "#!/usr/bin/env bash\nprintf '%s\\n' \"$1\" \"$2\" > \"$HOME/timeout_arguments\"\necho 'hung study output'\nexit 124\n",
+        "#!/usr/bin/env bash\nif [[ \"$5\" == 'cargo build '* ]]; then printf '%s\\n' \"$1\" \"$2\" > \"$HOME/build_timeout_arguments\"; shift 2; exec \"$@\"; fi\nprintf '%s\\n' \"$1\" \"$2\" > \"$HOME/timeout_arguments\"\necho 'hung study output'\nexit 124\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&timeout_stub).unwrap().permissions();
@@ -1303,6 +1305,8 @@ fn test_a_resuming_detached_study_fails_fast_on_non_resumable_exits_build_errors
     let timeout_powered_off = wait_for_poweroff(&timeout_home);
     let timeout_session = SessionDate::at(chrono::Utc::now());
     let timeout_arguments = std::fs::read_to_string(timeout_home.join("timeout_arguments"));
+    let build_timeout_arguments =
+        std::fs::read_to_string(timeout_home.join("build_timeout_arguments"));
     let timeout_log = std::fs::read_to_string(timeout_home.join(format!("runs/{timeout_job}.log")));
     let timeout_shipped = std::fs::read_to_string(timeout_home.join("logs").join(log_file_name(
         &Service::new(&timeout_job).unwrap(),
@@ -1314,6 +1318,10 @@ fn test_a_resuming_detached_study_fails_fast_on_non_resumable_exits_build_errors
     assert!(timeout_powered_off, "timeout never powered off");
     assert_eq!(
         timeout_arguments.unwrap().lines().collect::<Vec<_>>(),
+        ["--kill-after=60", "4310m"]
+    );
+    assert_eq!(
+        build_timeout_arguments.unwrap().lines().collect::<Vec<_>>(),
         ["--kill-after=60", "4310m"]
     );
     assert_eq!(
@@ -1416,8 +1424,8 @@ fn test_a_detach_refuses_an_unwritable_run_log_before_arming_shutdown() {
     }
 }
 
-/// A box under the 10 GiB floor or with its free space unread refuses `run` and either `detach` before the push, and one
-/// just at it is let through.
+/// A box under the 10 GiB floor or with its free space unread refuses `run`, either `detach` and a plain `push` before
+/// any file of the working tree is replaced or a shutdown armed, and one just at it is let through.
 #[test]
 fn test_a_box_under_the_disk_floor_refuses_before_the_push() {
     let _pushing = PUSHING
@@ -1437,7 +1445,7 @@ fn test_a_box_under_the_disk_floor_refuses_before_the_push() {
         assert_eq!(refused.status.code(), Some(1), "{arguments:?}");
         assert_eq!(
             String::from_utf8_lossy(&refused.stderr),
-            "Error: the box has 9 GiB free, under the 10 GiB a run needs; clear ~/working-tree/studies/journal first\n",
+            "Error: the box has 9 GiB free, under the 10 GiB a run needs\n",
             "{arguments:?}"
         );
         assert!(!pushed, "pushed despite the floor: {arguments:?}");
@@ -1454,6 +1462,21 @@ fn test_a_box_under_the_disk_floor_refuses_before_the_push() {
         "Error: the box's free space read as \"unknown\", not a number of KiB\n"
     );
     assert!(!pushed, "pushed with the free space unread");
+    let home = detached_home();
+    std::fs::write(home.join("free_kib"), "10485759").unwrap();
+    std::fs::create_dir_all(home.join("working-tree")).unwrap();
+    std::fs::write(home.join("working-tree/kept"), "earlier").unwrap();
+    let push = researcher(&home, &["push"]);
+    let kept = std::fs::read_to_string(home.join("working-tree/kept"));
+    let entries = std::fs::read_dir(home.join("working-tree")).unwrap().count();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(push.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&push.stderr),
+        "Error: the box has 9 GiB free, under the 10 GiB a run needs\n"
+    );
+    assert_eq!(kept.ok().as_deref(), Some("earlier"));
+    assert_eq!(entries, 1, "a refused push unpacked into the working tree");
     let home = detached_home();
     std::fs::write(home.join("free_kib"), "10485760").unwrap();
     let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
@@ -1472,7 +1495,8 @@ fn test_a_box_under_the_disk_floor_refuses_before_the_push() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("ran\n"));
 }
 
-/// A journal at the 50 GiB warning size is reported and still runs; one just under it says nothing.
+/// A journal at the 50 GiB warning size, in `studies/journal` or split with a root `journal` a push has yet to move, is
+/// reported and still runs; one just under it, or no journal at all, says nothing.
 #[test]
 fn test_a_large_journal_is_warned_of_and_still_runs() {
     let _pushing = PUSHING
@@ -1482,33 +1506,45 @@ fn test_a_large_journal_is_warned_of_and_still_runs() {
     let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
     std::fs::create_dir_all(&jobs).unwrap();
     std::fs::write(jobs.join(format!("{job}.sh")), "echo ran\n").unwrap();
+    let cases: [(&[(&str, &str)], bool); 4] = [
+        (&[("studies/journal", "52428800")], true),
+        (&[("studies/journal", "52428799")], false),
+        (
+            &[("studies/journal", "26214400"), ("journal", "26214400")],
+            true,
+        ),
+        (&[], false),
+    ];
     let mut outputs = Vec::new();
-    for journal_kib in ["52428800", "52428799"] {
+    for (journals, _) in cases {
         let home = detached_home();
-        std::fs::write(home.join("journal_kib"), journal_kib).unwrap();
+        for (journal, kib) in journals {
+            let directory = home.join("working-tree").join(journal);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("kib"), kib).unwrap();
+        }
         outputs.push(researcher(&home, &["run", job.as_str()]));
         std::fs::remove_dir_all(&home).unwrap();
     }
     std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
-    let warning = "Warning: ~/working-tree/studies/journal holds 50 GiB, which nothing expires\n";
-    assert_eq!(outputs.len(), 2);
-    assert_eq!(outputs[0].status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&outputs[0].stdout).contains("ran\n"));
-    assert!(
-        String::from_utf8_lossy(&outputs[0].stderr).contains(warning),
-        "{}",
-        String::from_utf8_lossy(&outputs[0].stderr)
-    );
-    assert_eq!(outputs[1].status.code(), Some(0));
-    assert!(
-        !String::from_utf8_lossy(&outputs[1].stderr).contains("Warning"),
-        "{}",
-        String::from_utf8_lossy(&outputs[1].stderr)
-    );
+    assert_eq!(outputs.len(), 4);
+    for ((journals, warned), output) in cases.iter().zip(&outputs) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{journals:?}: {stderr}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("ran\n"),
+            "{journals:?}"
+        );
+        let expected = match warned {
+            true => "Warning: the box's study journal holds 50 GiB, which nothing expires\n",
+            false => "",
+        };
+        assert_eq!(stderr, expected, "{journals:?}");
+    }
 }
 
-/// A study whose box falls under the floor while it runs is stopped by the guard and powered off, never resumed, under
-/// either detach.
+/// A study whose box falls under the floor while it runs is sent SIGTERM by the guard and powered off, never resumed,
+/// under either detach, and one that exits 0 on that SIGTERM still reads as stopped rather than completed.
 #[test]
 fn test_a_study_that_fills_the_disk_is_stopped_and_not_resumed() {
     let _pushing = PUSHING
@@ -1522,7 +1558,7 @@ fn test_a_study_that_fills_the_disk_is_stopped_and_not_resumed() {
         let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
         std::fs::write(
             jobs.join(format!("{job}.sh")),
-            "echo started >> \"$HOME/count\"\necho 1048576 > \"$HOME/free_kib\"\nsleep 60\necho 'ran to the end'\n",
+            "trap 'echo TERM >> \"$HOME/trapped\"; exit 0' TERM\necho started >> \"$HOME/count\"\necho 1048576 > \"$HOME/free_kib\"\nsleep 60 &\nwait\necho 'ran to the end'\n",
         )
         .unwrap();
         let arguments: &[&str] = if bounded {
@@ -1534,6 +1570,7 @@ fn test_a_study_that_fills_the_disk_is_stopped_and_not_resumed() {
         std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
         let powered_off = wait_for_poweroff(&home);
         let count = std::fs::read_to_string(home.join("count"));
+        let trapped = std::fs::read_to_string(home.join("trapped"));
         let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
         std::fs::remove_dir_all(&home).unwrap();
         assert_eq!(
@@ -1547,6 +1584,7 @@ fn test_a_study_that_fills_the_disk_is_stopped_and_not_resumed() {
             "bounded {bounded}: never powered off: {detached:?}"
         );
         assert_eq!(count.unwrap(), "started\n", "bounded {bounded}: resumed");
+        assert_eq!(trapped.unwrap(), "TERM\n", "bounded {bounded}");
         let detached = detached.unwrap();
         assert!(!detached.contains("ran to the end"), "{detached}");
         assert!(
@@ -1558,7 +1596,102 @@ fn test_a_study_that_fills_the_disk_is_stopped_and_not_resumed() {
             !bounded,
             "bounded {bounded}: {detached}"
         );
+        // Only the resuming mode runs the job itself, so only there does the job's exit 0 reach the loop.
+        assert_eq!(
+            detached.contains("Iteration 1 stopped by the disk guard (exit 0) after "),
+            !bounded,
+            "bounded {bounded}: {detached}"
+        );
+        assert!(!detached.contains("completed cleanly"), "{detached}");
     }
+}
+
+/// A resuming detach whose build fills the disk is stopped by the guard before any iteration and powered off.
+#[test]
+fn test_a_build_that_fills_the_disk_is_stopped_before_the_study_runs() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let home = detached_home();
+    std::fs::create_dir_all(home.join("runs")).unwrap();
+    std::fs::write(home.join("build_fills"), "").unwrap();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(
+        jobs.join(format!("{job}.sh")),
+        "echo started >> \"$HOME/count\"\n",
+    )
+    .unwrap();
+    let output = researcher(&home, &["detach", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let powered_off = wait_for_poweroff(&home);
+    let started = home.join("count").exists();
+    let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(powered_off, "never powered off: {detached:?}");
+    assert!(!started, "the study ran after its build was stopped");
+    let detached = detached.unwrap();
+    assert_ordered_lines(
+        &detached,
+        &[
+            &["Stopped: free space fell under 10 GiB"],
+            &["Build stopped by the disk guard (exit 143)"],
+            &["Stopping: free space fell under 10 GiB; powering off"],
+        ],
+    );
+    assert!(!detached.contains("Iteration 1 starting"), "{detached}");
+}
+
+/// A marker left by an earlier stop is cleared when the next run of that study starts, so a resumable exit resumes and a
+/// clean one completes rather than reading as stopped by the disk guard.
+#[test]
+fn test_a_stale_disk_marker_neither_stops_nor_reports_the_next_run() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let home = detached_home();
+    std::fs::create_dir_all(home.join("runs")).unwrap();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(home.join(format!("runs/{job}.disk-low")), "").unwrap();
+    std::fs::write(
+        jobs.join(format!("{job}.sh")),
+        "echo started >> \"$HOME/count\"\n[[ \"$(wc -l < \"$HOME/count\")\" -ge 2 ]] || exit 75\n",
+    )
+    .unwrap();
+    let output = researcher(&home, &["detach", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let powered_off = wait_for_poweroff(&home);
+    let count = std::fs::read_to_string(home.join("count"));
+    let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(powered_off, "never powered off: {detached:?}");
+    assert_eq!(count.unwrap(), "started\nstarted\n");
+    let detached = detached.unwrap();
+    assert_ordered_lines(
+        &detached,
+        &[
+            &["Iteration 1 exited 75 after "],
+            &["Iteration 2 exited 0 after "],
+            &["Study completed cleanly; powering off"],
+        ],
+    );
+    assert!(!detached.contains("Stopped"), "{detached}");
+    assert!(!detached.contains("disk guard"), "{detached}");
 }
 
 /// If the initial backstop fails, `detach` refuses before launching; if re-arming fails before a retry, the loop
