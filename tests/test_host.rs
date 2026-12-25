@@ -377,7 +377,8 @@ fn test_a_researcher_command_is_refused_before_any_aws_call() {
 /// A temporary home for `researcher`, where `ssh` runs its command with the upload on its input, so a push really
 /// unpacks into `working-tree`; `devenv`, `secretspec`, `cargo`, `sudo` and `flock` are stubs, and `cargo`, a blank
 /// line ending each call, and `sudo` record their arguments; `sudo` fails unless `sudo_succeeds` exists, the ship fails
-/// while `ship_fails` exists, and `ssh` rewrites `.upload` before any but a push while `replace` exists.
+/// while `ship_fails` exists, and `ssh` rewrites `.upload` before any but a push while `replace` exists; `df` reports
+/// the KiB in `free_kib` free (ample without it) and `du` the KiB in `journal_kib` (none without it).
 fn researcher_home() -> PathBuf {
     let directory = std::env::temp_dir().join(format!("researcher-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -389,6 +390,14 @@ fn researcher_home() -> PathBuf {
         (
             "ssh",
             "#!/usr/bin/env bash\ncd \"$HOME\"\nif [[ -e replace && \"${@: -1}\" != *\"> .upload\"* ]]; then echo other > working-tree/.upload; fi\nexec bash -c \"${@: -1}\"\n",
+        ),
+        (
+            "df",
+            "#!/usr/bin/env bash\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nstub 0 0 %s 0%% /\\n' \"$(cat \"$HOME/free_kib\" 2>/dev/null || echo 999999999)\"\n",
+        ),
+        (
+            "du",
+            "#!/usr/bin/env bash\nprintf '%s\\t%s\\n' \"$(cat \"$HOME/journal_kib\" 2>/dev/null || echo 0)\" \"${@: -1}\"\n",
         ),
         (
             "ssh-keygen",
@@ -1403,6 +1412,151 @@ fn test_a_detach_refuses_an_unwritable_run_log_before_arming_shutdown() {
         assert!(
             !log_cargo,
             "study ran despite unwritable ~/runs/probe.log: {arguments:?}"
+        );
+    }
+}
+
+/// A box under the 10 GiB floor or with its free space unread refuses `run` and either `detach` before the push, and one
+/// just at it is let through.
+#[test]
+fn test_a_box_under_the_disk_floor_refuses_before_the_push() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for arguments in [
+        &["run", "probe"][..],
+        &["detach", "1", "probe"][..],
+        &["detach", "probe"][..],
+    ] {
+        let home = detached_home();
+        std::fs::write(home.join("free_kib"), "10485759").unwrap();
+        let refused = researcher(&home, arguments);
+        let pushed = home.join("working-tree").exists();
+        let sudo = home.join("sudo_history").exists();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr),
+            "Error: the box has 9 GiB free, under the 10 GiB a run needs; clear ~/working-tree/studies/journal first\n",
+            "{arguments:?}"
+        );
+        assert!(!pushed, "pushed despite the floor: {arguments:?}");
+        assert!(!sudo, "armed a shutdown despite the floor: {arguments:?}");
+    }
+    let home = detached_home();
+    std::fs::write(home.join("free_kib"), "unknown").unwrap();
+    let unread = researcher(&home, &["run", "probe"]);
+    let pushed = home.join("working-tree").exists();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(unread.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&unread.stderr),
+        "Error: the box's free space read as \"unknown\", not a number of KiB\n"
+    );
+    assert!(!pushed, "pushed with the free space unread");
+    let home = detached_home();
+    std::fs::write(home.join("free_kib"), "10485760").unwrap();
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(jobs.join(format!("{job}.sh")), "echo ran\n").unwrap();
+    let output = researcher(&home, &["run", job.as_str()]);
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ran\n"));
+}
+
+/// A journal at the 50 GiB warning size is reported and still runs; one just under it says nothing.
+#[test]
+fn test_a_large_journal_is_warned_of_and_still_runs() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(jobs.join(format!("{job}.sh")), "echo ran\n").unwrap();
+    let mut outputs = Vec::new();
+    for journal_kib in ["52428800", "52428799"] {
+        let home = detached_home();
+        std::fs::write(home.join("journal_kib"), journal_kib).unwrap();
+        outputs.push(researcher(&home, &["run", job.as_str()]));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+    let warning = "Warning: ~/working-tree/studies/journal holds 50 GiB, which nothing expires\n";
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&outputs[0].stdout).contains("ran\n"));
+    assert!(
+        String::from_utf8_lossy(&outputs[0].stderr).contains(warning),
+        "{}",
+        String::from_utf8_lossy(&outputs[0].stderr)
+    );
+    assert_eq!(outputs[1].status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&outputs[1].stderr).contains("Warning"),
+        "{}",
+        String::from_utf8_lossy(&outputs[1].stderr)
+    );
+}
+
+/// A study whose box falls under the floor while it runs is stopped by the guard and powered off, never resumed, under
+/// either detach.
+#[test]
+fn test_a_study_that_fills_the_disk_is_stopped_and_not_resumed() {
+    let _pushing = PUSHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let jobs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("studies/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    for bounded in [true, false] {
+        let home = detached_home();
+        std::fs::create_dir_all(home.join("runs")).unwrap();
+        let job = format!("probe_{}", uuid::Uuid::new_v4().simple());
+        std::fs::write(
+            jobs.join(format!("{job}.sh")),
+            "echo started >> \"$HOME/count\"\necho 1048576 > \"$HOME/free_kib\"\nsleep 60\necho 'ran to the end'\n",
+        )
+        .unwrap();
+        let arguments: &[&str] = if bounded {
+            &["detach", "1", job.as_str()]
+        } else {
+            &["detach", job.as_str()]
+        };
+        let output = researcher(&home, arguments);
+        std::fs::remove_file(jobs.join(format!("{job}.sh"))).unwrap();
+        let powered_off = wait_for_poweroff(&home);
+        let count = std::fs::read_to_string(home.join("count"));
+        let detached = std::fs::read_to_string(home.join(format!("runs/{job}.log")));
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            powered_off,
+            "bounded {bounded}: never powered off: {detached:?}"
+        );
+        assert_eq!(count.unwrap(), "started\n", "bounded {bounded}: resumed");
+        let detached = detached.unwrap();
+        assert!(!detached.contains("ran to the end"), "{detached}");
+        assert!(
+            detached.contains("Stopped: free space fell under 10 GiB\n"),
+            "bounded {bounded}: {detached}"
+        );
+        assert_eq!(
+            detached.contains("Stopping: free space fell under 10 GiB; powering off"),
+            !bounded,
+            "bounded {bounded}: {detached}"
         );
     }
 }

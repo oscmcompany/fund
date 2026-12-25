@@ -479,6 +479,14 @@ pub enum CompareTradesError {
     Notes(std::io::Error),
 }
 
+/// Whether a trade comparison writes its booked ledgers into the study's notes, which run to gigabytes an arm, so a
+/// sweep can journal every comparison while keeping the ledgers of only the reads an audit will open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ledgers {
+    Written,
+    Unwritten,
+}
+
 /// Writes each arm's ledger record at each bound into the study's notes, numbered by the comparisons already written,
 /// each file headed by the comparison's parameters, so an audit reads what the ledger booked rather than the proposals.
 fn write_ledgers(
@@ -544,9 +552,9 @@ fn trade_differences(
 
 /// Books both trade lists through the one account `terms` describes, so the arms differ only in their trades, and
 /// journals them as one experiment naming both arms, the borrow provenance and the terms, with the candidate set
-/// beside `benchmark` and its checks read in `family`. Both arms close every one of `sessions`, the study's own
-/// population, so a session neither arm traded still reads as a session of nothing and the paired difference reads on
-/// one series.
+/// beside `benchmark` and its checks read in `family`, writing the booked ledgers to the notes only when `ledgers`
+/// says so. Both arms close every one of `sessions`, the study's own population, so a session neither arm traded still
+/// reads as a session of nothing and the paired difference reads on one series.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one condition both arms share, named at the call so none is mistaken for another"
@@ -561,6 +569,7 @@ pub fn compare_trades(
     sessions: &BTreeSet<SessionDate>,
     benchmark: &Benchmark,
     family: Family,
+    ledgers: Ledgers,
 ) -> Result<TradeComparison, CompareTradesError> {
     if sessions.is_empty() {
         return Err(CompareTradesError::NoSessions);
@@ -729,17 +738,20 @@ pub fn compare_trades(
         .and_then(|outputs| outputs.coarsening(TRADE_DIFFERENCE, coarsening.clone()))
         .and_then(|outputs| outputs.index(index))
         .map_err(CompareTradesError::Experiment)?;
-    write_ledgers(
-        &study.notes(),
-        &parameters,
-        [
-            (ArmSide::Candidate, &candidate_booked),
-            (ArmSide::Baseline, &baseline_optimistic),
-            (ArmSide::Candidate, &candidate_optimistic),
-            (ArmSide::Baseline, &baseline_conservative),
-        ],
-    )
-    .map_err(CompareTradesError::Notes)?;
+    match ledgers {
+        Ledgers::Written => write_ledgers(
+            &study.notes(),
+            &parameters,
+            [
+                (ArmSide::Candidate, &candidate_booked),
+                (ArmSide::Baseline, &baseline_optimistic),
+                (ArmSide::Candidate, &candidate_optimistic),
+                (ArmSide::Baseline, &baseline_conservative),
+            ],
+        )
+        .map_err(CompareTradesError::Notes)?,
+        Ledgers::Unwritten => {}
+    }
     study
         .experiment(parameters, &[benchmark.dataset.lineage()], outputs)
         .map_err(CompareTradesError::Study)?;
@@ -2018,6 +2030,7 @@ pub(crate) mod tests {
                 question: Question::new("do the candidate's trades beat the baseline's").unwrap(),
                 size: FamilySize::new(NonZeroU32::new(2).unwrap()),
             },
+            Ledgers::Written,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -2111,6 +2124,70 @@ pub(crate) mod tests {
         assert_eq!(ran.fingerprints(), [dataset.fingerprint().unwrap().clone()]);
     }
 
+    /// An unwritten comparison journals its experiment and writes no ledger, so the next written one is numbered first.
+    #[test]
+    fn test_an_unwritten_comparison_journals_without_ledgers() {
+        let (mut study, directory) = study();
+        let closes: Vec<f64> = (0..3).map(|day| 100.0 + day as f64).collect();
+        let dataset = daily_dataset(study.run_id(), 0, &[("SPY", closes)]);
+        let risk_free = zero_rate(&sessions(&dataset));
+        let benchmark = Benchmark::new(
+            &dataset,
+            Symbol::new("SPY").unwrap(),
+            &calendar_between(0, 2),
+            &risk_free,
+        )
+        .unwrap();
+        let ledgers_after = |study: &mut Study, ledgers: Ledgers| {
+            compare_trades(
+                study,
+                trade_arm(
+                    "candidate_trades",
+                    vec![round_trip("AAA", 90.0, 50.51, 0, 0)],
+                ),
+                trade_arm(
+                    "baseline_trades",
+                    vec![round_trip("BBB", 10.0, 50.51, 0, 10)],
+                ),
+                &terms(),
+                &calendar_between(0, 2),
+                &snapshot_borrows(),
+                &fit_sessions(),
+                &benchmark,
+                Family::Undeclared,
+                ledgers,
+            )
+            .unwrap();
+            let mut written: Vec<String> = match std::fs::read_dir(study.notes()) {
+                Ok(entries) => entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("ledger_"))
+                    .collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("the notes were not read: {error}"),
+            };
+            written.sort();
+            written
+        };
+        let unwritten = ledgers_after(&mut study, Ledgers::Unwritten);
+        let journaled_unwritten = experiments(&directory).len();
+        let written = ledgers_after(&mut study, Ledgers::Written);
+        let journaled_written = experiments(&directory).len();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(unwritten, Vec::<String>::new());
+        assert_eq!(journaled_unwritten, 1);
+        assert_eq!(
+            written,
+            [
+                "ledger_0000_baseline_conservative.tsv",
+                "ledger_0000_baseline_optimistic.tsv",
+                "ledger_0000_candidate_conservative.tsv",
+                "ledger_0000_candidate_optimistic.tsv",
+            ]
+        );
+        assert_eq!(journaled_written, 2);
+    }
+
     /// A trade a cap trims makes the bracket inexact: an unknown borrow's state was chosen on its name-session alone,
     /// so where room binds in the arm the choice may not be the worse or the better for it.
     #[test]
@@ -2143,6 +2220,7 @@ pub(crate) mod tests {
             &fit_sessions(),
             &benchmark,
             Family::Undeclared,
+            Ledgers::Written,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -2202,6 +2280,7 @@ pub(crate) mod tests {
             &fit_sessions(),
             &benchmark,
             Family::Undeclared,
+            Ledgers::Written,
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -2261,6 +2340,7 @@ pub(crate) mod tests {
             &fit_sessions(),
             &benchmark,
             Family::Undeclared,
+            Ledgers::Written,
         )
         .unwrap();
         let ran = journaled(&directory);
@@ -2315,6 +2395,7 @@ pub(crate) mod tests {
             &fit_sessions(),
             &benchmark,
             Family::Undeclared,
+            Ledgers::Written,
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -2363,6 +2444,7 @@ pub(crate) mod tests {
                 &BTreeSet::new(),
                 &benchmark,
                 Family::Undeclared,
+                Ledgers::Written,
             ),
             Err(CompareTradesError::NoSessions)
         ));
@@ -2394,6 +2476,7 @@ pub(crate) mod tests {
                 &fit_sessions(),
                 &benchmark,
                 Family::Undeclared,
+                Ledgers::Written,
             ),
             Err(CompareTradesError::NothingTaken)
         ));
@@ -2450,6 +2533,7 @@ pub(crate) mod tests {
                 &fit_sessions(),
                 &benchmark,
                 Family::Undeclared,
+                Ledgers::Written,
             ),
             Err(CompareTradesError::PointInTimeDiffers {
                 candidate,
