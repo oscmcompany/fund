@@ -393,7 +393,11 @@ fn deflated_verdict(time: &str, question: &str, deflated: DeflatedReading) -> St
         vec![],
         deflated,
     );
-    line(time, "verdict_reached", &serde_json::to_string(&reached).unwrap())
+    line(
+        time,
+        "verdict_reached",
+        &serde_json::to_string(&reached).unwrap(),
+    )
 }
 
 /// Each verdict's deflated reading is read off its payload: its kind, and the bar, trials and confidence of a read or
@@ -404,7 +408,8 @@ fn test_each_verdict_reads_its_deflated_reading() {
     let records = directory.join("records");
     let journal = records.join("records/journal/producer=researcher/year=2026/month=11/day=02");
     std::fs::create_dir_all(&journal).unwrap();
-    let read = serde_json::from_str(r#"{"read":{"bar":1.25,"trials":4,"confidence":0.75}}"#).unwrap();
+    let read =
+        serde_json::from_str(r#"{"read":{"bar":1.25,"trials":4,"confidence":0.75}}"#).unwrap();
     let lines = [
         reached("14:00:00", "predated", r#"{"kind":"live","reading":2.0}"#),
         deflated_verdict("14:10:00", "read", read),
@@ -451,7 +456,13 @@ fn test_each_verdict_reads_its_deflated_reading() {
         rows.iter()
             .map(|row| row.split(',').next().unwrap())
             .collect::<Vec<_>>(),
-        ["predated", "read", "unread", "too few trials", "moments predated"]
+        [
+            "predated",
+            "read",
+            "unread",
+            "too few trials",
+            "moments predated"
+        ]
     );
     assert_eq!(
         rows,
