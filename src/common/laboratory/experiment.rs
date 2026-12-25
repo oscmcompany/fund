@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::common::journal::SinceSchema;
 use crate::common::laboratory::blocks::Coarsening;
 use crate::common::laboratory::dataset::Fingerprint;
 use crate::common::laboratory::estimate::Estimate;
@@ -303,6 +305,44 @@ pub struct ExperimentRan {
     /// `None` when the study set nothing beside the index, as every record before comparisons were gated.
     #[serde(default)]
     index: Option<IndexReading>,
+    #[serde(default, skip_serializing_if = "SinceSchema::predates")]
+    behaviour: SinceSchema<Behaviour>,
+}
+
+/// The SHA-256 of an experiment's estimates and metrics as JSON, exact rather than rounded, so `check-families` counts
+/// a bit-identical re-run once and any change anew.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Behaviour(SourceDigest);
+
+impl Behaviour {
+    fn of(estimates: &BTreeMap<Name, Estimate>, metrics: &BTreeMap<Name, Metric>) -> Self {
+        let encoded = serde_json::to_vec(&(estimates, metrics))
+            .expect("named estimates and metrics serialize");
+        let hexadecimal: String = Sha256::digest(encoded)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self(SourceDigest::new(&hexadecimal).expect("a SHA-256 is 64 lowercase hexadecimal digits"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl TryFrom<String> for Behaviour {
+    type Error = SourceDigestRefusal;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        SourceDigest::new(&raw).map(Self)
+    }
+}
+
+impl From<Behaviour> for String {
+    fn from(behaviour: Behaviour) -> Self {
+        behaviour.0.into()
+    }
 }
 
 /// The SHA-256 of a study's captured source as 64 lowercase hexadecimal digits, which keys the object holding it.
@@ -438,6 +478,7 @@ impl ExperimentRan {
         since_opened: Elapsed,
         source_digest: SourceDigest,
     ) -> Self {
+        let behaviour = Behaviour::of(&outputs.estimates, &outputs.metrics);
         Self {
             label,
             machine,
@@ -450,6 +491,7 @@ impl ExperimentRan {
             checks: outputs.checks,
             coarsenings: outputs.coarsenings,
             index: outputs.index,
+            behaviour: SinceSchema::Recorded(behaviour),
         }
     }
 
@@ -495,6 +537,10 @@ impl ExperimentRan {
 
     pub fn index(&self) -> Option<&IndexReading> {
         self.index.as_ref()
+    }
+
+    pub fn behaviour(&self) -> &SinceSchema<Behaviour> {
+        &self.behaviour
     }
 }
 
@@ -730,6 +776,49 @@ mod tests {
         }
     }
 
+    fn ran(outputs: Outputs, milliseconds: u64) -> ExperimentRan {
+        ExperimentRan::new(
+            Label::new("overnight gap").unwrap(),
+            Machine::new("laptop", "aarch64", "macos", NonZeroU32::new(8).unwrap()).unwrap(),
+            Parameters::default(),
+            Vec::new(),
+            outputs,
+            Elapsed::from_milliseconds(milliseconds),
+            SourceDigest::new(&"0f".repeat(32)).unwrap(),
+        )
+    }
+
+    /// The behaviour is the SHA-256 of the estimates and metrics as JSON, the same however long into the study it ran
+    /// and different when one metric moves.
+    #[test]
+    fn test_a_behaviour_digests_the_outputs_and_moves_with_any_metric() {
+        let outputs = |net: f64| {
+            Outputs::default()
+                .metric("net", net)
+                .and_then(|outputs| outputs.metric("hit rate", 0.5))
+                .unwrap()
+        };
+        let digest = |ran: &ExperimentRan| match ran.behaviour() {
+            SinceSchema::Recorded(behaviour) => behaviour.as_str().to_string(),
+            SinceSchema::Predated => panic!("a new experiment records its behaviour"),
+        };
+        let first = ran(outputs(-1.25), 5);
+        assert_eq!(
+            digest(&first),
+            "534c11fece32ebdc3a18b662dcc2f6d9329c86de0ed27d6ddf948897885bb958"
+        );
+        assert_eq!(digest(&ran(outputs(-1.25), 900)), digest(&first));
+        assert_ne!(
+            digest(&ran(outputs(-1.250_000_000_000_1), 5)),
+            digest(&first)
+        );
+        let encoded = serde_json::to_string(&first).unwrap();
+        assert!(encoded.ends_with(
+            r#""behaviour":"534c11fece32ebdc3a18b662dcc2f6d9329c86de0ed27d6ddf948897885bb958"}"#
+        ));
+        assert!(serde_json::from_str::<Behaviour>(&format!("\"{}\"", "A1".repeat(32))).is_err());
+    }
+
     #[test]
     fn test_an_experiment_journaled_before_sources_and_checks_reads_back_without_them() {
         let ran: ExperimentRan = serde_json::from_str(
@@ -741,6 +830,8 @@ mod tests {
         assert_eq!(ran.source_digest(), None);
         assert_eq!(ran.checks(), None);
         assert!(ran.coarsenings().is_empty());
+        assert_eq!(ran.behaviour(), &SinceSchema::Predated);
+        assert!(!serde_json::to_string(&ran).unwrap().contains("behaviour"));
         assert_eq!(ran.since_opened(), Elapsed::from_milliseconds(5));
     }
 

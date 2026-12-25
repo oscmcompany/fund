@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Counts each declared question's journaled experiments against the smallest family they were haircut at, through the
-# `families` view of views.sql and checks/families.sql against the real profile bucket; an overrun question fails.
+# Counts each declared question's trials, its distinct behaviours, against the smallest family they were haircut at,
+# through the `families` view of views.sql and checks/families.sql against the real profile bucket; an overrun question
+# fails.
 # Exits 0 if no question overruns its family, 3 if any does, 1 if the check could not be made; `DUCKDB` sets the binary.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

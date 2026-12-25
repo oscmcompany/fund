@@ -5,9 +5,10 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fund::common::laboratory::experiment::Metric;
+use fund::common::laboratory::deflated::{DeflatedReading, DeflatedRefusal};
+use fund::common::laboratory::experiment::{Label, Metric};
 use fund::common::laboratory::haircut::Haircut;
-use fund::common::laboratory::verdict::{Checks, NullReading, Question};
+use fund::common::laboratory::verdict::{Checks, NullReading, Outcome, Question, VerdictReached};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -197,12 +198,21 @@ fn test_each_journaled_experiment_is_one_row() {
     );
 }
 
-/// An experiment of `label` at `minute` past 14:00 on 2026-12-06 UTC, with `checks` where it journaled any.
+/// An experiment of `label` at `minute` past 14:00 on 2026-12-06 UTC, with `checks` where it journaled any, journaled
+/// before the behaviour digest was.
 fn experiment(label: &str, minute: u32, checks: Option<&str>) -> String {
+    behaved(label, minute, checks, None)
+}
+
+/// An experiment as `experiment` journals it, with `behaviour` as its digest where it carries one.
+fn behaved(label: &str, minute: u32, checks: Option<&str>, behaviour: Option<char>) -> String {
     let checks = checks.map_or(String::new(), |checks| format!(r#","checks":{checks}"#));
+    let behaviour = behaviour.map_or(String::new(), |digit| {
+        format!(r#","behaviour":"{}""#, digit.to_string().repeat(64))
+    });
     format!(
         "SELECT 'run' AS run_id, TIMESTAMPTZ '2026-12-06 14:{minute:02}:00+00' AS timestamp, 'abc' AS \"commit\", \
-         'experiment_ran' AS event_type, '{{\"label\":\"{label}\",\"parameters\":{{}},\"metrics\":{{}}{checks}}}' AS payload"
+         'experiment_ran' AS event_type, '{{\"label\":\"{label}\",\"parameters\":{{}},\"metrics\":{{}}{checks}{behaviour}}}' AS payload"
     )
 }
 
@@ -223,6 +233,8 @@ fn checks(read_for: Option<(&str, u32)>) -> String {
 /// 1 to 3 over two experiments, one read three times at 3 and one read twice at 1, beside the first question's text
 /// under `other` and the second's under `another` each read twice at 1, two experiments read for no question, one
 /// journaled before the family was, and one declaration and one verdict; the four overruns are journaled out of order.
+/// Under `resumed` one behaviour journaled twice at a family of 1 is one trial, and under `tweaked` two behaviours
+/// are two.
 fn families_journal(records: &Path) {
     let journal = records.join("records/journal/producer=researcher/year=2026/month=12/day=06");
     std::fs::create_dir_all(&journal).unwrap();
@@ -234,7 +246,12 @@ fn families_journal(records: &Path) {
     );
     let (later, another) = (checks(Some(("later", 1))), checks(Some(("held", 1))));
     let unfamilied = checks(None);
+    let once = checks(Some(("read once", 1)));
     let lines = [
+        behaved("resumed", 14, Some(&once), Some('a')),
+        behaved("tweaked", 15, Some(&once), Some('b')),
+        behaved("resumed", 16, Some(&once), Some('a')),
+        behaved("tweaked", 17, Some(&once), Some('c')),
         experiment("study", 10, Some(&later)),
         experiment("other", 9, Some(&other)),
         experiment("another", 12, Some(&another)),
@@ -290,7 +307,7 @@ fn test_each_declared_question_counts_its_experiments_against_its_smallest_famil
     // The view is created with only the macros it calls, as `check-views` creates it.
     let script = format!(
         "SET TimeZone = 'UTC';\n{}\n\
-         SELECT label, standing, coalesce(question, 'none'), experiments, coalesce(family::VARCHAR, 'none'), \
+         SELECT label, standing, coalesce(question, 'none'), experiments, trials, coalesce(family::VARCHAR, 'none'), \
          coalesce(overrun::VARCHAR, 'none') FROM families ORDER BY label, standing, question;\n",
         pointed(&records, "CREATE OR REPLACE VIEW families AS\n"),
     );
@@ -308,13 +325,15 @@ fn test_each_declared_question_counts_its_experiments_against_its_smallest_famil
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            "another,declared,held,2,1,true",
-            "other,declared,\"grown, then read\",2,1,true",
-            "study,declared,\"grown, then read\",2,1,true",
-            "study,declared,held,3,3,false",
-            "study,declared,later,2,1,true",
-            "study,predated,none,1,none,none",
-            "study,undeclared,none,2,none,none",
+            "another,declared,held,2,2,1,true",
+            "other,declared,\"grown, then read\",2,2,1,true",
+            "resumed,declared,read once,2,1,1,false",
+            "study,declared,\"grown, then read\",2,2,1,true",
+            "study,declared,held,3,3,3,false",
+            "study,declared,later,2,2,1,true",
+            "study,predated,none,1,1,none,none",
+            "study,undeclared,none,2,2,none,none",
+            "tweaked,declared,read once,2,2,1,true",
         ]
     );
 }
@@ -352,12 +371,96 @@ fn test_check_families_reads_the_journal_and_fails_on_the_overrun_questions() {
         ),
         (
             Some(3),
-            "another: held: 2 experiments over a family of 1\n\
-             other: grown, then read: 2 experiments over a family of 1\n\
-             study: grown, then read: 2 experiments over a family of 1\n\
-             study: later: 2 experiments over a family of 1\n\
-             Questions within their family: 1; over it: 4; experiments unfamilied: 2; predating the family: 1\n",
+            "another: held: 2 trials of 2 experiments over a family of 1\n\
+             other: grown, then read: 2 trials of 2 experiments over a family of 1\n\
+             study: grown, then read: 2 trials of 2 experiments over a family of 1\n\
+             study: later: 2 trials of 2 experiments over a family of 1\n\
+             tweaked: read once: 2 trials of 2 experiments over a family of 1\n\
+             Questions within their family: 2; over it: 5; experiments unfamilied: 2 (2 trials); predating the \
+             family: 1 (1 trials)\n",
             "",
         )
+    );
+}
+
+/// A verdict `question` journaled at `time` as `VerdictReached` writes it, with `deflated` as its deflated reading.
+fn deflated_verdict(time: &str, question: &str, deflated: DeflatedReading) -> String {
+    let outcome: Outcome = serde_json::from_str(r#"{"kind":"live","reading":2.0}"#).unwrap();
+    let reached = VerdictReached::new(
+        Label::new("study").unwrap(),
+        Question::new(question).unwrap(),
+        outcome,
+        vec![],
+        deflated,
+    );
+    line(time, "verdict_reached", &serde_json::to_string(&reached).unwrap())
+}
+
+/// Each verdict's deflated reading is read off its payload: its kind, and the bar, trials and confidence of a read or
+/// the cause of a refusal, both a unit and a data cause, while a verdict journaled before the reading reads null.
+#[test]
+fn test_each_verdict_reads_its_deflated_reading() {
+    let directory = std::env::temp_dir().join(format!("deflated-{}", uuid::Uuid::new_v4()));
+    let records = directory.join("records");
+    let journal = records.join("records/journal/producer=researcher/year=2026/month=11/day=02");
+    std::fs::create_dir_all(&journal).unwrap();
+    let read = serde_json::from_str(r#"{"read":{"bar":1.25,"trials":4,"confidence":0.75}}"#).unwrap();
+    let lines = [
+        reached("14:00:00", "predated", r#"{"kind":"live","reading":2.0}"#),
+        deflated_verdict("14:10:00", "read", read),
+        deflated_verdict("14:20:00", "unread", DeflatedReading::Unread),
+        deflated_verdict(
+            "14:30:00",
+            "too few trials",
+            DeflatedReading::Refused {
+                cause: DeflatedRefusal::TooFewTrials { trials: 1 },
+            },
+        ),
+        deflated_verdict(
+            "14:40:00",
+            "moments predated",
+            DeflatedReading::Refused {
+                cause: DeflatedRefusal::MomentsPredated,
+            },
+        ),
+    ];
+    let script = format!(
+        "SET TimeZone = 'UTC';\n\
+         COPY ({}) TO '{journal}/data.parquet';\n\
+         {}\n\
+         SELECT question, coalesce(deflated_reading, 'none'), coalesce(deflated_bar_annualized::VARCHAR, 'none'), \
+         coalesce(deflated_trials::VARCHAR, 'none'), coalesce(deflated_confidence::VARCHAR, 'none'), \
+         coalesce(deflated_refusal, 'none') FROM verdicts ORDER BY timestamp;\n",
+        lines.join(" UNION ALL "),
+        pointed(&records, "CREATE OR REPLACE VIEW verdicts AS\n"),
+        journal = journal.display(),
+    );
+    let output = Command::new("duckdb")
+        .args(["-csv", "-noheader", "-c", &script])
+        .output();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = output.expect("duckdb is on the path, as devenv provides it");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = stdout.lines().collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.split(',').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["predated", "read", "unread", "too few trials", "moments predated"]
+    );
+    assert_eq!(
+        rows,
+        [
+            "predated,none,none,none,none,none",
+            "read,read,1.25,4,0.75,none",
+            "unread,unread,none,none,none,none",
+            "too few trials,refused,none,none,none,too_few_trials",
+            "moments predated,refused,none,none,none,moments_predated",
+        ]
     );
 }

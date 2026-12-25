@@ -563,6 +563,18 @@ SELECT
     reached.payload ->> '$.outcome.reopen' AS reopen,
     reached.payload ->> '$.outcome.cause' AS cause,
     CAST(reached.payload ->> '$.runs' AS VARCHAR[]) AS runs,
+    -- A serde enum's unit variant is a JSON string and its data variant an object keyed by its name.
+    CASE json_type(reached.payload -> '$.deflated')
+        WHEN 'VARCHAR' THEN reached.payload ->> '$.deflated'
+        ELSE json_keys(reached.payload -> '$.deflated')[1]
+    END AS deflated_reading,
+    CAST(reached.payload ->> '$.deflated.read.bar' AS DOUBLE) AS deflated_bar_annualized,
+    CAST(reached.payload ->> '$.deflated.read.trials' AS UINTEGER) AS deflated_trials,
+    CAST(reached.payload ->> '$.deflated.read.confidence' AS DOUBLE) AS deflated_confidence,
+    CASE json_type(reached.payload -> '$.deflated.refused.cause')
+        WHEN 'VARCHAR' THEN reached.payload ->> '$.deflated.refused.cause'
+        ELSE json_keys(reached.payload -> '$.deflated.refused.cause')[1]
+    END AS deflated_refusal,
     declared.timestamp AS declared_at,
     declared.declaration ->> '$.baseline' AS baseline,
     declared.declaration ->> '$.metric' AS metric,
@@ -587,6 +599,14 @@ COMMENT ON COLUMN verdicts.scope IS 'Exactly what a refutation covers; null othe
 COMMENT ON COLUMN verdicts.reopen IS 'What would reopen a refutation; null otherwise.';
 COMMENT ON COLUMN verdicts.cause IS 'Why an inconclusive outcome did not decide; null otherwise.';
 COMMENT ON COLUMN verdicts.runs IS 'Study runs the verdict rests on; empty for a finding recorded after its journals.';
+COMMENT ON COLUMN verdicts.deflated_reading IS
+    'read, unread or refused: the best Sharpe for the question deflated by its family; null when journaled before it.';
+COMMENT ON COLUMN verdicts.deflated_bar_annualized IS
+    'Annualized Sharpe the best of the family reaches by luck alone; null unless read.';
+COMMENT ON COLUMN verdicts.deflated_trials IS 'Family size the best Sharpe was deflated by; null unless read.';
+COMMENT ON COLUMN verdicts.deflated_confidence IS
+    'Probability the best Sharpe''s true value clears that bar; null unless read.';
+COMMENT ON COLUMN verdicts.deflated_refusal IS 'Why the Sharpe was not deflated, by name; null unless refused.';
 COMMENT ON COLUMN verdicts.declared_at IS
     'Instant of the latest declaration of the question at or before the verdict, UTC; null when undeclared.';
 COMMENT ON COLUMN verdicts.baseline IS 'Trivial arm the declaration quoted skill against; null when undeclared.';
@@ -597,9 +617,9 @@ COMMENT ON COLUMN verdicts.parameters IS 'Free choices fixed at declaration, as 
 COMMENT ON COLUMN verdicts."commit" IS 'Git sha the binary that journaled the verdict was built from.';
 COMMENT ON COLUMN verdicts.run_id IS 'The study run that journaled the verdict.';
 
--- Each declared question's experiments counted against the smallest family any was haircut at, so a larger later
--- declaration cannot launder an earlier read; experiments read for no question, or journaled before the family was,
--- are counted per label beside them. Read from the journal as `experiments` is, so the view creates alone.
+-- Each declared question's trials, its distinct behaviours, counted against the smallest family any was haircut at,
+-- so a larger later declaration cannot launder an earlier read; experiments read for no question, or journaled before
+-- the family was, are counted per label beside them. Read from the journal as `experiments` is, so it creates alone.
 CREATE OR REPLACE VIEW families AS
 WITH standings AS (
     SELECT
@@ -611,7 +631,8 @@ WITH standings AS (
             ELSE 'undeclared'
         END AS standing,
         payload ->> '$.checks.family.declared.question' AS question,
-        CAST(payload ->> '$.checks.family.declared.size' AS UINTEGER) AS size
+        CAST(payload ->> '$.checks.family.declared.size' AS UINTEGER) AS size,
+        coalesce(payload ->> '$.behaviour', run_id || timestamp) AS behaviour
     FROM sessions('profile_bucket', 'records/journal/producer=researcher/')
     WHERE event_type = 'experiment_ran'
 )
@@ -620,8 +641,9 @@ SELECT
     standing,
     question,
     count(*) AS experiments,
+    count(DISTINCT behaviour) AS trials,
     min(size) AS family,
-    count(*) > min(size) AS overrun
+    count(DISTINCT behaviour) > min(size) AS overrun
 FROM standings
 GROUP BY label, standing, question;
 
@@ -632,8 +654,10 @@ COMMENT ON COLUMN families.standing IS
     'declared, read for a question at a family size; undeclared, read for none; predated, journaled before the family.';
 COMMENT ON COLUMN families.question IS 'The declared question the experiments were read for; null otherwise.';
 COMMENT ON COLUMN families.experiments IS 'Experiments journaled in the row.';
+COMMENT ON COLUMN families.trials IS
+    'Distinct behaviours among the experiments, a record journaled before the digest counting as itself.';
 COMMENT ON COLUMN families.family IS 'Smallest family size any of the experiments was read at; null unless declared.';
-COMMENT ON COLUMN families.overrun IS 'Whether more experiments ran than that family; null unless declared.';
+COMMENT ON COLUMN families.overrun IS 'Whether more trials ran than that family; null unless declared.';
 
 -- Every fill the trader journaled, once, under the first record of it: the immutable trade record. A fill of an order
 -- a run submitted carries the commit that decided it; one no run followed, as a backstop's close, carries none. Each

@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::common::journal::{Observation, RunId};
 use crate::common::laboratory::dataset::Fingerprint;
+use crate::common::laboratory::deflated::{Trial, reading};
 use crate::common::laboratory::experiment::{
     DatasetRead, Elapsed, ExperimentRan, ExperimentRefusal, Label, Machine, Name, Outputs,
     Parameters, SourceDigest,
@@ -48,6 +49,8 @@ pub struct Study {
     source_digest: SourceDigest,
     machine: Machine,
     opened: Instant,
+    /// Every Sharpe this run journaled for a declared question, which its verdict deflates.
+    trials: Vec<Trial>,
     /// Held open so `finish` elsewhere leaves this run's notes alone until the run ends.
     #[expect(
         dead_code,
@@ -109,6 +112,7 @@ impl Study {
             source_digest,
             machine,
             opened: Instant::now(),
+            trials: Vec::new(),
             notes_lock,
         })
     }
@@ -205,9 +209,12 @@ impl Study {
             ),
             self.source_digest.clone(),
         );
+        let trial = Trial::of(&ran);
         self.journal
             .append(Utc::now(), Observation::ExperimentRan(Box::new(ran)))
-            .map_err(StudyError::Journal)
+            .map_err(StudyError::Journal)?;
+        self.trials.extend(trial);
+        Ok(())
     }
 
     /// Journals a question: the baseline skill is quoted against, the metric and bar that decide it, and the session
@@ -236,14 +243,16 @@ impl Study {
         )
     }
 
-    /// Journals how `question` closed and the runs the outcome rests on, which may include other runs than this one.
+    /// Journals how `question` closed and the runs the outcome rests on, which may include other runs than this one,
+    /// with the best Sharpe this run journaled for the question deflated by its family.
     pub fn verdict(
         &mut self,
         question: Question,
         outcome: Outcome,
         runs: Vec<RunId>,
     ) -> io::Result<()> {
-        let reached = VerdictReached::new(self.label.clone(), question, outcome, runs);
+        let deflated = reading(&question, &self.trials);
+        let reached = VerdictReached::new(self.label.clone(), question, outcome, runs, deflated);
         self.journal
             .append(Utc::now(), Observation::VerdictReached(Box::new(reached)))
     }
@@ -776,6 +785,12 @@ mod tests {
                 assert_eq!(
                     (reached.question(), reached.outcome(), reached.runs()),
                     (&question, &outcome, &[study.run_id()][..])
+                );
+                assert_eq!(
+                    reached.deflated(),
+                    &crate::common::journal::SinceSchema::Recorded(
+                        crate::common::laboratory::deflated::DeflatedReading::Unread
+                    )
                 );
             }
             other => panic!("{other:?}"),
